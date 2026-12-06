@@ -624,3 +624,68 @@ func TestAssetStorageSecurityHardening(t *testing.T) {
 	}
 	assert.False(t, isBlockedExternalIP(net.ParseIP("8.8.8.8")))
 }
+
+func TestDeleteAssetProtectsOutcomeUnknownOperations(t *testing.T) {
+	ctx := context.Background()
+	svc, _, now := setupAssetServiceTest(t)
+
+	const (
+		orgID  int64 = 101
+		projID int64 = 202
+		userID int   = 303
+	)
+
+	createReadyAsset := func(kind string) *AssetView {
+		intent, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+			OrganizationID: orgID,
+			ProjectID:      projID,
+			OwnerUserID:    userID,
+			Kind:           kind,
+			MimeType:       "image/png",
+			SizeBytes:      16,
+		})
+		require.NoError(t, err)
+		uploaded, err := svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, bytes.NewReader([]byte("outcome-unknown!")), "image/png")
+		require.NoError(t, err)
+		return uploaded
+	}
+
+	inputAsset := createReadyAsset(AssetKindInput)
+	outputAsset := createReadyAsset(AssetKindOutput)
+
+	opPubID, err := NewPublicID(opPublicIDPrefix)
+	require.NoError(t, err)
+	op := Operation{
+		PublicID:       opPubID,
+		RootRequestID:  "req_root_unknown",
+		RequestID:      "req_unknown",
+		OrganizationID: orgID,
+		ProjectID:      projID,
+		OperationType:  OperationVideoGenerate,
+		Scenario:       DefaultScenario,
+		RequestedModel: "acme-video-v1",
+		PayloadHash:    SHA256Hex("vid-req-unknown"),
+		ExecutionState: ExecStateOutcomeUnknown,
+		DeliveryState:  DeliveryStatePending,
+		FundingState:   FundingStateReconciliationRequired,
+		CreatedAt:      now.Unix(),
+		UpdatedAt:      now.Unix(),
+	}
+	require.NoError(t, svc.db.Create(&op).Error)
+	require.NoError(t, svc.AttachOperationAssetTx(svc.db, op.ID, inputAsset.ID, OperationAssetRoleInput, 0, 0))
+	require.NoError(t, svc.AttachOperationAssetTx(svc.db, op.ID, outputAsset.ID, OperationAssetRoleOutput, 0, 0))
+
+	// Both input and output assets must be protected while execution_state is outcome_unknown.
+	err = svc.DeleteAsset(ctx, orgID, projID, inputAsset.PublicID)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrConflict))
+
+	err = svc.DeleteAsset(ctx, orgID, projID, outputAsset.PublicID)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrConflict))
+
+	// Once reconciled to a deletable terminal state (failed/succeeded/cancelled), deletion succeeds.
+	require.NoError(t, svc.db.Model(&Operation{}).Where("id = ?", op.ID).Update("execution_state", ExecStateFailed).Error)
+	require.NoError(t, svc.DeleteAsset(ctx, orgID, projID, inputAsset.PublicID))
+	require.NoError(t, svc.DeleteAsset(ctx, orgID, projID, outputAsset.PublicID))
+}

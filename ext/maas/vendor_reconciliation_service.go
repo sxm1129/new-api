@@ -5,11 +5,36 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+// LegacyUserQuotaDebiter atomically debits amountQuota from a legacy host user's quota balance
+// during a non-replayed MigrateLegacyBalance operation.
+type LegacyUserQuotaDebiter func(ctx context.Context, legacyUserID, amountQuota int64) error
+
+var (
+	defaultLegacyUserQuotaDebiterMu sync.RWMutex
+	defaultLegacyUserQuotaDebiter   LegacyUserQuotaDebiter
+)
+
+// SetDefaultLegacyUserQuotaDebiter registers the host callback used by MigrateLegacyBalance
+// to atomically debit legacy users.quota. Pass nil to clear (e.g. in isolated unit tests).
+func SetDefaultLegacyUserQuotaDebiter(fn LegacyUserQuotaDebiter) {
+	defaultLegacyUserQuotaDebiterMu.Lock()
+	defaultLegacyUserQuotaDebiter = fn
+	defaultLegacyUserQuotaDebiterMu.Unlock()
+}
+
+func getDefaultLegacyUserQuotaDebiter() LegacyUserQuotaDebiter {
+	defaultLegacyUserQuotaDebiterMu.RLock()
+	fn := defaultLegacyUserQuotaDebiter
+	defaultLegacyUserQuotaDebiterMu.RUnlock()
+	return fn
+}
 
 const (
 	maxVendorAccountLen   = 128
@@ -1009,7 +1034,9 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		return nil, fmt.Errorf("%w: reference_note exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
 	}
 
-	bizKey := fmt.Sprintf("migrate:legacy:org:%d:user:%d:%s", input.OrganizationID, input.LegacyUserID, fundingSource)
+	// Key globally per (legacy_user_id, funding_source) so the same legacy user balance
+	// cannot be double-migrated across multiple MaaS organizations.
+	bizKey := fmt.Sprintf("migrate:legacy:user:%d:%s", input.LegacyUserID, fundingSource)
 
 	metaBytes, err := common.Marshal(struct {
 		MigrationType    string `json:"migration_type"`
@@ -1033,14 +1060,30 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		return nil, fmt.Errorf("%w: legacy migration metadata exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
 	}
 
-	// Check prior existence to report Replayed accurately while letting LedgerService.Deposit
-	// remain the sole authoritative idempotency & double-entry ledger enforcer.
+	// Check prior existence to report Replayed accurately and avoid debiting legacy users.quota
+	// on idempotent replays, while letting LedgerService.Deposit remain the authoritative
+	// idempotency & intent-hash enforcer.
 	var priorOp BillingOperation
 	priorErr := db.Select("id").Where("business_key = ?", bizKey).First(&priorOp).Error
 	if priorErr != nil && !errors.Is(priorErr, gorm.ErrRecordNotFound) {
 		return nil, fmt.Errorf("%w: check legacy migration operation: %v", ErrMaaSUnavailable, priorErr)
 	}
 	replayed := priorErr == nil
+
+	if !replayed {
+		if debiter := getDefaultLegacyUserQuotaDebiter(); debiter != nil {
+			var org Organization
+			if err := db.Select("id").Where("id = ?", input.OrganizationID).First(&org).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, ErrNotFound
+				}
+				return nil, fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
+			}
+			if err := debiter(ctx, input.LegacyUserID, input.AmountQuota); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	ledgerSvc := NewLedgerService(s.db, s.clock)
 	bop, err := ledgerSvc.Deposit(ctx, DepositInput{

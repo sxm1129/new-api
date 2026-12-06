@@ -247,6 +247,7 @@ type AdmitAudioInput struct {
 	InputAssetIDs        []string
 	Headers              map[string]string
 	Body                 []byte
+	BudgetScopes         []BudgetScopeInput
 	Async                bool
 }
 
@@ -267,6 +268,7 @@ type SettleAudioInput struct {
 	AudioOutputTokens     int64
 	OutputAudioBytes      int64
 	PartialOutput         bool
+	OutputAssets          []GeneratedOutputAsset
 	Headers               map[string]string
 	Body                  []byte
 }
@@ -318,7 +320,7 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 	}
 	var preloadedAssets []Asset
 	if len(orderedInputAssetIDs) > 0 {
-		preloadedAssets, err = loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, false)
+		preloadedAssets, err = loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, false)
 		if err != nil {
 			return nil, err
 		}
@@ -611,6 +613,7 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultAudioReservationTTL.Seconds()),
+		BudgetScopes:   input.BudgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -669,7 +672,7 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 	if len(orderedInputAssetIDs) > 0 || input.Async {
 		if finalizeErr := db.Transaction(func(tx *gorm.DB) error {
 			if len(orderedInputAssetIDs) > 0 {
-				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, true)
+				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, true)
 				if err != nil {
 					return err
 				}
@@ -1087,6 +1090,11 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 			// 4. Append UsageEvent idempotently on the same tx.
 			usageEvent, txErr := recordUsageEventTx(tx, usageEvt, nowUnix)
 			if txErr != nil {
+				return txErr
+			}
+
+			// 5. Persist pre-stored generated output assets idempotently on the same tx.
+			if txErr := s.recordGeneratedOutputAssetsTx(tx, &lockedOp, completedAttempt.ID, input.OutputAssets, "application/octet-stream", nowUnix); txErr != nil {
 				return txErr
 			}
 

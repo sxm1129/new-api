@@ -410,8 +410,8 @@ type OperationAttempt struct {
 	ChannelID          int    `json:"channel_id" gorm:"not null"`
 	CostPriceRevID     int64  `json:"cost_price_rev_id" gorm:"not null"`
 	CredentialRef      string `json:"credential_ref" gorm:"type:varchar(128)"`
-	ProviderRequestID  string `json:"provider_request_id" gorm:"type:varchar(128)"`
-	ProviderTaskID     string `json:"provider_task_id" gorm:"type:varchar(128)"`
+	ProviderRequestID  string `json:"provider_request_id" gorm:"type:varchar(128);index:idx_maas_attempt_prov_req_id"`
+	ProviderTaskID     string `json:"provider_task_id" gorm:"type:varchar(128);index:idx_maas_attempt_prov_task_id"`
 	SubmitState        string `json:"submit_state" gorm:"type:varchar(24);not null;index:idx_maas_attempt_lease,priority:1"`
 	EstimatedCostQuota int64  `json:"estimated_cost_quota" gorm:"type:bigint;not null"`
 	ActualCostQuota    int64  `json:"actual_cost_quota" gorm:"type:bigint;not null"`
@@ -498,7 +498,7 @@ type ChargeRecord struct {
 	Currency        string `json:"currency" gorm:"type:varchar(12);not null"`
 	Confidence      string `json:"confidence" gorm:"type:varchar(24);not null"`
 	CorrectionOfID  int64  `json:"correction_of_id" gorm:"not null"`
-	CreatedAt       int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_maas_charge_org_type_time,priority:3"`
+	CreatedAt       int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_maas_charge_org_type_time,priority:3;index:idx_maas_charge_created_at"`
 }
 
 func (ChargeRecord) TableName() string { return "maas_charge_records" }

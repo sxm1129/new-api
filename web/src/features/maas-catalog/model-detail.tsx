@@ -36,12 +36,14 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from '@/components/ui/native-select'
 import { TitledCard } from '@/components/ui/titled-card'
 import {
-  estimateMaaSOperation,
   getPublicModelQoS,
   maasBillingQueryKeys,
-  type EstimateMaaSOperationPayload,
 } from '@/features/maas-tenant/billing-api'
 import { maasQueryKeys } from '@/features/maas-tenant/query-keys'
 import { toIntlLocale } from '@/i18n/languages'
@@ -55,7 +57,11 @@ import {
   getServerErrorSources,
 } from '@/lib/server-error-message'
 
-import { getCatalogModelCapabilities } from './api'
+import {
+  estimateCatalogOperation,
+  getCatalogModelCapabilities,
+  type EstimateCatalogOperationPayload,
+} from './api'
 import type { CatalogScopeParams } from './types'
 
 export interface MaaSModelDetailProps {
@@ -64,6 +70,27 @@ export interface MaaSModelDetailProps {
 }
 
 const QOS_WINDOW_MINUTES = 60
+const MAX_ESTIMATE_IMAGE_COUNT = 10
+const MAX_ESTIMATE_VIDEO_DURATION_SECONDS = 300
+const MAX_ESTIMATE_INPUT_CHARACTERS = 54000
+const MAX_ESTIMATE_AUDIO_DURATION_SECONDS = 7200
+
+type EstimatorMode =
+  | 'tokens'
+  | 'image'
+  | 'video'
+  | 'audio_speech'
+  | 'audio_transcribe'
+
+function resolveEstimatorMode(operation: string): EstimatorMode {
+  if (operation.startsWith('image.')) return 'image'
+  if (operation.startsWith('video.')) return 'video'
+  if (operation === 'audio.speech' || operation === 'audio.synthesize') {
+    return 'audio_speech'
+  }
+  if (operation === 'audio.transcribe') return 'audio_transcribe'
+  return 'tokens'
+}
 
 function getReasonLabel(reason: string, t: (key: string) => string): string {
   switch (reason) {
@@ -133,10 +160,16 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
     projectId: props.scope?.project_id ?? null,
   }
 
+  const [selectedOperation, setSelectedOperation] = React.useState('')
   const [promptTokensInput, setPromptTokensInput] = React.useState('1000')
   const [completionTokensInput, setCompletionTokensInput] =
     React.useState('500')
   const [maxTokensInput, setMaxTokensInput] = React.useState('')
+  const [imageCountInput, setImageCountInput] = React.useState('1')
+  const [durationSecondsInput, setDurationSecondsInput] = React.useState('5')
+  const [inputCharactersInput, setInputCharactersInput] = React.useState('1000')
+  const [audioDurationSecondsInput, setAudioDurationSecondsInput] =
+    React.useState('60')
 
   const capabilitiesQuery = useQuery({
     queryKey: maasQueryKeys.catalogModelCapabilities(scopeKey, props.modelId),
@@ -147,6 +180,16 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
 
   const capabilities = capabilitiesQuery.data
   const resolvedModelId = capabilities?.model_id || props.modelId
+
+  const availableOperations = React.useMemo<string[]>(() => {
+    const scenarios = capabilities?.operation_scenarios ?? []
+    return [...new Set(scenarios.map((sc) => sc.operation))]
+  }, [capabilities?.operation_scenarios])
+
+  const activeOperation =
+    selectedOperation && availableOperations.includes(selectedOperation)
+      ? selectedOperation
+      : (availableOperations[0] ?? '')
 
   const qosQuery = useQuery({
     queryKey: maasBillingQueryKeys.publicModelQoS(
@@ -161,12 +204,13 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
 
   const estimateMutation = useMutation({
     retry: false,
-    mutationFn: (payload: EstimateMaaSOperationPayload) =>
-      estimateMaaSOperation(payload, props.scope),
+    mutationFn: (payload: EstimateCatalogOperationPayload) =>
+      estimateCatalogOperation(payload, props.scope),
   })
 
   const resetEstimate = estimateMutation.reset
   React.useEffect(() => {
+    setSelectedOperation('')
     resetEstimate()
   }, [
     props.modelId,
@@ -209,6 +253,8 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
   )
   const hasEvidenceNotReady = notReadyReasons.includes('evidence_not_ready')
 
+  const estimatorMode = resolveEstimatorMode(activeOperation)
+
   const parsedPromptTokens = Number.parseInt(promptTokensInput.trim(), 10)
   const parsedCompletionTokens =
     completionTokensInput.trim() === ''
@@ -218,26 +264,100 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
     maxTokensInput.trim() === ''
       ? undefined
       : Number.parseInt(maxTokensInput.trim(), 10)
+  const parsedImageCount = Number.parseInt(imageCountInput.trim(), 10)
+  const parsedDurationSeconds = Number.parseInt(durationSecondsInput.trim(), 10)
+  const parsedInputCharacters = Number.parseInt(inputCharactersInput.trim(), 10)
+  const parsedAudioDurationSeconds = Number.parseInt(
+    audioDurationSecondsInput.trim(),
+    10
+  )
 
-  const isEstimateFormValid =
-    Number.isFinite(parsedPromptTokens) &&
-    parsedPromptTokens >= 0 &&
-    Number.isFinite(parsedCompletionTokens) &&
-    parsedCompletionTokens >= 0 &&
-    (parsedMaxTokens === undefined ||
-      (Number.isFinite(parsedMaxTokens) && parsedMaxTokens >= 0))
+  let isEstimateFormValid = false
+  if (estimatorMode === 'image') {
+    isEstimateFormValid =
+      Number.isInteger(parsedImageCount) &&
+      parsedImageCount >= 1 &&
+      parsedImageCount <= MAX_ESTIMATE_IMAGE_COUNT
+  } else if (estimatorMode === 'video') {
+    isEstimateFormValid =
+      Number.isInteger(parsedDurationSeconds) &&
+      (parsedDurationSeconds === -1 ||
+        (parsedDurationSeconds >= 1 &&
+          parsedDurationSeconds <= MAX_ESTIMATE_VIDEO_DURATION_SECONDS))
+  } else if (estimatorMode === 'audio_speech') {
+    isEstimateFormValid =
+      Number.isInteger(parsedInputCharacters) &&
+      parsedInputCharacters >= 1 &&
+      parsedInputCharacters <= MAX_ESTIMATE_INPUT_CHARACTERS
+  } else if (estimatorMode === 'audio_transcribe') {
+    isEstimateFormValid =
+      Number.isInteger(parsedAudioDurationSeconds) &&
+      parsedAudioDurationSeconds >= 1 &&
+      parsedAudioDurationSeconds <= MAX_ESTIMATE_AUDIO_DURATION_SECONDS
+  } else {
+    isEstimateFormValid =
+      Number.isFinite(parsedPromptTokens) &&
+      parsedPromptTokens >= 0 &&
+      Number.isFinite(parsedCompletionTokens) &&
+      parsedCompletionTokens >= 0 &&
+      (parsedMaxTokens === undefined ||
+        (Number.isFinite(parsedMaxTokens) && parsedMaxTokens >= 0))
+  }
 
   const handleEstimateSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!isEstimateFormValid) return
-    const payload: EstimateMaaSOperationPayload = {
-      model_id: resolvedModelId,
-      ...(isProjectScoped && capabilities.revision_id
+    const revisionPart =
+      isProjectScoped && capabilities.revision_id
         ? { revision_id: capabilities.revision_id }
-        : {}),
-      estimated_prompt_tokens: parsedPromptTokens,
-      expected_completion_tokens: parsedCompletionTokens,
-      ...(parsedMaxTokens !== undefined ? { max_tokens: parsedMaxTokens } : {}),
+        : {}
+
+    let payload: EstimateCatalogOperationPayload
+    if (estimatorMode === 'image') {
+      payload = {
+        model_id: resolvedModelId,
+        ...revisionPart,
+        operation: activeOperation,
+        estimated_prompt_tokens: 0,
+        image_count: parsedImageCount,
+      }
+    } else if (estimatorMode === 'video') {
+      payload = {
+        model_id: resolvedModelId,
+        ...revisionPart,
+        operation: activeOperation,
+        estimated_prompt_tokens: 0,
+        duration_seconds: parsedDurationSeconds,
+      }
+    } else if (estimatorMode === 'audio_speech') {
+      payload = {
+        model_id: resolvedModelId,
+        ...revisionPart,
+        operation: activeOperation,
+        estimated_prompt_tokens: 0,
+        input_characters: parsedInputCharacters,
+      }
+    } else if (estimatorMode === 'audio_transcribe') {
+      payload = {
+        model_id: resolvedModelId,
+        ...revisionPart,
+        operation: activeOperation,
+        estimated_prompt_tokens: 0,
+        audio_duration_seconds: parsedAudioDurationSeconds,
+      }
+    } else {
+      payload = {
+        model_id: resolvedModelId,
+        ...revisionPart,
+        ...(availableOperations.length > 1 && activeOperation
+          ? { operation: activeOperation }
+          : {}),
+        estimated_prompt_tokens: parsedPromptTokens,
+        expected_completion_tokens: parsedCompletionTokens,
+        ...(parsedMaxTokens !== undefined
+          ? { max_tokens: parsedMaxTokens }
+          : {}),
+      }
     }
     estimateMutation.mutate(payload)
   }
@@ -489,49 +609,159 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
             className='grid gap-3 sm:grid-cols-4 sm:items-end'
             onSubmit={handleEstimateSubmit}
           >
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-estimate-prompt-tokens'>
-                {t('Prompt Tokens')}
-              </Label>
-              <Input
-                id='maas-estimate-prompt-tokens'
-                type='number'
-                min={0}
-                step={1}
-                value={promptTokensInput}
-                onChange={(event) => setPromptTokensInput(event.target.value)}
-                required
-              />
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-estimate-completion-tokens'>
-                {t('Completion Tokens')}
-              </Label>
-              <Input
-                id='maas-estimate-completion-tokens'
-                type='number'
-                min={0}
-                step={1}
-                value={completionTokensInput}
-                onChange={(event) =>
-                  setCompletionTokensInput(event.target.value)
-                }
-              />
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-estimate-max-tokens'>
-                {t('Max Tokens (Optional)')}
-              </Label>
-              <Input
-                id='maas-estimate-max-tokens'
-                type='number'
-                min={0}
-                step={1}
-                value={maxTokensInput}
-                onChange={(event) => setMaxTokensInput(event.target.value)}
-                placeholder='2048'
-              />
-            </div>
+            {availableOperations.length > 1 && (
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-estimate-operation'>
+                  {t('Operation')}
+                </Label>
+                <NativeSelect
+                  id='maas-estimate-operation'
+                  aria-label={t('Operation')}
+                  className='w-full'
+                  value={activeOperation}
+                  onChange={(event) => {
+                    setSelectedOperation(event.target.value)
+                    resetEstimate()
+                  }}
+                >
+                  {availableOperations.map((op) => (
+                    <NativeSelectOption key={op} value={op}>
+                      {op}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
+            )}
+
+            {estimatorMode === 'image' && (
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-estimate-image-count'>
+                  {t('Image Count')}
+                </Label>
+                <Input
+                  id='maas-estimate-image-count'
+                  type='number'
+                  min={1}
+                  max={MAX_ESTIMATE_IMAGE_COUNT}
+                  step={1}
+                  value={imageCountInput}
+                  onChange={(event) => setImageCountInput(event.target.value)}
+                  required
+                />
+              </div>
+            )}
+
+            {estimatorMode === 'video' && (
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-estimate-duration-seconds'>
+                  {t('Duration (Seconds)')}
+                </Label>
+                <Input
+                  id='maas-estimate-duration-seconds'
+                  type='number'
+                  min={-1}
+                  max={MAX_ESTIMATE_VIDEO_DURATION_SECONDS}
+                  step={1}
+                  value={durationSecondsInput}
+                  onChange={(event) =>
+                    setDurationSecondsInput(event.target.value)
+                  }
+                  placeholder={t('1-300 or -1 (auto)')}
+                  required
+                />
+              </div>
+            )}
+
+            {estimatorMode === 'audio_speech' && (
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-estimate-input-characters'>
+                  {t('Input Characters')}
+                </Label>
+                <Input
+                  id='maas-estimate-input-characters'
+                  type='number'
+                  min={1}
+                  max={MAX_ESTIMATE_INPUT_CHARACTERS}
+                  step={1}
+                  value={inputCharactersInput}
+                  onChange={(event) =>
+                    setInputCharactersInput(event.target.value)
+                  }
+                  required
+                />
+              </div>
+            )}
+
+            {estimatorMode === 'audio_transcribe' && (
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-estimate-audio-duration'>
+                  {t('Audio Duration (Seconds)')}
+                </Label>
+                <Input
+                  id='maas-estimate-audio-duration'
+                  type='number'
+                  min={1}
+                  max={MAX_ESTIMATE_AUDIO_DURATION_SECONDS}
+                  step={1}
+                  value={audioDurationSecondsInput}
+                  onChange={(event) =>
+                    setAudioDurationSecondsInput(event.target.value)
+                  }
+                  required
+                />
+              </div>
+            )}
+
+            {estimatorMode === 'tokens' && (
+              <>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-estimate-prompt-tokens'>
+                    {t('Prompt Tokens')}
+                  </Label>
+                  <Input
+                    id='maas-estimate-prompt-tokens'
+                    type='number'
+                    min={0}
+                    step={1}
+                    value={promptTokensInput}
+                    onChange={(event) =>
+                      setPromptTokensInput(event.target.value)
+                    }
+                    required
+                  />
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-estimate-completion-tokens'>
+                    {t('Completion Tokens')}
+                  </Label>
+                  <Input
+                    id='maas-estimate-completion-tokens'
+                    type='number'
+                    min={0}
+                    step={1}
+                    value={completionTokensInput}
+                    onChange={(event) =>
+                      setCompletionTokensInput(event.target.value)
+                    }
+                  />
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-estimate-max-tokens'>
+                    {t('Max Tokens (Optional)')}
+                  </Label>
+                  <Input
+                    id='maas-estimate-max-tokens'
+                    type='number'
+                    min={0}
+                    step={1}
+                    value={maxTokensInput}
+                    onChange={(event) => setMaxTokensInput(event.target.value)}
+                    placeholder='2048'
+                  />
+                </div>
+              </>
+            )}
+
             <Button
               type='submit'
               disabled={estimateMutation.isPending || !isEstimateFormValid}

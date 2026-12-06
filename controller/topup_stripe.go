@@ -203,6 +203,8 @@ func StripeWebhook(c *gin.Context) {
 		handleErr = sessionAsyncPaymentSucceeded(ctx, event, callerIp)
 	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
 		handleErr = sessionAsyncPaymentFailed(ctx, event, callerIp)
+	case stripe.EventTypeChargeRefunded, stripe.EventTypeChargeDisputeCreated:
+		handleErr = handleMaaSStripeReversal(ctx, event, callerIp)
 	default:
 		logger.LogInfo(ctx, common.LogText("Stripe webhook ignored event event_type=%s client_ip=%s", string(event.Type), callerIp))
 	}
@@ -472,6 +474,168 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 	}
 
 	logger.LogInfo(ctx, common.LogText("Stripe MaaS org deposit succeeded org_public_id=%s org_id=%d event_id=%s order_id=%s quota=%d source_amount=%s currency=%s client_ip=%s", maasOrgPublicID, org.ID, eventID, providerOrderID, quota, sourceAmountStr, currency, callerIp))
+	return nil
+}
+
+func extractMaaSOrgIDFromStripeEvent(event stripe.Event) string {
+	if event.Data == nil || event.Data.Object == nil {
+		return ""
+	}
+	meta, ok := event.Data.Object["metadata"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	rawOrgID, ok := meta["maas_org_id"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(rawOrgID)
+}
+
+func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp string) error {
+	maasOrgPublicID := extractMaaSOrgIDFromStripeEvent(event)
+	if maasOrgPublicID == "" {
+		logger.LogInfo(ctx, common.LogText("Stripe reversal event ignored (no maas_org_id metadata) event_type=%s event_id=%s client_ip=%s", string(event.Type), event.ID, callerIp))
+		return nil
+	}
+	if model.DB == nil {
+		return errors.New("database not initialized")
+	}
+
+	eventID := strings.TrimSpace(event.ID)
+	if eventID == "" {
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal missing event id org_public_id=%s event_type=%s client_ip=%s", maasOrgPublicID, string(event.Type), callerIp))
+		return nil
+	}
+
+	var (
+		reversalType   string
+		amountCentsRaw string
+		chargeRef      string
+		freezeAccount  bool
+		freezeReason   string
+	)
+	objectID := strings.TrimSpace(event.GetObjectValue("id"))
+	switch event.Type {
+	case stripe.EventTypeChargeRefunded:
+		reversalType = maas.BillingOpTypeAdjustment
+		amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount_refunded"))
+		if amountCentsRaw == "" || amountCentsRaw == "0" {
+			amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
+		}
+		chargeRef = objectID
+		freezeAccount = false
+	case stripe.EventTypeChargeDisputeCreated:
+		reversalType = maas.BillingOpTypeChargeback
+		amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
+		chargeRef = strings.TrimSpace(event.GetObjectValue("charge"))
+		if chargeRef == "" {
+			chargeRef = objectID
+		}
+		freezeAccount = true
+		freezeReason = "stripe_dispute"
+	default:
+		return nil
+	}
+
+	providerOrderID := chargeRef
+	if providerOrderID == "" {
+		providerOrderID = eventID
+	}
+	businessKey := "stripe:reversal:" + eventID
+	currency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
+	auditPayload := common.GetJsonString(map[string]any{
+		"maas_org_id":  maasOrgPublicID,
+		"object_id":    objectID,
+		"charge_ref":   chargeRef,
+		"amount_cents": amountCentsRaw,
+		"currency":     currency,
+		"event_type":   string(event.Type),
+	})
+
+	ledgerSvc := maas.NewLedgerService(model.DB, nil)
+	recordRejected := func(orgID, amountQuota int64, sourceAmount, reason string) error {
+		if _, recErr := ledgerSvc.RecordRejectedPaymentEvent(ctx, maas.RecordRejectedPaymentEventInput{
+			Provider:        "stripe",
+			ProviderEventID: eventID,
+			ProviderOrderID: providerOrderID,
+			OrganizationID:  orgID,
+			EventType:       string(event.Type),
+			AmountQuota:     amountQuota,
+			Currency:        currency,
+			SourceAmount:    sourceAmount,
+			Payload:         auditPayload,
+			State:           maas.PaymentEventStateFailed,
+			ErrorMessage:    reason,
+		}); recErr != nil {
+			logger.LogError(ctx, common.LogText("Stripe MaaS org reversal failed to persist rejected payment event org_public_id=%s event_id=%s client_ip=%s error=%q", maasOrgPublicID, eventID, callerIp, recErr.Error()))
+			return recErr
+		}
+		return nil
+	}
+
+	var org maas.Organization
+	if err := model.DB.WithContext(ctx).
+		Where("public_id = ?", maasOrgPublicID).
+		First(&org).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			reason := fmt.Sprintf("organization %s not found", maasOrgPublicID)
+			logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: organization not found org_public_id=%s event_id=%s client_ip=%s", maasOrgPublicID, eventID, callerIp))
+			return recordRejected(0, 0, amountCentsRaw, reason)
+		}
+		logger.LogError(ctx, common.LogText("Stripe MaaS org lookup failed for reversal org_public_id=%s event_id=%s client_ip=%s error=%q", maasOrgPublicID, eventID, callerIp, err.Error()))
+		return err
+	}
+
+	if currency != "USD" {
+		reason := fmt.Sprintf("unsupported currency %q: only USD is supported", currency)
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: unsupported currency=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", currency, maasOrgPublicID, org.ID, eventID, callerIp))
+		return recordRejected(org.ID, 0, amountCentsRaw, reason)
+	}
+
+	amountCents, err := decimal.NewFromString(amountCentsRaw)
+	if err != nil || !amountCents.IsPositive() {
+		reason := fmt.Sprintf("invalid reversal amount %q", amountCentsRaw)
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: invalid amount=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, org.ID, eventID, callerIp))
+		return recordRejected(org.ID, 0, amountCentsRaw, reason)
+	}
+
+	sourceAmountDec := amountCents.Div(decimal.NewFromInt(100))
+	sourceAmountStr := sourceAmountDec.StringFixed(2)
+	quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	quota, err := common.WalletQuotaFromDecimalStrict(quotaDec)
+	if err != nil || quota <= 0 {
+		reason := fmt.Sprintf("quota conversion failed for reversal amount=%s: %v", amountCentsRaw, err)
+		logger.LogError(ctx, common.LogText("Stripe MaaS org reversal quota conversion failed org_public_id=%s org_id=%d event_id=%s amount=%s error=%v", maasOrgPublicID, org.ID, eventID, amountCentsRaw, err))
+		return recordRejected(org.ID, 0, sourceAmountStr, reason)
+	}
+
+	bop, err := ledgerSvc.ApplyPaymentReversal(ctx, maas.PaymentReversalInput{
+		BusinessKey:     businessKey,
+		OrganizationID:  org.ID,
+		Type:            reversalType,
+		RequestedQuota:  int64(quota),
+		ChargeRef:       chargeRef,
+		FreezeAccount:   freezeAccount,
+		FreezeReason:    freezeReason,
+		Currency:        currency,
+		SourceAmount:    sourceAmountStr,
+		Provider:        "stripe",
+		ProviderEventID: eventID,
+		ProviderOrderID: providerOrderID,
+		EventType:       string(event.Type),
+		Payload:         auditPayload,
+	})
+	if err != nil {
+		if errors.Is(err, maas.ErrBillingIntentMismatch) || errors.Is(err, maas.ErrInvalidInput) || errors.Is(err, maas.ErrNotFound) {
+			logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, err.Error()))
+			return recordRejected(org.ID, int64(quota), sourceAmountStr, err.Error())
+		}
+		logger.LogError(ctx, common.LogText("Stripe MaaS org reversal failed org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, err.Error()))
+		return err
+	}
+
+	logger.LogInfo(ctx, common.LogText("Stripe MaaS org reversal applied org_public_id=%s org_id=%d event_id=%s type=%s requested=%d applied=%d uncovered=%d currency=%s client_ip=%s", maasOrgPublicID, org.ID, eventID, reversalType, bop.RequestedQuota, bop.AppliedQuota, bop.UncoveredQuota, currency, callerIp))
 	return nil
 }
 

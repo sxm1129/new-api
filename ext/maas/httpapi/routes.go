@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"net/http"
 	"sync"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -47,6 +49,7 @@ type StripeCheckoutCreator func(ctx context.Context, input StripeCheckoutInput) 
 type ControlRouteOptions struct {
 	ChannelLister         ChannelLister
 	StripeCheckoutCreator StripeCheckoutCreator
+	AuditRecorder         func(ctx context.Context, actorUserID int, method, path string, statusCode int, requestID string)
 }
 
 var (
@@ -73,8 +76,42 @@ func resolveControlRouteOptions(opts []ControlRouteOptions) ControlRouteOptions 
 		if opt.StripeCheckoutCreator != nil {
 			resolved.StripeCheckoutCreator = opt.StripeCheckoutCreator
 		}
+		if opt.AuditRecorder != nil {
+			resolved.AuditRecorder = opt.AuditRecorder
+		}
 	}
 	return resolved
+}
+
+func maasControlAuditMiddleware(recorder func(ctx context.Context, actorUserID int, method, path string, statusCode int, requestID string)) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request == nil {
+			c.Next()
+			return
+		}
+		method := c.Request.Method
+		if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+			c.Next()
+			return
+		}
+		c.Next()
+
+		path := ""
+		if c.Request.URL != nil {
+			path = c.Request.URL.Path
+		}
+		if path == "" {
+			path = c.FullPath()
+		}
+		actorUserID := actorUserIDFromContext(c)
+		statusCode := c.Writer.Status()
+		requestID := requestIDFromContext(c)
+		if recorder != nil {
+			recorder(c.Request.Context(), actorUserID, method, path, statusCode, requestID)
+			return
+		}
+		common.SysLog(common.LogText("maas control audit: actor_user_id=%d method=%s path=%s status=%d request_id=%s", actorUserID, method, path, statusCode, requestID))
+	}
 }
 
 // RegisterMaaSControlRoutes mounts all MaaS control-plane routes (T01–T17, K01–K05, M01–M03, A01–A07)
@@ -91,6 +128,7 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 	v1 := apiRouter.Group("/maas/v1")
 	v1.Use(
 		PrivateNoStoreMiddleware(),
+		maasControlAuditMiddleware(resolvedOpts.AuditRecorder),
 		RequireMaaSReady(readyFn),
 		RejectProjectKeyBearer(),
 		EnsureDashboardUserAuth(),
@@ -201,7 +239,9 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 			admin.GET("/billing/margin-summary", canBillingRead, billingH.getMarginSummary)
 			admin.POST("/billing/reconcile", canBillingWrite, billingH.reconcileBilling)
 			admin.GET("/billing/stuck-payments", canBillingRead, billingH.listStuckPayments)
+			admin.GET("/outbox/dead-letter", canBillingRead, billingH.listDeadLetterOutbox)
 			admin.POST("/outbox/:event_id/replay", canBillingWrite, billingH.replayOutboxEvent)
+			admin.GET("/operations/outcome-unknown", canBillingRead, billingH.listOutcomeUnknownOperations)
 			admin.POST("/operations/:operation/reconcile-unknown", canBillingWrite, billingH.reconcileOutcomeUnknownOperation)
 
 			// P6: Monthly Statements, Vendor Procurement Reconciliation & Legacy Balance Migration

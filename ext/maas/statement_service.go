@@ -131,6 +131,7 @@ type canonicalStatementSummary struct {
 	TotalOperations            int64 `json:"total_operations"`
 	GrossSalesQuota            int64 `json:"gross_sales_quota"`
 	RefundsAndAdjustmentsQuota int64 `json:"refunds_and_adjustments_quota"`
+	UncoveredQuota             int64 `json:"uncovered_quota"`
 	NetSalesQuota              int64 `json:"net_sales_quota"`
 	DepositsQuota              int64 `json:"deposits_quota"`
 	OpeningBalanceQuota        int64 `json:"opening_balance_quota"`
@@ -379,7 +380,31 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 				}
 			}
 
-			netSalesQuota := grossSalesQuota - refundsAndAdjustmentsQuota
+			// Query uncovered shortfall quota from settled capture BillingOperations in the period
+			// so NetSalesQuota reflects billed-and-collected net sales and balance conservation holds
+			// strictly even when an expired reservation settled with a shortfall.
+			var uncoveredAgg struct {
+				UncoveredQuota int64 `gorm:"column:uncovered_quota"`
+			}
+			if err := tx.Table(BillingOperation{}.TableName()).
+				Select("COALESCE(SUM(uncovered_quota), 0) AS uncovered_quota").
+				Where(
+					"organization_id = ? AND type = ? AND state IN ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD')) AND created_at >= ? AND created_at < ? AND created_at <= ?",
+					org.ID,
+					BillingOpTypeCapture,
+					[]string{BillingOpStateApplied, BillingOpStateReconcile},
+					currency,
+					currency,
+					periodStartAt,
+					periodEndAt,
+					cutoffWatermark,
+				).
+				Scan(&uncoveredAgg).Error; err != nil {
+				return fmt.Errorf("%w: aggregate uncovered capture quota: %v", ErrMaaSUnavailable, err)
+			}
+			uncoveredQuota := uncoveredAgg.UncoveredQuota
+
+			netSalesQuota := grossSalesQuota - refundsAndAdjustmentsQuota - uncoveredQuota
 
 			// Derive OpeningBalanceQuota and ClosingBalanceQuota from append-only LedgerEntry snapshots.
 			var (
@@ -462,6 +487,7 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 					TotalOperations:            totalOperations,
 					GrossSalesQuota:            grossSalesQuota,
 					RefundsAndAdjustmentsQuota: refundsAndAdjustmentsQuota,
+					UncoveredQuota:             uncoveredQuota,
 					NetSalesQuota:              netSalesQuota,
 					DepositsQuota:              depositsQuota,
 					OpeningBalanceQuota:        openingBalanceQuota,

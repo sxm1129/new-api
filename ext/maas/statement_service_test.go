@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
@@ -482,4 +483,119 @@ func TestStatementService_AccountingConservationWithReversalsAndTimezoneReplay(t
 	assert.Equal(t, 2, stmtShanghai.StatementVersion)
 	assert.Equal(t, "Asia/Shanghai", stmtShanghai.BusinessTimezone)
 	assert.NotEqual(t, stmtUTC.PublicID, stmtShanghai.PublicID)
+}
+
+func TestStatementService_UncoveredShortfallConservationAndLedgerGuards(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	periodStart := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	now := periodStart.Add(24 * time.Hour)
+	clock := func() time.Time { return now }
+
+	orgPubID, err := NewPublicID(PrefixOrganization)
+	require.NoError(t, err)
+	org := Organization{
+		PublicID:    orgPubID,
+		Name:        "Shortfall Conservation Org",
+		OwnerUserID: 600,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	ledgerSvc := NewLedgerService(db, clock)
+
+	// Deposit 1,000 USD quota.
+	_, err = ledgerSvc.Deposit(ctx, DepositInput{
+		BusinessKey:    "sf:dep:1",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+		Currency:       "USD",
+	})
+	require.NoError(t, err)
+
+	// ApplyPaymentReversal must reject mismatched currency.
+	_, err = ledgerSvc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:    "sf:rev:eur",
+		OrganizationID: org.ID,
+		Type:           BillingOpTypeAdjustment,
+		RequestedQuota: 100,
+		Currency:       "EUR",
+	})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	// Reserve 500 for op 601 with short TTL, then expire it.
+	_, _, err = ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "sf:res:601",
+		OrganizationID: org.ID,
+		OperationID:    601,
+		AmountQuota:    500,
+		ExpiresAt:      now.Unix() + 60,
+	})
+	require.NoError(t, err)
+
+	now = now.Add(2 * time.Minute)
+	expired, err := ledgerSvc.ExpireStaleReservations(ctx, 10)
+	require.NoError(t, err)
+	assert.Equal(t, 1, expired)
+
+	// Spend 800 on op 602 (leaving available = 200).
+	_, _, err = ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "sf:res:602",
+		OrganizationID: org.ID,
+		OperationID:    602,
+		AmountQuota:    800,
+	})
+	require.NoError(t, err)
+	_, _, _, err = ledgerSvc.SettleReservation(ctx, SettleReservationInput{
+		BusinessKey:    "sf:settle:602",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationID:    602,
+		CaptureQuota:   800,
+	})
+	require.NoError(t, err)
+
+	// Now settle expired op 601 for 500 -> collects remaining 200 and records UncoveredQuota = 300.
+	_, bop601, _, err := ledgerSvc.SettleReservation(ctx, SettleReservationInput{
+		BusinessKey:    "sf:settle:601",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationID:    601,
+		CaptureQuota:   500,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(200), bop601.AppliedQuota)
+	assert.Equal(t, int64(300), bop601.UncoveredQuota)
+	assert.Equal(t, BillingOpStateReconcile, bop601.State)
+
+	watermark := now.Add(time.Hour).Unix()
+	now = time.Unix(watermark+10, 0)
+	stmtSvc := NewStatementService(db, clock)
+	stmt, err := stmtSvc.SealMonthlyStatement(ctx, SealMonthlyStatementInput{
+		OrganizationID:    org.ID,
+		PeriodKey:         "2026-11",
+		Currency:          "USD",
+		BusinessTimezone:  "UTC",
+		CutoffWatermarkAt: watermark,
+		ActorUserID:       9001,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), stmt.OpeningBalanceQuota)
+	assert.Equal(t, int64(1000), stmt.DepositsQuota)
+	assert.Equal(t, int64(1300), stmt.GrossSalesQuota)
+	assert.Equal(t, int64(1000), stmt.NetSalesQuota)
+	assert.Equal(t, int64(0), stmt.ClosingBalanceQuota)
+	assert.Equal(t, stmt.ClosingBalanceQuota, stmt.OpeningBalanceQuota+stmt.DepositsQuota-stmt.NetSalesQuota)
+
+	var decoded canonicalStatementDocument
+	require.NoError(t, common.UnmarshalJsonStr(stmt.CanonicalPayload, &decoded))
+	assert.Equal(t, int64(300), decoded.Summary.UncoveredQuota)
+
+	// UTF-8 rune-boundary safety for ledgerTruncateBytes.
+	truncated := ledgerTruncateBytes("你好世界", 5)
+	assert.True(t, utf8.ValidString(truncated))
+	assert.Equal(t, "你", truncated)
 }

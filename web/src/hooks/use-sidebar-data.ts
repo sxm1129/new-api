@@ -47,8 +47,11 @@ import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
+  canReadMaaSBilling,
+  canReadMaaSCatalog,
 } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -58,6 +61,17 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  const maasAdminPermission =
+    !canReadMaaSCatalog(user) && canReadMaaSBilling(user)
+      ? {
+          resource: ADMIN_PERMISSION_RESOURCES.MAAS_BILLING,
+          action: ADMIN_PERMISSION_ACTIONS.READ,
+        }
+      : {
+          resource: ADMIN_PERMISSION_RESOURCES.MAAS_CATALOG,
+          action: ADMIN_PERMISSION_ACTIONS.READ,
+        }
 
   return {
     navGroups: [
@@ -164,10 +178,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('MaaS Catalog Admin'),
             url: '/maas-admin',
             icon: GitBranch,
-            requiredPermission: {
-              resource: ADMIN_PERMISSION_RESOURCES.MAAS_CATALOG,
-              action: ADMIN_PERMISSION_ACTIONS.READ,
-            },
+            requiredPermission: maasAdminPermission,
           },
           {
             title: t('Users'),

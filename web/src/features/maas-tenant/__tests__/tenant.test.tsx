@@ -18,10 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { toast } from 'sonner'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { MaaSAssetsJobsPanel } from '../assets-jobs-panel'
 import { MaaSTenantProvider } from '../context'
 import { MaaSTenantWorkspace } from '../index'
 import type {
@@ -2590,7 +2592,7 @@ describe('MaaSTenantWorkspace', () => {
     expect(await screen.findByText('Organization Billing')).toBeInTheDocument()
 
     // Switch to Assets & Image Jobs tab
-    fireEvent.click(screen.getByRole('tab', { name: 'Assets & Image Jobs' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Assets & Media Jobs' }))
     expect(await screen.findByText('Assets Library')).toBeInTheDocument()
     expect(screen.getByText('Media Jobs')).toBeInTheDocument()
 
@@ -2949,7 +2951,7 @@ describe('MaaSTenantWorkspace', () => {
       })
 
       fireEvent.click(
-        await screen.findByRole('tab', { name: 'Assets & Image Jobs' })
+        await screen.findByRole('tab', { name: 'Assets & Media Jobs' })
       )
 
       // Assets & Jobs tables load with project scope query params, plus dedicated ready input assets query (size: 100)
@@ -3158,7 +3160,7 @@ describe('MaaSTenantWorkspace', () => {
     })
 
     fireEvent.click(
-      await screen.findByRole('tab', { name: 'Assets & Image Jobs' })
+      await screen.findByRole('tab', { name: 'Assets & Media Jobs' })
     )
 
     expect(
@@ -3379,7 +3381,7 @@ describe('MaaSTenantWorkspace', () => {
     })
 
     fireEvent.click(
-      await screen.findByRole('tab', { name: 'Assets & Image Jobs' })
+      await screen.findByRole('tab', { name: 'Assets & Media Jobs' })
     )
 
     // Verify table rows render Retry #1 badge, Outcome Unknown badge, and exact Cancel/Retry visibility
@@ -3696,7 +3698,7 @@ describe('MaaSTenantWorkspace', () => {
     })
 
     fireEvent.click(
-      await screen.findByRole('tab', { name: 'Assets & Image Jobs' })
+      await screen.findByRole('tab', { name: 'Assets & Media Jobs' })
     )
 
     expect(await screen.findByText('Media Jobs')).toBeInTheDocument()
@@ -3903,7 +3905,7 @@ describe('MaaSTenantWorkspace', () => {
     })
 
     fireEvent.click(
-      await screen.findByRole('tab', { name: 'Assets & Image Jobs' })
+      await screen.findByRole('tab', { name: 'Assets & Media Jobs' })
     )
     expect(await screen.findByText('Media Jobs')).toBeInTheDocument()
 
@@ -3921,6 +3923,12 @@ describe('MaaSTenantWorkspace', () => {
       target: { value: '你'.repeat(18_001) },
     })
     expect(ttsTextarea).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByTestId('maas-tts-utf8-error')).toHaveTextContent(
+      '54,000'
+    )
+    expect(screen.getByTestId('maas-tts-utf8-error')).toHaveTextContent(
+      '54,003'
+    )
     expect(submitBtn).toBeDisabled()
 
     // 18_000 CJK chars = exactly 54_000 UTF-8 bytes -> valid
@@ -3928,6 +3936,7 @@ describe('MaaSTenantWorkspace', () => {
       target: { value: '你'.repeat(18_000) },
     })
     expect(ttsTextarea).toHaveAttribute('aria-invalid', 'false')
+    expect(screen.queryByTestId('maas-tts-utf8-error')).not.toBeInTheDocument()
     expect(submitBtn).toBeEnabled()
 
     // 2. ASR requires >= 1 audio asset even when duration is filled, and filters MIME types accurately
@@ -4173,5 +4182,357 @@ describe('MaaSTenantWorkspace', () => {
         value: originalRevokeObjectURL,
       })
     }
+  })
+
+  test('resets media job form fields on project switch and shows popup-blocker fallback toast when download window.open returns null', async () => {
+    const projectTwo: MaaSProject = {
+      ...projectOne,
+      id: 102,
+      public_id: 'proj_two',
+      name: 'Project Two',
+    }
+    const sampleAsset = {
+      id: 501,
+      public_id: 'ast_dl_01',
+      organization_id: 1,
+      project_id: 101,
+      kind: 'input',
+      mime_type: 'image/png',
+      size_bytes: 1024,
+      delivery_state: 'ready',
+      created_at: 1700000000,
+    }
+
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url.endsWith('/assets')) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [sampleAsset], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url.endsWith('/jobs')) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [], total: 0, page: 1, size: 20 },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          asset_id: 'ast_dl_01',
+          url: 'https://cdn.example.com/ast_dl_01.png',
+          expires_at: 1700003600,
+        },
+      },
+    })
+
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null)
+    const toastWarningSpy = vi.spyOn(toast, 'warning')
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    try {
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <MaaSAssetsJobsPanel
+            organization={orgAlpha}
+            project={projectOne}
+            canInvoke
+            isActive
+          />
+        </QueryClientProvider>
+      )
+
+      // Fill image form fields
+      fireEvent.change(screen.getByLabelText('Model ID'), {
+        target: { value: 'gpt-image-1' },
+      })
+      fireEvent.change(screen.getByLabelText('Image Count'), {
+        target: { value: '4' },
+      })
+      fireEvent.change(screen.getByLabelText('Prompt'), {
+        target: { value: 'A sunset over mountains' },
+      })
+      // Switch to video to populate duration
+      fireEvent.change(screen.getByLabelText('Operation'), {
+        target: { value: 'video.generate' },
+      })
+      fireEvent.change(screen.getByLabelText('Duration (Seconds)'), {
+        target: { value: '15' },
+      })
+      // Switch to ASR to populate audio duration
+      fireEvent.change(screen.getByLabelText('Operation'), {
+        target: { value: 'audio.transcribe' },
+      })
+      fireEvent.change(screen.getByLabelText('Audio Duration (Seconds)'), {
+        target: { value: '120' },
+      })
+
+      // Trigger download while window.open returns null -> popup-blocker fallback toast
+      const downloadBtn = await screen.findByRole('button', {
+        name: 'Download',
+      })
+      fireEvent.click(downloadBtn)
+      await waitFor(() => {
+        expect(openSpy).toHaveBeenCalledWith(
+          'https://cdn.example.com/ast_dl_01.png',
+          '_blank',
+          'noopener,noreferrer'
+        )
+      })
+      expect(toastWarningSpy).toHaveBeenCalledWith(
+        'Popup blocked. Use the link to download the asset.',
+        expect.objectContaining({
+          action: expect.anything(),
+        })
+      )
+
+      // Switch project -> all job form fields reset
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <MaaSAssetsJobsPanel
+            organization={orgAlpha}
+            project={projectTwo}
+            canInvoke
+            isActive
+          />
+        </QueryClientProvider>
+      )
+
+      expect(screen.getByLabelText('Model ID')).toHaveValue('')
+      expect(screen.getByLabelText('Audio Duration (Seconds)')).toHaveValue(
+        null
+      )
+
+      fireEvent.change(screen.getByLabelText('Operation'), {
+        target: { value: 'video.generate' },
+      })
+      expect(screen.getByLabelText('Duration (Seconds)')).toHaveValue(5)
+      expect(screen.getByLabelText('Prompt')).toHaveValue('')
+
+      fireEvent.change(screen.getByLabelText('Operation'), {
+        target: { value: 'image.generate' },
+      })
+      expect(screen.getByLabelText('Image Count')).toHaveValue(1)
+    } finally {
+      openSpy.mockRestore()
+      toastWarningSpy.mockRestore()
+    }
+  })
+
+  test('edits project budget_config caps with validation and preserves extra JSON keys', async () => {
+    const projectWithBudget: MaaSProject = {
+      ...projectOne,
+      budget_config: JSON.stringify({
+        soft_cap_quota: 100000,
+        hard_cap_quota: 250000,
+        custom_alert_channel: 'ops-slack',
+      }),
+    }
+    const projectWithBudgetDetail: MaaSProjectDetail = {
+      ...projectOneDetail,
+      project: projectWithBudget,
+    }
+
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url === '/api/maas/v1/organizations') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [orgAlpha], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha') {
+        return Promise.resolve({
+          data: { success: true, data: orgAlphaDetail },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/projects') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [projectWithBudget], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/projects/proj_one') {
+        return Promise.resolve({
+          data: { success: true, data: projectWithBudgetDetail },
+        })
+      }
+      if (url.endsWith('/keys') || url.endsWith('/model-policies') || url.endsWith('/members')) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [], total: 0, page: 1, size: 20 },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    mockedApi.patch.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: { ...projectWithBudget, version: 2 },
+      },
+    })
+
+    renderWorkspace({
+      initialOrganizationId: 'org_alpha',
+      initialProjectId: 'proj_one',
+    })
+
+    const editProjectBtn = await screen.findByRole('button', {
+      name: /Edit Project/i,
+    })
+    fireEvent.click(editProjectBtn)
+
+    const softInput = await screen.findByLabelText('Soft Cap Quota')
+    const hardInput = screen.getByLabelText('Hard Cap Quota')
+    const monthlyInput = screen.getByLabelText('Monthly Budget Cap (Quota)')
+
+    expect(softInput).toHaveValue(100000)
+    expect(hardInput).toHaveValue(250000)
+    expect(monthlyInput).toHaveValue(null)
+
+    // Invalid: soft > hard -> error shown and submit disabled
+    fireEvent.change(softInput, { target: { value: '300000' } })
+    expect(screen.getByTestId('maas-project-budget-error')).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Save Changes' })
+    ).toBeDisabled()
+
+    // Valid: update soft, hard, monthly caps
+    fireEvent.change(softInput, { target: { value: '150000' } })
+    fireEvent.change(hardInput, { target: { value: '500000' } })
+    fireEvent.change(monthlyInput, { target: { value: '1000000' } })
+
+    const saveBtn = screen.getByRole('button', { name: 'Save Changes' })
+    expect(saveBtn).toBeEnabled()
+    fireEvent.click(saveBtn)
+
+    await waitFor(() => {
+      expect(mockedApi.patch).toHaveBeenCalledWith(
+        '/api/maas/v1/projects/proj_one',
+        expect.objectContaining({
+          name: 'Project One',
+          status: 'active',
+          expected_version: 1,
+        }),
+        expect.any(Object)
+      )
+    })
+
+    const patchPayload = mockedApi.patch.mock.calls[0]?.[1] as {
+      budget_config?: string
+    }
+    expect(JSON.parse(patchPayload.budget_config ?? '{}')).toEqual({
+      custom_alert_channel: 'ops-slack',
+      soft_cap_quota: 150000,
+      hard_cap_quota: 500000,
+      monthly_cap_quota: 1000000,
+    })
+  })
+
+  test('Media Jobs quick-select dropdown lists published catalog models for the selected operation while allowing custom model_id entry', async () => {
+    mockedApi.get.mockImplementation(
+      (url: string, config?: { params?: Record<string, unknown> }) => {
+        if (url === '/maas/v1/assets') {
+          return Promise.resolve({
+            data: {
+              success: true,
+              data: { items: [], total: 0, page: 1, size: 20 },
+            },
+          })
+        }
+        if (url === '/maas/v1/jobs') {
+          return Promise.resolve({
+            data: {
+              success: true,
+              data: { items: [], total: 0, page: 1, size: 20 },
+            },
+          })
+        }
+        if (url === '/maas/v1/catalog/models') {
+          const op = config?.params?.operation
+          const items =
+            op === 'video.generate'
+              ? [
+                  {
+                    model_id: 'mdl_sora_2',
+                    public_model_id: 'sora-2',
+                    product_id: 'prod_video',
+                    visibility: 'public',
+                    status: 'active',
+                    operations: ['video.generate'],
+                  },
+                ]
+              : [
+                  {
+                    model_id: 'mdl_gpt_image_1',
+                    public_model_id: 'gpt-image-1',
+                    product_id: 'prod_img',
+                    visibility: 'public',
+                    status: 'active',
+                    operations: ['image.generate', 'image.edit'],
+                  },
+                ]
+          return Promise.resolve({
+            data: {
+              success: true,
+              data: { items, total: items.length, page: 1, size: 100 },
+            },
+          })
+        }
+        return Promise.reject(new Error(`Unexpected GET ${url}`))
+      }
+    )
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAssetsJobsPanel
+          organization={orgAlpha}
+          project={projectOne}
+          canInvoke
+          isActive
+        />
+      </QueryClientProvider>
+    )
+
+    // Published image model appears in dropdown and populates Model ID input
+    const modelSelect = await screen.findByLabelText('Published Model')
+    fireEvent.change(modelSelect, { target: { value: 'gpt-image-1' } })
+    expect(screen.getByLabelText('Model ID')).toHaveValue('gpt-image-1')
+
+    // Switch operation to video.generate -> dropdown updates to video models
+    fireEvent.change(screen.getByLabelText('Operation'), {
+      target: { value: 'video.generate' },
+    })
+    await waitFor(() => {
+      expect(
+        screen.getByRole('option', { name: 'sora-2' })
+      ).toBeInTheDocument()
+    })
+    fireEvent.change(screen.getByLabelText('Published Model'), {
+      target: { value: 'sora-2' },
+    })
+    expect(screen.getByLabelText('Model ID')).toHaveValue('sora-2')
+
+    // Custom model_id typing still works
+    fireEvent.change(screen.getByLabelText('Model ID'), {
+      target: { value: 'custom-video-v9' },
+    })
+    expect(screen.getByLabelText('Model ID')).toHaveValue('custom-video-v9')
   })
 })

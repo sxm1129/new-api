@@ -17,10 +17,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { useSidebarData } from '@/hooks/use-sidebar-data'
+import { hasPermission } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { Route as maasAdminRoute } from '@/routes/_authenticated/maas-admin/route'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type {
   AdminCapabilityVerification,
@@ -33,7 +44,9 @@ import type {
 } from '../api'
 import { MaaSAdminWorkspace } from '../index'
 import type {
+  AdminDeadLetterOutboxItem,
   AdminOrganizationItem,
+  AdminOutcomeUnknownOperation,
   AdminPaymentEvent,
   AdminPriceRevision,
   AdminVendorReconciliationBatch,
@@ -330,12 +343,32 @@ function resolveP2DefaultGet(
     priceRevisions?: AdminPriceRevision[]
     marginSummary?: MarginSummaryReport
     stuckPayments?: AdminPaymentEvent[]
+    deadLetterOutbox?: AdminDeadLetterOutboxItem[]
+    outcomeUnknownOps?: AdminOutcomeUnknownOperation[]
     channels?: AdminChannelPickerItem[]
     organizations?: AdminOrganizationItem[]
     vendorBatches?: AdminVendorReconciliationBatch[]
     vendorItems?: AdminVendorReconciliationItem[]
   }
 ) {
+  if (url === '/api/maas/v1/admin/outbox/dead-letter') {
+    const items = overrides?.deadLetterOutbox ?? []
+    return Promise.resolve({
+      data: {
+        success: true,
+        data: { items, total: items.length },
+      },
+    })
+  }
+  if (url === '/api/maas/v1/admin/operations/outcome-unknown') {
+    const items = overrides?.outcomeUnknownOps ?? []
+    return Promise.resolve({
+      data: {
+        success: true,
+        data: { items, total: items.length },
+      },
+    })
+  }
   if (url === '/api/maas/v1/admin/channels') {
     const items = overrides?.channels ?? sampleChannels
     return Promise.resolve({
@@ -417,6 +450,8 @@ function setupDefaultGets(overrides?: {
   priceRevisions?: AdminPriceRevision[]
   marginSummary?: MarginSummaryReport
   stuckPayments?: AdminPaymentEvent[]
+  deadLetterOutbox?: AdminDeadLetterOutboxItem[]
+  outcomeUnknownOps?: AdminOutcomeUnknownOperation[]
   channels?: AdminChannelPickerItem[]
   organizations?: AdminOrganizationItem[]
   vendorBatches?: AdminVendorReconciliationBatch[]
@@ -3259,6 +3294,292 @@ describe('MaaSAdminWorkspace', () => {
           headers: { 'X-Security-Proof': 'proof_migrate_01' },
         })
       )
+    })
+  })
+
+  test('unblocks billing-only admins in /maas-admin route guard and sidebar entry while blocking unprivileged users', () => {
+    const beforeLoad = maasAdminRoute.options.beforeLoad as () => void
+    const getMaasAdminSidebarVisible = () => {
+      const { result } = renderHook(() => useSidebarData())
+      const adminGroup = result.current.navGroups.find((g) => g.id === 'admin')
+      const entry = adminGroup?.items.find(
+        (item) => 'url' in item && item.url === '/maas-admin'
+      )
+      const user = useAuthStore.getState().auth.user
+      if (!entry?.requiredPermission) return false
+      return hasPermission(
+        user,
+        entry.requiredPermission.resource,
+        entry.requiredPermission.action
+      )
+    }
+
+    try {
+      // Billing-only admin: maas.billing:read without maas.catalog:read
+      useAuthStore.getState().auth.setUser({
+        id: 201,
+        username: 'billing-admin',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            'maas.billing': { read: true },
+            'maas.catalog': { read: false },
+          },
+        },
+      })
+      expect(() => beforeLoad()).not.toThrow()
+      expect(getMaasAdminSidebarVisible()).toBe(true)
+
+      // Catalog-only admin: maas.catalog:read without maas.billing:read
+      useAuthStore.getState().auth.setUser({
+        id: 202,
+        username: 'catalog-admin',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            'maas.billing': { read: false },
+            'maas.catalog': { read: true },
+          },
+        },
+      })
+      expect(() => beforeLoad()).not.toThrow()
+      expect(getMaasAdminSidebarVisible()).toBe(true)
+
+      // Unprivileged admin: neither maas.catalog:read nor maas.billing:read
+      useAuthStore.getState().auth.setUser({
+        id: 203,
+        username: 'other-admin',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            'maas.billing': { read: false },
+            'maas.catalog': { read: false },
+          },
+        },
+      })
+      expect(() => beforeLoad()).toThrow()
+      expect(getMaasAdminSidebarVisible()).toBe(false)
+    } finally {
+      useAuthStore.getState().auth.reset()
+    }
+  })
+
+  test('renders translated enum labels in Stuck Payments and Vendor Reconciliation tables and accepts actual_duration_seconds up to 7200', async () => {
+    setupDefaultGets({ stuckPayments: [sampleStuckPayment] })
+    mockRequestVerification.mockResolvedValueOnce({
+      proof_token: 'proof_reconcile_asr_01',
+      expires_at: 1700003600,
+      method: '2fa',
+      scope: 'maas.billing.operation.reconcile',
+    })
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          id: 'op_asr_long_01',
+          execution_state: 'succeeded',
+        },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace canReadBilling canWriteBilling />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+
+    // Stuck Payments state 'received' -> 'Received'
+    expect(await screen.findByText('ord_stuck_99')).toBeInTheDocument()
+    expect(screen.getByText('Received')).toBeInTheDocument()
+    expect(screen.queryByText('received')).not.toBeInTheDocument()
+
+    // Vendor batch status 'pending_review' -> 'Pending Review'
+    expect(await screen.findByText('vrb_2026_04_01')).toBeInTheDocument()
+    expect(screen.getByText('Pending Review')).toBeInTheDocument()
+    expect(screen.queryByText('pending_review')).not.toBeInTheDocument()
+
+    // Vendor item match_status 'discrepancy' -> 'Discrepancy', approval_status 'pending' -> 'Pending'
+    fireEvent.click(screen.getByRole('button', { name: /Inspect Items/i }))
+    expect(await screen.findByText('line_001')).toBeInTheDocument()
+    expect(screen.getByText('Discrepancy')).toBeInTheDocument()
+    expect(screen.getByText('Pending')).toBeInTheDocument()
+    expect(screen.queryByText('discrepancy')).not.toBeInTheDocument()
+    expect(screen.queryByText('pending')).not.toBeInTheDocument()
+
+    // Close Inspect Items dialog and test Outcome-Unknown Reconcile actual_duration_seconds max 7200
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Reconcile Operation/i })
+    )
+    fireEvent.change(await screen.findByLabelText('Operation Public ID'), {
+      target: { value: 'op_asr_long_01' },
+    })
+    fireEvent.change(screen.getByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Verified 1-hour ASR transcription completed upstream' },
+    })
+
+    const durationInput = screen.getByLabelText('Actual Duration (Seconds)')
+    expect(durationInput).toHaveAttribute('max', '7200')
+
+    // 7201 exceeds max -> submit disabled
+    fireEvent.change(durationInput, { target: { value: '7201' } })
+    expect(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    ).toBeDisabled()
+
+    // 3600 (1 hour ASR job) is valid -> submit enabled and posts actual_duration_seconds: 3600
+    fireEvent.change(durationInput, { target: { value: '3600' } })
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirm Reconciliation',
+    })
+    expect(confirmBtn).toBeEnabled()
+    fireEvent.click(confirmBtn)
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_asr_long_01/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Verified 1-hour ASR transcription completed upstream',
+          actual_duration_seconds: 3600,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_reconcile_asr_01' },
+        })
+      )
+    })
+  })
+
+  test('renders dead-letter outbox & outcome-unknown tables with one-click actions and parses Vendor CSV upload into batch JSON', async () => {
+    setupDefaultGets({
+      deadLetterOutbox: [
+        {
+          id: 404,
+          event_type: 'billing.settled',
+          aggregate_id: 'op_dlq_404',
+          attempts: 5,
+          last_error: 'downstream timeout',
+          created_at: 1700000000,
+          updated_at: 1700000500,
+        },
+      ],
+      outcomeUnknownOps: [
+        {
+          public_id: 'op_unk_909',
+          organization_public_id: 'org_alpha',
+          project_public_id: 'proj_one',
+          operation: 'video.generate',
+          model_id: 'sora-2',
+          max_charge_quota: 250000,
+          execution_state: 'outcome_unknown',
+          funding_state: 'reserved',
+          created_at: 1700000000,
+          updated_at: 1700000600,
+        },
+      ],
+    })
+
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          id: 404,
+          state: 'pending',
+        },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace
+          canRead
+          canWrite
+          canPublish
+          canReadBilling
+          canWriteBilling
+          canPublishBilling
+        />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+
+    // 1. Dead-Letter Outbox table + one-click Replay
+    expect(await screen.findByText('billing.settled')).toBeInTheDocument()
+    expect(screen.getByText('op_dlq_404')).toBeInTheDocument()
+    expect(screen.getByText('downstream timeout')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Replay' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/outbox/404/replay',
+        {},
+        expect.any(Object)
+      )
+    })
+
+    // 2. Outcome-Unknown Operations table + one-click Reconcile pre-fills Operation Public ID
+    expect(await screen.findByText('op_unk_909')).toBeInTheDocument()
+    expect(screen.getByText('sora-2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile' }))
+
+    const opIdInput = await screen.findByLabelText('Operation Public ID')
+    expect(opIdInput).toHaveValue('op_unk_909')
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    // 3. Vendor Reconciliation Import Dialog CSV upload helper
+    fireEvent.click(screen.getByRole('button', { name: /Import Batch JSON/i }))
+    const csvInput = await screen.findByTestId('maas-vendor-csv-input')
+    const csvContent = [
+      'external_item_id,provider_request_id,provider_task_id,billed_cost_quota,currency,usage_summary',
+      'ext_01,req_csv_01,,750000,USD,1000 tokens',
+      'ext_02,,task_csv_02,500000,EUR,5s video',
+    ].join('\n')
+    const csvFile = new File([csvContent], 'vendor-bill.csv', {
+      type: 'text/csv',
+    })
+    Object.defineProperty(csvFile, 'text', {
+      value: () => Promise.resolve(csvContent),
+    })
+
+    fireEvent.change(csvInput, { target: { files: [csvFile] } })
+
+    const jsonTextarea = screen.getByLabelText(
+      'Batch Payload (JSON)'
+    ) as HTMLTextAreaElement
+    await waitFor(() => {
+      const parsed = JSON.parse(jsonTextarea.value) as {
+        items: Array<Record<string, unknown>>
+      }
+      expect(parsed.items).toHaveLength(2)
+      expect(parsed.items[0]).toMatchObject({
+        line_key: 'ext_01',
+        match_mode: 'attempt',
+        provider_request_id: 'req_csv_01',
+        vendor_cost_quota: 750000,
+        vendor_currency: 'USD',
+        evidence_note: '1000 tokens',
+      })
+      expect(parsed.items[1]).toMatchObject({
+        line_key: 'ext_02',
+        match_mode: 'task',
+        provider_task_id: 'task_csv_02',
+        vendor_cost_quota: 500000,
+        vendor_currency: 'EUR',
+        evidence_note: '5s video',
+      })
     })
   })
 })

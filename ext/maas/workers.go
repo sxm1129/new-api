@@ -29,6 +29,13 @@ const (
 	// workerOutboxLease grants enough time for external asset transfers and upstream image generation.
 	workerOutboxLease = 90 * time.Second
 
+	// workerExecutorRPCTimeout bounds every external upstream executor, poller, and canceller RPC
+	// so a stalled upstream connection cannot starve workers or outlive outbox leases.
+	workerExecutorRPCTimeout = 60 * time.Second
+
+	// workerErrorMessageMaxBytes caps persisted upstream error strings before storing in DB rows.
+	workerErrorMessageMaxBytes = 4096
+
 	// AttemptSubmitSubmitting marks an OperationAttempt whose upstream submit RPC has been
 	// initiated so a crashed/retried worker never blind-retries a duplicate upstream submit.
 	AttemptSubmitSubmitting = "submitting"
@@ -174,12 +181,13 @@ type ImageJobExecutionRequest struct {
 
 // ImageJobExecutionResult carries the upstream execution outcome used to settle an async P3 image job.
 type ImageJobExecutionResult struct {
-	ProviderRequestID string   `json:"provider_request_id,omitempty"`
-	HTTPStatus        int      `json:"http_status"`
-	LatencyMs         int64    `json:"latency_ms"`
-	ActualImageCount  int      `json:"actual_image_count"`
-	OutputURLs        []string `json:"output_urls,omitempty"`
-	OutputBase64Count int      `json:"output_base64_count"`
+	ProviderRequestID string                 `json:"provider_request_id,omitempty"`
+	HTTPStatus        int                    `json:"http_status"`
+	LatencyMs         int64                  `json:"latency_ms"`
+	ActualImageCount  int                    `json:"actual_image_count"`
+	OutputURLs        []string               `json:"output_urls,omitempty"`
+	OutputBase64Count int                    `json:"output_base64_count"`
+	OutputAssets      []GeneratedOutputAsset `json:"output_assets,omitempty"`
 }
 
 // ImageJobExecutor executes an admitted async P3 image job against an upstream channel.
@@ -224,17 +232,18 @@ type AudioJobExecutionRequest struct {
 
 // AudioJobExecutionResult carries the upstream execution outcome used to settle an async P5 audio job.
 type AudioJobExecutionResult struct {
-	ProviderRequestID     string `json:"provider_request_id,omitempty"`
-	HTTPStatus            int    `json:"http_status"`
-	LatencyMs             int64  `json:"latency_ms"`
-	ActualCharacters      int64  `json:"actual_characters,omitempty"`
-	ActualDurationSeconds int64  `json:"actual_duration_seconds,omitempty"`
-	PromptTokens          int64  `json:"prompt_tokens,omitempty"`
-	CompletionTokens      int64  `json:"completion_tokens,omitempty"`
-	AudioInputTokens      int64  `json:"audio_input_tokens,omitempty"`
-	AudioOutputTokens     int64  `json:"audio_output_tokens,omitempty"`
-	OutputAudioBytes      int64  `json:"output_audio_bytes,omitempty"`
-	PartialOutput         bool   `json:"partial_output,omitempty"`
+	ProviderRequestID     string                 `json:"provider_request_id,omitempty"`
+	HTTPStatus            int                    `json:"http_status"`
+	LatencyMs             int64                  `json:"latency_ms"`
+	ActualCharacters      int64                  `json:"actual_characters,omitempty"`
+	ActualDurationSeconds int64                  `json:"actual_duration_seconds,omitempty"`
+	PromptTokens          int64                  `json:"prompt_tokens,omitempty"`
+	CompletionTokens      int64                  `json:"completion_tokens,omitempty"`
+	AudioInputTokens      int64                  `json:"audio_input_tokens,omitempty"`
+	AudioOutputTokens     int64                  `json:"audio_output_tokens,omitempty"`
+	OutputAudioBytes      int64                  `json:"output_audio_bytes,omitempty"`
+	PartialOutput         bool                   `json:"partial_output,omitempty"`
+	OutputAssets          []GeneratedOutputAsset `json:"output_assets,omitempty"`
 }
 
 // AudioJobExecutor executes an admitted async P5 audio job against an upstream channel.
@@ -455,13 +464,46 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			}
 			return false, fmt.Errorf("fail and release operation %d without executor: %w", req.OperationID, failOpErr)
 		}
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
 			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
 		}
 		return true, nil
 	}
 
-	res, execErr := executor(ctx, req)
+	// Durable submit-before-RPC fence: atomically claim pending -> submitting BEFORE invoking
+	// the upstream provider so a crash/lease-loss retry never triggers a blind duplicate paid call.
+	claimNow := time.Now().UTC().Unix()
+	claimRes := db.WithContext(ctx).Model(&OperationAttempt{}).
+		Where("id = ? AND operation_id = ? AND submit_state = ?", req.AttemptID, req.OperationID, AttemptSubmitPending).
+		Updates(map[string]any{
+			"submit_state": AttemptSubmitSubmitting,
+			"updated_at":   claimNow,
+		})
+	if claimRes.Error != nil {
+		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, fmt.Sprintf("claim attempt %d for image execute: %v", req.AttemptID, claimRes.Error), 0); failErr != nil {
+			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+		}
+		return false, nil
+	}
+	if claimRes.RowsAffected == 0 {
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, "image attempt already in progress or submitted on prior worker; refusing blind duplicate retry"); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark image operation %d outcome_unknown on duplicate submit guard: %w", req.OperationID, markErr)
+		}
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
+		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+		}
+		return true, nil
+	}
+
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, workerExecutorRPCTimeout)
+	res, execErr := executor(rpcCtx, req)
+	rpcCancel()
 	if execErr == nil && res == nil {
 		execErr = fmt.Errorf("%w: image job executor returned nil result", ErrInvalidInput)
 	}
@@ -477,6 +519,7 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			ActualImageCount:  res.ActualImageCount,
 			OutputURLs:        res.OutputURLs,
 			OutputBase64Count: res.OutputBase64Count,
+			OutputAssets:      res.OutputAssets,
 			Body:              []byte(req.RequestBody),
 		})
 		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
@@ -485,45 +528,43 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			}
 			return false, fmt.Errorf("settle image operation %d: %w", req.OperationID, settleErr)
 		}
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
 			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
 		}
 		return true, nil
 	}
 
-	retryable := errors.Is(execErr, ErrMaaSUnavailable)
-	exhausted := evt.MaxAttempts > 0 && evt.Attempts >= evt.MaxAttempts
-	if retryable && !exhausted {
-		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, execErr.Error(), 0); failErr != nil {
-			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+	// Uncertain timeout/network/5xx errors after submit-fence claim MUST transition to
+	// outcome_unknown while preserving the fund reservation — NEVER blind-retry a paid call.
+	if errors.Is(execErr, ErrMaaSUnavailable) || errors.Is(execErr, context.DeadlineExceeded) {
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, truncateText(execErr.Error(), workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark image operation %d outcome_unknown: %w", req.OperationID, markErr)
 		}
-		return false, nil
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
+		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+		}
+		return true, nil
 	}
 
-	releaseReason := "image_job_execution_failed"
-	if retryable && exhausted {
-		releaseReason = "image_job_retries_exhausted"
-	}
 	if failOpErr := admissionSvc.FailAndReleaseLanguageOperation(ctx, FailLanguageInput{
 		OrganizationID: req.OrganizationID,
 		OperationID:    req.OperationID,
 		AttemptID:      req.AttemptID,
 		SubmitState:    AttemptSubmitFailed,
 		ErrorCode:      ErrorCode(execErr),
-		ErrorMessage:   execErr.Error(),
-		ReleaseReason:  releaseReason,
+		ErrorMessage:   truncateText(execErr.Error(), workerErrorMessageMaxBytes),
+		ReleaseReason:  "image_job_execution_failed",
 	}); failOpErr != nil && !errors.Is(failOpErr, ErrConflict) && !errors.Is(failOpErr, ErrNotFound) {
 		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, failOpErr.Error(), 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 		}
 		return false, fmt.Errorf("fail and release operation %d: %w", req.OperationID, failOpErr)
-	}
-
-	if retryable && exhausted {
-		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, execErr.Error(), 0); failErr != nil {
-			return false, fmt.Errorf("dead-letter outbox event %d: %w", evt.ID, failErr)
-		}
-		return false, nil
 	}
 
 	if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -590,7 +631,39 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 		return true, nil
 	}
 
-	res, execErr := executor(ctx, req)
+	// Durable submit-before-RPC fence: atomically claim pending -> submitting BEFORE invoking
+	// the upstream provider so a crash/lease-loss retry never triggers a blind duplicate paid call.
+	claimNow := time.Now().UTC().Unix()
+	claimRes := db.WithContext(ctx).Model(&OperationAttempt{}).
+		Where("id = ? AND operation_id = ? AND submit_state = ?", req.AttemptID, req.OperationID, AttemptSubmitPending).
+		Updates(map[string]any{
+			"submit_state": AttemptSubmitSubmitting,
+			"updated_at":   claimNow,
+		})
+	if claimRes.Error != nil {
+		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, fmt.Sprintf("claim attempt %d for audio execute: %v", req.AttemptID, claimRes.Error), 0); failErr != nil {
+			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+		}
+		return false, nil
+	}
+	if claimRes.RowsAffected == 0 {
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, "audio attempt already in progress or submitted on prior worker; refusing blind duplicate retry"); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark audio operation %d outcome_unknown on duplicate submit guard: %w", req.OperationID, markErr)
+		}
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
+		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+		}
+		return true, nil
+	}
+
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, workerExecutorRPCTimeout)
+	res, execErr := executor(rpcCtx, req)
+	rpcCancel()
 	if execErr == nil && res == nil {
 		execErr = fmt.Errorf("%w: audio job executor returned nil result", ErrInvalidInput)
 	}
@@ -611,6 +684,7 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			AudioOutputTokens:     res.AudioOutputTokens,
 			OutputAudioBytes:      res.OutputAudioBytes,
 			PartialOutput:         res.PartialOutput,
+			OutputAssets:          res.OutputAssets,
 			Body:                  []byte(req.RequestBody),
 		})
 		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
@@ -619,33 +693,38 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			}
 			return false, fmt.Errorf("settle audio operation %d: %w", req.OperationID, settleErr)
 		}
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
 			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
 		}
 		return true, nil
 	}
 
-	retryable := errors.Is(execErr, ErrMaaSUnavailable)
-	exhausted := evt.MaxAttempts > 0 && evt.Attempts >= evt.MaxAttempts
-	if retryable && !exhausted {
-		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, execErr.Error(), 0); failErr != nil {
-			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+	// Uncertain timeout/network/5xx errors after submit-fence claim MUST transition to
+	// outcome_unknown while preserving the fund reservation — NEVER blind-retry a paid call.
+	if errors.Is(execErr, ErrMaaSUnavailable) || errors.Is(execErr, context.DeadlineExceeded) {
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, truncateText(execErr.Error(), workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark audio operation %d outcome_unknown: %w", req.OperationID, markErr)
 		}
-		return false, nil
+		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
+		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+		}
+		return true, nil
 	}
 
-	releaseReason := "audio_job_execution_failed"
-	if retryable && exhausted {
-		releaseReason = "audio_job_retries_exhausted"
-	}
 	if failOpErr := admissionSvc.FailAndReleaseLanguageOperation(ctx, FailLanguageInput{
 		OrganizationID: req.OrganizationID,
 		OperationID:    req.OperationID,
 		AttemptID:      req.AttemptID,
 		SubmitState:    AttemptSubmitFailed,
 		ErrorCode:      ErrorCode(execErr),
-		ErrorMessage:   execErr.Error(),
-		ReleaseReason:  releaseReason,
+		ErrorMessage:   truncateText(execErr.Error(), workerErrorMessageMaxBytes),
+		ReleaseReason:  "audio_job_execution_failed",
 	}); failOpErr != nil && !errors.Is(failOpErr, ErrConflict) && !errors.Is(failOpErr, ErrNotFound) {
 		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, failOpErr.Error(), 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
@@ -653,13 +732,6 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 		return false, fmt.Errorf("fail and release audio operation %d: %w", req.OperationID, failOpErr)
 	}
 	InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
-
-	if retryable && exhausted {
-		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, execErr.Error(), 0); failErr != nil {
-			return false, fmt.Errorf("dead-letter outbox event %d: %w", evt.ID, failErr)
-		}
-		return false, nil
-	}
 
 	if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
 		return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
@@ -799,13 +871,15 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		return true, nil
 	}
 
-	res, submitErr := submitter(ctx, req)
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, workerExecutorRPCTimeout)
+	res, submitErr := submitter(rpcCtx, req)
+	rpcCancel()
 	if submitErr != nil {
 		// Section 4.2: uncertain timeout/network errors MUST transition to outcome_unknown
 		// while preserving the fund reservation — NEVER blind retry!
-		if errors.Is(submitErr, ErrMaaSUnavailable) {
+		if errors.Is(submitErr, ErrMaaSUnavailable) || errors.Is(submitErr, context.DeadlineExceeded) {
 			jobSvc := NewJobService(db, nil)
-			if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, submitErr.Error()); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, truncateText(submitErr.Error(), workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
 				if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
 					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 				}
@@ -825,7 +899,7 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			AttemptID:      req.AttemptID,
 			SubmitState:    AttemptSubmitFailed,
 			ErrorCode:      ErrorCode(submitErr),
-			ErrorMessage:   submitErr.Error(),
+			ErrorMessage:   truncateText(submitErr.Error(), workerErrorMessageMaxBytes),
 			ReleaseReason:  "video_job_submit_failed",
 		}); failOpErr != nil && !errors.Is(failOpErr, ErrConflict) && !errors.Is(failOpErr, ErrNotFound) {
 			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, failOpErr.Error(), 0); failErr != nil {
@@ -1105,7 +1179,9 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		return false, nil
 	}
 
-	res, cancelErr := canceller(ctx, req)
+	rpcCtx, rpcCancel := context.WithTimeout(ctx, workerExecutorRPCTimeout)
+	res, cancelErr := canceller(rpcCtx, req)
+	rpcCancel()
 	if cancelErr != nil {
 		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, cancelErr.Error(), 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
@@ -1329,7 +1405,8 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 			continue
 		}
 
-		res, pollErr := poller(ctx, VideoJobPollRequest{
+		rpcCtx, rpcCancel := context.WithTimeout(ctx, workerExecutorRPCTimeout)
+		res, pollErr := poller(rpcCtx, VideoJobPollRequest{
 			OperationID:    item.op.ID,
 			AttemptID:      item.attempt.ID,
 			OrganizationID: item.op.OrganizationID,
@@ -1338,10 +1415,11 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 			ChannelID:      item.attempt.ChannelID,
 			ProviderTaskID: item.attempt.ProviderTaskID,
 		})
+		rpcCancel()
 		pollNow = time.Now().UTC().Unix()
 		if pollErr != nil || res == nil {
 			if pollErr != nil && (errors.Is(pollErr, ErrInvalidInput) || errors.Is(pollErr, ErrNotFound)) {
-				if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, item.op.OrganizationID, item.op.ID, item.attempt.ID, fmt.Sprintf("permanent video poll error: %v", pollErr)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+				if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, item.op.OrganizationID, item.op.ID, item.attempt.ID, truncateText(fmt.Sprintf("permanent video poll error: %v", pollErr), workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
 					errs = append(errs, fmt.Errorf("escalate permanent poll error for video operation %d: %w", item.op.ID, markErr))
 					_ = rescheduleVideoAttemptPoll(ctx, db, item.attempt.ID, item.attempt.LeaseVersion, pollNow+videoPollBackoffSeconds, pollNow)
 					continue
@@ -1399,7 +1477,7 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 				HTTPStatus:     res.HTTPStatus,
 				LatencyMs:      res.LatencyMs,
 				ErrorCode:      errCode,
-				ErrorMessage:   errMsg,
+				ErrorMessage:   truncateText(errMsg, workerErrorMessageMaxBytes),
 				ReleaseReason:  "video_job_provider_failed",
 			}); failErr != nil && !errors.Is(failErr, ErrConflict) && !errors.Is(failErr, ErrNotFound) {
 				errs = append(errs, fmt.Errorf("fail polled video operation %d: %w", item.op.ID, failErr))
@@ -1796,59 +1874,63 @@ func RunWatchdogTick(ctx context.Context, db *gorm.DB, stuckThreshold time.Durat
 	return report, errors.Join(expireErr, recErr, stuckErr)
 }
 
-// StartBackgroundWorkers spawns a single master-node goroutine running the MaaS outbox,
-// reservation expiry, and reconciliation/stuck-payment watchdog tickers until ctx is cancelled.
+// StartBackgroundWorkers spawns 4 independent master-node goroutines running the MaaS outbox,
+// video poll, reservation expiry, and reconciliation/stuck-payment watchdog tickers until ctx is cancelled.
 func StartBackgroundWorkers(ctx context.Context, db *gorm.DB, cfg BackgroundWorkerConfig) {
+	_ = StartBackgroundWorkersWithWait(ctx, db, cfg)
+}
+
+// StartBackgroundWorkersWithWait spawns 4 independent panic-recovered goroutines (outbox, video_poll,
+// reservation_expiry, watchdog) tracked by a sync.WaitGroup and returns a wait function that blocks
+// until all worker goroutines have exited after ctx cancellation.
+func StartBackgroundWorkersWithWait(ctx context.Context, db *gorm.DB, cfg BackgroundWorkerConfig) func() {
 	if db == nil {
 		common.SysError(common.LogText("maas background workers not started: database is nil"))
-		return
+		return func() {}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cfg = normalizeBackgroundWorkerConfig(cfg)
 
-	go func() {
-		outboxTicker := time.NewTicker(cfg.OutboxInterval)
-		videoPollTicker := time.NewTicker(cfg.VideoPollInterval)
-		reservationTicker := time.NewTicker(cfg.ReservationExpiryInterval)
-		watchdogTicker := time.NewTicker(cfg.WatchdogInterval)
-		defer outboxTicker.Stop()
-		defer videoPollTicker.Stop()
-		defer reservationTicker.Stop()
-		defer watchdogTicker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-outboxTicker.C:
-				runWorkerTickSafely("outbox", func() {
-					if _, err := RunOutboxTick(ctx, db, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
-						common.SysError(common.LogText("maas outbox worker tick failed: %v", err))
-					}
-				})
-			case <-videoPollTicker.C:
-				runWorkerTickSafely("video_poll", func() {
-					if _, err := RunVideoPollTick(ctx, db, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
-						common.SysError(common.LogText("maas video poll worker tick failed: %v", err))
-					}
-				})
-			case <-reservationTicker.C:
-				runWorkerTickSafely("reservation_expiry", func() {
-					if _, err := NewLedgerService(db, nil).ExpireStaleReservations(ctx, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
-						common.SysError(common.LogText("maas reservation expiry worker tick failed: %v", err))
-					}
-				})
-			case <-watchdogTicker.C:
-				runWorkerTickSafely("watchdog", func() {
-					if _, err := RunWatchdogTick(ctx, db, cfg.StuckPaymentThreshold, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
-						common.SysError(common.LogText("maas watchdog worker tick failed: %v", err))
-					}
-				})
+	var wg sync.WaitGroup
+	spawnLoop := func(name string, interval time.Duration, tick func()) {
+		wg.Go(func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					runWorkerTickSafely(name, tick)
+				}
 			}
+		})
+	}
+
+	spawnLoop("outbox", cfg.OutboxInterval, func() {
+		if _, err := RunOutboxTick(ctx, db, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
+			common.SysError(common.LogText("maas outbox worker tick failed: %v", err))
 		}
-	}()
+	})
+	spawnLoop("video_poll", cfg.VideoPollInterval, func() {
+		if _, err := RunVideoPollTick(ctx, db, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
+			common.SysError(common.LogText("maas video poll worker tick failed: %v", err))
+		}
+	})
+	spawnLoop("reservation_expiry", cfg.ReservationExpiryInterval, func() {
+		if _, err := NewLedgerService(db, nil).ExpireStaleReservations(ctx, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
+			common.SysError(common.LogText("maas reservation expiry worker tick failed: %v", err))
+		}
+	})
+	spawnLoop("watchdog", cfg.WatchdogInterval, func() {
+		if _, err := RunWatchdogTick(ctx, db, cfg.StuckPaymentThreshold, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
+			common.SysError(common.LogText("maas watchdog worker tick failed: %v", err))
+		}
+	})
+
+	return wg.Wait
 }
 
 func runWorkerTickSafely(name string, fn func()) {

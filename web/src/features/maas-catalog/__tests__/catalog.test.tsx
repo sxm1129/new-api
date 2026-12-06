@@ -704,4 +704,156 @@ describe('MaaSCatalogWorkspace & MaaSModelDetail', () => {
     expect(estimatedQuotaEl).toHaveTextContent('500,000 quota')
     expect(estimatedQuotaEl).not.toHaveTextContent('500,000 USD')
   })
+
+  test('renders operation-aware multi-modal Quick Cost Estimator inputs for image, video, audio.synthesize, and audio.transcribe', async () => {
+    const caps: CatalogModelCapabilities = {
+      model_id: 'mdl_multimodal_01',
+      revision_id: 'rev_mm_01',
+      public_model_id: 'omni-media-v1',
+      catalog_visible: true,
+      project_allowed: true,
+      operation_scenarios: [
+        { operation: 'image.generate', scenario: 'default' },
+        { operation: 'video.generate', scenario: 'default' },
+        { operation: 'audio.synthesize', scenario: 'default' },
+        { operation: 'audio.transcribe', scenario: 'default' },
+      ],
+      callable: true,
+      not_ready_reasons: [],
+    }
+
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url.endsWith('/capabilities')) {
+        return Promise.resolve({ data: { success: true, data: caps } })
+      }
+      if (url.endsWith('/qos')) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              catalog_model_id: 2,
+              window_seconds: 3600,
+              total_requests: 0,
+              succeeded_count: 0,
+              failed_count: 0,
+              availability_rate: 0,
+              error_rate: 0,
+              ttft_p50_ms: 0,
+              ttft_p95_ms: 0,
+              latency_p50_ms: 0,
+              latency_p95_ms: 0,
+            },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    mockedApi.post.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          model_id: 'mdl_multimodal_01',
+          revision_id: 'rev_mm_01',
+          sale_price_revision_id: 77,
+          sale_price_revision_public_id: 'prev_mm_77',
+          expression_version: 'v1',
+          currency: 'USD',
+          quota_per_unit: 500000,
+          estimated_quota: 50000,
+          max_charge_quota: 100000,
+          estimated_tier: 'standard',
+          max_charge_tier: 'standard',
+          bounded_prompt_tokens: 0,
+          bounded_expected_output_tokens: 0,
+          bounded_max_output_tokens: 0,
+          clamped: false,
+          assumptions: [],
+        },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSModelDetail modelId='mdl_multimodal_01' scope={{}} />
+      </QueryClientProvider>
+    )
+
+    // 1. Default first operation is image.generate -> Image Count
+    const imageInput = await screen.findByLabelText('Image Count')
+    fireEvent.change(imageInput, { target: { value: '3' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenLastCalledWith(
+        '/maas/v1/estimates',
+        {
+          model_id: 'mdl_multimodal_01',
+          operation: 'image.generate',
+          estimated_prompt_tokens: 0,
+          image_count: 3,
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 2. Switch to video.generate -> Duration (Seconds), supports -1 auto
+    const opSelect = screen.getByLabelText('Operation')
+    fireEvent.change(opSelect, { target: { value: 'video.generate' } })
+    const durationInput = screen.getByLabelText('Duration (Seconds)')
+    fireEvent.change(durationInput, { target: { value: '-1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenLastCalledWith(
+        '/maas/v1/estimates',
+        {
+          model_id: 'mdl_multimodal_01',
+          operation: 'video.generate',
+          estimated_prompt_tokens: 0,
+          duration_seconds: -1,
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 3. Switch to audio.synthesize -> Input Characters
+    fireEvent.change(opSelect, { target: { value: 'audio.synthesize' } })
+    const charsInput = screen.getByLabelText('Input Characters')
+    fireEvent.change(charsInput, { target: { value: '2500' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenLastCalledWith(
+        '/maas/v1/estimates',
+        {
+          model_id: 'mdl_multimodal_01',
+          operation: 'audio.synthesize',
+          estimated_prompt_tokens: 0,
+          input_characters: 2500,
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 4. Switch to audio.transcribe -> Audio Duration (Seconds)
+    fireEvent.change(opSelect, { target: { value: 'audio.transcribe' } })
+    const audioDurInput = screen.getByLabelText('Audio Duration (Seconds)')
+    fireEvent.change(audioDurInput, { target: { value: '180' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenLastCalledWith(
+        '/maas/v1/estimates',
+        {
+          model_id: 'mdl_multimodal_01',
+          operation: 'audio.transcribe',
+          estimated_prompt_tokens: 0,
+          audio_duration_seconds: 180,
+        },
+        expect.any(Object)
+      )
+    })
+  })
 })

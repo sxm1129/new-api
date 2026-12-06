@@ -234,6 +234,51 @@ function parseLimitsJson(
   }
 }
 
+function parseBudgetConfigJson(
+  raw: string | undefined
+): Record<string, unknown> {
+  if (!raw) return {}
+  const trimmed = raw.trim()
+  if (!trimmed) return {}
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+    ) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    return {}
+  }
+  return {}
+}
+
+function formatOptionalQuotaField(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return String(Math.trunc(value))
+  }
+  return ''
+}
+
+function parseOptionalNonNegativeInt(
+  raw: string
+): { value: number | undefined; valid: boolean } {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { value: undefined, valid: true }
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { value: undefined, valid: false }
+  }
+  const parsed = Number.parseInt(trimmed, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return { value: undefined, valid: false }
+  }
+  return { value: parsed, valid: true }
+}
+
 const SCOPE_KEY_SEP = '\0'
 
 const STANDARD_OPERATIONS: MaaSOperation[] = [
@@ -345,6 +390,14 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
   const [editProjectName, setEditProjectName] = React.useState('')
   const [editProjectStatus, setEditProjectStatus] =
     React.useState<TenantStatus>('active')
+  const [editProjectSoftCap, setEditProjectSoftCap] = React.useState('')
+  const [editProjectHardCap, setEditProjectHardCap] = React.useState('')
+  const [editProjectMonthlyCap, setEditProjectMonthlyCap] = React.useState('')
+  const [editProjectBudgetBase, setEditProjectBudgetBase] = React.useState<
+    Record<string, unknown>
+  >({})
+  const [editProjectOriginalBudgetRaw, setEditProjectOriginalBudgetRaw] =
+    React.useState('')
 
   const [activeWorkspaceTab, setActiveWorkspaceTab] =
     React.useState<WorkspaceTab>('overview')
@@ -613,11 +666,15 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
       projectId: string
       name: string
       status: TenantStatus
+      budget_config?: string
       expected_version: number
     }) =>
       updateProject(input.projectId, {
         name: input.name,
         status: input.status,
+        ...(input.budget_config !== undefined
+          ? { budget_config: input.budget_config }
+          : {}),
         expected_version: input.expected_version,
       }),
     onSuccess: (_updated, input) => {
@@ -727,8 +784,20 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
 
   const handleOpenEditProjectDialog = () => {
     if (!tenant.project) return
+    const rawBudget =
+      tenant.projectDetail?.project.budget_config ??
+      tenant.project.budget_config ??
+      ''
+    const parsedBudget = parseBudgetConfigJson(rawBudget)
     setEditProjectName(tenant.project.name)
     setEditProjectStatus(tenant.project.status)
+    setEditProjectBudgetBase(parsedBudget)
+    setEditProjectOriginalBudgetRaw(rawBudget.trim())
+    setEditProjectSoftCap(formatOptionalQuotaField(parsedBudget.soft_cap_quota))
+    setEditProjectHardCap(formatOptionalQuotaField(parsedBudget.hard_cap_quota))
+    setEditProjectMonthlyCap(
+      formatOptionalQuotaField(parsedBudget.monthly_cap_quota)
+    )
     setEditProjectDialogOpen(true)
   }
 
@@ -1664,7 +1733,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
           <TabsTrigger value='overview'>{t('Overview')}</TabsTrigger>
           <TabsTrigger value='policies'>{t('Model Policies')}</TabsTrigger>
           <TabsTrigger value='billing'>{t('Billing & Operations')}</TabsTrigger>
-          <TabsTrigger value='assets'>{t('Assets & Image Jobs')}</TabsTrigger>
+          <TabsTrigger value='assets'>{t('Assets & Media Jobs')}</TabsTrigger>
           <TabsTrigger value='members'>{t('Members')}</TabsTrigger>
         </TabsList>
 
@@ -1900,72 +1969,197 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
         open={editProjectDialogOpen}
         onOpenChange={setEditProjectDialogOpen}
         title={t('Edit Project')}
-        description={t('Update project name and status.')}
+        description={t('Update project name, status, and budget caps.')}
       >
-        <form
-          className='flex flex-col gap-4'
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (!activeProjectId || !tenant.project) return
-            const trimmed = editProjectName.trim()
-            if (!trimmed) return
-            updateProjectMutation.mutate({
-              projectId: activeProjectId,
-              name: trimmed,
-              status: editProjectStatus,
-              expected_version: tenant.project.version,
-            })
-          }}
-        >
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-edit-project-name'>{t('Project Name')}</Label>
-            <Input
-              id='maas-edit-project-name'
-              value={editProjectName}
-              onChange={(event) => setEditProjectName(event.target.value)}
-              required
-            />
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-edit-project-status'>{t('Status')}</Label>
-            <NativeSelect
-              id='maas-edit-project-status'
-              aria-label={t('Status')}
-              className='w-full'
-              value={editProjectStatus}
-              onChange={(event) =>
-                setEditProjectStatus(event.target.value as TenantStatus)
-              }
+        {(() => {
+          const softParsed = parseOptionalNonNegativeInt(editProjectSoftCap)
+          const hardParsed = parseOptionalNonNegativeInt(editProjectHardCap)
+          const monthlyParsed = parseOptionalNonNegativeInt(
+            editProjectMonthlyCap
+          )
+          const isCapRangeValid =
+            softParsed.value === undefined ||
+            hardParsed.value === undefined ||
+            softParsed.value <= hardParsed.value
+          const isBudgetValid =
+            softParsed.valid &&
+            hardParsed.valid &&
+            monthlyParsed.valid &&
+            isCapRangeValid
+
+          return (
+            <form
+              className='flex flex-col gap-4'
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (!activeProjectId || !tenant.project || !isBudgetValid) return
+                const trimmed = editProjectName.trim()
+                if (!trimmed) return
+
+                const nextBudget: Record<string, unknown> = {
+                  ...editProjectBudgetBase,
+                }
+                if (softParsed.value !== undefined) {
+                  nextBudget.soft_cap_quota = softParsed.value
+                } else {
+                  delete nextBudget.soft_cap_quota
+                }
+                if (hardParsed.value !== undefined) {
+                  nextBudget.hard_cap_quota = hardParsed.value
+                } else {
+                  delete nextBudget.hard_cap_quota
+                }
+                if (monthlyParsed.value !== undefined) {
+                  nextBudget.monthly_cap_quota = monthlyParsed.value
+                } else {
+                  delete nextBudget.monthly_cap_quota
+                }
+
+                const hasBudgetKeys = Object.keys(nextBudget).length > 0
+                let budgetConfigPayload: string | undefined
+                if (hasBudgetKeys) {
+                  budgetConfigPayload = JSON.stringify(nextBudget)
+                } else if (editProjectOriginalBudgetRaw !== '') {
+                  budgetConfigPayload = ''
+                }
+
+                updateProjectMutation.mutate({
+                  projectId: activeProjectId,
+                  name: trimmed,
+                  status: editProjectStatus,
+                  ...(budgetConfigPayload !== undefined
+                    ? { budget_config: budgetConfigPayload }
+                    : {}),
+                  expected_version: tenant.project.version,
+                })
+              }}
             >
-              <NativeSelectOption value='active'>
-                {t('Active')}
-              </NativeSelectOption>
-              <NativeSelectOption value='suspended'>
-                {t('Suspended')}
-              </NativeSelectOption>
-              <NativeSelectOption value='disabled'>
-                {t('Disabled')}
-              </NativeSelectOption>
-            </NativeSelect>
-          </div>
-          <div className='flex justify-end gap-2 pt-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => setEditProjectDialogOpen(false)}
-            >
-              {t('Cancel')}
-            </Button>
-            <Button
-              type='submit'
-              disabled={
-                updateProjectMutation.isPending || !editProjectName.trim()
-              }
-            >
-              {t('Save Changes')}
-            </Button>
-          </div>
-        </form>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-edit-project-name'>
+                  {t('Project Name')}
+                </Label>
+                <Input
+                  id='maas-edit-project-name'
+                  value={editProjectName}
+                  onChange={(event) => setEditProjectName(event.target.value)}
+                  required
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-edit-project-status'>{t('Status')}</Label>
+                <NativeSelect
+                  id='maas-edit-project-status'
+                  aria-label={t('Status')}
+                  className='w-full'
+                  value={editProjectStatus}
+                  onChange={(event) =>
+                    setEditProjectStatus(event.target.value as TenantStatus)
+                  }
+                >
+                  <NativeSelectOption value='active'>
+                    {t('Active')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='suspended'>
+                    {t('Suspended')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='disabled'>
+                    {t('Disabled')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
+              <div className='flex flex-col gap-3 rounded-md border p-3'>
+                <div className='flex flex-col gap-0.5'>
+                  <span className='text-sm font-medium'>
+                    {t('Project Budget Caps')}
+                  </span>
+                  <span className='text-muted-foreground text-xs'>
+                    {t(
+                      'Optional quota thresholds for alerting and spend protection.'
+                    )}
+                  </span>
+                </div>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-edit-project-soft-cap'>
+                      {t('Soft Cap Quota')}
+                    </Label>
+                    <Input
+                      id='maas-edit-project-soft-cap'
+                      type='number'
+                      min={0}
+                      step={1}
+                      value={editProjectSoftCap}
+                      onChange={(event) =>
+                        setEditProjectSoftCap(event.target.value)
+                      }
+                      placeholder={t('Optional')}
+                    />
+                  </div>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-edit-project-hard-cap'>
+                      {t('Hard Cap Quota')}
+                    </Label>
+                    <Input
+                      id='maas-edit-project-hard-cap'
+                      type='number'
+                      min={0}
+                      step={1}
+                      value={editProjectHardCap}
+                      onChange={(event) =>
+                        setEditProjectHardCap(event.target.value)
+                      }
+                      placeholder={t('Optional')}
+                    />
+                  </div>
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-edit-project-monthly-cap'>
+                    {t('Monthly Budget Cap (Quota)')}
+                  </Label>
+                  <Input
+                    id='maas-edit-project-monthly-cap'
+                    type='number'
+                    min={0}
+                    step={1}
+                    value={editProjectMonthlyCap}
+                    onChange={(event) =>
+                      setEditProjectMonthlyCap(event.target.value)
+                    }
+                    placeholder={t('Optional')}
+                  />
+                </div>
+                {!isCapRangeValid && (
+                  <p
+                    className='text-destructive text-xs'
+                    role='alert'
+                    data-testid='maas-project-budget-error'
+                  >
+                    {t('Soft cap must be less than or equal to hard cap.')}
+                  </p>
+                )}
+              </div>
+              <div className='flex justify-end gap-2 pt-2'>
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={() => setEditProjectDialogOpen(false)}
+                >
+                  {t('Cancel')}
+                </Button>
+                <Button
+                  type='submit'
+                  disabled={
+                    updateProjectMutation.isPending ||
+                    !editProjectName.trim() ||
+                    !isBudgetValid
+                  }
+                >
+                  {t('Save Changes')}
+                </Button>
+              </div>
+            </form>
+          )
+        })()}
       </Dialog>
 
       {/* Upsert Project Model Policy Dialog (M02) */}

@@ -3,10 +3,14 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,16 +94,112 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 	imageCount := min(max(req.ImageCount, 1), maas.MaxImageCount)
 	payload["n"] = imageCount
 
-	bodyBytes, err := common.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("%w: marshal upstream image request: %v", maas.ErrInvalidInput, err)
-	}
+	var (
+		httpReq     *http.Request
+		contentType string
+	)
+	if req.Operation == maas.OperationImageEdit && len(req.InputAssetIDs) > 0 {
+		var cleanAssetIDs []string
+		for _, id := range req.InputAssetIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				cleanAssetIDs = append(cleanAssetIDs, trimmed)
+			}
+		}
+		if len(cleanAssetIDs) == 0 {
+			return nil, fmt.Errorf("%w: input_asset_ids contains no valid asset id", maas.ErrInvalidInput)
+		}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("%w: build upstream image request: %v", maas.ErrInvalidInput, err)
+		var multipartBuf bytes.Buffer
+		mw := multipart.NewWriter(&multipartBuf)
+		storage := maas.DefaultAssetStorage()
+
+		for idx, assetPubID := range cleanAssetIDs {
+			if idx > 1 {
+				break
+			}
+			var asset maas.Asset
+			if err := model.DB.WithContext(ctx).
+				Where("public_id = ? AND organization_id = ? AND project_id = ? AND delivery_state = ? AND deleted_at = 0",
+					assetPubID, req.OrganizationID, req.ProjectID, maas.DeliveryStateReady).
+				First(&asset).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, fmt.Errorf("%w: ready input image asset %q not found", maas.ErrInvalidInput, assetPubID)
+				}
+				return nil, fmt.Errorf("%w: load input image asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, err)
+			}
+
+			fieldName := "image"
+			if idx == 1 {
+				if asset.Kind != maas.AssetKindMask {
+					continue
+				}
+				fieldName = "mask"
+			}
+
+			rc, err := storage.Open(ctx, asset.StorageKey)
+			if err != nil {
+				return nil, fmt.Errorf("%w: open input image asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, err)
+			}
+			assetBytes, readErr := io.ReadAll(io.LimitReader(rc, maas.DefaultMaxAssetBytes+1))
+			_ = rc.Close()
+			if readErr != nil {
+				return nil, fmt.Errorf("%w: read input image asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, readErr)
+			}
+			if int64(len(assetBytes)) > maas.DefaultMaxAssetBytes {
+				return nil, fmt.Errorf("%w: input image asset %q exceeds size limit", maas.ErrInvalidInput, assetPubID)
+			}
+
+			mimeType := strings.TrimSpace(asset.MimeType)
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+			filename := fieldName + imageExtensionForMime(mimeType)
+			partHeader := make(textproto.MIMEHeader)
+			partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, fieldName, filename))
+			partHeader.Set("Content-Type", mimeType)
+			part, err := mw.CreatePart(partHeader)
+			if err != nil {
+				return nil, fmt.Errorf("%w: build multipart image part: %v", maas.ErrInvalidInput, err)
+			}
+			if _, err := part.Write(assetBytes); err != nil {
+				return nil, fmt.Errorf("%w: write multipart image bytes: %v", maas.ErrInvalidInput, err)
+			}
+		}
+
+		if promptVal, ok := payload["prompt"].(string); ok && strings.TrimSpace(promptVal) != "" {
+			_ = mw.WriteField("prompt", strings.TrimSpace(promptVal))
+		}
+		if modelVal, ok := payload["model"].(string); ok && strings.TrimSpace(modelVal) != "" {
+			_ = mw.WriteField("model", strings.TrimSpace(modelVal))
+		}
+		_ = mw.WriteField("n", strconv.Itoa(imageCount))
+		for _, optField := range []string{"size", "quality", "response_format", "background"} {
+			if v, ok := payload[optField].(string); ok && strings.TrimSpace(v) != "" {
+				_ = mw.WriteField(optField, strings.TrimSpace(v))
+			}
+		}
+		if err := mw.Close(); err != nil {
+			return nil, fmt.Errorf("%w: finalize multipart image edit request: %v", maas.ErrInvalidInput, err)
+		}
+
+		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(multipartBuf.Bytes()))
+		if err != nil {
+			return nil, fmt.Errorf("%w: build upstream image edit multipart request: %v", maas.ErrInvalidInput, err)
+		}
+		contentType = mw.FormDataContentType()
+	} else {
+		bodyBytes, err := common.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("%w: marshal upstream image request: %v", maas.ErrInvalidInput, err)
+		}
+
+		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("%w: build upstream image request: %v", maas.ErrInvalidInput, err)
+		}
+		contentType = "application/json"
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Content-Type", contentType)
 	httpReq.Header.Set("Accept", "application/json")
 	if apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
@@ -138,7 +238,44 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 		providerReqID = strings.TrimSpace(resp.Header.Get("Request-Id"))
 	}
 
-	actualCount, outputURLs, b64OnlyCount := parseMaaSOpenAIImagePayloads(respBody)
+	actualCount, outputURLs, b64OnlyCount, b64Payloads := parseMaaSOpenAIImagePayloads(respBody)
+	var outputAssets []maas.GeneratedOutputAsset
+	if len(b64Payloads) > 0 {
+		storage := maas.DefaultAssetStorage()
+		for idx, rawB64 := range b64Payloads {
+			mimeType := "image/png"
+			encoded := rawB64
+			if strings.HasPrefix(encoded, "data:") {
+				if meta, dataPart, ok := strings.Cut(encoded, ","); ok {
+					encoded = strings.TrimSpace(dataPart)
+					if media, _, _ := strings.Cut(strings.TrimPrefix(meta, "data:"), ";"); strings.TrimSpace(media) != "" {
+						mimeType = strings.ToLower(strings.TrimSpace(media))
+					}
+				}
+			}
+			decoded, decErr := base64.StdEncoding.DecodeString(encoded)
+			if decErr != nil {
+				decoded, decErr = base64.RawStdEncoding.DecodeString(encoded)
+			}
+			if decErr != nil {
+				return nil, fmt.Errorf("%w: decode upstream image b64_json[%d]: %v", maas.ErrMaaSUnavailable, idx, decErr)
+			}
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_img_%d%s",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, idx, imageExtensionForMime(mimeType))
+			size, sha256Hex, putErr := storage.Put(ctx, storageKey, bytes.NewReader(decoded), maxMaaSImageResponseBytes)
+			if putErr != nil {
+				return nil, fmt.Errorf("%w: persist image b64_json[%d] output asset: %v", maas.ErrMaaSUnavailable, idx, putErr)
+			}
+			outputAssets = append(outputAssets, maas.GeneratedOutputAsset{
+				StorageKey: storageKey,
+				MimeType:   mimeType,
+				SHA256:     sha256Hex,
+				Kind:       maas.AssetKindOutput,
+				SizeBytes:  size,
+			})
+		}
+	}
+
 	return &maas.ImageJobExecutionResult{
 		ProviderRequestID: providerReqID,
 		HTTPStatus:        resp.StatusCode,
@@ -146,33 +283,51 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 		ActualImageCount:  actualCount,
 		OutputURLs:        outputURLs,
 		OutputBase64Count: b64OnlyCount,
+		OutputAssets:      outputAssets,
 	}, nil
+}
+
+func imageExtensionForMime(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".png"
+	}
 }
 
 // parseMaaSOpenAIImagePayloads counts billable image payloads in an OpenAI-format response
 // following the billing rule: an object-shaped data counts as 1 when it has a non-empty url
 // or b64_json, and an array-shaped data counts max(non-empty url entries, non-empty b64_json
 // entries). Entries carrying only revised_prompt or empty strings bill nothing.
-func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int) {
+func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int, []string) {
 	data := ojson.GetBytesNoCopy(respBody, "data")
 	if data.IsObject() {
 		urlVal, hasURL := nonEmptyOJSONString(data, "url")
-		_, hasB64 := nonEmptyOJSONString(data, "b64_json")
+		b64Val, hasB64 := nonEmptyOJSONString(data, "b64_json")
 		var urls []string
 		if hasURL {
 			urls = []string{urlVal}
+		}
+		var b64s []string
+		if hasB64 {
+			b64s = []string{b64Val}
 		}
 		if hasURL || hasB64 {
 			b64Only := 0
 			if hasB64 && !hasURL {
 				b64Only = 1
 			}
-			return 1, urls, b64Only
+			return 1, urls, b64Only, b64s
 		}
-		return 0, nil, 0
+		return 0, nil, 0, nil
 	}
 	if !data.IsArray() {
-		return 0, nil, 0
+		return 0, nil, 0, nil
 	}
 
 	var (
@@ -180,23 +335,25 @@ func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int) {
 		b64Count int
 		b64Only  int
 		urls     []string
+		b64s     []string
 	)
 	data.ForEach(func(_, item ojson.Result) bool {
 		urlVal, hasURL := nonEmptyOJSONString(item, "url")
-		_, hasB64 := nonEmptyOJSONString(item, "b64_json")
+		b64Val, hasB64 := nonEmptyOJSONString(item, "b64_json")
 		if hasURL {
 			urlCount++
 			urls = append(urls, urlVal)
 		}
 		if hasB64 {
 			b64Count++
+			b64s = append(b64s, b64Val)
 			if !hasURL {
 				b64Only++
 			}
 		}
 		return true
 	})
-	return max(urlCount, b64Count), urls, b64Only
+	return max(urlCount, b64Count), urls, b64Only, b64s
 }
 
 func nonEmptyOJSONString(item ojson.Result, field string) (string, bool) {

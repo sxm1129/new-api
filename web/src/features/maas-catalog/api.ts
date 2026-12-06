@@ -17,6 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type {
+  EstimateMaaSOperationPayload,
+  MaaSOperationEstimate,
+} from '@/features/maas-tenant/billing-api'
+import type {
   MaaSApiEnvelope,
   MaaSPageParams,
   MaaSPageResult,
@@ -34,6 +38,14 @@ import type {
 } from './types'
 
 const MAAS_CATALOG_BASE = '/maas/v1/catalog'
+const MAAS_ESTIMATES_URL = '/maas/v1/estimates'
+
+export interface EstimateCatalogOperationPayload
+  extends EstimateMaaSOperationPayload {
+  duration_seconds?: number
+  input_characters?: number
+  audio_duration_seconds?: number
+}
 
 function unwrapEnvelope<T>(payload: MaaSApiEnvelope<T>): T {
   const checked = requireServerSuccess(payload)
@@ -120,6 +132,25 @@ export async function getCatalogModelCapabilities(
     `${MAAS_CATALOG_BASE}/models/${encodeURIComponent(modelId)}/capabilities`,
     {
       params: buildScopeParams(scope),
+      signal,
+    }
+  )
+  return unwrapEnvelope(res.data)
+}
+
+/** POST /maas/v1/estimates (supports text tokens and multi-modal inputs) */
+export async function estimateCatalogOperation(
+  payload: EstimateCatalogOperationPayload,
+  scope?: CatalogScopeParams,
+  signal?: AbortSignal
+): Promise<MaaSOperationEstimate> {
+  const scopeParams = buildScopeParams(scope)
+  const hasScope = Object.keys(scopeParams).length > 0
+  const res = await api.post<MaaSApiEnvelope<MaaSOperationEstimate>>(
+    MAAS_ESTIMATES_URL,
+    payload,
+    {
+      ...(hasScope ? { params: scopeParams } : {}),
       signal,
     }
   )

@@ -13,14 +13,15 @@ import (
 )
 
 const (
-	opPublicIDPrefix       = "op_"
-	opRequestIDPrefix      = "req_"
-	chargePublicIDPrefix   = "chg_"
-	maxOperationTextBytes  = 64*1024 - 1
-	opDefaultPageSize      = 20
-	opMaxPageSize          = 100
-	defaultIdempotencyTTL  = 24 * time.Hour
-	defaultOutboxMaxTries  = 10
+	opPublicIDPrefix      = "op_"
+	opRequestIDPrefix     = "req_"
+	chargePublicIDPrefix  = "chg_"
+	maxOperationTextBytes = 64*1024 - 1
+	opDefaultPageSize     = 20
+	opMaxPageSize         = 100
+	opHydrateBatchSize    = 500
+	defaultIdempotencyTTL = 24 * time.Hour
+	defaultOutboxMaxTries = 10
 )
 
 var (
@@ -205,6 +206,15 @@ type OperationDetail struct {
 	Attempts    []CustomerAttemptView `json:"attempts"`
 	UsageEvents []UsageEvent          `json:"usage_events"`
 	SaleCharges []ChargeRecord        `json:"sale_charges"`
+}
+
+// ProjectOperationItem extends Operation with hydrated latest-attempt error and
+// billing settlement/uncovered quota fields for tenant project operation views.
+type ProjectOperationItem struct {
+	Operation
+	ErrorMessage   string `json:"error_message,omitempty"`
+	SettledQuota   int64  `json:"settled_quota"`
+	UncoveredQuota int64  `json:"uncovered_quota"`
 }
 
 func validateOptionalJSONText(fieldName, raw string) error {
@@ -1034,4 +1044,93 @@ func (s *OperationService) ListOperations(ctx context.Context, input ListOperati
 		return nil, 0, fmt.Errorf("%w: list operations: %v", ErrMaaSUnavailable, err)
 	}
 	return ops, total, nil
+}
+
+// ListProjectOperations returns a paginated list of project operations hydrated with
+// latest-attempt error_message, FundReservation.CapturedQuota (settled_quota), and
+// BillingOperation.UncoveredQuota (uncovered_quota) via deduplicated batched IN queries (<= 500).
+func (s *OperationService) ListProjectOperations(ctx context.Context, input ListOperationsInput) ([]ProjectOperationItem, int64, error) {
+	ops, total, err := s.ListOperations(ctx, input)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(ops) == 0 {
+		return []ProjectOperationItem{}, total, nil
+	}
+	db, err := s.requireDB(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	seen := make(map[int64]struct{}, len(ops))
+	opIDs := make([]int64, 0, len(ops))
+	for _, op := range ops {
+		if _, ok := seen[op.ID]; ok {
+			continue
+		}
+		seen[op.ID] = struct{}{}
+		opIDs = append(opIDs, op.ID)
+	}
+
+	type latestAttemptState struct {
+		attemptNo int
+		id        int64
+		errMsg    string
+	}
+	latestAttemptByOp := make(map[int64]latestAttemptState, len(opIDs))
+	settledByOp := make(map[int64]int64, len(opIDs))
+	uncoveredByOp := make(map[int64]int64, len(opIDs))
+
+	for start := 0; start < len(opIDs); start += opHydrateBatchSize {
+		end := min(start+opHydrateBatchSize, len(opIDs))
+		batch := opIDs[start:end]
+
+		var attempts []OperationAttempt
+		if err := db.Select("id, operation_id, attempt_no, error_message").
+			Where("operation_id IN ?", batch).
+			Find(&attempts).Error; err != nil {
+			return nil, 0, fmt.Errorf("%w: hydrate operation attempts: %v", ErrMaaSUnavailable, err)
+		}
+		for _, att := range attempts {
+			prev, ok := latestAttemptByOp[att.OperationID]
+			if !ok || att.AttemptNo > prev.attemptNo || (att.AttemptNo == prev.attemptNo && att.ID > prev.id) {
+				latestAttemptByOp[att.OperationID] = latestAttemptState{
+					attemptNo: att.AttemptNo,
+					id:        att.ID,
+					errMsg:    att.ErrorMessage,
+				}
+			}
+		}
+
+		var reservations []FundReservation
+		if err := db.Select("operation_id, captured_quota").
+			Where("operation_id IN ?", batch).
+			Find(&reservations).Error; err != nil {
+			return nil, 0, fmt.Errorf("%w: hydrate fund reservations: %v", ErrMaaSUnavailable, err)
+		}
+		for _, res := range reservations {
+			settledByOp[res.OperationID] = res.CapturedQuota
+		}
+
+		var billingOps []BillingOperation
+		if err := db.Select("operation_id, uncovered_quota").
+			Where("operation_id IN ? AND uncovered_quota > 0", batch).
+			Find(&billingOps).Error; err != nil {
+			return nil, 0, fmt.Errorf("%w: hydrate billing operations: %v", ErrMaaSUnavailable, err)
+		}
+		for _, bo := range billingOps {
+			uncoveredByOp[bo.OperationID] += bo.UncoveredQuota
+		}
+	}
+
+	items := make([]ProjectOperationItem, 0, len(ops))
+	for _, op := range ops {
+		items = append(items, ProjectOperationItem{
+			Operation:      op,
+			ErrorMessage:   latestAttemptByOp[op.ID].errMsg,
+			SettledQuota:   settledByOp[op.ID],
+			UncoveredQuota: uncoveredByOp[op.ID],
+		})
+	}
+	return items, total, nil
 }

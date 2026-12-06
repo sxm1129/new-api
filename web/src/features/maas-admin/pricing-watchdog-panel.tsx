@@ -65,7 +65,7 @@ import {
 } from '@/features/auth/secure-verification'
 import { maasBillingQueryKeys } from '@/features/maas-tenant/billing-api'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatNumber } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { TablePagination } from './edit-dialogs'
@@ -82,6 +82,8 @@ import {
   listAdminPriceRevisions,
   listAdminStuckPayments,
   listAdminVendorBatches,
+  listDeadLetterOutbox,
+  listOutcomeUnknownOperations,
   maasAdminP2QueryKeys,
   migrateAdminLegacyBalance,
   publishAdminPriceRevision,
@@ -89,8 +91,11 @@ import {
   replayAdminOutboxEvent,
   runAdminReconciliationWatchdog,
   sealAdminOrgStatement,
+  type AdminDeadLetterOutboxItem,
+  type AdminOutcomeUnknownOperation,
   type AdminPaymentEvent,
   type AdminPriceRevision,
+  type AdminVendorBillLineInput,
   type AdminVendorReconciliationBatch,
   type AdminVendorReconciliationItem,
   type AntiInversionReport,
@@ -127,6 +132,107 @@ export interface MaaSAdminPricingWatchdogPanelProps {
 type KindFilter = 'all' | PriceRevisionKind
 
 const STUCK_PAYMENT_THRESHOLD_SECONDS = 300
+const WATCHDOG_LIST_LIMIT = 50
+const MAX_RECONCILE_DURATION_SECONDS = 7200
+
+function splitCsvLine(line: string): string[] {
+  const fields: string[] = []
+  let current = ''
+  let inQuotes = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"'
+          i++
+        } else {
+          inQuotes = false
+        }
+      } else {
+        current += ch
+      }
+    } else if (ch === '"') {
+      inQuotes = true
+    } else if (ch === ',') {
+      fields.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  fields.push(current.trim())
+  return fields
+}
+
+function parseVendorReconciliationCsv(
+  text: string
+):
+  | { ok: true; items: AdminVendorBillLineInput[] }
+  | { ok: false; error: 'empty' | 'missing_headers' | 'no_rows' | 'invalid_quota'; row?: number } {
+  const cleaned = text.replace(/^\uFEFF/, '')
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+
+  if (lines.length === 0) {
+    return { ok: false, error: 'empty' }
+  }
+
+  const headers = splitCsvLine(lines[0]).map((h) => h.toLowerCase())
+  const idxExternalId = headers.indexOf('external_item_id')
+  const idxProviderReqId = headers.indexOf('provider_request_id')
+  const idxProviderTaskId = headers.indexOf('provider_task_id')
+  const idxBilledCostQuota = headers.indexOf('billed_cost_quota')
+  const idxCurrency = headers.indexOf('currency')
+  const idxUsageSummary = headers.indexOf('usage_summary')
+
+  if (idxExternalId < 0 || idxBilledCostQuota < 0) {
+    return { ok: false, error: 'missing_headers' }
+  }
+
+  if (lines.length < 2) {
+    return { ok: false, error: 'no_rows' }
+  }
+
+  const items: AdminVendorBillLineInput[] = []
+  for (let i = 1; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i])
+    const externalId = cols[idxExternalId] ?? ''
+    const providerReqId = idxProviderReqId >= 0 ? (cols[idxProviderReqId] ?? '') : ''
+    const providerTaskId = idxProviderTaskId >= 0 ? (cols[idxProviderTaskId] ?? '') : ''
+    const billedQuotaRaw = cols[idxBilledCostQuota] ?? ''
+    const currency = idxCurrency >= 0 ? (cols[idxCurrency] ?? '') : ''
+    const usageSummary = idxUsageSummary >= 0 ? (cols[idxUsageSummary] ?? '') : ''
+
+    const parsedQuota = Number(billedQuotaRaw)
+    if (
+      billedQuotaRaw === '' ||
+      !Number.isInteger(parsedQuota) ||
+      parsedQuota < 0
+    ) {
+      return { ok: false, error: 'invalid_quota', row: i + 1 }
+    }
+
+    const lineKey = externalId || `line_${String(i).padStart(3, '0')}`
+    const matchMode =
+      providerTaskId && !providerReqId ? 'task' : 'attempt'
+
+    items.push({
+      line_key: lineKey,
+      match_mode: matchMode,
+      ...(providerReqId ? { provider_request_id: providerReqId } : {}),
+      ...(providerTaskId ? { provider_task_id: providerTaskId } : {}),
+      vendor_currency: currency || 'USD',
+      vendor_amount_str: billedQuotaRaw,
+      vendor_cost_quota: parsedQuota,
+      ...(usageSummary ? { evidence_note: usageSummary } : {}),
+    })
+  }
+
+  return { ok: true, items }
+}
 
 function getPriceStatusVariant(
   status: string
@@ -143,6 +249,24 @@ function getPaymentStateVariant(
   if (state === 'received') return 'warning'
   if (state === 'failed' || state === 'reconciliation_required') return 'danger'
   return 'neutral'
+}
+
+function getPaymentStateLabel(
+  state: string,
+  t: (key: string) => string
+): string {
+  switch (state) {
+    case 'received':
+      return t('Received')
+    case 'applied':
+      return t('Applied')
+    case 'failed':
+      return t('Failed')
+    case 'reconciliation_required':
+      return t('Reconciliation Required')
+    default:
+      return state
+  }
 }
 
 function getVendorStatusVariant(
@@ -168,6 +292,38 @@ function getVendorStatusVariant(
     return 'danger'
   }
   return 'neutral'
+}
+
+function getVendorStatusLabel(
+  status: string,
+  t: (key: string) => string
+): string {
+  switch (status) {
+    case 'imported':
+      return t('Imported')
+    case 'matched':
+      return t('Matched')
+    case 'unmatched':
+      return t('Unmatched')
+    case 'variance':
+      return t('Variance')
+    case 'discrepancy':
+      return t('Discrepancy')
+    case 'reconciled':
+      return t('Reconciled')
+    case 'closed':
+      return t('Closed')
+    case 'pending':
+      return t('Pending')
+    case 'pending_review':
+      return t('Pending Review')
+    case 'approved':
+      return t('Approved')
+    case 'rejected':
+      return t('Rejected')
+    default:
+      return status
+  }
 }
 
 const DEFAULT_VENDOR_BATCH_JSON = JSON.stringify(
@@ -270,6 +426,7 @@ export function MaaSAdminPricingWatchdogPanel(
   const [importBatchError, setImportBatchError] = React.useState<string | null>(
     null
   )
+  const csvFileInputRef = React.useRef<HTMLInputElement | null>(null)
   const [inspectBatchPublicId, setInspectBatchPublicId] = React.useState<
     string | null
   >(null)
@@ -318,6 +475,24 @@ export function MaaSAdminPricingWatchdogPanel(
         { older_than_seconds: STUCK_PAYMENT_THRESHOLD_SECONDS },
         signal
       ),
+    enabled: canRead && showOperations,
+  })
+
+  const deadLetterOutboxQuery = useQuery({
+    queryKey: maasAdminP2QueryKeys.deadLetterOutbox({
+      limit: WATCHDOG_LIST_LIMIT,
+    }),
+    queryFn: ({ signal }) =>
+      listDeadLetterOutbox({ limit: WATCHDOG_LIST_LIMIT }, signal),
+    enabled: canRead && showOperations,
+  })
+
+  const outcomeUnknownOpsQuery = useQuery({
+    queryKey: maasAdminP2QueryKeys.outcomeUnknownOperations({
+      limit: WATCHDOG_LIST_LIMIT,
+    }),
+    queryFn: ({ signal }) =>
+      listOutcomeUnknownOperations({ limit: WATCHDOG_LIST_LIMIT }, signal),
     enabled: canRead && showOperations,
   })
 
@@ -563,6 +738,9 @@ export function MaaSAdminPricingWatchdogPanel(
           state: evt.state,
         })
       )
+      void queryClient.invalidateQueries({
+        queryKey: ['maas', 'admin', 'outbox', 'dead-letter'],
+      })
     },
     onError: (error) => {
       handleServerError(error, t('Failed to replay outbox event'))
@@ -683,19 +861,25 @@ export function MaaSAdminPricingWatchdogPanel(
           state: job.execution_state,
         })
       )
+      void queryClient.invalidateQueries({
+        queryKey: ['maas', 'admin', 'operations', 'outcome-unknown'],
+      })
     },
     onError: (error) => {
       handleServerError(error, t('Failed to reconcile outcome-unknown operation'))
     },
   })
 
-  const handleOpenReconcileOpDialog = () => {
-    setReconcileOpPublicId('')
-    setReconcileDecision('confirm_failed_release')
-    setReconcileEvidenceNote('')
-    setReconcileActualDuration('')
-    setReconcileOpDialogOpen(true)
-  }
+  const handleOpenReconcileOpDialog = React.useCallback(
+    (initialOperationPublicId = '') => {
+      setReconcileOpPublicId(initialOperationPublicId)
+      setReconcileDecision('confirm_failed_release')
+      setReconcileEvidenceNote('')
+      setReconcileActualDuration('')
+      setReconcileOpDialogOpen(true)
+    },
+    []
+  )
 
   const sealStatementMutation = useMutation({
     retry: false,
@@ -802,7 +986,7 @@ export function MaaSAdminPricingWatchdogPanel(
       toast.success(
         t('Vendor item {{id}} updated ({{status}})', {
           id: updated.public_id,
-          status: updated.approval_status,
+          status: getVendorStatusLabel(updated.approval_status, t),
         })
       )
       void queryClient.invalidateQueries({
@@ -1043,7 +1227,7 @@ export function MaaSAdminPricingWatchdogPanel(
         header: t('State'),
         cell: (row) => (
           <StatusBadge
-            label={row.state}
+            label={getPaymentStateLabel(row.state, t)}
             variant={getPaymentStateVariant(row.state)}
             copyable={false}
           />
@@ -1093,7 +1277,7 @@ export function MaaSAdminPricingWatchdogPanel(
         header: t('Status'),
         cell: (row) => (
           <StatusBadge
-            label={row.status}
+            label={getVendorStatusLabel(row.status, t)}
             variant={getVendorStatusVariant(row.status)}
             copyable={false}
           />
@@ -1198,7 +1382,7 @@ export function MaaSAdminPricingWatchdogPanel(
         header: t('Match Status'),
         cell: (row) => (
           <StatusBadge
-            label={row.match_status}
+            label={getVendorStatusLabel(row.match_status, t)}
             variant={getVendorStatusVariant(row.match_status)}
             copyable={false}
           />
@@ -1209,7 +1393,7 @@ export function MaaSAdminPricingWatchdogPanel(
         header: t('Approval Status'),
         cell: (row) => (
           <StatusBadge
-            label={row.approval_status}
+            label={getVendorStatusLabel(row.approval_status, t)}
             variant={getVendorStatusVariant(row.approval_status)}
             copyable={false}
           />
@@ -1522,7 +1706,7 @@ export function MaaSAdminPricingWatchdogPanel(
             <div className='text-muted-foreground'>{t('Status')}</div>
             <div className='mt-0.5'>
               <StatusBadge
-                label={detail.batch.status}
+                label={getVendorStatusLabel(detail.batch.status, t)}
                 variant={getVendorStatusVariant(detail.batch.status)}
                 copyable={false}
               />
@@ -1569,6 +1753,288 @@ export function MaaSAdminPricingWatchdogPanel(
         />
       </div>
     )
+  }
+
+  const deadLetterOutboxColumns = React.useMemo<
+    StaticDataTableColumn<AdminDeadLetterOutboxItem>[]
+  >(
+    () => [
+      {
+        id: 'id',
+        header: t('ID'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            #{formatNumber(row.id, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'event_type',
+        header: t('Event Type'),
+        cell: (row) => (
+          <code className='font-mono text-xs'>{row.event_type}</code>
+        ),
+      },
+      {
+        id: 'aggregate_id',
+        header: t('Aggregate ID'),
+        cell: (row) => (
+          <code className='font-mono text-xs'>{row.aggregate_id}</code>
+        ),
+      },
+      {
+        id: 'attempts',
+        header: t('Attempts'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {formatNumber(row.attempts, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'last_error',
+        header: t('Last Error'),
+        cell: (row) => (
+          <span
+            className='text-destructive block max-w-[240px] truncate text-xs'
+            title={row.last_error || undefined}
+          >
+            {row.last_error || '-'}
+          </span>
+        ),
+      },
+      {
+        id: 'updated_at',
+        header: t('Updated At'),
+        cell: (row) => (
+          <span className='text-muted-foreground text-xs'>
+            {formatTimestampToDate(row.updated_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: t('Actions'),
+        cell: (row) => (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={!canWrite || replayOutboxMutation.isPending}
+            onClick={() => replayOutboxMutation.mutate(row.id)}
+          >
+            <RotateCcw className='mr-1.5 size-3.5' aria-hidden='true' />
+            {t('Replay')}
+          </Button>
+        ),
+      },
+    ],
+    [canWrite, locale, replayOutboxMutation, t]
+  )
+
+  const outcomeUnknownColumns = React.useMemo<
+    StaticDataTableColumn<AdminOutcomeUnknownOperation>[]
+  >(
+    () => [
+      {
+        id: 'public_id',
+        header: t('Operation ID'),
+        cell: (row) => (
+          <code className='font-mono text-xs'>{row.public_id}</code>
+        ),
+      },
+      {
+        id: 'operation',
+        header: t('Operation'),
+        cell: (row) => (
+          <code className='font-mono text-xs'>{row.operation}</code>
+        ),
+      },
+      {
+        id: 'model_id',
+        header: t('Model ID'),
+        cell: (row) => (
+          <code className='font-mono text-xs'>{row.model_id}</code>
+        ),
+      },
+      {
+        id: 'max_charge_quota',
+        header: t('Max Charge Quota'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {formatNumber(row.max_charge_quota, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'updated_at',
+        header: t('Updated At'),
+        cell: (row) => (
+          <span className='text-muted-foreground text-xs'>
+            {formatTimestampToDate(row.updated_at)}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: t('Actions'),
+        cell: (row) => (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={!canWrite}
+            onClick={() => handleOpenReconcileOpDialog(row.public_id)}
+          >
+            <ShieldAlert className='mr-1.5 size-3.5' aria-hidden='true' />
+            {t('Reconcile')}
+          </Button>
+        ),
+      },
+    ],
+    [canWrite, handleOpenReconcileOpDialog, locale, t]
+  )
+
+  const renderDeadLetterOutboxContent = () => {
+    if (deadLetterOutboxQuery.isLoading) {
+      return <LoadingState message={t('Loading dead-letter outbox events...')} />
+    }
+    if (deadLetterOutboxQuery.isError) {
+      return (
+        <ErrorState
+          title={t('Failed to load dead-letter outbox events')}
+          onRetry={() => void deadLetterOutboxQuery.refetch()}
+        />
+      )
+    }
+    const items = deadLetterOutboxQuery.data?.items ?? []
+    return (
+      <StaticDataTable
+        columns={deadLetterOutboxColumns}
+        data={items}
+        getRowKey={(row) => row.id}
+        emptyContent={
+          <EmptyState
+            className='min-h-[100px]'
+            title={t('No dead-letter outbox events')}
+          />
+        }
+      />
+    )
+  }
+
+  const renderOutcomeUnknownOpsContent = () => {
+    if (outcomeUnknownOpsQuery.isLoading) {
+      return (
+        <LoadingState message={t('Loading outcome-unknown operations...')} />
+      )
+    }
+    if (outcomeUnknownOpsQuery.isError) {
+      return (
+        <ErrorState
+          title={t('Failed to load outcome-unknown operations')}
+          onRetry={() => void outcomeUnknownOpsQuery.refetch()}
+        />
+      )
+    }
+    const items = outcomeUnknownOpsQuery.data?.items ?? []
+    return (
+      <StaticDataTable
+        columns={outcomeUnknownColumns}
+        data={items}
+        getRowKey={(row) => row.public_id}
+        emptyContent={
+          <EmptyState
+            className='min-h-[100px]'
+            title={t('No outcome-unknown operations')}
+          />
+        }
+      />
+    )
+  }
+
+  const handleVendorCsvFileChange = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      const text = await file.text()
+      const parsed = parseVendorReconciliationCsv(text)
+      if (!parsed.ok) {
+        let errMessage: string
+        if (parsed.error === 'empty') {
+          errMessage = t('CSV file is empty.')
+        } else if (parsed.error === 'missing_headers') {
+          errMessage = t(
+            'CSV must include external_item_id and billed_cost_quota columns.'
+          )
+        } else if (parsed.error === 'no_rows') {
+          errMessage = t('CSV file contains no data rows.')
+        } else {
+          errMessage = t('Invalid billed_cost_quota value at CSV row {{row}}.', {
+            row: formatNumber(parsed.row ?? 0, locale),
+          })
+        }
+        setImportBatchError(errMessage)
+        toast.error(errMessage)
+        return
+      }
+
+      let baseObj: Record<string, unknown> = {}
+      try {
+        const current: unknown = JSON.parse(importBatchJson)
+        if (
+          current &&
+          typeof current === 'object' &&
+          !Array.isArray(current)
+        ) {
+          baseObj = { ...(current as Record<string, unknown>) }
+        }
+      } catch {
+        const fallback = JSON.parse(DEFAULT_VENDOR_BATCH_JSON) as Record<
+          string,
+          unknown
+        >
+        baseObj = { ...fallback }
+      }
+
+      const nextPayload = {
+        vendor_account:
+          typeof baseObj.vendor_account === 'string' &&
+          baseObj.vendor_account.trim()
+            ? baseObj.vendor_account
+            : 'openai-prod',
+        period_key:
+          typeof baseObj.period_key === 'string' && baseObj.period_key.trim()
+            ? baseObj.period_key
+            : '2026-04',
+        import_batch_key:
+          typeof baseObj.import_batch_key === 'string' &&
+          baseObj.import_batch_key.trim()
+            ? baseObj.import_batch_key
+            : `batch_${Date.now()}`,
+        currency:
+          typeof baseObj.currency === 'string' && baseObj.currency.trim()
+            ? baseObj.currency
+            : (parsed.items[0]?.vendor_currency ?? 'USD'),
+        ...baseObj,
+        items: parsed.items,
+      }
+
+      setImportBatchJson(JSON.stringify(nextPayload, null, 2))
+      setImportBatchError(null)
+      toast.success(
+        t('Parsed {{count}} CSV rows into batch JSON', {
+          count: formatNumber(parsed.items.length, locale),
+        })
+      )
+    } catch {
+      const errMessage = t('Failed to read CSV file.')
+      setImportBatchError(errMessage)
+      toast.error(errMessage)
+    }
   }
 
   const driftedAccounts = React.useMemo(
@@ -1849,67 +2315,116 @@ export function MaaSAdminPricingWatchdogPanel(
           </div>
 
           {/* Dead-Letter Outbox Replay */}
-          <form
-            className='flex flex-wrap items-end gap-3 rounded-md border p-4'
-            onSubmit={(event) => {
-              event.preventDefault()
-              const parsedId = Number(outboxEventIdText.trim())
-              if (!Number.isInteger(parsedId) || parsedId <= 0) return
-              replayOutboxMutation.mutate(parsedId)
-            }}
+          <div
+            className='flex flex-col gap-3 rounded-md border p-4'
+            data-testid='maas-dead-letter-outbox-section'
           >
-            <div className='flex min-w-[220px] flex-1 flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-outbox-event-id'>
-                {t('Dead-Letter Outbox Event ID')}
-              </Label>
-              <Input
-                id='maas-admin-outbox-event-id'
-                type='number'
-                min={1}
-                step={1}
-                value={outboxEventIdText}
-                disabled={!canWrite}
-                onChange={(event) => setOutboxEventIdText(event.target.value)}
-                placeholder={t('e.g. 42')}
-              />
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <div>
+                <h4 className='text-sm font-medium'>
+                  {t('Dead-Letter Outbox Replay')}
+                </h4>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Inspect dead-letter outbox events and re-queue individual events or replay by ID.'
+                  )}
+                </p>
+              </div>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={!canRead || deadLetterOutboxQuery.isFetching}
+                onClick={() => void deadLetterOutboxQuery.refetch()}
+              >
+                <RefreshCw className='mr-1.5 size-3.5' aria-hidden='true' />
+                {t('Refresh')}
+              </Button>
             </div>
-            <Button
-              type='submit'
-              size='sm'
-              variant='outline'
-              disabled={
-                !canWrite ||
-                replayOutboxMutation.isPending ||
-                !outboxEventIdText.trim()
-              }
+
+            {renderDeadLetterOutboxContent()}
+
+            <form
+              className='flex flex-wrap items-end gap-3 border-t pt-3'
+              onSubmit={(event) => {
+                event.preventDefault()
+                const parsedId = Number(outboxEventIdText.trim())
+                if (!Number.isInteger(parsedId) || parsedId <= 0) return
+                replayOutboxMutation.mutate(parsedId)
+              }}
             >
-              <RotateCcw className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Replay Outbox Event')}
-            </Button>
-          </form>
+              <div className='flex min-w-[220px] flex-1 flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-outbox-event-id'>
+                  {t('Dead-Letter Outbox Event ID')}
+                </Label>
+                <Input
+                  id='maas-admin-outbox-event-id'
+                  type='number'
+                  min={1}
+                  step={1}
+                  value={outboxEventIdText}
+                  disabled={!canWrite}
+                  onChange={(event) => setOutboxEventIdText(event.target.value)}
+                  placeholder={t('e.g. 42')}
+                />
+              </div>
+              <Button
+                type='submit'
+                size='sm'
+                variant='outline'
+                disabled={
+                  !canWrite ||
+                  replayOutboxMutation.isPending ||
+                  !outboxEventIdText.trim()
+                }
+              >
+                <RotateCcw className='mr-1.5 size-4' aria-hidden='true' />
+                {t('Replay Outbox Event')}
+              </Button>
+            </form>
+          </div>
 
           {/* Outcome-Unknown Operation Reconciliation */}
-          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-4'>
-            <div>
-              <h4 className='text-sm font-medium'>
-                {t('Reconcile Outcome-Unknown Operation')}
-              </h4>
-              <p className='text-muted-foreground text-xs'>
-                {t(
-                  'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
-                )}
-              </p>
+          <div
+            className='flex flex-col gap-3 rounded-md border p-4'
+            data-testid='maas-outcome-unknown-section'
+          >
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <div>
+                <h4 className='text-sm font-medium'>
+                  {t('Reconcile Outcome-Unknown Operation')}
+                </h4>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
+                  )}
+                </p>
+              </div>
+              <div className='flex flex-wrap items-center gap-2'>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  disabled={!canRead || outcomeUnknownOpsQuery.isFetching}
+                  onClick={() => void outcomeUnknownOpsQuery.refetch()}
+                >
+                  <RefreshCw className='mr-1.5 size-3.5' aria-hidden='true' />
+                  {t('Refresh')}
+                </Button>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  disabled={!canWrite}
+                  onClick={() => handleOpenReconcileOpDialog()}
+                >
+                  <ShieldAlert className='mr-1.5 size-4' aria-hidden='true' />
+                  {t('Reconcile Operation')}
+                </Button>
+              </div>
             </div>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={!canWrite}
-              onClick={handleOpenReconcileOpDialog}
-            >
-              <ShieldAlert className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Reconcile Operation')}
-            </Button>
+
+            {renderOutcomeUnknownOpsContent()}
           </div>
 
           {/* Monthly Statement Sealing */}
@@ -2538,7 +3053,11 @@ export function MaaSAdminPricingWatchdogPanel(
                 const trimmedDur = reconcileActualDuration.trim()
                 if (trimmedDur !== '') {
                   const num = Number(trimmedDur)
-                  if (!Number.isInteger(num) || num < 1 || num > 300) {
+                  if (
+                    !Number.isInteger(num) ||
+                    num < 1 ||
+                    num > MAX_RECONCILE_DURATION_SECONDS
+                  ) {
                     return
                   }
                   parsedDuration = num
@@ -2616,13 +3135,13 @@ export function MaaSAdminPricingWatchdogPanel(
                   id='maas-admin-reconcile-duration'
                   type='number'
                   min={1}
-                  max={300}
+                  max={MAX_RECONCILE_DURATION_SECONDS}
                   step={1}
                   value={reconcileActualDuration}
                   onChange={(event) =>
                     setReconcileActualDuration(event.target.value)
                   }
-                  placeholder={t('Optional (1–300)')}
+                  placeholder={t('Optional (1-7200)')}
                 />
               </div>
             )}
@@ -2646,7 +3165,8 @@ export function MaaSAdminPricingWatchdogPanel(
                     reconcileActualDuration.trim() !== '' &&
                     (!Number.isInteger(Number(reconcileActualDuration.trim())) ||
                       Number(reconcileActualDuration.trim()) < 1 ||
-                      Number(reconcileActualDuration.trim()) > 300))
+                      Number(reconcileActualDuration.trim()) >
+                        MAX_RECONCILE_DURATION_SECONDS))
                 }
               >
                 {t('Confirm Reconciliation')}
@@ -2854,9 +3374,35 @@ export function MaaSAdminPricingWatchdogPanel(
             }}
           >
             <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-vendor-batch-json'>
-                {t('Batch Payload (JSON)')}
-              </Label>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <Label htmlFor='maas-admin-vendor-batch-json'>
+                  {t('Batch Payload (JSON)')}
+                </Label>
+                <div className='flex items-center gap-2'>
+                  <input
+                    ref={csvFileInputRef}
+                    type='file'
+                    accept='.csv,text/csv'
+                    className='sr-only'
+                    aria-label={t('Upload CSV')}
+                    data-testid='maas-vendor-csv-input'
+                    disabled={!canWrite}
+                    onChange={(event) => {
+                      void handleVendorCsvFileChange(event)
+                    }}
+                  />
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={!canWrite}
+                    onClick={() => csvFileInputRef.current?.click()}
+                  >
+                    <Upload className='mr-1.5 size-3.5' aria-hidden='true' />
+                    {t('Upload CSV')}
+                  </Button>
+                </div>
+              </div>
               <Textarea
                 id='maas-admin-vendor-batch-json'
                 className='min-h-[220px] font-mono text-xs'

@@ -208,14 +208,19 @@ func setupImageJobTestFixture(t *testing.T, saleExpr, costExpr string, initialQu
 	}
 }
 
-func createTestAsset(t *testing.T, db *gorm.DB, orgID, projectID int64, deliveryState string, now int64) Asset {
+func createTestAsset(t *testing.T, db *gorm.DB, orgID, projectID int64, deliveryState string, now int64, projectKeyID ...int64) Asset {
 	t.Helper()
 	pubID, err := NewPublicID(PrefixAsset)
 	require.NoError(t, err)
+	var keyID int64
+	if len(projectKeyID) > 0 {
+		keyID = projectKeyID[0]
+	}
 	asset := Asset{
 		PublicID:        pubID,
 		OrganizationID:  orgID,
 		ProjectID:       projectID,
+		ProjectKeyID:    keyID,
 		Kind:            AssetKindInput,
 		Source:          AssetSourceUpload,
 		StorageBackend:  AssetStorageBackendLocal,
@@ -262,8 +267,8 @@ func TestJobService_AdmitImageOperation_BoundsAssetsAndIdempotency(t *testing.T)
 	})
 	require.ErrorIs(t, err, ErrInvalidInput)
 
-	// 3. Input asset validation: pending asset rejected, missing/foreign asset rejected, ready asset succeeds.
-	pendingAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStatePending, fx.now.Unix())
+	// 3. Input asset validation: pending asset rejected, missing/foreign/cross-key asset rejected, ready asset succeeds.
+	pendingAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStatePending, fx.now.Unix(), fx.principal.ProjectKeyID)
 	_, err = fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
 		Principal:     fx.principal,
 		ModelID:       fx.model.PublicModelID,
@@ -274,7 +279,7 @@ func TestJobService_AdmitImageOperation_BoundsAssetsAndIdempotency(t *testing.T)
 	})
 	require.ErrorIs(t, err, ErrInvalidInput)
 
-	foreignAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID+999, DeliveryStateReady, fx.now.Unix())
+	foreignAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID+999, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID)
 	_, err = fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
 		Principal:     fx.principal,
 		ModelID:       fx.model.PublicModelID,
@@ -285,7 +290,18 @@ func TestJobService_AdmitImageOperation_BoundsAssetsAndIdempotency(t *testing.T)
 	})
 	require.ErrorIs(t, err, ErrNotFound)
 
-	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix())
+	otherKeyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID+77)
+	_, err = fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+		Principal:     fx.principal,
+		ModelID:       fx.model.PublicModelID,
+		Operation:     OperationImageEdit,
+		PayloadHash:   SHA256Hex("other-key-asset"),
+		ImageCount:    1,
+		InputAssetIDs: []string{otherKeyAsset.PublicID},
+	})
+	require.ErrorIs(t, err, ErrNotFound)
+
+	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID)
 	admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
 		Principal:      fx.principal,
 		ModelID:        fx.model.PublicModelID,
@@ -569,6 +585,7 @@ func TestJobService_AsyncOutboxEnqueue_ExpiryAndBounds(t *testing.T) {
 		PublicID:        expiredAssetPubID,
 		OrganizationID:  fx.org.ID,
 		ProjectID:       fx.project.ID,
+		ProjectKeyID:    fx.principal.ProjectKeyID,
 		Kind:            AssetKindInput,
 		Source:          AssetSourceUpload,
 		StorageBackend:  AssetStorageBackendLocal,

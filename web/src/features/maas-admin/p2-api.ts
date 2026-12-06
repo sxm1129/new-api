@@ -198,6 +198,39 @@ export interface AdminOutboxEvent {
   updated_at: number
 }
 
+export interface AdminDeadLetterOutboxItem {
+  id: number
+  event_type: string
+  aggregate_id: string
+  attempts: number
+  last_error: string
+  created_at: number
+  updated_at: number
+}
+
+export interface DeadLetterOutboxResponse {
+  items: AdminDeadLetterOutboxItem[]
+  total: number
+}
+
+export interface AdminOutcomeUnknownOperation {
+  public_id: string
+  organization_public_id: string
+  project_public_id: string
+  operation: string
+  model_id: string
+  max_charge_quota: number
+  execution_state: string
+  funding_state: string
+  created_at: number
+  updated_at: number
+}
+
+export interface OutcomeUnknownOperationsResponse {
+  items: AdminOutcomeUnknownOperation[]
+  total: number
+}
+
 export interface CreateAdminOrgDepositPayload {
   business_key: string
   amount_quota: number
@@ -391,6 +424,10 @@ export const maasAdminP2QueryKeys = {
     ['maas', 'admin', 'billing', 'margin-summary', params ?? {}] as const,
   stuckPayments: (params?: { older_than_seconds?: number; limit?: number }) =>
     ['maas', 'admin', 'billing', 'stuck-payments', params ?? {}] as const,
+  deadLetterOutbox: (params?: { limit?: number }) =>
+    ['maas', 'admin', 'outbox', 'dead-letter', params ?? {}] as const,
+  outcomeUnknownOperations: (params?: { limit?: number }) =>
+    ['maas', 'admin', 'operations', 'outcome-unknown', params ?? {}] as const,
   organizations: (params?: { q?: string; page?: number; size?: number }) =>
     ['maas', 'admin', 'organizations', params ?? {}] as const,
   vendorBatches: (params?: ListAdminVendorBatchesParams) =>
@@ -514,6 +551,18 @@ export async function listAdminStuckPayments(
   return unwrapEnvelope(res.data)
 }
 
+// GET /api/maas/v1/admin/outbox/dead-letter
+export async function listDeadLetterOutbox(
+  params?: { limit?: number },
+  signal?: AbortSignal
+): Promise<DeadLetterOutboxResponse> {
+  const res = await api.get<MaaSApiEnvelope<DeadLetterOutboxResponse>>(
+    `${MAAS_ADMIN_BASE}/outbox/dead-letter`,
+    { params, signal }
+  )
+  return unwrapEnvelope(res.data)
+}
+
 // POST /api/maas/v1/admin/outbox/:event_id/replay
 export async function replayAdminOutboxEvent(
   eventId: number,
@@ -523,6 +572,18 @@ export async function replayAdminOutboxEvent(
     `${MAAS_ADMIN_BASE}/outbox/${eventId}/replay`,
     {},
     { signal }
+  )
+  return unwrapEnvelope(res.data)
+}
+
+// GET /api/maas/v1/admin/operations/outcome-unknown
+export async function listOutcomeUnknownOperations(
+  params?: { limit?: number },
+  signal?: AbortSignal
+): Promise<OutcomeUnknownOperationsResponse> {
+  const res = await api.get<MaaSApiEnvelope<OutcomeUnknownOperationsResponse>>(
+    `${MAAS_ADMIN_BASE}/operations/outcome-unknown`,
+    { params, signal }
   )
   return unwrapEnvelope(res.data)
 }

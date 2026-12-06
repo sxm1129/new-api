@@ -115,16 +115,25 @@ func VerifyMaaSSchema(db *gorm.DB) error {
 		column string
 	}{
 		{&Organization{}, Organization{}.TableName(), "billing_account_id"},
+		{&BillingAccount{}, BillingAccount{}.TableName(), "currency"},
 		{&ModelRevision{}, ModelRevision{}.TableName(), "sale_price_revision_id"},
 		{&EndpointBinding{}, EndpointBinding{}.TableName(), "cost_price_revision_id"},
 		{&EndpointBinding{}, EndpointBinding{}.TableName(), "subsidy_approved"},
 		{&EndpointBinding{}, EndpointBinding{}.TableName(), "max_cost_per_operation"},
+		{&Operation{}, Operation{}.TableName(), "parent_operation_id"},
+		{&OperationAttempt{}, OperationAttempt{}.TableName(), "submit_state"},
+		{&OperationAttempt{}, OperationAttempt{}.TableName(), "provider_request_id"},
+		{&OperationAttempt{}, OperationAttempt{}.TableName(), "provider_task_id"},
 		{&Asset{}, Asset{}.TableName(), "storage_key"},
+		{&Asset{}, Asset{}.TableName(), "duration_ms"},
 		{&Asset{}, Asset{}.TableName(), "delivery_state"},
 		{&OperationAsset{}, OperationAsset{}.TableName(), "asset_id"},
+		{&MonthlyStatement{}, MonthlyStatement{}.TableName(), "business_timezone"},
+		{&MonthlyStatement{}, MonthlyStatement{}.TableName(), "cutoff_watermark_at"},
 		{&MonthlyStatement{}, MonthlyStatement{}.TableName(), "canonical_payload"},
 		{&MonthlyStatement{}, MonthlyStatement{}.TableName(), "content_sha256"},
 		{&VendorReconciliationBatch{}, VendorReconciliationBatch{}.TableName(), "import_batch_key"},
+		{&VendorReconciliationItem{}, VendorReconciliationItem{}.TableName(), "approval_status"},
 		{&VendorReconciliationItem{}, VendorReconciliationItem{}.TableName(), "adjustment_charge_record_id"},
 	}
 	var missingCols []string

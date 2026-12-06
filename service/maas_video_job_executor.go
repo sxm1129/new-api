@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
@@ -228,6 +229,47 @@ func SubmitMaaSVideoJob(ctx context.Context, req maas.VideoJobSubmitRequest) (*m
 	}
 	if req.DurationSeconds > 0 {
 		payload["seconds"] = strconv.Itoa(min(req.DurationSeconds, maas.MaxVideoDurationSeconds))
+	}
+	if len(req.InputAssetIDs) > 0 {
+		if _, hasRef := payload["input_reference"]; !hasRef {
+			var assetPubID string
+			for _, id := range req.InputAssetIDs {
+				if trimmed := strings.TrimSpace(id); trimmed != "" {
+					assetPubID = trimmed
+					break
+				}
+			}
+			if assetPubID != "" {
+				var asset maas.Asset
+				if err := model.DB.WithContext(ctx).
+					Where("public_id = ? AND organization_id = ? AND project_id = ? AND delivery_state = ? AND deleted_at = 0",
+						assetPubID, req.OrganizationID, req.ProjectID, maas.DeliveryStateReady).
+					First(&asset).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return nil, fmt.Errorf("%w: ready input video asset %q not found", maas.ErrInvalidInput, assetPubID)
+					}
+					return nil, fmt.Errorf("%w: load input video asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, err)
+				}
+				now := time.Now().UTC().Unix()
+				expiresAt := now + int64(maas.DefaultAssetSupplierDownloadTokenTTL.Seconds())
+				if asset.ExpiresAt > 0 && expiresAt > asset.ExpiresAt {
+					expiresAt = asset.ExpiresAt
+				}
+				if expiresAt <= now {
+					return nil, fmt.Errorf("%w: input video asset %q has expired", maas.ErrInvalidInput, assetPubID)
+				}
+				token, signErr := maas.SignAssetToken(asset.PublicID, maas.AssetTokenScopeDownloadSupplier, now, expiresAt, nil)
+				if signErr != nil {
+					return nil, fmt.Errorf("%w: sign supplier download token for asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, signErr)
+				}
+				serverAddr := strings.TrimRight(strings.TrimSpace(system_setting.ServerAddress), "/")
+				refURL := fmt.Sprintf("/maas/v1/assets/%s/content?token=%s", url.PathEscape(asset.PublicID), url.QueryEscape(token))
+				if serverAddr != "" {
+					refURL = serverAddr + refURL
+				}
+				payload["input_reference"] = refURL
+			}
+		}
 	}
 
 	bodyBytes, err := common.Marshal(payload)

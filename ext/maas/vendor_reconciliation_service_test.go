@@ -413,7 +413,7 @@ func TestVendorReconciliation_MigrateLegacyBalanceIdempotency(t *testing.T) {
 	res1, err := vrecSvc.MigrateLegacyBalance(ctx, paidInput)
 	require.NoError(t, err)
 	assert.False(t, res1.Replayed)
-	assert.Equal(t, "migrate:legacy:org:1:user:42:legacy_paid", res1.BusinessKey)
+	assert.Equal(t, "migrate:legacy:user:42:legacy_paid", res1.BusinessKey)
 	assert.Equal(t, int64(125000), res1.AmountQuota)
 	assert.Equal(t, int64(125000), res1.AvailableAfter)
 
@@ -425,10 +425,26 @@ func TestVendorReconciliation_MigrateLegacyBalanceIdempotency(t *testing.T) {
 	assert.Equal(t, res1.BillingOpPublicID, resReplay.BillingOpPublicID)
 	assert.Equal(t, int64(125000), resReplay.AvailableAfter)
 
-	// 3. Repeat same (org, legacy_user, funding_source) with DIFFERENT amount -> ErrBillingIntentMismatch.
+	// 3. Repeat same (legacy_user, funding_source) with DIFFERENT amount -> ErrBillingIntentMismatch.
 	badInput := paidInput
 	badInput.AmountQuota = 999999
 	_, err = vrecSvc.MigrateLegacyBalance(ctx, badInput)
+	assert.ErrorIs(t, err, ErrBillingIntentMismatch)
+
+	// 3b. Attempting to migrate the same (legacy_user, funding_source) into a SECOND org must fail with ErrBillingIntentMismatch.
+	org2PubID, err := NewPublicID(PrefixOrganization)
+	require.NoError(t, err)
+	org2 := Organization{
+		PublicID:    org2PubID,
+		Name:        "Second Tenant Org",
+		OwnerUserID: 401,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&org2).Error)
+	crossOrgInput := paidInput
+	crossOrgInput.OrganizationID = org2.ID
+	_, err = vrecSvc.MigrateLegacyBalance(ctx, crossOrgInput)
 	assert.ErrorIs(t, err, ErrBillingIntentMismatch)
 
 	// 4. Separate legacy_grant migration for the same legacy user succeeds with distinct BusinessKey.
@@ -444,8 +460,56 @@ func TestVendorReconciliation_MigrateLegacyBalanceIdempotency(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, grantRes.Replayed)
-	assert.Equal(t, "migrate:legacy:org:1:user:42:legacy_grant", grantRes.BusinessKey)
+	assert.Equal(t, "migrate:legacy:user:42:legacy_grant", grantRes.BusinessKey)
 	assert.Equal(t, int64(150000), grantRes.AvailableAfter)
+
+	// 5. LegacyUserQuotaDebiter hook is invoked once on new migration, skipped on replay, and blocks insufficient balance.
+	debited := make(map[int64]int64)
+	legacyBalances := map[int64]int64{99: 10000}
+	SetDefaultLegacyUserQuotaDebiter(func(_ context.Context, legacyUserID, amountQuota int64) error {
+		if legacyBalances[legacyUserID] < amountQuota {
+			return ErrInsufficientFunds
+		}
+		legacyBalances[legacyUserID] -= amountQuota
+		debited[legacyUserID] += amountQuota
+		return nil
+	})
+	defer SetDefaultLegacyUserQuotaDebiter(nil)
+
+	// Over-migrating beyond legacy balance fails with ErrInsufficientFunds and does not credit org.
+	_, err = vrecSvc.MigrateLegacyBalance(ctx, MigrateLegacyBalanceInput{
+		OrganizationID:   org2.ID,
+		LegacyUserID:     99,
+		AmountQuota:      50000,
+		Currency:         "USD",
+		FundingSource:    LegacyFundingSourcePaid,
+		ResponsibleParty: "finance-ops",
+		ActorUserID:      9001,
+	})
+	assert.ErrorIs(t, err, ErrInsufficientFunds)
+	assert.Equal(t, int64(10000), legacyBalances[99])
+
+	// Valid migration debits legacy user once; replay does NOT debit again.
+	migIn := MigrateLegacyBalanceInput{
+		OrganizationID:   org2.ID,
+		LegacyUserID:     99,
+		AmountQuota:      6000,
+		Currency:         "USD",
+		FundingSource:    LegacyFundingSourcePaid,
+		ResponsibleParty: "finance-ops",
+		ActorUserID:      9001,
+	}
+	migRes, err := vrecSvc.MigrateLegacyBalance(ctx, migIn)
+	require.NoError(t, err)
+	assert.False(t, migRes.Replayed)
+	assert.Equal(t, int64(4000), legacyBalances[99])
+	assert.Equal(t, int64(6000), debited[99])
+
+	migReplay, err := vrecSvc.MigrateLegacyBalance(ctx, migIn)
+	require.NoError(t, err)
+	assert.True(t, migReplay.Replayed)
+	assert.Equal(t, int64(4000), legacyBalances[99], "replay must not re-debit legacy user quota")
+	assert.Equal(t, int64(6000), debited[99])
 
 	// Verify account balance and ledger reconciliation.
 	summary, err := ledgerSvc.GetAccountSummary(ctx, org.ID)

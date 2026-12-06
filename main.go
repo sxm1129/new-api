@@ -205,11 +205,12 @@ func main() {
 	service.StartSystemTaskRunner()
 
 	var maasWorkerCancel context.CancelFunc
+	var maasWorkerWait func()
 	if common.IsMasterNode && middleware.IsMaaSSchemaReady() {
 		var maasWorkerCtx context.Context
 		maasWorkerCtx, maasWorkerCancel = context.WithCancel(context.Background())
 		defer maasWorkerCancel()
-		maas.StartBackgroundWorkers(maasWorkerCtx, model.DB, maas.DefaultBackgroundWorkerConfig())
+		maasWorkerWait = maas.StartBackgroundWorkersWithWait(maasWorkerCtx, model.DB, maas.DefaultBackgroundWorkerConfig())
 		common.SysLog(common.LogText("MaaS background workers started"))
 	}
 
@@ -293,6 +294,19 @@ func main() {
 	}
 	if maasWorkerCancel != nil {
 		maasWorkerCancel()
+	}
+	if maasWorkerWait != nil {
+		workerDone := make(chan struct{})
+		go func() {
+			maasWorkerWait()
+			close(workerDone)
+		}()
+		select {
+		case <-workerDone:
+			common.SysLog(common.LogText("MaaS background workers stopped"))
+		case <-time.After(10 * time.Second):
+			common.SysError(common.LogText("timed out waiting for MaaS background workers to stop"))
+		}
 	}
 
 	// Use an independent timeout context for post-HTTP drain so an exhausted HTTP

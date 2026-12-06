@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -172,6 +173,9 @@ type EstimateInput struct {
 	MaxTokens                *int64            `json:"max_tokens,omitempty"`
 	CacheReadTokens          int64             `json:"cache_read_tokens,omitempty"`
 	ImageCount               *int              `json:"image_count,omitempty"`
+	DurationSeconds          *int              `json:"duration_seconds,omitempty"`
+	InputCharacters          *int64            `json:"input_characters,omitempty"`
+	AudioDurationSeconds     *int64            `json:"audio_duration_seconds,omitempty"`
 	Headers                  map[string]string `json:"headers,omitempty"`
 	Body                     []byte            `json:"body,omitempty"`
 	TaskUsage                map[string]any    `json:"task_usage,omitempty"`
@@ -1067,6 +1071,18 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 	if in.ExpectedCompletionTokens > maxEstimateTokensLimit {
 		return nil, fmt.Errorf("%w: expected_completion_tokens %d exceeds limit %d", ErrInvalidInput, in.ExpectedCompletionTokens, maxEstimateTokensLimit)
 	}
+	if in.ImageCount != nil && (*in.ImageCount < 1 || *in.ImageCount > MaxImageCount) {
+		return nil, fmt.Errorf("%w: image_count %d must be between 1 and %d", ErrInvalidInput, *in.ImageCount, MaxImageCount)
+	}
+	if in.DurationSeconds != nil && *in.DurationSeconds != -1 && (*in.DurationSeconds < 1 || *in.DurationSeconds > MaxVideoDurationSeconds) {
+		return nil, fmt.Errorf("%w: duration_seconds %d must be between 1 and %d (or -1 for vendor-chosen)", ErrInvalidInput, *in.DurationSeconds, MaxVideoDurationSeconds)
+	}
+	if in.InputCharacters != nil && (*in.InputCharacters < 1 || *in.InputCharacters > MaxTTSInputCharacters) {
+		return nil, fmt.Errorf("%w: input_characters %d must be between 1 and %d", ErrInvalidInput, *in.InputCharacters, MaxTTSInputCharacters)
+	}
+	if in.AudioDurationSeconds != nil && (*in.AudioDurationSeconds < 1 || *in.AudioDurationSeconds > MaxASRAudioDurationSeconds) {
+		return nil, fmt.Errorf("%w: audio_duration_seconds %d must be between 1 and %d", ErrInvalidInput, *in.AudioDurationSeconds, MaxASRAudioDurationSeconds)
+	}
 
 	catalogModel, modelRev, err := s.resolveEstimateModelRevision(ctx, in)
 	if err != nil {
@@ -1126,14 +1142,51 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 	qpu := effectiveQuotaPerUnit(saleRev.QuotaPerUnit)
 	isTaskExpr := isTaskUsageExpression(saleRev.Unit, saleRev.Expression)
 
+	var taskUsage map[string]any
+	if len(in.TaskUsage) > 0 || in.ImageCount != nil || in.DurationSeconds != nil || in.InputCharacters != nil || in.AudioDurationSeconds != nil {
+		taskUsage = make(map[string]any, len(in.TaskUsage)+6)
+		maps.Copy(taskUsage, in.TaskUsage)
+	}
+	if in.ImageCount != nil {
+		taskUsage["image_count"] = float64(*in.ImageCount)
+	}
+	if in.DurationSeconds != nil {
+		dur := *in.DurationSeconds
+		if dur == -1 {
+			dur = MaxVideoDurationSeconds
+			assumptions = append(assumptions, fmt.Sprintf("duration_seconds=-1 mapped to max_video_duration_seconds=%d", MaxVideoDurationSeconds))
+		}
+		taskUsage["seconds"] = float64(dur)
+		taskUsage["video_seconds"] = float64(dur)
+	}
+	if in.InputCharacters != nil {
+		chars := *in.InputCharacters
+		taskUsage["characters"] = float64(chars)
+		taskUsage["tts_characters"] = float64(chars)
+	}
+	if in.AudioDurationSeconds != nil {
+		audioSec := *in.AudioDurationSeconds
+		taskUsage["audio_duration_seconds"] = float64(audioSec)
+		taskUsage["audio_seconds"] = float64(audioSec)
+		taskUsage["minutes"] = float64(audioSec) / 60.0
+		if in.DurationSeconds == nil {
+			taskUsage["seconds"] = float64(audioSec)
+		}
+	}
+
+	promptTokens := in.EstimatedPromptTokens
+	if promptTokens == 0 && !isTaskExpr && in.InputCharacters != nil {
+		promptTokens = *in.InputCharacters
+	}
+
 	baseUsage := UsageEstimateInput{
-		PromptTokens:     in.EstimatedPromptTokens,
+		PromptTokens:     promptTokens,
 		CacheReadTokens:  in.CacheReadTokens,
-		ContextLength:    in.EstimatedPromptTokens,
+		ContextLength:    promptTokens,
 		ImageCount:       in.ImageCount,
 		Headers:          in.Headers,
 		Body:             in.Body,
-		TaskUsage:        in.TaskUsage,
+		TaskUsage:        taskUsage,
 		TaskUsageBilling: isTaskExpr,
 		QuotaPerUnit:     qpu,
 		RoundingMode:     saleRev.RoundingMode,

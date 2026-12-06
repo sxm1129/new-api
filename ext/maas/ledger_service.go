@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -429,7 +430,6 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 		SourceAmount    string `json:"source_amount"`
 		ChargeRef       string `json:"charge_ref"`
 		Provider        string `json:"provider"`
-		ProviderEventID string `json:"provider_event_id"`
 		ProviderOrderID string `json:"provider_order_id"`
 	}{
 		OpType:          BillingOpTypeDeposit,
@@ -439,7 +439,6 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 		SourceAmount:    sourceAmount,
 		ChargeRef:       chargeRef,
 		Provider:        provider,
-		ProviderEventID: providerEventID,
 		ProviderOrderID: providerOrderID,
 	})
 	if err != nil {
@@ -2205,7 +2204,8 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 	if len(freezeReason) > ledgerMaxFreezeReason {
 		return nil, fmt.Errorf("%w: freeze_reason exceeds %d characters", ErrInvalidInput, ledgerMaxFreezeReason)
 	}
-	currencyInput := strings.TrimSpace(input.Currency)
+	rawCurrency := strings.TrimSpace(input.Currency)
+	currencyInput := strings.ToUpper(rawCurrency)
 	if len(currencyInput) > ledgerMaxCurrencyLen {
 		return nil, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, ledgerMaxCurrencyLen)
 	}
@@ -2302,6 +2302,13 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			}
 			return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
 		}
+		acctCurrency := strings.ToUpper(strings.TrimSpace(acct.Currency))
+		if acctCurrency == "" {
+			acctCurrency = "USD"
+		}
+		if rawCurrency != "" && currencyInput != acctCurrency {
+			return fmt.Errorf("%w: reversal currency %s does not match billing account currency %s", ErrInvalidInput, currencyInput, acctCurrency)
+		}
 
 		applied := min(acct.AvailableQuota, input.RequestedQuota)
 		if applied < 0 {
@@ -2353,7 +2360,7 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 
 		currency := currencyInput
 		if currency == "" {
-			currency = acct.Currency
+			currency = acctCurrency
 		}
 
 		opPubID, err := NewPublicID(ledgerPrefixBillingOp)
@@ -2475,10 +2482,61 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 	return &result, nil
 }
 
+func computeAccountReconciliation(q *gorm.DB, acct *BillingAccount) (ReconciliationResult, error) {
+	var agg struct {
+		ExpectedAvailable int64 `gorm:"column:expected_available"`
+		ExpectedReserved  int64 `gorm:"column:expected_reserved"`
+		EntryCount        int64 `gorm:"column:entry_count"`
+	}
+	if err := q.Table(LedgerEntry{}.TableName()).
+		Select("COALESCE(SUM(available_delta), 0) AS expected_available, COALESCE(SUM(reserved_delta), 0) AS expected_reserved, COUNT(*) AS entry_count").
+		Where("account_id = ?", acct.ID).
+		Scan(&agg).Error; err != nil {
+		return ReconciliationResult{}, fmt.Errorf("%w: aggregate ledger entries: %v", ErrMaaSUnavailable, err)
+	}
+
+	var resAgg struct {
+		ActiveReserved int64 `gorm:"column:active_reserved"`
+	}
+	if err := q.Table(FundReservation{}.TableName()).
+		Select("COALESCE(SUM(reserved_quota), 0) AS active_reserved").
+		Where("account_id = ? AND state = ?", acct.ID, ReservationStateReserved).
+		Scan(&resAgg).Error; err != nil {
+		return ReconciliationResult{}, fmt.Errorf("%w: aggregate active fund reservations: %v", ErrMaaSUnavailable, err)
+	}
+
+	availDrift := acct.AvailableQuota - agg.ExpectedAvailable
+	resDrift := acct.ReservedQuota - agg.ExpectedReserved
+	activeResDrift := acct.ReservedQuota - resAgg.ActiveReserved
+	negativeBalance := acct.AvailableQuota < 0 || acct.ReservedQuota < 0
+	drifted := availDrift != 0 || resDrift != 0 || activeResDrift != 0 || negativeBalance
+
+	return ReconciliationResult{
+		AccountID:           acct.ID,
+		OrganizationID:      acct.OrganizationID,
+		ExpectedAvailable:   agg.ExpectedAvailable,
+		ActualAvailable:     acct.AvailableQuota,
+		ExpectedReserved:    agg.ExpectedReserved,
+		ActualReserved:      acct.ReservedQuota,
+		ActiveReserved:      resAgg.ActiveReserved,
+		AvailableDrift:      availDrift,
+		ReservedDrift:       resDrift,
+		ActiveReservedDrift: activeResDrift,
+		Drifted:             drifted,
+		AccountFrozen:       acct.Status == BillingAccountStatusFrozen,
+		FreezeReason:        acct.FreezeReason,
+		LedgerEntryCount:    agg.EntryCount,
+	}, nil
+}
+
 // ReconcileAccount compares SUM(available_delta) and SUM(reserved_delta) in maas_ledger_entries
 // and active SUM(reserved_quota) in maas_fund_reservations against BillingAccount.{AvailableQuota,ReservedQuota},
-// and checks non-negative balances. On any drift, it immediately freezes the account with
-// FreezeReason = "ledger_drift_detected" without redundant rewrites when already frozen for drift.
+// and checks non-negative balances.
+//
+// Phase 1 performs a lock-free snapshot read without acquiring FOR UPDATE on BillingAccount so
+// healthy high-volume organizations do not block concurrent inference traffic. Only when Phase 1
+// observes drift does Phase 2 open a short transaction with lockForUpdate(tx) to re-verify the
+// invariant (ruling out concurrent in-flight commit races) and freeze the account if drift holds.
 func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (*ReconciliationResult, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
@@ -2488,6 +2546,24 @@ func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (
 		return nil, fmt.Errorf("%w: account_id must be positive", ErrInvalidInput)
 	}
 
+	// Phase 1: lock-free snapshot read (no FOR UPDATE on BillingAccount).
+	var snapshotAcct BillingAccount
+	if err := db.Where("id = ?", accountID).First(&snapshotAcct).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
+	}
+	snapshot, err := computeAccountReconciliation(db, &snapshotAcct)
+	if err != nil {
+		return nil, err
+	}
+	if !snapshot.Drifted {
+		return &snapshot, nil
+	}
+
+	// Phase 2: drift suspected — acquire FOR UPDATE in a short transaction to re-verify
+	// against concurrent in-flight commits before freezing.
 	now := s.currentUnix()
 	var result ReconciliationResult
 	err = db.Transaction(func(tx *gorm.DB) error {
@@ -2499,39 +2575,13 @@ func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (
 			return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
 		}
 
-		var agg struct {
-			ExpectedAvailable int64 `gorm:"column:expected_available"`
-			ExpectedReserved  int64 `gorm:"column:expected_reserved"`
-			EntryCount        int64 `gorm:"column:entry_count"`
+		verified, err := computeAccountReconciliation(tx, &acct)
+		if err != nil {
+			return err
 		}
-		if err := tx.Table(LedgerEntry{}.TableName()).
-			Select("COALESCE(SUM(available_delta), 0) AS expected_available, COALESCE(SUM(reserved_delta), 0) AS expected_reserved, COUNT(*) AS entry_count").
-			Where("account_id = ?", acct.ID).
-			Scan(&agg).Error; err != nil {
-			return fmt.Errorf("%w: aggregate ledger entries: %v", ErrMaaSUnavailable, err)
-		}
-
-		var resAgg struct {
-			ActiveReserved int64 `gorm:"column:active_reserved"`
-		}
-		if err := tx.Table(FundReservation{}.TableName()).
-			Select("COALESCE(SUM(reserved_quota), 0) AS active_reserved").
-			Where("account_id = ? AND state = ?", acct.ID, ReservationStateReserved).
-			Scan(&resAgg).Error; err != nil {
-			return fmt.Errorf("%w: aggregate active fund reservations: %v", ErrMaaSUnavailable, err)
-		}
-
-		availDrift := acct.AvailableQuota - agg.ExpectedAvailable
-		resDrift := acct.ReservedQuota - agg.ExpectedReserved
-		activeResDrift := acct.ReservedQuota - resAgg.ActiveReserved
-		negativeBalance := acct.AvailableQuota < 0 || acct.ReservedQuota < 0
-		drifted := availDrift != 0 || resDrift != 0 || activeResDrift != 0 || negativeBalance
-
-		frozen := acct.Status == BillingAccountStatusFrozen
-		freezeReason := acct.FreezeReason
-		if drifted {
-			frozen = true
-			freezeReason = ledgerFreezeReasonDrift
+		if verified.Drifted {
+			verified.AccountFrozen = true
+			verified.FreezeReason = ledgerFreezeReasonDrift
 			if acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != ledgerFreezeReasonDrift {
 				if err := tx.Model(&BillingAccount{}).
 					Where("id = ?", acct.ID).
@@ -2546,22 +2596,7 @@ func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (
 			}
 		}
 
-		result = ReconciliationResult{
-			AccountID:           acct.ID,
-			OrganizationID:      acct.OrganizationID,
-			ExpectedAvailable:   agg.ExpectedAvailable,
-			ActualAvailable:     acct.AvailableQuota,
-			ExpectedReserved:    agg.ExpectedReserved,
-			ActualReserved:      acct.ReservedQuota,
-			ActiveReserved:      resAgg.ActiveReserved,
-			AvailableDrift:      availDrift,
-			ReservedDrift:       resDrift,
-			ActiveReservedDrift: activeResDrift,
-			Drifted:             drifted,
-			AccountFrozen:       frozen,
-			FreezeReason:        freezeReason,
-			LedgerEntryCount:    agg.EntryCount,
-		}
+		result = verified
 		return nil
 	})
 	if err != nil {
@@ -2757,10 +2792,14 @@ func ledgerLockBudgetPeriodsByStateTx(tx *gorm.DB, operationID int64, holdState 
 }
 
 func ledgerTruncateBytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes]
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func ledgerValidateBusinessKey(key string) (string, error) {

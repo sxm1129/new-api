@@ -279,6 +279,10 @@ func (h *adminHandler) updateRevision(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	if req.SalePriceRevisionID != nil && !hasPlatformPermission(c, authz.MaaSBillingWrite) {
+		writeError(c, maas.ErrForbidden)
+		return
+	}
 	rev, err := h.svc.UpdateOrValidateRevision(c.Request.Context(), c.Param("revision"), maas.UpdateRevisionInput{
 		CapabilitySchema:    req.CapabilitySchema,
 		SchemaVersion:       req.SchemaVersion,
@@ -339,6 +343,11 @@ func (h *adminHandler) listBindings(c *gin.Context) {
 	writeSuccess(c, http.StatusOK, paginateSlice(bindings, pageReq))
 }
 
+func hasPlatformPermission(c *gin.Context, perm authz.Permission) bool {
+	identity, ok := middleware.GetSessionAuthIdentity(c)
+	return ok && authz.Can(identity.UserID, c.GetInt("role"), perm)
+}
+
 // A04: POST /api/maas/v1/admin/model-revisions/:revision/bindings
 func (h *adminHandler) createBinding(c *gin.Context) {
 	var req createAdminBindingRequest
@@ -346,12 +355,13 @@ func (h *adminHandler) createBinding(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if req.SubsidyApproved != nil && *req.SubsidyApproved == 1 {
-		identity, ok := middleware.GetSessionAuthIdentity(c)
-		if !ok || !authz.Can(identity.UserID, c.GetInt("role"), authz.MaaSCatalogPublish) {
-			writeError(c, maas.ErrForbidden)
-			return
-		}
+	if req.SubsidyApproved != nil && *req.SubsidyApproved == 1 && !hasPlatformPermission(c, authz.MaaSBillingPublish) {
+		writeError(c, maas.ErrForbidden)
+		return
+	}
+	if (req.CostPriceRevisionID != nil || req.MaxCostPerOperation != nil) && !hasPlatformPermission(c, authz.MaaSBillingWrite) {
+		writeError(c, maas.ErrForbidden)
+		return
 	}
 	input := maas.CreateBindingInput{
 		OperationScenarios:    req.OperationScenarios,
@@ -387,12 +397,13 @@ func (h *adminHandler) updateBinding(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if req.SubsidyApproved != nil && *req.SubsidyApproved == 1 {
-		identity, ok := middleware.GetSessionAuthIdentity(c)
-		if !ok || !authz.Can(identity.UserID, c.GetInt("role"), authz.MaaSCatalogPublish) {
-			writeError(c, maas.ErrForbidden)
-			return
-		}
+	if req.SubsidyApproved != nil && *req.SubsidyApproved == 1 && !hasPlatformPermission(c, authz.MaaSBillingPublish) {
+		writeError(c, maas.ErrForbidden)
+		return
+	}
+	if (req.CostPriceRevisionID != nil || req.MaxCostPerOperation != nil) && !hasPlatformPermission(c, authz.MaaSBillingWrite) {
+		writeError(c, maas.ErrForbidden)
+		return
 	}
 	binding, err := h.svc.UpdateBinding(c.Request.Context(), c.Param("binding"), maas.UpdateBindingInput{
 		OperationScenarios:    req.OperationScenarios,

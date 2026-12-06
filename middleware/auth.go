@@ -1,11 +1,13 @@
 package middleware
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -807,7 +809,13 @@ func handleMaaSProjectKeyAuth(c *gin.Context, entry credextract.EntryPoint, opts
 		switch trimmedPath {
 		case "/v1/models", "/v1beta/models", "/v1beta/openai/models":
 			proto := credextract.DetectModelsListProtocol(c.Request)
-			c.AbortWithStatusJSON(http.StatusOK, credextract.EmptyModelsListResponse(proto))
+			payload, listErr := listMaaSPublishedModelsResponse(c.Request.Context(), principal, proto)
+			if listErr != nil {
+				common.SysError(common.LogText("MaaS published models list error (project_id=%d): %s", principal.ProjectID, listErr.Error()))
+				abortMaaSJSON(c, http.StatusServiceUnavailable, "maas_unavailable", "MaaS service is temporarily unavailable")
+				return true
+			}
+			c.AbortWithStatusJSON(http.StatusOK, payload)
 			return true
 		}
 		if strings.HasPrefix(trimmedPath, "/v1/models/") {
@@ -917,6 +925,193 @@ func validateActiveMaaSProjectKey(c *gin.Context, rawKey string) (*maas.MaaSPrin
 		ActorUserID:    projectKey.CreatedBy,
 		Scopes:         scopes,
 	}, false
+}
+
+func listMaaSPublishedModelsResponse(ctx context.Context, principal *maas.MaaSPrincipal, proto credextract.ModelsProtocol) (any, error) {
+	if model.DB == nil || principal == nil {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	const chunkSize = 500
+	db := model.DB.WithContext(ctx)
+
+	var policies []maas.ProjectModelPolicy
+	if err := db.Where(
+		"organization_id = ? AND project_id = ? AND status = ?",
+		principal.OrganizationID, principal.ProjectID, maas.PolicyStatusActive,
+	).Find(&policies).Error; err != nil {
+		return nil, err
+	}
+	if len(policies) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	policyByModelID := make(map[int64]maas.ProjectModelPolicy, len(policies))
+	modelIDs := make([]int64, 0, len(policies))
+	for _, pol := range policies {
+		policyByModelID[pol.CatalogModelID] = pol
+		modelIDs = append(modelIDs, pol.CatalogModelID)
+	}
+	slices.Sort(modelIDs)
+	modelIDs = slices.Compact(modelIDs)
+
+	var candidates []maas.CatalogModel
+	for chunk := range slices.Chunk(modelIDs, chunkSize) {
+		var batch []maas.CatalogModel
+		if err := db.Where(
+			"id IN ? AND status = ? AND active_revision_id > 0",
+			chunk, maas.CatalogStatusActive,
+		).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, m := range batch {
+			pol, ok := policyByModelID[m.ID]
+			if !ok {
+				continue
+			}
+			keyScenarios, hasScope := principal.ScopesForModel(m.PublicID)
+			if !hasScope || len(keyScenarios) == 0 {
+				continue
+			}
+			policyScenarios, err := pol.ParseOperationScenarios()
+			if err != nil || len(policyScenarios) == 0 {
+				continue
+			}
+			hasOverlap := false
+			for _, sc := range policyScenarios {
+				if slices.Contains(keyScenarios, sc) {
+					hasOverlap = true
+					break
+				}
+			}
+			if !hasOverlap {
+				continue
+			}
+			candidates = append(candidates, m)
+		}
+	}
+	if len(candidates) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	revIDs := make([]int64, 0, len(candidates))
+	prodIDs := make([]int64, 0, len(candidates))
+	for _, m := range candidates {
+		revIDs = append(revIDs, m.ActiveRevisionID)
+		prodIDs = append(prodIDs, m.ProductID)
+	}
+	slices.Sort(revIDs)
+	revIDs = slices.Compact(revIDs)
+	slices.Sort(prodIDs)
+	prodIDs = slices.Compact(prodIDs)
+
+	revByID := make(map[int64]maas.ModelRevision, len(revIDs))
+	for chunk := range slices.Chunk(revIDs, chunkSize) {
+		var batch []maas.ModelRevision
+		if err := db.Where("id IN ? AND lifecycle = ?", chunk, maas.RevisionLifecyclePublished).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range batch {
+			revByID[r.ID] = r
+		}
+	}
+
+	prodByID := make(map[int64]maas.ModelProduct, len(prodIDs))
+	for chunk := range slices.Chunk(prodIDs, chunkSize) {
+		var batch []maas.ModelProduct
+		if err := db.Where("id IN ? AND status = ?", chunk, maas.CatalogStatusActive).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, p := range batch {
+			prodByID[p.ID] = p
+		}
+	}
+
+	type publishedModelEntry struct {
+		id      string
+		created int64
+		ownedBy string
+	}
+	entries := make([]publishedModelEntry, 0, len(candidates))
+	for _, m := range candidates {
+		rev, revOK := revByID[m.ActiveRevisionID]
+		if !revOK || rev.CatalogModelID != m.ID {
+			continue
+		}
+		prod, prodOK := prodByID[m.ProductID]
+		if !prodOK {
+			continue
+		}
+		created := rev.UpdatedAt
+		if created <= 0 {
+			created = rev.CreatedAt
+		}
+		if created <= 0 {
+			created = m.CreatedAt
+		}
+		ownedBy := strings.TrimSpace(prod.DeveloperKey)
+		if ownedBy == "" {
+			ownedBy = "maas"
+		}
+		entries = append(entries, publishedModelEntry{
+			id:      m.PublicModelID,
+			created: created,
+			ownedBy: ownedBy,
+		})
+	}
+	if len(entries) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	slices.SortFunc(entries, func(a, b publishedModelEntry) int {
+		return cmp.Compare(a.id, b.id)
+	})
+
+	switch proto {
+	case credextract.ProtocolAnthropic:
+		data := make([]any, 0, len(entries))
+		for _, e := range entries {
+			data = append(data, map[string]any{
+				"id":           e.id,
+				"type":         "model",
+				"display_name": e.id,
+				"created_at":   time.Unix(e.created, 0).UTC().Format(time.RFC3339),
+			})
+		}
+		return credextract.AnthropicModelsListResponse{
+			Data:    data,
+			FirstID: entries[0].id,
+			LastID:  entries[len(entries)-1].id,
+			HasMore: false,
+		}, nil
+	case credextract.ProtocolGemini:
+		models := make([]any, 0, len(entries))
+		for _, e := range entries {
+			models = append(models, map[string]any{
+				"name":        "models/" + e.id,
+				"displayName": e.id,
+			})
+		}
+		return credextract.GeminiModelsListResponse{
+			Models:        models,
+			NextPageToken: nil,
+		}, nil
+	default:
+		data := make([]any, 0, len(entries))
+		for _, e := range entries {
+			data = append(data, map[string]any{
+				"id":       e.id,
+				"object":   "model",
+				"created":  e.created,
+				"owned_by": e.ownedBy,
+			})
+		}
+		return credextract.OpenAIModelsListResponse{
+			Success: true,
+			Data:    data,
+			Object:  "list",
+		}, nil
+	}
 }
 
 func abortMaaSJSON(c *gin.Context, statusCode int, code, message string) {

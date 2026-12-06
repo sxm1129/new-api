@@ -1208,3 +1208,144 @@ func TestPricingService_PriceUnitAudioAntiInversionProbes(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrInvalidInput)
 }
+
+func TestPricingService_EstimateOperationMultiModalAndSchemaIndexes(t *testing.T) {
+	db, svc := setupPricingTestEnv(t)
+	ctx := context.Background()
+	now := int64(1_710_000_000)
+
+	// Verify GA2 indexes and evolved-column VerifyMaaSSchema checks.
+	require.NoError(t, VerifyMaaSSchema(db))
+	assert.True(t, db.Migrator().HasIndex(&OperationAttempt{}, "idx_maas_attempt_prov_req_id"))
+	assert.True(t, db.Migrator().HasIndex(&OperationAttempt{}, "idx_maas_attempt_prov_task_id"))
+	assert.True(t, db.Migrator().HasIndex(&ChargeRecord{}, "idx_maas_charge_created_at"))
+
+	prod := ModelProduct{
+		PublicID:     "prd_mm_est",
+		ProductKey:   "mm-est-suite",
+		Name:         "Multi-Modal Estimate Suite",
+		DeveloperKey: "openai",
+		Status:       CatalogStatusActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, db.Create(&prod).Error)
+
+	seedPublishedModel := func(pubID, modelID, unit, expr string) string {
+		t.Helper()
+		mdl := CatalogModel{
+			PublicID:      pubID,
+			ProductID:     prod.ID,
+			PublicModelID: modelID,
+			ModelKeyHash:  SHA256Hex(modelID),
+			Visibility:    VisibilityPublic,
+			Status:        CatalogStatusActive,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		require.NoError(t, db.Create(&mdl).Error)
+
+		rev := ModelRevision{
+			PublicID:       "rev_" + pubID,
+			CatalogModelID: mdl.ID,
+			Revision:       "v1",
+			SchemaVersion:  1,
+			SchemaHash:     SHA256Hex(pubID),
+			Lifecycle:      RevisionLifecyclePublished,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		require.NoError(t, db.Create(&rev).Error)
+
+		saleRev, err := svc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+			Kind:       PriceKindSale,
+			TargetType: PriceTargetModelRevision,
+			TargetID:   rev.ID,
+			Revision:   "sale-v1",
+			Unit:       unit,
+			Expression: expr,
+		})
+		require.NoError(t, err)
+		saleRev, err = svc.PublishPriceRevision(ctx, saleRev.PublicID, saleRev.Version)
+		require.NoError(t, err)
+
+		require.NoError(t, db.Model(&ModelRevision{}).Where("id = ?", rev.ID).Update("sale_price_revision_id", saleRev.ID).Error)
+		require.NoError(t, db.Model(&CatalogModel{}).Where("id = ?", mdl.ID).Update("active_revision_id", rev.ID).Error)
+		return modelID
+	}
+
+	imgModel := seedPublishedModel("mdl_mm_img", "mm/image-gen", PriceUnitImage, `u("image_count") * 0.04`)
+	vidModel := seedPublishedModel("mdl_mm_vid", "mm/video-gen", PriceUnitVideo, `u("seconds") * 0.10`)
+	ttsModel := seedPublishedModel("mdl_mm_tts", "mm/audio-tts", PriceUnitAudio, `u("characters") * 0.000015`)
+	asrModel := seedPublishedModel("mdl_mm_asr", "mm/audio-asr", PriceUnitAudio, `u("audio_duration_seconds") * 0.0001`)
+
+	// 1. Image estimate: 3 * $0.04 * 500,000 = 60,000 quota.
+	imgCount := 3
+	imgEst, err := svc.EstimateOperation(ctx, EstimateInput{
+		ModelPublicID: imgModel,
+		ImageCount:    &imgCount,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(60_000), imgEst.EstimatedQuota)
+	assert.Equal(t, int64(60_000), imgEst.MaxChargeQuota)
+
+	for _, bad := range []int{0, -1, MaxImageCount + 1} {
+		v := bad
+		_, err = svc.EstimateOperation(ctx, EstimateInput{ModelPublicID: imgModel, ImageCount: &v})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	}
+
+	// 2. Video estimate: 5s -> 250,000; -1 vendor-chosen -> 300s = 15,000,000.
+	vidSec := 5
+	vidEst, err := svc.EstimateOperation(ctx, EstimateInput{
+		ModelPublicID:   vidModel,
+		DurationSeconds: &vidSec,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(250_000), vidEst.EstimatedQuota)
+
+	vendorDur := -1
+	vendorEst, err := svc.EstimateOperation(ctx, EstimateInput{
+		ModelPublicID:   vidModel,
+		DurationSeconds: &vendorDur,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(15_000_000), vendorEst.EstimatedQuota)
+	assert.Equal(t, int64(15_000_000), vendorEst.MaxChargeQuota)
+
+	for _, bad := range []int{-2, 0, MaxVideoDurationSeconds + 1} {
+		v := bad
+		_, err = svc.EstimateOperation(ctx, EstimateInput{ModelPublicID: vidModel, DurationSeconds: &v})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	}
+
+	// 3. TTS estimate: 1,000 chars * $0.000015 * 500,000 = 7,500 quota.
+	chars := int64(1_000)
+	ttsEst, err := svc.EstimateOperation(ctx, EstimateInput{
+		ModelPublicID:   ttsModel,
+		InputCharacters: &chars,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(7_500), ttsEst.EstimatedQuota)
+
+	for _, bad := range []int64{0, -5, MaxTTSInputCharacters + 1} {
+		v := bad
+		_, err = svc.EstimateOperation(ctx, EstimateInput{ModelPublicID: ttsModel, InputCharacters: &v})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	}
+
+	// 4. ASR estimate: 120s * $0.0001 * 500,000 = 6,000 quota.
+	asrSec := int64(120)
+	asrEst, err := svc.EstimateOperation(ctx, EstimateInput{
+		ModelPublicID:        asrModel,
+		AudioDurationSeconds: &asrSec,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(6_000), asrEst.EstimatedQuota)
+
+	for _, bad := range []int64{0, -1, MaxASRAudioDurationSeconds + 1} {
+		v := bad
+		_, err = svc.EstimateOperation(ctx, EstimateInput{ModelPublicID: asrModel, AudioDurationSeconds: &v})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	}
+}

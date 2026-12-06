@@ -318,7 +318,7 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		assert.Equal(t, maas.PaymentEventStateApplied, pe.State)
 		assert.Equal(t, "cs_maas_usd_1", pe.ProviderOrderID)
 
-		// Second webhook for the same Checkout Session ID with a different event ID must not double-credit.
+		// Second webhook for the same Checkout Session ID with a different event ID must replay idempotently (no double-credit, no failed PaymentEvent).
 		payload2 := `{"id":"evt_maas_usd_2","type":"checkout.session.async_payment_succeeded","data":{"object":{"id":"cs_maas_usd_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
 		rec = sendWebhook(payload2)
 		assert.Equal(t, http.StatusOK, rec.Code)
@@ -326,5 +326,64 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		var acctAfter maas.BillingAccount
 		require.NoError(t, db.Where("organization_id = ?", activeOrg.ID).First(&acctAfter).Error)
 		assert.Equal(t, int64(5_000_000), acctAfter.AvailableQuota)
+
+		var failedDupCount int64
+		require.NoError(t, db.Model(&maas.PaymentEvent{}).Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_usd_2").Count(&failedDupCount).Error)
+		assert.Equal(t, int64(0), failedDupCount, "session replay with new event id must not fail with intent mismatch")
+	})
+
+	t.Run("charge.refunded debits MaaS org balance idempotently", func(t *testing.T) {
+		refundPayload := `{"id":"evt_maas_refund_1","type":"charge.refunded","data":{"object":{"id":"ch_maas_1","amount":1000,"amount_refunded":400,"currency":"usd","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
+		rec := sendWebhook(refundPayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var acct maas.BillingAccount
+		require.NoError(t, db.Where("organization_id = ?", activeOrg.ID).First(&acct).Error)
+		assert.Equal(t, int64(3_000_000), acct.AvailableQuota)
+		assert.Equal(t, maas.BillingAccountStatusActive, acct.Status)
+
+		var bop maas.BillingOperation
+		require.NoError(t, db.Where("business_key = ?", "stripe:reversal:evt_maas_refund_1").First(&bop).Error)
+		assert.Equal(t, maas.BillingOpTypeAdjustment, bop.Type)
+		assert.Equal(t, int64(2_000_000), bop.AppliedQuota)
+		assert.Equal(t, int64(0), bop.UncoveredQuota)
+
+		// Replaying the same refund event is strictly idempotent.
+		rec = sendWebhook(refundPayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		require.NoError(t, db.Where("organization_id = ?", activeOrg.ID).First(&acct).Error)
+		assert.Equal(t, int64(3_000_000), acct.AvailableQuota)
+	})
+
+	t.Run("charge.dispute.created debits MaaS org balance, records shortfall, and freezes account", func(t *testing.T) {
+		disputePayload := `{"id":"evt_maas_dispute_1","type":"charge.dispute.created","data":{"object":{"id":"dp_maas_1","charge":"ch_maas_1","amount":800,"currency":"usd","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
+		rec := sendWebhook(disputePayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var acct maas.BillingAccount
+		require.NoError(t, db.Where("organization_id = ?", activeOrg.ID).First(&acct).Error)
+		assert.Equal(t, int64(0), acct.AvailableQuota)
+		assert.Equal(t, maas.BillingAccountStatusFrozen, acct.Status)
+
+		var bop maas.BillingOperation
+		require.NoError(t, db.Where("business_key = ?", "stripe:reversal:evt_maas_dispute_1").First(&bop).Error)
+		assert.Equal(t, maas.BillingOpTypeChargeback, bop.Type)
+		assert.Equal(t, int64(4_000_000), bop.RequestedQuota)
+		assert.Equal(t, int64(3_000_000), bop.AppliedQuota)
+		assert.Equal(t, int64(1_000_000), bop.UncoveredQuota)
+		assert.Equal(t, maas.BillingOpStateReconcile, bop.State)
+
+		// Non-USD reversal is rejected and audited.
+		eurDispute := `{"id":"evt_maas_dispute_eur","type":"charge.dispute.created","data":{"object":{"id":"dp_maas_eur","charge":"ch_maas_eur","amount":500,"currency":"eur","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
+		rec = sendWebhook(eurDispute)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var pe maas.PaymentEvent
+		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_dispute_eur").First(&pe).Error)
+		assert.Equal(t, maas.PaymentEventStateFailed, pe.State)
+
+		// Reversal without maas_org_id metadata is cleanly ignored.
+		nonMaaSRefund := `{"id":"evt_legacy_refund_1","type":"charge.refunded","data":{"object":{"id":"ch_legacy_1","amount_refunded":500,"currency":"usd","metadata":{}}}}`
+		rec = sendWebhook(nonMaaSRefund)
+		assert.Equal(t, http.StatusOK, rec.Code)
 	})
 }

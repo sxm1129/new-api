@@ -18,14 +18,17 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, Outlet, redirect } from '@tanstack/react-router'
 
-import { canReadMaaSCatalog } from '@/lib/admin-permissions'
+import {
+  canReadMaaSBilling,
+  canReadMaaSCatalog,
+} from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/maas-admin')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (!canReadMaaSCatalog(auth.user)) {
+    if (!canReadMaaSCatalog(auth.user) && !canReadMaaSBilling(auth.user)) {
       throw redirect({
         to: '/403',
       })

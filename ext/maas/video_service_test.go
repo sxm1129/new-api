@@ -261,7 +261,7 @@ func TestVideoService_AdmitSettleBoundsAssetsAndIdempotency(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidInput)
 
 	// 3. Input asset state & expiry validation.
-	pendingAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStatePending, fx.now.Unix())
+	pendingAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStatePending, fx.now.Unix(), fx.principal.ProjectKeyID)
 	_, err = fx.jobSvc.AdmitVideoOperation(ctx, AdmitVideoInput{
 		Principal:       fx.principal,
 		ModelID:         fx.model.PublicModelID,
@@ -274,7 +274,7 @@ func TestVideoService_AdmitSettleBoundsAssetsAndIdempotency(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrInvalidInput)
 
-	expiredAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix())
+	expiredAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID)
 	require.NoError(t, fx.db.Model(&Asset{}).Where("id = ?", expiredAsset.ID).Update("expires_at", fx.now.Unix()-1).Error)
 	_, err = fx.jobSvc.AdmitVideoOperation(ctx, AdmitVideoInput{
 		Principal:       fx.principal,
@@ -290,7 +290,7 @@ func TestVideoService_AdmitSettleBoundsAssetsAndIdempotency(t *testing.T) {
 
 	// 4. Vendor-chosen duration (-1) reserves MaxVideoDurationSeconds (300s = 15,000,000 quota),
 	// attaches ready input asset, enqueues maas.job.video.submit, and replays idempotently.
-	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix())
+	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID)
 	bodyBytes := []byte(`{"prompt":"sunrise over mountains","seconds":-1}`)
 	job, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
 		Principal:       fx.principal,
@@ -475,7 +475,7 @@ func TestVideoService_RetryJob_SafetyGatesAndLineage(t *testing.T) {
 	fx := setupVideoJobTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 5_000_000)
 	ctx := context.Background()
 
-	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix())
+	readyAsset := createTestAsset(t, fx.db, fx.org.ID, fx.project.ID, DeliveryStateReady, fx.now.Unix(), fx.principal.ProjectKeyID)
 	origBody := []byte(`{"prompt":"ocean waves","seconds":6}`)
 	origJob, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
 		Principal:       fx.principal,

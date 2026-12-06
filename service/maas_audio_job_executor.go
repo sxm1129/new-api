@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -111,16 +114,106 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 		}
 	}
 
-	bodyBytes, err := common.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("%w: marshal upstream audio request: %v", maas.ErrInvalidInput, err)
-	}
+	var (
+		httpReq     *http.Request
+		contentType string
+	)
+	if req.Operation == maas.OperationAudioTranscribe && len(req.InputAssetIDs) > 0 {
+		var assetPubID string
+		for _, id := range req.InputAssetIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				assetPubID = trimmed
+				break
+			}
+		}
+		if assetPubID == "" {
+			return nil, fmt.Errorf("%w: input_asset_ids contains no valid asset id", maas.ErrInvalidInput)
+		}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("%w: build upstream audio request: %v", maas.ErrInvalidInput, err)
+		var asset maas.Asset
+		if err := model.DB.WithContext(ctx).
+			Where("public_id = ? AND organization_id = ? AND project_id = ? AND delivery_state = ? AND deleted_at = 0",
+				assetPubID, req.OrganizationID, req.ProjectID, maas.DeliveryStateReady).
+			First(&asset).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("%w: ready input audio asset %q not found", maas.ErrInvalidInput, assetPubID)
+			}
+			return nil, fmt.Errorf("%w: load input audio asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, err)
+		}
+
+		rc, err := maas.DefaultAssetStorage().Open(ctx, asset.StorageKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: open input audio asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, err)
+		}
+		assetBytes, readErr := io.ReadAll(io.LimitReader(rc, maas.DefaultMaxAssetBytes+1))
+		_ = rc.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("%w: read input audio asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, readErr)
+		}
+		if int64(len(assetBytes)) > maas.DefaultMaxAssetBytes {
+			return nil, fmt.Errorf("%w: input audio asset %q exceeds size limit", maas.ErrInvalidInput, assetPubID)
+		}
+
+		var multipartBuf bytes.Buffer
+		mw := multipart.NewWriter(&multipartBuf)
+
+		mimeType := strings.TrimSpace(asset.MimeType)
+		if mimeType == "" {
+			mimeType = "audio/mpeg"
+		}
+		filename := "audio" + audioExtensionForMime(mimeType)
+		partHeader := make(textproto.MIMEHeader)
+		partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, filename))
+		partHeader.Set("Content-Type", mimeType)
+		part, err := mw.CreatePart(partHeader)
+		if err != nil {
+			return nil, fmt.Errorf("%w: build multipart audio part: %v", maas.ErrInvalidInput, err)
+		}
+		if _, err := part.Write(assetBytes); err != nil {
+			return nil, fmt.Errorf("%w: write multipart audio bytes: %v", maas.ErrInvalidInput, err)
+		}
+
+		if modelVal, ok := payload["model"].(string); ok && strings.TrimSpace(modelVal) != "" {
+			_ = mw.WriteField("model", strings.TrimSpace(modelVal))
+		}
+		respFmt := ""
+		if v, ok := payload["response_format"].(string); ok && strings.TrimSpace(v) != "" {
+			respFmt = strings.TrimSpace(v)
+		} else if format := strings.TrimSpace(req.Format); format != "" {
+			respFmt = format
+		}
+		if respFmt != "" {
+			_ = mw.WriteField("response_format", respFmt)
+		}
+		for _, optField := range []string{"language", "prompt"} {
+			if v, ok := payload[optField].(string); ok && strings.TrimSpace(v) != "" {
+				_ = mw.WriteField(optField, strings.TrimSpace(v))
+			}
+		}
+		if temp, ok := payload["temperature"]; ok && temp != nil {
+			_ = mw.WriteField("temperature", fmt.Sprint(temp))
+		}
+		if err := mw.Close(); err != nil {
+			return nil, fmt.Errorf("%w: finalize multipart audio request: %v", maas.ErrInvalidInput, err)
+		}
+
+		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(multipartBuf.Bytes()))
+		if err != nil {
+			return nil, fmt.Errorf("%w: build upstream audio multipart request: %v", maas.ErrInvalidInput, err)
+		}
+		contentType = mw.FormDataContentType()
+	} else {
+		bodyBytes, err := common.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("%w: marshal upstream audio request: %v", maas.ErrInvalidInput, err)
+		}
+		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("%w: build upstream audio request: %v", maas.ErrInvalidInput, err)
+		}
+		contentType = "application/json"
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Content-Type", contentType)
 	if req.Operation == maas.OperationAudioTranscribe {
 		httpReq.Header.Set("Accept", "application/json")
 	}
@@ -173,15 +266,73 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 		if req.InputCharacters > 0 {
 			result.ActualCharacters = min(req.InputCharacters, maas.MaxTTSInputCharacters)
 		}
-		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		respCT := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if strings.Contains(strings.ToLower(respCT), "application/json") {
 			parseMaaSAudioUsageTokens(respBody, result)
+		}
+		if len(respBody) > 0 {
+			mimeType := "audio/mpeg"
+			if mediaType, _, parseErr := mime.ParseMediaType(respCT); parseErr == nil && mediaType != "" && mediaType != "application/octet-stream" {
+				mimeType = strings.ToLower(mediaType)
+			}
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_tts%s",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, audioExtensionForMime(mimeType))
+			size, sha256Hex, putErr := maas.DefaultAssetStorage().Put(ctx, storageKey, bytes.NewReader(respBody), maxMaaSAudioResponseBytes)
+			if putErr != nil {
+				return nil, fmt.Errorf("%w: persist tts output asset: %v", maas.ErrMaaSUnavailable, putErr)
+			}
+			result.OutputAssets = append(result.OutputAssets, maas.GeneratedOutputAsset{
+				StorageKey: storageKey,
+				MimeType:   mimeType,
+				SHA256:     sha256Hex,
+				Kind:       maas.AssetKindOutput,
+				SizeBytes:  size,
+			})
 		}
 	case maas.OperationAudioTranscribe:
 		result.ActualDurationSeconds = parseMaaSAudioDurationSeconds(respBody)
 		parseMaaSAudioUsageTokens(respBody, result)
+		if len(respBody) > 0 {
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_asr.json",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID)
+			size, sha256Hex, putErr := maas.DefaultAssetStorage().Put(ctx, storageKey, bytes.NewReader(respBody), maxMaaSAudioResponseBytes)
+			if putErr != nil {
+				return nil, fmt.Errorf("%w: persist asr output asset: %v", maas.ErrMaaSUnavailable, putErr)
+			}
+			result.OutputAssets = append(result.OutputAssets, maas.GeneratedOutputAsset{
+				StorageKey: storageKey,
+				MimeType:   "application/json",
+				SHA256:     sha256Hex,
+				Kind:       maas.AssetKindOutput,
+				SizeBytes:  size,
+			})
+		}
 	}
 
 	return result, nil
+}
+
+func audioExtensionForMime(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return ".wav"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/flac", "audio/x-flac":
+		return ".flac"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return ".m4a"
+	case "audio/webm":
+		return ".webm"
+	case "audio/opus":
+		return ".opus"
+	case "audio/aac":
+		return ".aac"
+	case "application/json":
+		return ".json"
+	default:
+		return ".mp3"
+	}
 }
 
 func parseMaaSAudioDurationSeconds(respBody []byte) int64 {

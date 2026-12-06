@@ -67,6 +67,17 @@ func (s *JobService) requireDB(ctx context.Context) (*gorm.DB, error) {
 	return s.db.WithContext(ctx), nil
 }
 
+// GeneratedOutputAsset describes a pre-stored output artifact (e.g. decoded image bytes,
+// synthesized TTS audio, or ASR transcript) to persist as a ready Asset + OperationAsset
+// inside operation settlement.
+type GeneratedOutputAsset struct {
+	StorageKey string `json:"storage_key"`
+	MimeType   string `json:"mime_type"`
+	SHA256     string `json:"sha256,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+}
+
 // AdmitImageInput defines parameters for admitting a P3 image generation or edit operation.
 type AdmitImageInput struct {
 	Principal       MaaSPrincipal
@@ -82,6 +93,7 @@ type AdmitImageInput struct {
 	InputAssetIDs   []string
 	Headers         map[string]string
 	Body            []byte
+	BudgetScopes    []BudgetScopeInput
 	Async           bool
 }
 
@@ -97,6 +109,7 @@ type SettleImageInput struct {
 	ActualImageCount  int
 	OutputURLs        []string
 	OutputBase64Count int
+	OutputAssets      []GeneratedOutputAsset
 	Headers           map[string]string
 	Body              []byte
 }
@@ -257,7 +270,7 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 		return nil, err
 	}
 	if len(orderedInputAssetIDs) > 0 {
-		if _, err := loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, false); err != nil {
+		if _, err := loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, false); err != nil {
 			return nil, err
 		}
 	}
@@ -477,6 +490,7 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultImageReservationTTL.Seconds()),
+		BudgetScopes:   input.BudgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -534,7 +548,7 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 	if len(orderedInputAssetIDs) > 0 || input.Async {
 		if finalizeErr := db.Transaction(func(tx *gorm.DB) error {
 			if len(orderedInputAssetIDs) > 0 {
-				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, true)
+				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, true)
 				if err != nil {
 					return err
 				}
@@ -874,7 +888,7 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 			}
 
 			// 5. Persist output Assets, OperationAsset links, and maas.asset.transfer outbox events idempotently.
-			if txErr := s.recordImageOutputsTx(tx, &lockedOp, completedAttempt.ID, cleanOutputURLs, input.OutputBase64Count, nowUnix); txErr != nil {
+			if txErr := s.recordImageOutputsTx(tx, &lockedOp, completedAttempt.ID, cleanOutputURLs, input.OutputBase64Count, input.OutputAssets, nowUnix); txErr != nil {
 				return txErr
 			}
 
@@ -910,8 +924,8 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 	return &settledResult, nil
 }
 
-func (s *JobService) recordImageOutputsTx(tx *gorm.DB, op *Operation, attemptID int64, outputURLs []string, outputBase64Count int, now int64) error {
-	if len(outputURLs) == 0 && outputBase64Count == 0 {
+func (s *JobService) recordImageOutputsTx(tx *gorm.DB, op *Operation, attemptID int64, outputURLs []string, outputBase64Count int, outputAssets []GeneratedOutputAsset, now int64) error {
+	if len(outputURLs) == 0 && outputBase64Count == 0 && len(outputAssets) == 0 {
 		return nil
 	}
 	var existingCount int64
@@ -1000,7 +1014,21 @@ func (s *JobService) recordImageOutputsTx(tx *gorm.DB, op *Operation, attemptID 
 		pos++
 	}
 
-	for range outputBase64Count {
+	persistedGenerated := 0
+	for _, ga := range outputAssets {
+		storageKey := strings.TrimSpace(ga.StorageKey)
+		if storageKey == "" {
+			continue
+		}
+		if err := s.createGeneratedOutputAssetTx(tx, op, attemptID, ga, "image/png", pos, expiresAt, now); err != nil {
+			return err
+		}
+		pos++
+		persistedGenerated++
+	}
+
+	inlinePlaceholders := max(outputBase64Count-persistedGenerated, 0)
+	for range inlinePlaceholders {
 		astPubID, err := NewPublicID(PrefixAsset)
 		if err != nil {
 			return fmt.Errorf("%w: generate inline output asset public id: %v", ErrMaaSUnavailable, err)
@@ -1027,6 +1055,81 @@ func (s *JobService) recordImageOutputsTx(tx *gorm.DB, op *Operation, attemptID 
 			return fmt.Errorf("%w: create inline output asset: %v", ErrMaaSUnavailable, err)
 		}
 		if err := s.assetSvc.AttachOperationAssetTx(tx, op.ID, asset.ID, OperationAssetRoleOutput, pos, attemptID); err != nil {
+			return err
+		}
+		pos++
+	}
+	return nil
+}
+
+func (s *JobService) createGeneratedOutputAssetTx(
+	tx *gorm.DB,
+	op *Operation,
+	attemptID int64,
+	ga GeneratedOutputAsset,
+	defaultMime string,
+	pos int,
+	expiresAt int64,
+	now int64,
+) error {
+	astPubID, err := NewPublicID(PrefixAsset)
+	if err != nil {
+		return fmt.Errorf("%w: generate output asset public id: %v", ErrMaaSUnavailable, err)
+	}
+	kind := strings.TrimSpace(ga.Kind)
+	if kind == "" {
+		kind = AssetKindOutput
+	}
+	mimeType := strings.TrimSpace(ga.MimeType)
+	if mimeType == "" {
+		mimeType = defaultMime
+	}
+	asset := Asset{
+		PublicID:        astPubID,
+		OrganizationID:  op.OrganizationID,
+		ProjectID:       op.ProjectID,
+		OwnerUserID:     op.ActorUserID,
+		ProjectKeyID:    op.ProjectKeyID,
+		Kind:            kind,
+		Source:          AssetSourceGenerated,
+		StorageBackend:  AssetStorageBackendLocal,
+		StorageKey:      strings.TrimSpace(ga.StorageKey),
+		MimeType:        mimeType,
+		SizeBytes:       max(ga.SizeBytes, int64(0)),
+		SHA256:          strings.TrimSpace(ga.SHA256),
+		ValidationState: AssetValidationValidated,
+		DeliveryState:   DeliveryStateReady,
+		ExpiresAt:       expiresAt,
+		Version:         1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := tx.Create(&asset).Error; err != nil {
+		return fmt.Errorf("%w: create generated output asset: %v", ErrMaaSUnavailable, err)
+	}
+	return s.assetSvc.AttachOperationAssetTx(tx, op.ID, asset.ID, OperationAssetRoleOutput, pos, attemptID)
+}
+
+func (s *JobService) recordGeneratedOutputAssetsTx(tx *gorm.DB, op *Operation, attemptID int64, outputAssets []GeneratedOutputAsset, defaultMime string, now int64) error {
+	if len(outputAssets) == 0 {
+		return nil
+	}
+	var existingCount int64
+	if err := tx.Model(&OperationAsset{}).
+		Where("operation_id = ? AND attempt_id = ? AND role = ?", op.ID, attemptID, OperationAssetRoleOutput).
+		Count(&existingCount).Error; err != nil {
+		return fmt.Errorf("%w: check existing output assets: %v", ErrMaaSUnavailable, err)
+	}
+	if existingCount > 0 {
+		return nil
+	}
+	expiresAt := now + int64(defaultAssetRetentionTTL.Seconds())
+	pos := 0
+	for _, ga := range outputAssets {
+		if strings.TrimSpace(ga.StorageKey) == "" {
+			continue
+		}
+		if err := s.createGeneratedOutputAssetTx(tx, op, attemptID, ga, defaultMime, pos, expiresAt, now); err != nil {
 			return err
 		}
 		pos++
@@ -1253,7 +1356,7 @@ func normalizeInputAssetIDs(inputAssetIDs []string) ([]string, error) {
 	return orderedIDs, nil
 }
 
-func loadAndValidateInputAssets(db *gorm.DB, orgID, projectID int64, orderedIDs []string, nowUnix int64, forUpdate bool) ([]Asset, error) {
+func loadAndValidateInputAssets(db *gorm.DB, orgID, projectID, projectKeyID int64, orderedIDs []string, nowUnix int64, forUpdate bool) ([]Asset, error) {
 	if len(orderedIDs) == 0 {
 		return nil, nil
 	}
@@ -1276,10 +1379,11 @@ func loadAndValidateInputAssets(db *gorm.DB, orgID, projectID int64, orderedIDs 
 		if forUpdate {
 			query = lockForUpdate(query)
 		}
-		if err := query.
-			Where("organization_id = ? AND project_id = ? AND public_id IN ?", orgID, projectID, uniqueIDs[start:end]).
-			Order("public_id ASC").
-			Find(&batch).Error; err != nil {
+		query = query.Where("organization_id = ? AND project_id = ? AND public_id IN ?", orgID, projectID, uniqueIDs[start:end])
+		if projectKeyID > 0 {
+			query = query.Where("project_key_id = ?", projectKeyID)
+		}
+		if err := query.Order("public_id ASC").Find(&batch).Error; err != nil {
 			return nil, fmt.Errorf("%w: load input assets: %v", ErrMaaSUnavailable, err)
 		}
 		for _, a := range batch {

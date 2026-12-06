@@ -54,6 +54,7 @@ import {
 } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea'
 import { TitledCard } from '@/components/ui/titled-card'
+import { listCatalogModels } from '@/features/maas-catalog/api'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -78,6 +79,7 @@ import {
   type MaaSProjectScope,
   type MaaSVideoJobScenario,
 } from './p3-api'
+import { maasQueryKeys } from './query-keys'
 import type { MaaSOrganization, MaaSProject } from './types'
 
 export interface MaaSAssetsJobsPanelProps {
@@ -421,6 +423,11 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     setAssetToDelete(null)
     setJobToCancel(null)
     setSelectedInputAssetIds([])
+    setJobModelId('')
+    setJobPrompt('')
+    setAsrDurationSeconds('')
+    setJobImageCount('1')
+    setJobDurationSeconds(DEFAULT_VIDEO_DURATION_SECONDS)
   }, [activeOrgId, activeProjectId])
 
   const assetsQuery = useQuery({
@@ -478,6 +485,36 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     },
   })
 
+  const catalogModelsQuery = useQuery({
+    queryKey: maasQueryKeys.catalogModels(
+      { organizationId: activeOrgId, projectId: activeProjectId },
+      { purpose: 'media-job-picker', operation: jobOperation, size: 100 }
+    ),
+    queryFn: ({ signal }) =>
+      listCatalogModels(
+        {
+          organization_id: activeOrgId ?? undefined,
+          project_id: activeProjectId ?? undefined,
+          operation: jobOperation,
+          size: 100,
+        },
+        signal
+      ),
+    enabled: scope !== null && isActive,
+  })
+
+  const publishedJobModels = React.useMemo(
+    () =>
+      (catalogModelsQuery.data?.items ?? []).filter(
+        (item) =>
+          item.status === 'active' &&
+          (!item.operations ||
+            item.operations.length === 0 ||
+            item.operations.includes(jobOperation))
+      ),
+    [catalogModelsQuery.data?.items, jobOperation]
+  )
+
   const readyAssets = React.useMemo(
     () =>
       (readyInputAssetsQuery.data?.items ?? []).filter(
@@ -524,7 +561,28 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
       createAssetDownloadUrl(input.scope, input.assetId, { audience: 'user' }),
     onSuccess: (result) => {
       if (typeof window !== 'undefined' && result.url) {
-        window.open(result.url, '_blank', 'noopener,noreferrer')
+        const opened = window.open(
+          result.url,
+          '_blank',
+          'noopener,noreferrer'
+        )
+        if (!opened) {
+          toast.warning(
+            t('Popup blocked. Use the link to download the asset.'),
+            {
+              action: (
+                <a
+                  href={result.url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='bg-primary text-primary-foreground inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-xs font-medium'
+                >
+                  {t('Open Download Link')}
+                </a>
+              ),
+            }
+          )
+        }
       }
     },
     onError: (error) => {
@@ -1466,6 +1524,38 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
 
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='maas-job-model-id'>{t('Model ID')}</Label>
+                {publishedJobModels.length > 0 && (
+                  <NativeSelect
+                    id='maas-job-model-select'
+                    aria-label={t('Published Model')}
+                    className='w-full'
+                    value={
+                      publishedJobModels.some(
+                        (item) =>
+                          (item.public_model_id || item.model_id) === jobModelId
+                      )
+                        ? jobModelId
+                        : ''
+                    }
+                    onChange={(event) => {
+                      if (event.target.value) {
+                        setJobModelId(event.target.value)
+                      }
+                    }}
+                  >
+                    <NativeSelectOption value=''>
+                      {t('Select a published model or enter manually')}
+                    </NativeSelectOption>
+                    {publishedJobModels.map((item) => {
+                      const value = item.public_model_id || item.model_id
+                      return (
+                        <NativeSelectOption key={item.model_id} value={value}>
+                          {value}
+                        </NativeSelectOption>
+                      )
+                    })}
+                  </NativeSelect>
+                )}
                 <Input
                   id='maas-job-model-id'
                   value={jobModelId}
@@ -1501,8 +1591,32 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
                     ttsInputCharacters > MAX_TTS_INPUT_CHARACTERS ||
                     ttsInputUtf8Bytes > MAX_TTS_INPUT_UTF8_BYTES
                   }
+                  aria-describedby={
+                    ttsInputUtf8Bytes > MAX_TTS_INPUT_UTF8_BYTES
+                      ? 'maas-tts-utf8-error'
+                      : undefined
+                  }
                   required
                 />
+                {ttsInputUtf8Bytes > MAX_TTS_INPUT_UTF8_BYTES && (
+                  <p
+                    id='maas-tts-utf8-error'
+                    className='text-destructive text-xs'
+                    role='alert'
+                    data-testid='maas-tts-utf8-error'
+                  >
+                    {t(
+                      'Text input exceeds the maximum size of {{maxBytes}} UTF-8 bytes ({{currentBytes}} bytes).',
+                      {
+                        maxBytes: formatNumber(
+                          MAX_TTS_INPUT_UTF8_BYTES,
+                          locale
+                        ),
+                        currentBytes: formatNumber(ttsInputUtf8Bytes, locale),
+                      }
+                    )}
+                  </p>
+                )}
               </div>
             )}
 

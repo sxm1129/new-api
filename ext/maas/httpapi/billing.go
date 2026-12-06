@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,9 @@ const (
 	minQoSWindowMinutes     = 5
 	maxQoSWindowMinutes     = 1440
 	defaultMarginWindowSec  = 24 * 60 * 60
+	defaultAdminListLimit   = 50
+	maxAdminListLimit       = 200
+	adminLookupChunkSize    = 500
 )
 
 type billingHandler struct {
@@ -370,9 +374,30 @@ func (h *billingHandler) createOrgDeposit(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if strings.TrimSpace(req.BusinessKey) == "" || req.AmountQuota <= 0 {
+	if strings.TrimSpace(req.BusinessKey) == "" || req.AmountQuota <= 0 || req.AmountQuota > int64(common.MaxWalletQuota) {
 		writeError(c, maas.ErrInvalidInput)
 		return
+	}
+	if rawCurrency := strings.TrimSpace(req.Currency); rawCurrency != "" {
+		reqCurrency := strings.ToUpper(rawCurrency)
+		if len(reqCurrency) > 12 {
+			writeError(c, maas.ErrInvalidInput)
+			return
+		}
+		expectedCurrency := "USD"
+		var acct maas.BillingAccount
+		err := h.db.WithContext(c.Request.Context()).Where("organization_id = ?", org.ID).First(&acct).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			writeError(c, maas.ErrMaaSUnavailable)
+			return
+		}
+		if err == nil && strings.TrimSpace(acct.Currency) != "" {
+			expectedCurrency = strings.ToUpper(strings.TrimSpace(acct.Currency))
+		}
+		if reqCurrency != expectedCurrency {
+			writeError(c, maas.ErrInvalidInput)
+			return
+		}
 	}
 	proofCtx, err := common.Marshal(service.MaaSBillingDepositContext{
 		OrganizationID: org.PublicID,
@@ -479,7 +504,7 @@ func (h *billingHandler) listProjectOperations(c *gin.Context) {
 		return
 	}
 	page, size, _ := maas.NormalizePage(pageReq)
-	items, total, err := h.opSvc.ListOperations(c.Request.Context(), maas.ListOperationsInput{
+	items, total, err := h.opSvc.ListProjectOperations(c.Request.Context(), maas.ListOperationsInput{
 		OrganizationID: org.ID,
 		ProjectID:      proj.ID,
 		CatalogModelID: catalogModelID,
@@ -492,7 +517,7 @@ func (h *billingHandler) listProjectOperations(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	writeSuccess(c, http.StatusOK, PageResponse[maas.Operation]{
+	writeSuccess(c, http.StatusOK, PageResponse[maas.ProjectOperationItem]{
 		Items: items,
 		Total: total,
 		Page:  page,
@@ -764,6 +789,191 @@ func (h *billingHandler) listStuckPayments(c *gin.Context) {
 	writeSuccess(c, http.StatusOK, map[string]any{
 		"items": events,
 		"total": int64(len(events)),
+	})
+}
+
+type adminDeadLetterOutboxItem struct {
+	ID          int64  `json:"id"`
+	EventType   string `json:"event_type"`
+	AggregateID int64  `json:"aggregate_id"`
+	Attempts    int    `json:"attempts"`
+	LastError   string `json:"last_error"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+type adminOutcomeUnknownOperationItem struct {
+	PublicID             string `json:"public_id"`
+	OrganizationPublicID string `json:"organization_public_id"`
+	ProjectPublicID      string `json:"project_public_id"`
+	Operation            string `json:"operation"`
+	ModelID              string `json:"model_id"`
+	MaxChargeQuota       int64  `json:"max_charge_quota"`
+	ExecutionState       string `json:"execution_state"`
+	FundingState         string `json:"funding_state"`
+	CreatedAt            int64  `json:"created_at"`
+	UpdatedAt            int64  `json:"updated_at"`
+}
+
+func parseAdminListLimit(c *gin.Context) (int, error) {
+	raw := strings.TrimSpace(c.Query("limit"))
+	if raw == "" {
+		return defaultAdminListLimit, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, maas.ErrInvalidInput
+	}
+	return min(v, maxAdminListLimit), nil
+}
+
+// GET /api/maas/v1/admin/outbox/dead-letter
+func (h *billingHandler) listDeadLetterOutbox(c *gin.Context) {
+	if h.db == nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	limit, err := parseAdminListLimit(c)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+
+	ctxDB := h.db.WithContext(c.Request.Context())
+	query := ctxDB.Model(&maas.OutboxEvent{}).Where("state = ?", maas.OutboxStateDeadLetter)
+	if eventType := strings.TrimSpace(c.Query("event_type")); eventType != "" {
+		query = query.Where("event_type = ?", eventType)
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+
+	var events []maas.OutboxEvent
+	if err := query.Order("updated_at DESC, id DESC").Limit(limit).Find(&events).Error; err != nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+
+	items := make([]adminDeadLetterOutboxItem, 0, len(events))
+	for _, evt := range events {
+		items = append(items, adminDeadLetterOutboxItem{
+			ID:          evt.ID,
+			EventType:   evt.EventType,
+			AggregateID: evt.AggregateID,
+			Attempts:    evt.Attempts,
+			LastError:   evt.LastError,
+			CreatedAt:   evt.CreatedAt,
+			UpdatedAt:   evt.UpdatedAt,
+		})
+	}
+	writeSuccess(c, http.StatusOK, map[string]any{
+		"items": items,
+		"total": total,
+	})
+}
+
+// GET /api/maas/v1/admin/operations/outcome-unknown
+func (h *billingHandler) listOutcomeUnknownOperations(c *gin.Context) {
+	if h.db == nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	limit, err := parseAdminListLimit(c)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+
+	ctxDB := h.db.WithContext(c.Request.Context())
+	query := ctxDB.Model(&maas.Operation{}).Where("execution_state = ?", maas.ExecStateOutcomeUnknown)
+	if orgPubID := strings.TrimSpace(c.Query("organization_id")); orgPubID != "" {
+		var org maas.Organization
+		if err := ctxDB.Where("public_id = ?", orgPubID).First(&org).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeSuccess(c, http.StatusOK, map[string]any{
+					"items": []adminOutcomeUnknownOperationItem{},
+					"total": int64(0),
+				})
+				return
+			}
+			writeError(c, maas.ErrMaaSUnavailable)
+			return
+		}
+		query = query.Where("organization_id = ?", org.ID)
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+
+	var ops []maas.Operation
+	if err := query.Order("updated_at DESC, id DESC").Limit(limit).Find(&ops).Error; err != nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+
+	orgIDs := make([]int64, 0, len(ops))
+	projIDs := make([]int64, 0, len(ops))
+	for _, op := range ops {
+		if op.OrganizationID > 0 {
+			orgIDs = append(orgIDs, op.OrganizationID)
+		}
+		if op.ProjectID > 0 {
+			projIDs = append(projIDs, op.ProjectID)
+		}
+	}
+	slices.Sort(orgIDs)
+	orgIDs = slices.Compact(orgIDs)
+	slices.Sort(projIDs)
+	projIDs = slices.Compact(projIDs)
+
+	orgPubByID := make(map[int64]string, len(orgIDs))
+	for chunk := range slices.Chunk(orgIDs, adminLookupChunkSize) {
+		var orgs []maas.Organization
+		if err := ctxDB.Select("id, public_id").Where("id IN ?", chunk).Find(&orgs).Error; err != nil {
+			writeError(c, maas.ErrMaaSUnavailable)
+			return
+		}
+		for _, org := range orgs {
+			orgPubByID[org.ID] = org.PublicID
+		}
+	}
+
+	projPubByID := make(map[int64]string, len(projIDs))
+	for chunk := range slices.Chunk(projIDs, adminLookupChunkSize) {
+		var projs []maas.Project
+		if err := ctxDB.Select("id, public_id").Where("id IN ?", chunk).Find(&projs).Error; err != nil {
+			writeError(c, maas.ErrMaaSUnavailable)
+			return
+		}
+		for _, proj := range projs {
+			projPubByID[proj.ID] = proj.PublicID
+		}
+	}
+
+	items := make([]adminOutcomeUnknownOperationItem, 0, len(ops))
+	for _, op := range ops {
+		items = append(items, adminOutcomeUnknownOperationItem{
+			PublicID:             op.PublicID,
+			OrganizationPublicID: orgPubByID[op.OrganizationID],
+			ProjectPublicID:      projPubByID[op.ProjectID],
+			Operation:            op.OperationType,
+			ModelID:              op.RequestedModel,
+			MaxChargeQuota:       op.MaxChargeQuota,
+			ExecutionState:       op.ExecutionState,
+			FundingState:         op.FundingState,
+			CreatedAt:            op.CreatedAt,
+			UpdatedAt:            op.UpdatedAt,
+		})
+	}
+	writeSuccess(c, http.StatusOK, map[string]any{
+		"items": items,
+		"total": total,
 	})
 }
 

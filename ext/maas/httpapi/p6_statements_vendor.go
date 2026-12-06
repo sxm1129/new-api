@@ -426,7 +426,7 @@ func (h *p6StatementsVendorHandler) migrateOrgLegacyBalance(c *gin.Context) {
 		return
 	}
 
-	bizKey := fmt.Sprintf("migrate:legacy:org:%d:user:%d:%s", org.ID, req.LegacyUserID, fundingSource)
+	bizKey := fmt.Sprintf("migrate:legacy:user:%d:%s", req.LegacyUserID, fundingSource)
 	chargeRef := fmt.Sprintf("legacy_user:%d:%s", req.LegacyUserID, fundingSource)
 	var existingOp maas.BillingOperation
 	if err := h.db.WithContext(c.Request.Context()).Where("business_key = ?", bizKey).First(&existingOp).Error; err != nil {

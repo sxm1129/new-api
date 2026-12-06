@@ -715,7 +715,8 @@ func (s *AssetService) OpenSignedDownload(ctx context.Context, assetPublicID, to
 }
 
 // DeleteAsset soft-deletes an asset and removes its private storage object.
-// It rejects with ErrConflict if the asset is referenced in maas_operation_assets by any non-terminal maas_operations row.
+// It rejects with ErrConflict if the asset is referenced in maas_operation_assets by any non-terminal
+// or outcome_unknown maas_operations row (outcome_unknown still awaits admin reconciliation).
 // When projectKeyID > 0 is provided, only assets belonging to that project key may be deleted (otherwise ErrNotFound).
 func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, publicID string, projectKeyID ...int64) error {
 	db, err := s.requireDB(ctx)
@@ -752,10 +753,15 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 
 		opAssetTable := OperationAsset{}.TableName()
 		opTable := Operation{}.TableName()
+		deletableTerminalExecStates := []string{
+			ExecStateSucceeded,
+			ExecStateFailed,
+			ExecStateCancelled,
+		}
 		var activeRefCount int64
 		if err := tx.Table(opAssetTable).
 			Joins("JOIN "+opTable+" ON "+opTable+".id = "+opAssetTable+".operation_id").
-			Where(opAssetTable+".asset_id = ? AND "+opTable+".execution_state NOT IN ?", asset.ID, validTerminalExecStates).
+			Where(opAssetTable+".asset_id = ? AND "+opTable+".execution_state NOT IN ?", asset.ID, deletableTerminalExecStates).
 			Count(&activeRefCount).Error; err != nil {
 			return err
 		}

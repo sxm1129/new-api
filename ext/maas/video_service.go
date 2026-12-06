@@ -78,6 +78,7 @@ type AdmitVideoInput struct {
 	InputAssetIDs     []string
 	Headers           map[string]string
 	Body              []byte
+	BudgetScopes      []BudgetScopeInput
 	Async             bool
 	ParentOperationID int64
 	RetryNo           int
@@ -189,7 +190,7 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 		return nil, err
 	}
 	if len(orderedInputAssetIDs) > 0 {
-		if _, err := loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, false); err != nil {
+		if _, err := loadAndValidateInputAssets(db, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, false); err != nil {
 			return nil, err
 		}
 	}
@@ -429,6 +430,7 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultVideoReservationTTL.Seconds()),
+		BudgetScopes:   input.BudgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -486,7 +488,7 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 	if len(orderedInputAssetIDs) > 0 || input.Async {
 		if finalizeErr := db.Transaction(func(tx *gorm.DB) error {
 			if len(orderedInputAssetIDs) > 0 {
-				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, orderedInputAssetIDs, nowUnix, true)
+				lockedAssets, err := loadAndValidateInputAssets(tx, input.Principal.OrganizationID, input.Principal.ProjectID, input.Principal.ProjectKeyID, orderedInputAssetIDs, nowUnix, true)
 				if err != nil {
 					return err
 				}

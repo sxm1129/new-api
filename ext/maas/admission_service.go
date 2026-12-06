@@ -1019,9 +1019,12 @@ func recordUsageEventTx(tx *gorm.DB, evt UsageEvent, now int64) (*UsageEvent, er
 	return &evt, nil
 }
 
-// FailAndReleaseLanguageOperation records the failed attempt (including any billable
-// provider failure cost), releases the customer's fund reservation, and transitions
-// the operation to ExecStateFailed / FundingStateReleased.
+// FailAndReleaseLanguageOperation atomically releases the customer's fund reservation
+// (treating already-expired or already-released reservations safely), transitions the
+// operation to ExecStateFailed / FundingStateReleased, and completes the failed attempt
+// (including any billable provider failure cost) inside a single database transaction
+// following global lock order:
+// BillingAccount -> FundReservation -> BudgetPeriod -> Operation -> OperationAttempt.
 func (s *AdmissionService) FailAndReleaseLanguageOperation(ctx context.Context, input FailLanguageInput) error {
 	db, err := s.requireDB(ctx)
 	if err != nil {
@@ -1060,64 +1063,94 @@ func (s *AdmissionService) FailAndReleaseLanguageOperation(ctx context.Context, 
 	if submitState == "" {
 		submitState = AttemptSubmitFailed
 	}
-	_, _, err = s.opSvc.CompleteAttempt(ctx, CompleteAttemptInput{
+	releaseReason := strings.TrimSpace(input.ReleaseReason)
+	if releaseReason == "" {
+		releaseReason = "operation_failed"
+	}
+	releaseReason = truncateText(releaseReason, 256)
+	errCode := truncateText(strings.TrimSpace(input.ErrorCode), 64)
+	errMsg := truncateText(input.ErrorMessage, maxOperationTextBytes)
+
+	completeAttemptIn := CompleteAttemptInput{
 		AttemptID:         attempt.ID,
 		SubmitState:       submitState,
 		ProviderRequestID: input.ProviderRequestID,
 		ProviderTaskID:    input.ProviderTaskID,
 		ActualCostQuota:   input.ActualCostQuota,
 		HTTPStatus:        input.HTTPStatus,
-		ErrorMessage:      input.ErrorMessage,
+		ErrorMessage:      errMsg,
 		Billable:          input.BillableFailure || input.ActualCostQuota > 0,
 		UsageSnapshot:     input.UsageSnapshot,
-	})
-	if err != nil {
-		return err
 	}
-
-	releaseReason := strings.TrimSpace(input.ReleaseReason)
-	if releaseReason == "" {
-		releaseReason = "operation_failed"
-	}
-	if _, _, err := s.ledgerSvc.ReleaseReservation(ctx, ReleaseReservationInput{
+	releaseIn := ReleaseReservationInput{
 		BusinessKey:    fmt.Sprintf("release:op:%d", op.ID),
 		OrganizationID: op.OrganizationID,
 		OperationID:    op.ID,
 		Reason:         releaseReason,
-	}); err != nil {
-		return err
 	}
 
 	nowUnix := s.currentTime().UTC().Unix()
-	errCode := strings.TrimSpace(input.ErrorCode)
-	return db.Transaction(func(tx *gorm.DB) error {
-		var lockedOp Operation
-		if err := lockForUpdate(tx).Where("id = ?", op.ID).First(&lockedOp).Error; err != nil {
-			return fmt.Errorf("%w: load operation for failure transition: %v", ErrMaaSUnavailable, err)
+	var updatedOp Operation
+	for txAttempt := range 2 {
+		err = db.Transaction(func(tx *gorm.DB) error {
+			// 1. Release reservation (locks BillingAccount -> FundReservation -> BudgetPeriod),
+			// treating already-expired or already-released reservations safely.
+			if _, relErr := s.ledgerSvc.releaseReservationOrExpiredTx(tx, releaseIn); relErr != nil {
+				return relErr
+			}
+
+			// 2. Lock Operation and transition to terminal failed/released state.
+			var lockedOp Operation
+			if err := lockForUpdate(tx).Where("id = ? AND organization_id = ?", op.ID, input.OrganizationID).First(&lockedOp).Error; err != nil {
+				return fmt.Errorf("%w: load operation for failure transition: %v", ErrMaaSUnavailable, err)
+			}
+			if slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
+				return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
+			}
+			if input.ExpectedVersion > 0 && lockedOp.Version != input.ExpectedVersion {
+				return ErrVersionConflict
+			}
+			res := tx.Model(&Operation{}).
+				Where("id = ? AND version = ?", lockedOp.ID, lockedOp.Version).
+				Updates(map[string]any{
+					"execution_state": ExecStateFailed,
+					"funding_state":   FundingStateReleased,
+					"latency_ms":      input.LatencyMs,
+					"ttft_ms":         input.TTFTMs,
+					"error_code":      errCode,
+					"version":         lockedOp.Version + 1,
+					"updated_at":      nowUnix,
+				})
+			if res.Error != nil {
+				return fmt.Errorf("%w: update failed operation: %v", ErrMaaSUnavailable, res.Error)
+			}
+			if res.RowsAffected == 0 {
+				return ErrVersionConflict
+			}
+			lockedOp.ExecutionState = ExecStateFailed
+			lockedOp.FundingState = FundingStateReleased
+			lockedOp.LatencyMs = input.LatencyMs
+			lockedOp.TTFTMs = input.TTFTMs
+			lockedOp.ErrorCode = errCode
+			lockedOp.Version++
+			lockedOp.UpdatedAt = nowUnix
+
+			// 3. Complete OperationAttempt (locks OperationAttempt) and record any billable failure cost.
+			if _, _, txErr := completeAttemptTx(tx, &lockedOp, completeAttemptIn, nowUnix); txErr != nil {
+				return txErr
+			}
+
+			updatedOp = lockedOp
+			return nil
+		})
+		if err == nil {
+			InvalidateJobStatusCache(ctx, updatedOp.OrganizationID, updatedOp.ProjectID, updatedOp.PublicID)
+			return nil
 		}
-		if slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
-			return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
+		if txAttempt == 0 && isUniqueConstraintError(err) {
+			continue
 		}
-		if input.ExpectedVersion > 0 && lockedOp.Version != input.ExpectedVersion {
-			return ErrVersionConflict
-		}
-		res := tx.Model(&Operation{}).
-			Where("id = ? AND version = ?", lockedOp.ID, lockedOp.Version).
-			Updates(map[string]any{
-				"execution_state": ExecStateFailed,
-				"funding_state":   FundingStateReleased,
-				"latency_ms":      input.LatencyMs,
-				"ttft_ms":         input.TTFTMs,
-				"error_code":      errCode,
-				"version":         lockedOp.Version + 1,
-				"updated_at":      nowUnix,
-			})
-		if res.Error != nil {
-			return fmt.Errorf("%w: update failed operation: %v", ErrMaaSUnavailable, res.Error)
-		}
-		if res.RowsAffected == 0 {
-			return ErrVersionConflict
-		}
-		return nil
-	})
+		return err
+	}
+	return nil
 }

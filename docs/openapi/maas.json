@@ -1,9 +1,9 @@
 {
   "openapi": "3.0.3",
   "info": {
-    "title": "new-api MaaS v5.0 P1+P2+P3+P4+P5+P6 API Contract",
-    "version": "5.0.0-p6",
-    "description": "Authoritative OpenAPI 3.0.3 contract for MaaS v5.0 P1+P2+P3+P4+P5+P6: Organizations & Projects (T01-T17), Isolated Project Service Keys (K01-K05), Project Model Policies & Dynamic Access (M01-M03), Public/Project Catalog (C01-C04), Platform Catalog Governance (A01-A07), P2 Prepaid Ledger, Dual-Side Pricing & Anti-Inversion, Operation Ledger, QoS Telemetry, Recovery Endpoints, Option C Admin Pickers & Stripe Checkout, P3 Private Media Assets & Standardized Async Jobs, P4 Video Async Jobs (video.generate), Cancel/Retry Lifecycle, ETag/304 Conditional Polling, Admin outcome_unknown Reconciliation, P5 Audio Async Jobs (audio.synthesize, audio.transcribe) & Audio PriceUnit Support, and P6 Immutable Monthly Customer Statements, Vendor Procurement Reconciliation (attempt/summary matching & Step-Up MFA adjustment approval), and Idempotent Legacy User Balance Migration."
+    "title": "new-api MaaS v5.0 GA API Contract",
+    "version": "5.0.0-ga",
+    "description": "Authoritative OpenAPI 3.0.3 contract for MaaS v5.0 P1+P2+P3+P4+P5+P6: Organizations & Projects (T01-T17), Isolated Project Service Keys (K01-K05), Project Model Policies & Dynamic Access (M01-M03), Public/Project Catalog (C01-C04), Platform Catalog Governance (A01-A07), P2 Prepaid Ledger, Dual-Side Pricing & Anti-Inversion, Operation Ledger, QoS Telemetry, Recovery Endpoints, Option C Admin Pickers & Stripe Checkout, P3 Private Media Assets & Standardized Async Jobs, P4 Video Async Jobs (video.generate), Cancel/Retry Lifecycle, ETag/304 Conditional Polling, Admin outcome_unknown Reconciliation, P5 Audio Async Jobs (audio.synthesize, audio.transcribe) & Audio PriceUnit Support, and P6 Immutable Monthly Customer Statements, Vendor Procurement Reconciliation (attempt/summary matching & Step-Up MFA adjustment approval), and Idempotent Legacy User Balance Migration, and GA multi-modal pre-flight estimation plus admin dead-letter outbox and outcome_unknown operation inspection."
   },
   "servers": [
     {
@@ -4258,6 +4258,75 @@
         }
       }
     },
+    "/api/maas/v1/admin/outbox/dead-letter": {
+      "get": {
+        "tags": [
+          "P2-Admin"
+        ],
+        "operationId": "listDeadLetterOutbox",
+        "summary": "List dead-letter outbox events awaiting admin replay (maas.billing:read).",
+        "security": [
+          {
+            "SessionBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dead-letter outbox events ordered by updated_at DESC, id DESC.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvelopeDeadLetterOutboxList"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "description": "Control plane and private project views must never be cached by shared caches.",
+                "schema": {
+                  "type": "string",
+                  "example": "private, no-store"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/MaaSUnavailable"
+          }
+        }
+      }
+    },
     "/api/maas/v1/admin/outbox/{event_id}/replay": {
       "post": {
         "tags": [
@@ -4309,6 +4378,75 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MaaSUnavailable"
+          }
+        }
+      }
+    },
+    "/api/maas/v1/admin/operations/outcome-unknown": {
+      "get": {
+        "tags": [
+          "P2-Admin"
+        ],
+        "operationId": "listOutcomeUnknownOperations",
+        "summary": "List operations in outcome_unknown execution state awaiting admin reconciliation (maas.billing:read).",
+        "security": [
+          {
+            "SessionBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "organization_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional organization public_id filter.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Operations in outcome_unknown execution state ordered by updated_at DESC, id DESC.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvelopeOutcomeUnknownOperationList"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "description": "Control plane and private project views must never be cached by shared caches.",
+                "schema": {
+                  "type": "string",
+                  "example": "private, no-store"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
@@ -10242,8 +10380,7 @@
       "EstimateInput": {
         "type": "object",
         "required": [
-          "model_id",
-          "estimated_prompt_tokens"
+          "model_id"
         ],
         "properties": {
           "model_id": {
@@ -10288,7 +10425,30 @@
           "image_count": {
             "type": "integer",
             "format": "int32",
-            "minimum": 0
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Optional image count for image.* cost estimation (1..10)."
+          },
+          "duration_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": -1,
+            "maximum": 300,
+            "description": "Optional video duration in seconds for video.* cost estimation (-1 for auto, or 1..300)."
+          },
+          "input_characters": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 54000,
+            "description": "Optional input character count for audio.speech / audio.synthesize cost estimation (1..54000)."
+          },
+          "audio_duration_seconds": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 7200,
+            "description": "Optional audio duration in seconds for audio.transcribe cost estimation (1..7200)."
           },
           "headers": {
             "type": "object",
@@ -14609,6 +14769,195 @@
           },
           "data": {
             "$ref": "#/components/schemas/LegacyBalanceMigrationResult"
+          }
+        }
+      },
+      "DeadLetterOutboxEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "event_type",
+          "aggregate_id",
+          "attempts",
+          "last_error",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "event_type": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "aggregate_id": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DeadLetterOutboxList": {
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterOutboxEvent"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "EnvelopeDeadLetterOutboxList": {
+        "type": "object",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "example": true
+          },
+          "message": {
+            "type": "string",
+            "example": ""
+          },
+          "code": {
+            "type": "string",
+            "description": "Optional machine-readable code."
+          },
+          "request_id": {
+            "type": "string",
+            "example": "req_01j9example"
+          },
+          "data": {
+            "$ref": "#/components/schemas/DeadLetterOutboxList"
+          }
+        }
+      },
+      "OutcomeUnknownOperationItem": {
+        "type": "object",
+        "required": [
+          "public_id",
+          "organization_public_id",
+          "project_public_id",
+          "operation",
+          "model_id",
+          "max_charge_quota",
+          "execution_state",
+          "funding_state",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "public_id": {
+            "type": "string"
+          },
+          "organization_public_id": {
+            "type": "string"
+          },
+          "project_public_id": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "max_charge_quota": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "execution_state": {
+            "type": "string",
+            "example": "outcome_unknown"
+          },
+          "funding_state": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "OutcomeUnknownOperationList": {
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutcomeUnknownOperationItem"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "EnvelopeOutcomeUnknownOperationList": {
+        "type": "object",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "example": true
+          },
+          "message": {
+            "type": "string",
+            "example": ""
+          },
+          "code": {
+            "type": "string",
+            "description": "Optional machine-readable code."
+          },
+          "request_id": {
+            "type": "string",
+            "example": "req_01j9example"
+          },
+          "data": {
+            "$ref": "#/components/schemas/OutcomeUnknownOperationList"
           }
         }
       }

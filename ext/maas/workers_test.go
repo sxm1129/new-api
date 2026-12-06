@@ -212,8 +212,9 @@ func TestStartBackgroundWorkersProcessesAndExitsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	StartBackgroundWorkers(ctx, db, BackgroundWorkerConfig{
+	waitWorkers := StartBackgroundWorkersWithWait(ctx, db, BackgroundWorkerConfig{
 		OutboxInterval:            15 * time.Millisecond,
+		VideoPollInterval:         time.Hour,
 		ReservationExpiryInterval: time.Hour,
 		WatchdogInterval:          time.Hour,
 		StuckPaymentThreshold:     5 * time.Minute,
@@ -229,6 +230,16 @@ func TestStartBackgroundWorkersProcessesAndExitsOnCancel(t *testing.T) {
 	}, 2*time.Second, 15*time.Millisecond)
 
 	cancel()
+	done := make(chan struct{})
+	go func() {
+		waitWorkers()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartBackgroundWorkersWithWait did not exit after cancel")
+	}
 }
 
 func TestRunOutboxTick_AssetTransferDisabledTransitionsDeterministically(t *testing.T) {
@@ -424,19 +435,33 @@ func formatInt64ForTest(v int64) string {
 func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 	t.Cleanup(func() { SetDefaultImageJobExecutor(nil) })
 
-	t.Run("success_settles_and_completes_outbox", func(t *testing.T) {
+	t.Run("success_settles_forwards_output_assets_and_invalidates_cache", func(t *testing.T) {
+		SetDefaultJobStatusCacheStore(NewMemoryStatusCacheStore(64))
+		t.Cleanup(func() { SetDefaultJobStatusCacheStore(nil) })
+
 		fx := setupImageJobTestFixture(t, `tier("image", fixed(0.04)) * image_count`, `tier("image", fixed(0.02)) * image_count`, 1_000_000)
 		ctx := context.Background()
 
 		var capturedReq ImageJobExecutionRequest
-		SetDefaultImageJobExecutor(func(_ context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+		var hasDeadline bool
+		SetDefaultImageJobExecutor(func(execCtx context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
 			capturedReq = req
+			_, hasDeadline = execCtx.Deadline()
 			return &ImageJobExecutionResult{
 				ProviderRequestID: "req_upstream_ok",
 				HTTPStatus:        200,
 				LatencyMs:         320,
 				ActualImageCount:  1, // upstream returned 1 of 2 requested -> partial refund
 				OutputBase64Count: 1,
+				OutputAssets: []GeneratedOutputAsset{
+					{
+						StorageKey: fmt.Sprintf("org_%d/prj_%d/op_%d_img_0.png", req.OrganizationID, req.ProjectID, req.OperationID),
+						MimeType:   "image/png",
+						SHA256:     SHA256Hex("png-bytes"),
+						Kind:       AssetKindOutput,
+						SizeBytes:  1024,
+					},
+				},
 			}, nil
 		})
 
@@ -450,6 +475,12 @@ func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		// Prime status cache with dispatching view.
+		_, err = DefaultJobStatusCache().GetOrLoad(ctx, fx.org.ID, fx.project.ID, job.ID, func(_ context.Context) (*JobView, error) {
+			return job, nil
+		})
+		require.NoError(t, err)
+
 		// Initially reserved 40_000 (2 * $0.04 * 500_000).
 		acctBefore, err := fx.ledgerSvc.EnsureAccount(ctx, fx.org.ID)
 		require.NoError(t, err)
@@ -458,6 +489,7 @@ func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
 		assert.Equal(t, 1, processed)
+		assert.True(t, hasDeadline, "image executor must be invoked with bounded RPC timeout")
 		assert.Equal(t, job.OperationID, capturedReq.OperationID)
 		assert.Equal(t, "gpt-image-1", capturedReq.UpstreamModel)
 		assert.Equal(t, 2, capturedReq.ImageCount)
@@ -467,6 +499,22 @@ func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 		assert.Equal(t, ExecStateSucceeded, op.ExecutionState)
 		assert.Equal(t, FundingStateSettled, op.FundingState)
 		assert.Equal(t, DeliveryStateReady, op.DeliveryState)
+
+		var outLinks []OperationAsset
+		require.NoError(t, fx.db.Where("operation_id = ? AND role = ?", job.OperationID, OperationAssetRoleOutput).Find(&outLinks).Error)
+		require.Len(t, outLinks, 1)
+		var outAsset Asset
+		require.NoError(t, fx.db.First(&outAsset, outLinks[0].AssetID).Error)
+		assert.Equal(t, DeliveryStateReady, outAsset.DeliveryState)
+		assert.Equal(t, "image/png", outAsset.MimeType)
+		assert.Equal(t, int64(1024), outAsset.SizeBytes)
+
+		// Cache must have been invalidated after settlement.
+		reloadedView, err := DefaultJobStatusCache().GetOrLoad(ctx, fx.org.ID, fx.project.ID, job.ID, func(_ context.Context) (*JobView, error) {
+			return &JobView{ID: job.ID, ExecutionState: op.ExecutionState, Version: op.Version}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reloadedView.ExecutionState)
 
 		var evt OutboxEvent
 		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeImageJobExecute, job.OperationID).First(&evt).Error)
@@ -512,61 +560,68 @@ func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 		assert.Equal(t, int64(1_000_000), acct.AvailableQuota)
 	})
 
-	t.Run("retryable_error_backs_off_then_dead_letters_and_releases_funds", func(t *testing.T) {
+	t.Run("submit_fence_prevents_duplicate_call_and_uncertain_error_marks_outcome_unknown", func(t *testing.T) {
 		fx := setupImageJobTestFixture(t, `tier("image", fixed(0.04)) * image_count`, `tier("image", fixed(0.02)) * image_count`, 1_000_000)
 		ctx := context.Background()
 
+		execCalls := 0
 		SetDefaultImageJobExecutor(func(_ context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			execCalls++
 			return nil, fmt.Errorf("%w: upstream 503", ErrMaaSUnavailable)
 		})
 
-		job, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		// Case 1: Uncertain ErrMaaSUnavailable after fence claim escalates to outcome_unknown with 0 blind retries.
+		job1, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
 			Principal:      fx.principal,
 			ModelID:        fx.model.PublicModelID,
 			Operation:      OperationImageGenerate,
-			IdempotencyKey: "async-exec-retry",
+			IdempotencyKey: "async-exec-uncertain",
 			ImageCount:     1,
 		})
 		require.NoError(t, err)
 
-		// Set MaxAttempts = 2 so attempt 1 retries and attempt 2 dead-letters.
-		require.NoError(t, fx.db.Model(&OutboxEvent{}).
-			Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeImageJobExecute, job.OperationID).
-			Update("max_attempts", 2).Error)
-
-		// Attempt 1: retryable error -> stays pending with backoff, funds still reserved.
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
-		assert.Equal(t, 0, processed)
+		assert.Equal(t, 1, processed)
+		assert.Equal(t, 1, execCalls)
 
-		var evt OutboxEvent
-		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeImageJobExecute, job.OperationID).First(&evt).Error)
-		assert.Equal(t, OutboxStatePending, evt.State)
-		assert.Equal(t, 1, evt.Attempts)
+		var op1 Operation
+		require.NoError(t, fx.db.First(&op1, job1.OperationID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op1.ExecutionState)
+		assert.Equal(t, FundingStateReserved, op1.FundingState)
 
-		var op Operation
-		require.NoError(t, fx.db.First(&op, job.OperationID).Error)
-		assert.Equal(t, ExecStateDispatching, op.ExecutionState)
-
-		// Make event immediately due for attempt 2 (exhausted -> dead-letter + release funds).
-		require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("id = ?", evt.ID).Update("next_run_at", time.Now().Unix()-1).Error)
-
-		processed, err = RunOutboxTick(ctx, fx.db, 20)
+		// Second tick must NOT re-invoke executor.
+		processed2, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
-		assert.Equal(t, 0, processed)
+		assert.Equal(t, 0, processed2)
+		assert.Equal(t, 1, execCalls)
 
-		require.NoError(t, fx.db.First(&evt, evt.ID).Error)
-		assert.Equal(t, OutboxStateDeadLetter, evt.State)
-		assert.Equal(t, 2, evt.Attempts)
+		// Case 2: Attempt already in submitting state (prior worker crash/lease expiry) -> 0 executor calls.
+		job2, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			IdempotencyKey: "async-exec-fence-guard",
+			ImageCount:     1,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OperationAttempt{}).
+			Where("operation_id = ?", job2.OperationID).
+			Update("submit_state", AttemptSubmitSubmitting).Error)
 
-		require.NoError(t, fx.db.First(&op, job.OperationID).Error)
-		assert.Equal(t, ExecStateFailed, op.ExecutionState)
-		assert.Equal(t, FundingStateReleased, op.FundingState)
+		processed3, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed3)
+		assert.Equal(t, 1, execCalls, "fenced image attempt must NEVER invoke executor a second time")
+
+		var op2 Operation
+		require.NoError(t, fx.db.First(&op2, job2.OperationID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op2.ExecutionState)
 
 		acct, err := fx.ledgerSvc.EnsureAccount(ctx, fx.org.ID)
 		require.NoError(t, err)
-		assert.Equal(t, int64(0), acct.ReservedQuota)
-		assert.Equal(t, int64(1_000_000), acct.AvailableQuota)
+		assert.Equal(t, int64(40_000), acct.ReservedQuota)
+		assert.Equal(t, int64(960_000), acct.AvailableQuota)
 	})
 
 	t.Run("permanent_error_fails_and_releases_immediately", func(t *testing.T) {
@@ -609,20 +664,34 @@ func TestRunOutboxTick_AsyncImageJobExecutionLifecycle(t *testing.T) {
 func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 	t.Cleanup(func() { SetDefaultAudioJobExecutor(nil) })
 
-	t.Run("success_executes_tts_and_settles_actual_usage", func(t *testing.T) {
+	t.Run("success_executes_tts_forwards_output_assets_and_invalidates_cache", func(t *testing.T) {
+		SetDefaultJobStatusCacheStore(NewMemoryStatusCacheStore(64))
+		t.Cleanup(func() { SetDefaultJobStatusCacheStore(nil) })
+
 		// Sale: $0.00002/char (10 quota/char); Cost: $0.00001/char (5 quota/char).
 		fx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 1_000_000)
 		ctx := context.Background()
 
 		var capturedReq AudioJobExecutionRequest
-		SetDefaultAudioJobExecutor(func(_ context.Context, req AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+		var hasDeadline bool
+		SetDefaultAudioJobExecutor(func(execCtx context.Context, req AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
 			capturedReq = req
+			_, hasDeadline = execCtx.Deadline()
 			return &AudioJobExecutionResult{
 				ProviderRequestID: "prov-audio-async-1",
 				HTTPStatus:        200,
 				LatencyMs:         210,
 				ActualCharacters:  600,
 				OutputAudioBytes:  48_000,
+				OutputAssets: []GeneratedOutputAsset{
+					{
+						StorageKey: fmt.Sprintf("org_%d/prj_%d/op_%d_tts.mp3", req.OrganizationID, req.ProjectID, req.OperationID),
+						MimeType:   "audio/mpeg",
+						SHA256:     SHA256Hex("mp3-bytes"),
+						Kind:       AssetKindOutput,
+						SizeBytes:  48_000,
+					},
+				},
 			}, nil
 		})
 
@@ -640,6 +709,12 @@ func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		// Prime status cache with dispatching view.
+		_, err = DefaultJobStatusCache().GetOrLoad(ctx, fx.org.ID, fx.project.ID, admitted.Operation.PublicID, func(_ context.Context) (*JobView, error) {
+			return &JobView{ID: admitted.Operation.PublicID, ExecutionState: ExecStateDispatching, Version: admitted.Operation.Version}, nil
+		})
+		require.NoError(t, err)
+
 		// Initially reserved 10,000 quota (1,000 chars * 10 quota/char).
 		acctBefore, err := fx.ledgerSvc.EnsureAccount(ctx, fx.org.ID)
 		require.NoError(t, err)
@@ -648,6 +723,7 @@ func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
 		assert.Equal(t, 1, processed)
+		assert.True(t, hasDeadline, "audio executor must be invoked with bounded RPC timeout")
 		assert.Equal(t, admitted.Operation.ID, capturedReq.OperationID)
 		assert.Equal(t, admitted.Attempt.ID, capturedReq.AttemptID)
 		assert.Equal(t, "gpt-audio-v1", capturedReq.UpstreamModel)
@@ -660,6 +736,22 @@ func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 		assert.Equal(t, ExecStateSucceeded, op.ExecutionState)
 		assert.Equal(t, FundingStateSettled, op.FundingState)
 		assert.Equal(t, DeliveryStateReady, op.DeliveryState)
+
+		var outLinks []OperationAsset
+		require.NoError(t, fx.db.Where("operation_id = ? AND role = ?", admitted.Operation.ID, OperationAssetRoleOutput).Find(&outLinks).Error)
+		require.Len(t, outLinks, 1)
+		var outAsset Asset
+		require.NoError(t, fx.db.First(&outAsset, outLinks[0].AssetID).Error)
+		assert.Equal(t, DeliveryStateReady, outAsset.DeliveryState)
+		assert.Equal(t, "audio/mpeg", outAsset.MimeType)
+		assert.Equal(t, int64(48_000), outAsset.SizeBytes)
+
+		// Cache must have been invalidated after settlement.
+		reloadedView, err := DefaultJobStatusCache().GetOrLoad(ctx, fx.org.ID, fx.project.ID, admitted.Operation.PublicID, func(_ context.Context) (*JobView, error) {
+			return &JobView{ID: admitted.Operation.PublicID, ExecutionState: op.ExecutionState, Version: op.Version}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reloadedView.ExecutionState)
 
 		var evt OutboxEvent
 		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeAudioJobExecute, admitted.Operation.ID).First(&evt).Error)
@@ -707,62 +799,71 @@ func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 		assert.Equal(t, int64(1_000_000), acct.AvailableQuota)
 	})
 
-	t.Run("retryable_error_backs_off_then_dead_letters_and_releases_funds", func(t *testing.T) {
+	t.Run("submit_fence_prevents_duplicate_call_and_uncertain_error_marks_outcome_unknown", func(t *testing.T) {
 		fx := setupAudioJobTestFixture(t, OperationAudioTranscribe, `u("audio_seconds") * 0.0002`, `u("audio_seconds") * 0.0001`, 1_000_000)
 		ctx := context.Background()
 
+		execCalls := 0
 		SetDefaultAudioJobExecutor(func(_ context.Context, _ AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			execCalls++
 			return nil, fmt.Errorf("%w: upstream 503", ErrMaaSUnavailable)
 		})
 
-		admitted, err := fx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+		// Case 1: Uncertain ErrMaaSUnavailable after fence claim escalates to outcome_unknown with 0 blind retries.
+		admitted1, err := fx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
 			Principal:            fx.principal,
 			ModelID:              fx.model.PublicModelID,
 			Operation:            OperationAudioTranscribe,
-			PayloadHash:          SHA256Hex("async-audio-retry"),
-			IdempotencyKey:       "async-audio-exec-retry",
+			PayloadHash:          SHA256Hex("async-audio-uncertain"),
+			IdempotencyKey:       "async-audio-exec-uncertain",
 			AudioDurationSeconds: 30,
 			Async:                true,
 		})
 		require.NoError(t, err)
 
-		require.NoError(t, fx.db.Model(&OutboxEvent{}).
-			Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeAudioJobExecute, admitted.Operation.ID).
-			Update("max_attempts", 2).Error)
-
-		// Attempt 1: retryable error -> stays pending with backoff, funds still reserved.
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
-		assert.Equal(t, 0, processed)
+		assert.Equal(t, 1, processed)
+		assert.Equal(t, 1, execCalls)
 
-		var evt OutboxEvent
-		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeAudioJobExecute, admitted.Operation.ID).First(&evt).Error)
-		assert.Equal(t, OutboxStatePending, evt.State)
-		assert.Equal(t, 1, evt.Attempts)
+		var op1 Operation
+		require.NoError(t, fx.db.First(&op1, admitted1.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op1.ExecutionState)
+		assert.Equal(t, FundingStateReserved, op1.FundingState)
 
-		var op Operation
-		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
-		assert.Equal(t, ExecStateDispatching, op.ExecutionState)
-
-		// Attempt 2: exhausted -> dead-letter + release funds.
-		require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("id = ?", evt.ID).Update("next_run_at", time.Now().Unix()-1).Error)
-
-		processed, err = RunOutboxTick(ctx, fx.db, 20)
+		processed2, err := RunOutboxTick(ctx, fx.db, 20)
 		require.NoError(t, err)
-		assert.Equal(t, 0, processed)
+		assert.Equal(t, 0, processed2)
+		assert.Equal(t, 1, execCalls)
 
-		require.NoError(t, fx.db.First(&evt, evt.ID).Error)
-		assert.Equal(t, OutboxStateDeadLetter, evt.State)
-		assert.Equal(t, 2, evt.Attempts)
+		// Case 2: Attempt already in submitting state (prior worker crash/lease expiry) -> 0 executor calls.
+		admitted2, err := fx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:            fx.principal,
+			ModelID:              fx.model.PublicModelID,
+			Operation:            OperationAudioTranscribe,
+			PayloadHash:          SHA256Hex("async-audio-fence"),
+			IdempotencyKey:       "async-audio-exec-fence",
+			AudioDurationSeconds: 30,
+			Async:                true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OperationAttempt{}).
+			Where("operation_id = ?", admitted2.Operation.ID).
+			Update("submit_state", AttemptSubmitSubmitting).Error)
 
-		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
-		assert.Equal(t, ExecStateFailed, op.ExecutionState)
-		assert.Equal(t, FundingStateReleased, op.FundingState)
+		processed3, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed3)
+		assert.Equal(t, 1, execCalls, "fenced audio attempt must NEVER invoke executor a second time")
+
+		var op2 Operation
+		require.NoError(t, fx.db.First(&op2, admitted2.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op2.ExecutionState)
 
 		acct, err := fx.ledgerSvc.EnsureAccount(ctx, fx.org.ID)
 		require.NoError(t, err)
-		assert.Equal(t, int64(0), acct.ReservedQuota)
-		assert.Equal(t, int64(1_000_000), acct.AvailableQuota)
+		assert.Equal(t, int64(6_000), acct.ReservedQuota)
+		assert.Equal(t, int64(994_000), acct.AvailableQuota)
 	})
 
 	t.Run("permanent_error_fails_and_releases_immediately", func(t *testing.T) {

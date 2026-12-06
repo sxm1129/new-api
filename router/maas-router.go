@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/ext/maas/httpapi"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"gorm.io/gorm"
 )
 
 func init() {
@@ -21,6 +23,27 @@ func init() {
 	maas.SetDefaultVideoJobExecutors(service.SubmitMaaSVideoJob, service.PollMaaSVideoJob, service.CancelMaaSVideoJob)
 	maas.SetDefaultAudioJobExecutor(service.ExecuteMaaSAudioJob)
 	maas.SetDefaultJobStatusCacheStore(service.NewRedisJobStatusCacheStore())
+	maas.SetDefaultLegacyUserQuotaDebiter(debitLegacyUserQuota)
+}
+
+func debitLegacyUserQuota(ctx context.Context, legacyUserID, amountQuota int64) error {
+	if model.DB == nil {
+		return maas.ErrMaaSUnavailable
+	}
+	if legacyUserID <= 0 || amountQuota <= 0 {
+		return maas.ErrInvalidInput
+	}
+	res := model.DB.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ? AND quota >= ?", legacyUserID, amountQuota).
+		Update("quota", gorm.Expr("quota - ?", amountQuota))
+	if res.Error != nil {
+		return fmt.Errorf("%w: debit legacy user quota: %v", maas.ErrMaaSUnavailable, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return maas.ErrInsufficientFunds
+	}
+	return nil
 }
 
 func listHostChannelsForMaaSAdmin(ctx context.Context, query string, limit int) ([]httpapi.ChannelPickerItem, error) {
