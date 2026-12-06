@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,13 +186,55 @@ func validateBudgetConfig(raw string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
-	var obj map[string]any
+	var obj map[string]common.RawMessage
 	if err := common.UnmarshalJsonStr(trimmed, &obj); err != nil || obj == nil {
 		return "", fmt.Errorf("%w: budget_config must be a valid JSON object", ErrInvalidInput)
 	}
+
+	parseCapField := func(key string) (int64, error) {
+		rawVal, ok := obj[key]
+		if !ok {
+			return 0, nil
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(string(rawVal)), 10, 64)
+		if err != nil || v < 0 || v > int64(common.MaxWalletQuota) {
+			return 0, fmt.Errorf("%w: budget_config.%s must be a non-negative integer", ErrInvalidInput, key)
+		}
+		return v, nil
+	}
+
+	softCap, err := parseCapField("soft_cap_quota")
+	if err != nil {
+		return "", err
+	}
+	hardCap, err := parseCapField("hard_cap_quota")
+	if err != nil {
+		return "", err
+	}
+	monthlyCap, err := parseCapField("monthly_cap_quota")
+	if err != nil {
+		return "", err
+	}
+
+	var effectiveHardCap int64
+	switch {
+	case hardCap > 0 && monthlyCap > 0:
+		effectiveHardCap = min(hardCap, monthlyCap)
+	case hardCap > 0:
+		effectiveHardCap = hardCap
+	case monthlyCap > 0:
+		effectiveHardCap = monthlyCap
+	}
+	if softCap > 0 && effectiveHardCap > 0 && softCap > effectiveHardCap {
+		return "", fmt.Errorf("%w: budget_config.soft_cap_quota (%d) must not exceed effective hard cap (%d)", ErrInvalidInput, softCap, effectiveHardCap)
+	}
+
 	encoded, err := common.Marshal(obj)
 	if err != nil {
 		return "", fmt.Errorf("%w: encode budget_config: %v", ErrInvalidInput, err)
+	}
+	if len(encoded) > ledgerMaxTextBytes {
+		return "", fmt.Errorf("%w: budget_config exceeds %d bytes", ErrInvalidInput, ledgerMaxTextBytes)
 	}
 	return string(encoded), nil
 }

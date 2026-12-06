@@ -142,6 +142,11 @@ const SAMPLE_VENDOR_PERIOD_KEY = '2026-04'
 const SAMPLE_VENDOR_IMPORT_BATCH_KEY = 'batch_2026_04_001'
 
 type ReconcileUsageMode = 'image' | 'audio_speech' | 'video' | 'audio_transcribe'
+type ManualReconcileModality =
+  | 'audio.transcribe'
+  | 'video.generate'
+  | 'image.generate'
+  | 'audio.synthesize'
 
 function resolveReconcileUsageMode(operation: string): ReconcileUsageMode {
   if (operation.startsWith('image.')) return 'image'
@@ -453,6 +458,8 @@ export function MaaSAdminPricingWatchdogPanel(
     React.useState(false)
   const [reconcileOpPublicId, setReconcileOpPublicId] = React.useState('')
   const [reconcileOpType, setReconcileOpType] = React.useState('')
+  const [reconcileManualModality, setReconcileManualModality] =
+    React.useState<ManualReconcileModality>('audio.transcribe')
   const [reconcileDecision, setReconcileDecision] =
     React.useState<OutcomeUnknownReconcileDecision>('confirm_failed_release')
   const [reconcileEvidenceNote, setReconcileEvidenceNote] = React.useState('')
@@ -913,6 +920,7 @@ export function MaaSAdminPricingWatchdogPanel(
       setReconcileOpDialogOpen(false)
       setReconcileOpPublicId('')
       setReconcileOpType('')
+      setReconcileManualModality('audio.transcribe')
       setReconcileDecision('confirm_failed_release')
       setReconcileEvidenceNote('')
       setReconcileActualDuration('')
@@ -937,6 +945,7 @@ export function MaaSAdminPricingWatchdogPanel(
     (initialOperationPublicId = '', initialOperationType = '') => {
       setReconcileOpPublicId(initialOperationPublicId)
       setReconcileOpType(initialOperationType)
+      setReconcileManualModality('audio.transcribe')
       setReconcileDecision('confirm_failed_release')
       setReconcileEvidenceNote('')
       setReconcileActualDuration('')
@@ -3144,7 +3153,11 @@ export function MaaSAdminPricingWatchdogPanel(
 
       {/* Reconcile Outcome-Unknown Operation Dialog */}
       {showOperations && (() => {
-        const reconcileUsageMode = resolveReconcileUsageMode(reconcileOpType)
+        const effectiveReconcileOpType =
+          reconcileOpType || reconcileManualModality
+        const reconcileUsageMode = resolveReconcileUsageMode(
+          effectiveReconcileOpType
+        )
         const reconcileDurationMax =
           reconcileUsageMode === 'video'
             ? MAX_RECONCILE_VIDEO_DURATION_SECONDS
@@ -3191,6 +3204,7 @@ export function MaaSAdminPricingWatchdogPanel(
               if (!open) {
                 setReconcileOpPublicId('')
                 setReconcileOpType('')
+                setReconcileManualModality('audio.transcribe')
                 setReconcileDecision('confirm_failed_release')
                 setReconcileEvidenceNote('')
                 setReconcileActualDuration('')
@@ -3288,6 +3302,42 @@ export function MaaSAdminPricingWatchdogPanel(
                   required
                 />
               </div>
+
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                reconcileOpType === '' && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-reconcile-modality'>
+                      {t('Operation Modality')}
+                    </Label>
+                    <NativeSelect
+                      id='maas-admin-reconcile-modality'
+                      aria-label={t('Operation Modality')}
+                      className='w-full'
+                      value={reconcileManualModality}
+                      onChange={(event) => {
+                        setReconcileManualModality(
+                          event.target.value as ManualReconcileModality
+                        )
+                        setReconcileActualDuration('')
+                        setReconcileActualImageCount('')
+                        setReconcileActualCharacters('')
+                      }}
+                    >
+                      <NativeSelectOption value='audio.transcribe'>
+                        {`${t('Audio Transcription')} (audio.transcribe)`}
+                      </NativeSelectOption>
+                      <NativeSelectOption value='video.generate'>
+                        {`${t('Video Generation')} (video.generate)`}
+                      </NativeSelectOption>
+                      <NativeSelectOption value='image.generate'>
+                        {`${t('Image Generation')} (image.generate)`}
+                      </NativeSelectOption>
+                      <NativeSelectOption value='audio.synthesize'>
+                        {`${t('Audio Synthesis')} (audio.synthesize)`}
+                      </NativeSelectOption>
+                    </NativeSelect>
+                  </div>
+                )}
 
               {reconcileDecision === 'confirm_succeeded_settle' &&
                 reconcileUsageMode === 'image' && (

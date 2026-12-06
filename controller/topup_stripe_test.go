@@ -541,4 +541,44 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 		assert.NotEmpty(t, capturedForm.Get("payment_intent_data[metadata][maas_org_reference_id]"))
 		assert.Equal(t, capturedForm.Get("client_reference_id"), capturedForm.Get("payment_intent_data[metadata][maas_org_reference_id]"))
 	})
+
+	t.Run("out-of-order reversal before billing account exists returns 500 for Stripe retry", func(t *testing.T) {
+		noAcctOrg := maas.Organization{
+			PublicID:    "org_stripe_no_acct_1",
+			Name:        "No Account Yet Org",
+			OwnerUserID: 302,
+			Status:      maas.StatusActive,
+			Version:     1,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		require.NoError(t, db.Create(&noAcctOrg).Error)
+
+		earlyRefund := `{"id":"evt_delta_early_ref_1","type":"charge.refunded","data":{"object":{"id":"ch_early_1","amount":1000,"amount_refunded":500,"currency":"usd","metadata":{"maas_org_id":"org_stripe_no_acct_1"}}}}`
+		rec := sendWebhook(earlyRefund)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+		// Must NOT permanently mark as failed PaymentEvent so Stripe retry succeeds after checkout.session.completed.
+		var peCount int64
+		require.NoError(t, db.Model(&maas.PaymentEvent{}).Where("provider = ? AND provider_event_id = ?", "stripe", "evt_delta_early_ref_1").Count(&peCount).Error)
+		assert.Equal(t, int64(0), peCount)
+	})
+
+	t.Run("transient DB error during reversal fallback lookup returns 500 for Stripe retry", func(t *testing.T) {
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("stripe-test:fail-fallback-bop", func(tx *gorm.DB) {
+			if tx.Statement == nil {
+				return
+			}
+			if _, ok := tx.Statement.Dest.(*maas.BillingOperation); ok {
+				tx.AddError(errors.New("transient db timeout"))
+			}
+		}))
+		defer func() {
+			require.NoError(t, db.Callback().Query().Remove("stripe-test:fail-fallback-bop"))
+		}()
+
+		disputeNoMeta := `{"id":"evt_delta_fallback_err","type":"charge.dispute.created","data":{"object":{"id":"dp_err_1","charge":"ch_delta_1","payment_intent":"pi_maas_delta_1","amount":1000,"currency":"usd","metadata":{}}}}`
+		rec := sendWebhook(disputeNoMeta)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
 }

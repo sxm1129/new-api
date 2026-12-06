@@ -410,10 +410,18 @@ func TestJobService_SettleImageOperation_OutputsOutboxAndBoundedCount(t *testing
 	require.NoError(t, fx.db.Where("event_type = ?", OutboxEventTypeAssetTransfer).Find(&transferEvents).Error)
 	require.Len(t, transferEvents, 2)
 
-	// Running outbox tick with external fetch disabled transitions assets + op deterministically without re-generating.
-	processed, err := RunOutboxTick(ctx, fx.db, 50)
-	require.NoError(t, err)
-	assert.Equal(t, 3, processed) // 1 billing.settled + 2 asset.transfer
+	// Running outbox ticks with external fetch disabled transitions assets + op deterministically without re-generating.
+	// SQLite clamps claim batch size to 2*concurrency (=2) to stay safely inside the 180s lease, so drain until empty.
+	totalProcessed := 0
+	for range 5 {
+		n, tickErr := RunOutboxTick(ctx, fx.db, 50)
+		require.NoError(t, tickErr)
+		totalProcessed += n
+		if n == 0 {
+			break
+		}
+	}
+	assert.Equal(t, 3, totalProcessed) // 1 billing.settled + 2 asset.transfer
 
 	var opAfterTick Operation
 	require.NoError(t, fx.db.First(&opAfterTick, admittedA.Operation.ID).Error)

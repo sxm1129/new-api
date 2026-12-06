@@ -567,6 +567,7 @@
     "Operation {{id}} reconciled ({{state}})": "Đã đối soát thao tác {{id}} ({{state}})",
     "Operation Details": "Chi tiết thao tác",
     "Operation ID": "ID thao tác",
+    "Operation Modality": "Phương thức thao tác",
     "Operation Public ID": "ID công khai thao tác",
     "Operation Scenario": "Kịch bản thao tác",
     "Operation Scenarios": "Kịch bản thao tác",

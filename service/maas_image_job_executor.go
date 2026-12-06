@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -273,8 +275,13 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 				cleanupWrittenAssets()
 				return nil, fmt.Errorf("%w: decode upstream image b64_json[%d]: %v", maas.ErrMaaSUnavailable, idx, decErr)
 			}
-			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_img_%d%s",
-				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, idx, imageExtensionForMime(mimeType))
+			suffix, randErr := randomMaaSOutputAssetSuffix()
+			if randErr != nil {
+				cleanupWrittenAssets()
+				return nil, fmt.Errorf("%w: generate image output storage key: %v", maas.ErrMaaSUnavailable, randErr)
+			}
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_%s_img_%d%s",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, suffix, idx, imageExtensionForMime(mimeType))
 			size, sha256Hex, putErr := storage.Put(ctx, storageKey, bytes.NewReader(decoded), maxMaaSImageResponseBytes)
 			if putErr != nil {
 				cleanupWrittenAssets()
@@ -299,6 +306,14 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 		OutputBase64Count: b64OnlyCount,
 		OutputAssets:      outputAssets,
 	}, nil
+}
+
+func randomMaaSOutputAssetSuffix() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func imageExtensionForMime(mimeType string) string {

@@ -569,6 +569,7 @@
     "Operation {{id}} reconciled ({{state}})": "操作 {{id}} を消込しました（{{state}}）",
     "Operation Details": "操作の詳細",
     "Operation ID": "操作 ID",
+    "Operation Modality": "操作モダリティ",
     "Operation Public ID": "操作公開 ID",
     "Operation Scenario": "操作シナリオ",
     "Operation Scenarios": "操作シナリオ",

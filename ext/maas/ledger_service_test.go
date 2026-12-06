@@ -2,6 +2,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -779,4 +780,172 @@ func TestLedgerSettleExpiredReservationCoversAndRecordsShortfall(t *testing.T) {
 	recon, err := svc.ReconcileAccount(ctx, acct.ID)
 	require.NoError(t, err)
 	assert.False(t, recon.Drifted)
+}
+
+func TestLedgerApplyPaymentReversalCumulativeCeiling(t *testing.T) {
+	db, svc, _ := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "Cumulative Reversal Org", 111)
+	acct, err := svc.EnsureAccount(ctx, org.ID)
+	require.NoError(t, err)
+	_, err = svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:cum:init",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+	})
+	require.NoError(t, err)
+
+	op1, err := svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:            "rev:cum:1",
+		OrganizationID:         org.ID,
+		Type:                   BillingOpTypeAdjustment,
+		RequestedQuota:         300,
+		CumulativeCeilingQuota: 300,
+		ChargeRef:              "ch_cum_1",
+		Provider:               "stripe",
+		ProviderEventID:        "evt_cum_1",
+		ProviderOrderID:        "ch_cum_1",
+		EventType:              "charge.refunded",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(300), op1.RequestedQuota)
+	assert.Equal(t, int64(300), op1.AppliedQuota)
+
+	op2, err := svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:            "rev:cum:2",
+		OrganizationID:         org.ID,
+		Type:                   BillingOpTypeAdjustment,
+		RequestedQuota:         500,
+		CumulativeCeilingQuota: 500,
+		ChargeRef:              "ch_cum_1",
+		Provider:               "stripe",
+		ProviderEventID:        "evt_cum_2",
+		ProviderOrderID:        "ch_cum_1",
+		EventType:              "charge.refunded",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(200), op2.RequestedQuota)
+	assert.Equal(t, int64(200), op2.AppliedQuota)
+
+	// New event with same cumulative ceiling (500) is an idempotent no-op without creating a new debit.
+	op3, err := svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:            "rev:cum:3",
+		OrganizationID:         org.ID,
+		Type:                   BillingOpTypeAdjustment,
+		RequestedQuota:         500,
+		CumulativeCeilingQuota: 500,
+		ChargeRef:              "ch_cum_1",
+		Provider:               "stripe",
+		ProviderEventID:        "evt_cum_3",
+		ProviderOrderID:        "ch_cum_1",
+		EventType:              "charge.refunded",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), op3.RequestedQuota)
+	assert.Equal(t, int64(0), op3.AppliedQuota)
+
+	// Replaying op2 by business key returns op2 idempotently.
+	op2Replay, err := svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:            "rev:cum:2",
+		OrganizationID:         org.ID,
+		Type:                   BillingOpTypeAdjustment,
+		RequestedQuota:         500,
+		CumulativeCeilingQuota: 500,
+		ChargeRef:              "ch_cum_1",
+		Provider:               "stripe",
+		ProviderEventID:        "evt_cum_2",
+		ProviderOrderID:        "ch_cum_1",
+		EventType:              "charge.refunded",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, op2.ID, op2Replay.ID)
+	assert.Equal(t, int64(200), op2Replay.AppliedQuota)
+
+	summary, err := svc.GetAccountSummary(ctx, org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(500), summary.Account.AvailableQuota)
+
+	recon, err := svc.ReconcileAccount(ctx, acct.ID)
+	require.NoError(t, err)
+	assert.False(t, recon.Drifted)
+}
+
+func TestLedgerDepositRetriesDeadlockError(t *testing.T) {
+	db, svc, _ := newLedgerTestService(t)
+	ctx := context.Background()
+
+	assert.True(t, isRetryableDeadlockError(errors.New("Error 1213 (40001): Deadlock found when trying to get lock")))
+	assert.True(t, isRetryableDeadlockError(errors.New("ERROR: deadlock detected (SQLSTATE 40P01)")))
+	assert.True(t, isRetryableDeadlockError(errors.New("database is locked")))
+	assert.False(t, isRetryableDeadlockError(errors.New("connection refused")))
+
+	org := createLedgerTestOrg(t, db, "Deadlock Retry Org", 112)
+	attempts := 0
+	op, replayed, err := svc.depositWithPreApplyHook(ctx, DepositInput{
+		BusinessKey:    "dep:deadlock:retry",
+		OrganizationID: org.ID,
+		AmountQuota:    250,
+	}, func(_ *gorm.DB) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("Error 1213: Deadlock found when trying to get lock")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.False(t, replayed)
+	assert.Equal(t, 2, attempts)
+	assert.Equal(t, int64(250), op.AppliedQuota)
+}
+
+func TestLedgerReserveFundsSoftCapDoesNotBlock(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "Soft Cap Org", 113)
+	proj := Project{
+		PublicID:       "proj_soft_cap_1",
+		OrganizationID: org.ID,
+		Name:           "Soft Cap Project",
+		BudgetConfig:   `{"soft_cap_quota":200,"hard_cap_quota":500}`,
+		Status:         StatusActive,
+		Version:        1,
+		CreatedAt:      clock.Unix(),
+		UpdatedAt:      clock.Unix(),
+	}
+	require.NoError(t, db.Create(&proj).Error)
+
+	_, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:softcap:init",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+	})
+	require.NoError(t, err)
+
+	scopes, err := ResolveProjectBudgetScopes(ctx, db, org.ID, proj.ID, clock.Unix())
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	assert.Equal(t, int64(200), scopes[0].SoftCapQuota)
+	assert.Equal(t, int64(500), scopes[0].HardCapQuota)
+
+	// Crossing soft_cap_quota (300 >= 200) must succeed without blocking.
+	_, _, err = svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:softcap:1",
+		OrganizationID: org.ID,
+		OperationID:    8101,
+		AmountQuota:    300,
+		BudgetScopes:   scopes,
+	})
+	require.NoError(t, err)
+
+	// Crossing hard_cap_quota (300 + 250 > 500) must still block with ErrBudgetExceeded.
+	_, _, err = svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:softcap:2",
+		OrganizationID: org.ID,
+		OperationID:    8102,
+		AmountQuota:    250,
+		BudgetScopes:   scopes,
+	})
+	assert.ErrorIs(t, err, ErrBudgetExceeded)
 }

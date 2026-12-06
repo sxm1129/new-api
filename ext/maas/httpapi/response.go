@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/maas"
@@ -34,14 +35,25 @@ type PageResponse[T any] struct {
 	Size  int   `json:"size"`
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func requestIDFromContext(c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
 	if id := c.GetString(common.RequestIdKey); id != "" {
-		return id
+		return truncateUTF8Bytes(id, 64)
 	}
-	return strings.TrimSpace(c.GetHeader(common.RequestIdKey))
+	return truncateUTF8Bytes(strings.TrimSpace(c.GetHeader(common.RequestIdKey)), 64)
 }
 
 func setPrivateNoStore(c *gin.Context) {

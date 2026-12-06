@@ -20,6 +20,10 @@ type LegacyUserQuotaDebiter func(ctx context.Context, legacyUserID, amountQuota 
 // the same database transaction as the MaaS opening-balance deposit so failures roll back atomically.
 type LegacyUserQuotaTxDebiter func(ctx context.Context, tx *gorm.DB, legacyUserID, amountQuota int64) error
 
+// LegacyUserQuotaPreTxHook runs before MigrateLegacyBalance opens its database transaction
+// (for example, to flush host batch quota updates outside any open row-lock transaction).
+type LegacyUserQuotaPreTxHook func(ctx context.Context, legacyUserID int64) error
+
 // LegacyUserQuotaPostCommit runs after a non-replayed MigrateLegacyBalance transaction commits
 // (for example, to invalidate or decrement the host's Redis user quota cache).
 type LegacyUserQuotaPostCommit func(ctx context.Context, legacyUserID, amountQuota int64)
@@ -28,6 +32,7 @@ var (
 	defaultLegacyUserQuotaDebiterMu  sync.RWMutex
 	defaultLegacyUserQuotaDebiter    LegacyUserQuotaDebiter
 	defaultLegacyUserQuotaTxDebiter  LegacyUserQuotaTxDebiter
+	defaultLegacyUserQuotaPreTxHook  LegacyUserQuotaPreTxHook
 	defaultLegacyUserQuotaPostCommit LegacyUserQuotaPostCommit
 )
 
@@ -57,6 +62,21 @@ func SetDefaultLegacyUserQuotaTxDebiter(fn LegacyUserQuotaTxDebiter) {
 func getDefaultLegacyUserQuotaTxDebiter() LegacyUserQuotaTxDebiter {
 	defaultLegacyUserQuotaDebiterMu.RLock()
 	fn := defaultLegacyUserQuotaTxDebiter
+	defaultLegacyUserQuotaDebiterMu.RUnlock()
+	return fn
+}
+
+// SetDefaultLegacyUserQuotaPreTxHook registers the pre-transaction hook invoked before
+// MigrateLegacyBalance starts the Deposit DB transaction (e.g. flushing host batch updates).
+func SetDefaultLegacyUserQuotaPreTxHook(fn LegacyUserQuotaPreTxHook) {
+	defaultLegacyUserQuotaDebiterMu.Lock()
+	defaultLegacyUserQuotaPreTxHook = fn
+	defaultLegacyUserQuotaDebiterMu.Unlock()
+}
+
+func getDefaultLegacyUserQuotaPreTxHook() LegacyUserQuotaPreTxHook {
+	defaultLegacyUserQuotaDebiterMu.RLock()
+	fn := defaultLegacyUserQuotaPreTxHook
 	defaultLegacyUserQuotaDebiterMu.RUnlock()
 	return fn
 }
@@ -1098,6 +1118,12 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 	}
 	if len(metaBytes) > MaxP6TextBytes {
 		return nil, fmt.Errorf("%w: legacy migration metadata exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
+	}
+
+	if preTxHook := getDefaultLegacyUserQuotaPreTxHook(); preTxHook != nil {
+		if err := preTxHook(ctx, input.LegacyUserID); err != nil {
+			return nil, err
+		}
 	}
 
 	var preApplyTx func(tx *gorm.DB) error

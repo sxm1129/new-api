@@ -569,6 +569,7 @@
     "Operation {{id}} reconciled ({{state}})": "Операция {{id}} сверена ({{state}})",
     "Operation Details": "Сведения об операции",
     "Operation ID": "ID операции",
+    "Operation Modality": "Модальность операции",
     "Operation Public ID": "Публичный ID операции",
     "Operation Scenario": "Сценарий операции",
     "Operation Scenarios": "Сценарии операций",

@@ -3768,4 +3768,165 @@ describe('MaaSAdminWorkspace', () => {
       )
     })
   })
+
+  test('renders manual Operation Modality selector for truncated operations and hides it when opened from a table row', async () => {
+    setupDefaultGets({
+      outcomeUnknownOps: [
+        {
+          public_id: 'op_row_video_01',
+          organization_public_id: 'org_alpha',
+          project_public_id: 'proj_one',
+          operation: 'video.generate',
+          model_id: 'sora-2',
+          max_charge_quota: 250000,
+          execution_state: 'outcome_unknown',
+          funding_state: 'reserved',
+          created_at: 1700000000,
+          updated_at: 1700000600,
+        },
+      ],
+      outcomeUnknownOpsTotal: 75,
+    })
+
+    mockRequestVerification
+      .mockResolvedValueOnce({
+        proof_token: 'proof_manual_img_01',
+        expires_at: 1700003600,
+        method: '2fa',
+        scope: 'maas.billing.operation.reconcile',
+      })
+      .mockResolvedValueOnce({
+        proof_token: 'proof_manual_tts_02',
+        expires_at: 1700003600,
+        method: '2fa',
+        scope: 'maas.billing.operation.reconcile',
+      })
+    mockedApi.post
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { id: 'op_truncated_img_51', execution_state: 'succeeded' },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { id: 'op_truncated_tts_52', execution_state: 'succeeded' },
+        },
+      })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace canReadBilling canWriteBilling />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+    expect(await screen.findByText('op_row_video_01')).toBeInTheDocument()
+
+    // 1. Opened from a table row -> Operation Modality selector is hidden (auto-selected from row)
+    fireEvent.click(screen.getByRole('button', { name: 'Reconcile' }))
+    fireEvent.change(await screen.findByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    expect(
+      screen.queryByLabelText('Operation Modality')
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByLabelText('Actual Duration (Seconds)')
+    ).toHaveAttribute('max', '300')
+    fireEvent.keyDown(document, { key: 'Escape' })
+
+    // 2. Opened manually via header button -> select image.generate and submit actual_image_count
+    fireEvent.click(
+      screen.getByRole('button', { name: /Reconcile Operation/i })
+    )
+    fireEvent.change(await screen.findByLabelText('Operation Public ID'), {
+      target: { value: 'op_truncated_img_51' },
+    })
+    expect(
+      screen.queryByLabelText('Operation Modality')
+    ).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    const modalitySelect = await screen.findByLabelText('Operation Modality')
+    expect(modalitySelect).toHaveValue('audio.transcribe')
+
+    // Switching to video.generate caps duration at 300
+    fireEvent.change(modalitySelect, { target: { value: 'video.generate' } })
+    expect(
+      screen.getByLabelText('Actual Duration (Seconds)')
+    ).toHaveAttribute('max', '300')
+
+    // Switching to image.generate shows Actual Image Count (1-10)
+    fireEvent.change(modalitySelect, { target: { value: 'image.generate' } })
+    const imgCountInput = screen.getByLabelText('Actual Image Count')
+    expect(imgCountInput).toHaveAttribute('max', '10')
+    fireEvent.change(imgCountInput, { target: { value: '4' } })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Verified 4 images for truncated operation' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_truncated_img_51/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Verified 4 images for truncated operation',
+          actual_image_count: 4,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_manual_img_01' },
+        })
+      )
+    })
+
+    // 3. Re-opening manually resets modality to audio.transcribe; select audio.synthesize -> actual_characters
+    fireEvent.click(
+      screen.getByRole('button', { name: /Reconcile Operation/i })
+    )
+    fireEvent.change(await screen.findByLabelText('Operation Public ID'), {
+      target: { value: 'op_truncated_tts_52' },
+    })
+    fireEvent.change(screen.getByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    const resetModalitySelect =
+      await screen.findByLabelText('Operation Modality')
+    expect(resetModalitySelect).toHaveValue('audio.transcribe')
+    fireEvent.change(resetModalitySelect, {
+      target: { value: 'audio.synthesize' },
+    })
+    const charsInput = screen.getByLabelText('Actual Characters')
+    expect(charsInput).toHaveAttribute('max', '100000')
+    fireEvent.change(charsInput, { target: { value: '2400' } })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Verified 2400 synthesized characters' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_truncated_tts_52/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Verified 2400 synthesized characters',
+          actual_characters: 2400,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_manual_tts_02' },
+        })
+      )
+    })
+  })
 })

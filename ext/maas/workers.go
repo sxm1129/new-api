@@ -370,6 +370,58 @@ func workerRPCConcurrency(db *gorm.DB) int {
 	return workerMaxConcurrentRPCs
 }
 
+func runWorkerBatch[T any](items []T, concurrency int, label string, fn func(T) (bool, error)) (int, []error) {
+	if concurrency <= 1 || len(items) <= 1 {
+		var (
+			processed int
+			errs      []error
+		)
+		for _, item := range items {
+			handled, err := fn(item)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if handled {
+				processed++
+			}
+		}
+		return processed, errs
+	}
+
+	var (
+		mu        sync.Mutex
+		processed int
+		errs      []error
+		wg        sync.WaitGroup
+	)
+	sem := make(chan struct{}, concurrency)
+	for _, item := range items {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					common.SysError(common.LogText("maas %s worker panic: %v", label, r))
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("worker panic: %v", r))
+					mu.Unlock()
+				}
+			}()
+			handled, err := fn(item)
+			mu.Lock()
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if handled {
+				processed++
+			}
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return processed, errs
+}
+
 // RunOutboxTick claims pending outbox events, completes internal maas.billing.settled events,
 // executes async media job and asset transfer events with bounded concurrency so claimed items
 // never outlive their lease, and marks unknown or errored events as failed for backoff retry.
@@ -377,8 +429,10 @@ func RunOutboxTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
 	if db == nil {
 		return 0, ErrMaaSUnavailable
 	}
-	if limit <= 0 || limit > workerMaxRPCClaimBatch {
-		limit = workerMaxRPCClaimBatch
+	concurrency := workerRPCConcurrency(db)
+	maxBatch := 2 * concurrency
+	if limit <= 0 || limit > maxBatch {
+		limit = maxBatch
 	}
 
 	outboxSvc := NewOutboxService(db)
@@ -388,7 +442,6 @@ func RunOutboxTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
 	}
 
 	var (
-		mu        sync.Mutex
 		processed int
 		errs      []error
 		rpcEvents []OutboxEvent
@@ -437,37 +490,9 @@ func RunOutboxTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
 		}
 	}
 
-	concurrency := workerRPCConcurrency(db)
-	if concurrency <= 1 || len(rpcEvents) <= 1 {
-		for _, evt := range rpcEvents {
-			handled, handleErr := dispatchRPCEvent(evt)
-			if handleErr != nil {
-				errs = append(errs, handleErr)
-			}
-			if handled {
-				processed++
-			}
-		}
-	} else {
-		sem := make(chan struct{}, concurrency)
-		var wg sync.WaitGroup
-		for _, evt := range rpcEvents {
-			sem <- struct{}{}
-			wg.Go(func() {
-				defer func() { <-sem }()
-				handled, handleErr := dispatchRPCEvent(evt)
-				mu.Lock()
-				if handleErr != nil {
-					errs = append(errs, handleErr)
-				}
-				if handled {
-					processed++
-				}
-				mu.Unlock()
-			})
-		}
-		wg.Wait()
-	}
+	rpcProcessed, rpcErrs := runWorkerBatch(rpcEvents, concurrency, "outbox", dispatchRPCEvent)
+	processed += rpcProcessed
+	errs = append(errs, rpcErrs...)
 
 	return processed, errors.Join(errs...)
 }
@@ -586,14 +611,12 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			OutputAssets:      res.OutputAssets,
 			Body:              []byte(req.RequestBody),
 		})
-		if settleErr != nil {
+		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
 			cleanupGeneratedOutputAssets(settleCtx, res.OutputAssets)
-			if !errors.Is(settleErr, ErrConflict) {
-				if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
-				}
-				return false, fmt.Errorf("settle image operation %d: %w", req.OperationID, settleErr)
+			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
+			return false, fmt.Errorf("settle image operation %d: %w", req.OperationID, settleErr)
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -758,14 +781,12 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			OutputAssets:          res.OutputAssets,
 			Body:                  []byte(req.RequestBody),
 		})
-		if settleErr != nil {
+		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
 			cleanupGeneratedOutputAssets(settleCtx, res.OutputAssets)
-			if !errors.Is(settleErr, ErrConflict) {
-				if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
-				}
-				return false, fmt.Errorf("settle audio operation %d: %w", req.OperationID, settleErr)
+			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
+			return false, fmt.Errorf("settle audio operation %d: %w", req.OperationID, settleErr)
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -1408,8 +1429,10 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 	if poller == nil {
 		return 0, nil
 	}
-	if limit <= 0 || limit > workerMaxRPCClaimBatch {
-		limit = workerMaxRPCClaimBatch
+	concurrency := workerRPCConcurrency(db)
+	maxBatch := 2 * concurrency
+	if limit <= 0 || limit > maxBatch {
+		limit = maxBatch
 	}
 
 	now := time.Now().UTC().Unix()
@@ -1468,45 +1491,12 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 		return 0, err
 	}
 
-	var (
-		mu        sync.Mutex
-		processed int
-		errs      []error
-	)
 	admissionSvc := NewAdmissionService(db, nil)
 	jobSvc := NewJobService(db, nil)
 
-	concurrency := workerRPCConcurrency(db)
-	if concurrency <= 1 || len(claimed) <= 1 {
-		for _, item := range claimed {
-			done, itemErr := processClaimedVideoPollItem(ctx, db, admissionSvc, jobSvc, poller, item)
-			if itemErr != nil {
-				errs = append(errs, itemErr)
-			}
-			if done {
-				processed++
-			}
-		}
-	} else {
-		sem := make(chan struct{}, concurrency)
-		var wg sync.WaitGroup
-		for _, item := range claimed {
-			sem <- struct{}{}
-			wg.Go(func() {
-				defer func() { <-sem }()
-				done, itemErr := processClaimedVideoPollItem(ctx, db, admissionSvc, jobSvc, poller, item)
-				mu.Lock()
-				if itemErr != nil {
-					errs = append(errs, itemErr)
-				}
-				if done {
-					processed++
-				}
-				mu.Unlock()
-			})
-		}
-		wg.Wait()
-	}
+	processed, errs := runWorkerBatch(claimed, concurrency, "video_poll", func(item claimedVideoPollItem) (bool, error) {
+		return processClaimedVideoPollItem(ctx, db, admissionSvc, jobSvc, poller, item)
+	})
 
 	return processed, errors.Join(errs...)
 }

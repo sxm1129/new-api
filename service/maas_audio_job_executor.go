@@ -275,8 +275,12 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 			if mediaType, _, parseErr := mime.ParseMediaType(respCT); parseErr == nil && mediaType != "" && mediaType != "application/octet-stream" {
 				mimeType = strings.ToLower(mediaType)
 			}
-			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_tts%s",
-				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, audioExtensionForMime(mimeType))
+			suffix, randErr := randomMaaSOutputAssetSuffix()
+			if randErr != nil {
+				return nil, fmt.Errorf("%w: generate tts output storage key: %v", maas.ErrMaaSUnavailable, randErr)
+			}
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_%s_tts%s",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, suffix, audioExtensionForMime(mimeType))
 			size, sha256Hex, putErr := maas.DefaultAssetStorage().Put(ctx, storageKey, bytes.NewReader(respBody), maxMaaSAudioResponseBytes)
 			if putErr != nil {
 				return nil, fmt.Errorf("%w: persist tts output asset: %v", maas.ErrMaaSUnavailable, putErr)
@@ -293,8 +297,12 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 		result.ActualDurationSeconds = parseMaaSAudioDurationSeconds(respBody)
 		parseMaaSAudioUsageTokens(respBody, result)
 		if len(respBody) > 0 {
-			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_asr.json",
-				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID)
+			suffix, randErr := randomMaaSOutputAssetSuffix()
+			if randErr != nil {
+				return nil, fmt.Errorf("%w: generate asr output storage key: %v", maas.ErrMaaSUnavailable, randErr)
+			}
+			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_%s_asr.json",
+				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, suffix)
 			size, sha256Hex, putErr := maas.DefaultAssetStorage().Put(ctx, storageKey, bytes.NewReader(respBody), maxMaaSAudioResponseBytes)
 			if putErr != nil {
 				return nil, fmt.Errorf("%w: persist asr output asset: %v", maas.ErrMaaSUnavailable, putErr)

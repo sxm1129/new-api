@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
@@ -26,8 +27,16 @@ func init() {
 	maas.SetDefaultVideoJobExecutors(service.SubmitMaaSVideoJob, service.PollMaaSVideoJob, service.CancelMaaSVideoJob)
 	maas.SetDefaultAudioJobExecutor(service.ExecuteMaaSAudioJob)
 	maas.SetDefaultJobStatusCacheStore(service.NewRedisJobStatusCacheStore())
+	maas.SetDefaultLegacyUserQuotaPreTxHook(flushLegacyUserQuotaBeforeMigration)
 	maas.SetDefaultLegacyUserQuotaTxDebiter(debitLegacyUserQuotaTx)
 	maas.SetDefaultLegacyUserQuotaPostCommit(invalidateLegacyUserQuotaCache)
+}
+
+func flushLegacyUserQuotaBeforeMigration(_ context.Context, _ int64) error {
+	if common.BatchUpdateEnabled {
+		model.FlushBatchUpdate()
+	}
+	return nil
 }
 
 func debitLegacyUserQuotaTx(ctx context.Context, tx *gorm.DB, legacyUserID, amountQuota int64) error {
@@ -39,9 +48,6 @@ func debitLegacyUserQuotaTx(ctx context.Context, tx *gorm.DB, legacyUserID, amou
 	}
 	if legacyUserID <= 0 || amountQuota <= 0 {
 		return maas.ErrInvalidInput
-	}
-	if common.BatchUpdateEnabled && tx.Dialector != nil && tx.Dialector.Name() != "sqlite" {
-		model.FlushBatchUpdate()
 	}
 	res := tx.WithContext(ctx).
 		Model(&model.User{}).
@@ -65,9 +71,22 @@ func invalidateLegacyUserQuotaCache(ctx context.Context, legacyUserID, _ int64) 
 	}
 }
 
+func truncateAuditUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func recordMaaSControlAudit(ctx context.Context, actorUserID int, method, path string, statusCode int, requestID string) {
-	if model.DB == nil || model.LOG_DB == nil {
-		common.SysLog(common.LogText("maas control audit: actor_user_id=%d method=%s path=%s status=%d request_id=%s", actorUserID, method, path, statusCode, requestID))
+	route := truncateAuditUTF8Bytes(path, 255)
+	requestID = truncateAuditUTF8Bytes(strings.TrimSpace(requestID), 64)
+	if actorUserID <= 0 || model.DB == nil || model.LOG_DB == nil {
+		common.SysLog(common.LogText("maas control audit: actor_user_id=%d method=%s path=%s status=%d request_id=%s", actorUserID, method, route, statusCode, requestID))
 		return
 	}
 
@@ -75,16 +94,9 @@ func recordMaaSControlAudit(ctx context.Context, actorUserID int, method, path s
 		actorRole int
 		username  string
 	)
-	if actorUserID > 0 {
-		if user, err := model.GetUserById(actorUserID, false); err == nil && user != nil {
-			actorRole = user.Role
-			username = user.Username
-		}
-	}
-
-	route := path
-	if len(route) > 255 {
-		route = route[:255]
+	if user, err := model.GetUserById(actorUserID, false); err == nil && user != nil {
+		actorRole = user.Role
+		username = user.Username
 	}
 
 	model.RecordAuditLog(nil, model.AuditLog{

@@ -570,6 +570,7 @@
     "Operation {{id}} reconciled ({{state}})": "Opération {{id}} réconciliée ({{state}})",
     "Operation Details": "Détails de l'opération",
     "Operation ID": "ID d'opération",
+    "Operation Modality": "Modalité d'opération",
     "Operation Public ID": "ID public de l'opération",
     "Operation Scenario": "Scénario d'opération",
     "Operation Scenarios": "Scénarios d’opération",

@@ -164,8 +164,6 @@ func ResolveProjectBudgetScopes(ctx context.Context, db *gorm.DB, orgID, project
 		effectiveCap = cfg.HardCapQuota
 	case cfg.MonthlyCapQuota > 0:
 		effectiveCap = cfg.MonthlyCapQuota
-	default:
-		return nil, nil
 	}
 	if effectiveCap > int64(common.MaxWalletQuota) {
 		effectiveCap = int64(common.MaxWalletQuota)
@@ -174,6 +172,9 @@ func ResolveProjectBudgetScopes(ctx context.Context, db *gorm.DB, orgID, project
 	var softCap int64
 	if cfg.SoftCapQuota > 0 {
 		softCap = min(cfg.SoftCapQuota, int64(common.MaxWalletQuota))
+	}
+	if effectiveCap == 0 && softCap == 0 {
+		return nil, nil
 	}
 
 	if nowUnix <= 0 {
@@ -244,21 +245,22 @@ type RefundChargeInput struct {
 
 // PaymentReversalInput defines an idempotent refund/chargeback/dispute debit against available balance.
 type PaymentReversalInput struct {
-	BusinessKey     string `json:"business_key"`
-	OrganizationID  int64  `json:"organization_id"`
-	Type            string `json:"type,omitempty"`
-	RequestedQuota  int64  `json:"requested_quota"`
-	ChargeRef       string `json:"charge_ref,omitempty"`
-	FreezeAccount   bool   `json:"freeze_account,omitempty"`
-	FreezeReason    string `json:"freeze_reason,omitempty"`
-	Currency        string `json:"currency,omitempty"`
-	SourceAmount    string `json:"source_amount,omitempty"`
-	Metadata        string `json:"metadata,omitempty"`
-	Provider        string `json:"provider,omitempty"`
-	ProviderEventID string `json:"provider_event_id,omitempty"`
-	ProviderOrderID string `json:"provider_order_id,omitempty"`
-	EventType       string `json:"event_type,omitempty"`
-	Payload         string `json:"payload,omitempty"`
+	BusinessKey            string `json:"business_key"`
+	OrganizationID         int64  `json:"organization_id"`
+	Type                   string `json:"type,omitempty"`
+	RequestedQuota         int64  `json:"requested_quota"`
+	CumulativeCeilingQuota int64  `json:"cumulative_ceiling_quota,omitempty"`
+	ChargeRef              string `json:"charge_ref,omitempty"`
+	FreezeAccount          bool   `json:"freeze_account,omitempty"`
+	FreezeReason           string `json:"freeze_reason,omitempty"`
+	Currency               string `json:"currency,omitempty"`
+	SourceAmount           string `json:"source_amount,omitempty"`
+	Metadata               string `json:"metadata,omitempty"`
+	Provider               string `json:"provider,omitempty"`
+	ProviderEventID        string `json:"provider_event_id,omitempty"`
+	ProviderOrderID        string `json:"provider_order_id,omitempty"`
+	EventType              string `json:"event_type,omitempty"`
+	Payload                string `json:"payload,omitempty"`
 }
 
 // ReconciliationResult reports the comparison between a BillingAccount's stored balances,
@@ -533,11 +535,12 @@ func (s *LedgerService) depositWithPreApplyHook(
 		return nil, false, err
 	}
 
+	const maxDepositAttempts = 3
 	var (
 		result   BillingOperation
 		replayed bool
 	)
-	for attempt := range 2 {
+	for attempt := range maxDepositAttempts {
 		replayed = false
 		err = db.Transaction(func(tx *gorm.DB) error {
 			existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
@@ -708,6 +711,12 @@ func (s *LedgerService) depositWithPreApplyHook(
 		if err == nil {
 			return &result, replayed, nil
 		}
+		if isRetryableDeadlockError(err) {
+			if attempt < maxDepositAttempts-1 {
+				continue
+			}
+			return nil, false, err
+		}
 		if !isUniqueConstraintError(err) {
 			return nil, false, err
 		}
@@ -744,8 +753,8 @@ func (s *LedgerService) depositWithPreApplyHook(
 			}
 		}
 
-		// Neither business_key nor payment_event existed (e.g. concurrent ensureAccountTx race); retry once.
-		if attempt == 0 {
+		// Neither business_key nor payment_event existed (e.g. concurrent ensureAccountTx race); retry within bound.
+		if attempt < maxDepositAttempts-1 {
 			continue
 		}
 		return nil, false, err
@@ -914,11 +923,21 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 		return nil, nil, err
 	}
 
+	type softCapWarning struct {
+		scopeType string
+		scopeID   int64
+		periodKey string
+		softCap   int64
+		projected int64
+		hardCap   int64
+	}
 	var (
-		resResult FundReservation
-		opResult  BillingOperation
+		resResult       FundReservation
+		opResult        BillingOperation
+		softCapWarnings []softCapWarning
 	)
 	err = db.Transaction(func(tx *gorm.DB) error {
+		softCapWarnings = nil
 		existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
 		if err != nil {
 			return err
@@ -1042,6 +1061,16 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 			}
 			if usedErr != nil || projErr != nil {
 				return fmt.Errorf("%w: budget period quota overflow", ErrInvalidInput)
+			}
+			if scope.SoftCapQuota > 0 && used < scope.SoftCapQuota && projected >= scope.SoftCapQuota {
+				softCapWarnings = append(softCapWarnings, softCapWarning{
+					scopeType: scope.ScopeType,
+					scopeID:   scope.ScopeID,
+					periodKey: scope.PeriodKey,
+					softCap:   scope.SoftCapQuota,
+					projected: projected,
+					hardCap:   effectiveLimit,
+				})
 			}
 
 			nextPeriodReserved, err := ledgerSafeAddQuota(period.ReservedQuota, input.AmountQuota)
@@ -1173,6 +1202,12 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 			}
 		}
 		return nil, nil, err
+	}
+	for _, w := range softCapWarnings {
+		common.SysLog(common.LogText(
+			"maas budget soft_cap_quota crossed: org_id=%d scope_type=%s scope_id=%d period_key=%s projected_quota=%d soft_cap_quota=%d hard_cap_quota=%d operation_id=%d",
+			input.OrganizationID, w.scopeType, w.scopeID, w.periodKey, w.projected, w.softCap, w.hardCap, input.OperationID,
+		))
 	}
 	return &resResult, &opResult, nil
 }
@@ -2309,6 +2344,9 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 	if input.RequestedQuota <= 0 || input.RequestedQuota > int64(common.MaxWalletQuota) {
 		return nil, fmt.Errorf("%w: requested_quota must be between 1 and %d", ErrInvalidInput, int64(common.MaxWalletQuota))
 	}
+	if input.CumulativeCeilingQuota < 0 || input.CumulativeCeilingQuota > int64(common.MaxWalletQuota) {
+		return nil, fmt.Errorf("%w: cumulative_ceiling_quota must be between 0 and %d", ErrInvalidInput, int64(common.MaxWalletQuota))
+	}
 	if len(input.Metadata) > ledgerMaxTextBytes || len(input.Payload) > ledgerMaxTextBytes {
 		return nil, fmt.Errorf("%w: metadata or payload exceeds %d bytes", ErrInvalidInput, ledgerMaxTextBytes)
 	}
@@ -2353,25 +2391,27 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 	}
 
 	intentHash, err := ledgerComputeIntentHash(struct {
-		OpType          string `json:"op_type"`
-		OrganizationID  int64  `json:"organization_id"`
-		RequestedQuota  int64  `json:"requested_quota"`
-		ChargeRef       string `json:"charge_ref"`
-		FreezeAccount   bool   `json:"freeze_account"`
-		FreezeReason    string `json:"freeze_reason"`
-		Provider        string `json:"provider"`
-		ProviderEventID string `json:"provider_event_id"`
-		ProviderOrderID string `json:"provider_order_id"`
+		OpType                 string `json:"op_type"`
+		OrganizationID         int64  `json:"organization_id"`
+		RequestedQuota         int64  `json:"requested_quota"`
+		CumulativeCeilingQuota int64  `json:"cumulative_ceiling_quota,omitempty"`
+		ChargeRef              string `json:"charge_ref"`
+		FreezeAccount          bool   `json:"freeze_account"`
+		FreezeReason           string `json:"freeze_reason"`
+		Provider               string `json:"provider"`
+		ProviderEventID        string `json:"provider_event_id"`
+		ProviderOrderID        string `json:"provider_order_id"`
 	}{
-		OpType:          opType,
-		OrganizationID:  input.OrganizationID,
-		RequestedQuota:  input.RequestedQuota,
-		ChargeRef:       chargeRef,
-		FreezeAccount:   input.FreezeAccount,
-		FreezeReason:    freezeReason,
-		Provider:        provider,
-		ProviderEventID: providerEventID,
-		ProviderOrderID: providerOrderID,
+		OpType:                 opType,
+		OrganizationID:         input.OrganizationID,
+		RequestedQuota:         input.RequestedQuota,
+		CumulativeCeilingQuota: input.CumulativeCeilingQuota,
+		ChargeRef:              chargeRef,
+		FreezeAccount:          input.FreezeAccount,
+		FreezeReason:           freezeReason,
+		Provider:               provider,
+		ProviderEventID:        providerEventID,
+		ProviderOrderID:        providerOrderID,
 	})
 	if err != nil {
 		return nil, err
@@ -2401,7 +2441,8 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 				return fmt.Errorf("%w: load payment event: %v", ErrMaaSUnavailable, peErr)
 			}
 			if peErr == nil {
-				if pe.OrganizationID != input.OrganizationID || pe.AmountQuota != input.RequestedQuota || pe.EventType != eventType {
+				amountMismatch := pe.AmountQuota != input.RequestedQuota && !(input.CumulativeCeilingQuota > 0 && pe.AmountQuota >= 0 && pe.AmountQuota <= input.CumulativeCeilingQuota)
+				if pe.OrganizationID != input.OrganizationID || amountMismatch || pe.EventType != eventType {
 					return ErrBillingIntentMismatch
 				}
 				if pe.BillingOperationID > 0 {
@@ -2440,11 +2481,53 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			return fmt.Errorf("%w: reversal currency %s does not match billing account currency %s", ErrInvalidInput, currencyInput, acctCurrency)
 		}
 
-		applied := min(acct.AvailableQuota, input.RequestedQuota)
+		effectiveRequested := input.RequestedQuota
+		if input.CumulativeCeilingQuota > 0 && chargeRef != "" {
+			var priorAgg struct {
+				AlreadyReversedQuota int64 `gorm:"column:already_reversed_quota"`
+			}
+			if err := tx.Table(BillingOperation{}.TableName()).
+				Select("COALESCE(SUM(requested_quota), 0) AS already_reversed_quota").
+				Where(
+					"organization_id = ? AND type = ? AND charge_ref = ? AND state IN ?",
+					acct.OrganizationID,
+					opType,
+					chargeRef,
+					[]string{BillingOpStateApplied, BillingOpStateReconcile},
+				).
+				Scan(&priorAgg).Error; err != nil {
+				return fmt.Errorf("%w: aggregate prior payment reversals: %v", ErrMaaSUnavailable, err)
+			}
+			delta := input.CumulativeCeilingQuota - priorAgg.AlreadyReversedQuota
+			if delta <= 0 {
+				currency := currencyInput
+				if currency == "" {
+					currency = acctCurrency
+				}
+				result = BillingOperation{
+					BusinessKey:    businessKey,
+					OrganizationID: acct.OrganizationID,
+					AccountID:      acct.ID,
+					Type:           opType,
+					IntentHash:     intentHash,
+					ChargeRef:      chargeRef,
+					RequestedQuota: 0,
+					AppliedQuota:   0,
+					UncoveredQuota: 0,
+					Currency:       currency,
+					SourceAmount:   sourceAmount,
+					State:          BillingOpStateApplied,
+				}
+				return nil
+			}
+			effectiveRequested = delta
+		}
+
+		applied := min(acct.AvailableQuota, effectiveRequested)
 		if applied < 0 {
 			applied = 0
 		}
-		uncovered := input.RequestedQuota - applied
+		uncovered := effectiveRequested - applied
 		shouldFreeze := uncovered > 0 || input.FreezeAccount
 
 		opState := BillingOpStateApplied
@@ -2506,7 +2589,7 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			Type:           opType,
 			IntentHash:     intentHash,
 			ChargeRef:      chargeRef,
-			RequestedQuota: input.RequestedQuota,
+			RequestedQuota: effectiveRequested,
 			AppliedQuota:   applied,
 			UncoveredQuota: uncovered,
 			Currency:       currency,
@@ -2556,7 +2639,7 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 					ProviderOrderID:    providerOrderID,
 					OrganizationID:     acct.OrganizationID,
 					EventType:          eventType,
-					AmountQuota:        input.RequestedQuota,
+					AmountQuota:        effectiveRequested,
 					Currency:           currency,
 					SourceAmount:       sourceAmount,
 					Payload:            input.Payload,
@@ -2589,7 +2672,8 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			if provider != "" {
 				var pe PaymentEvent
 				if peErr := db.Where("provider = ? AND provider_event_id = ?", provider, providerEventID).First(&pe).Error; peErr == nil {
-					if pe.OrganizationID != input.OrganizationID || pe.AmountQuota != input.RequestedQuota || pe.EventType != eventType {
+					amountMismatch := pe.AmountQuota != input.RequestedQuota && !(input.CumulativeCeilingQuota > 0 && pe.AmountQuota >= 0 && pe.AmountQuota <= input.CumulativeCeilingQuota)
+					if pe.OrganizationID != input.OrganizationID || amountMismatch || pe.EventType != eventType {
 						return nil, ErrBillingIntentMismatch
 					}
 					if (pe.State == PaymentEventStateApplied || pe.State == PaymentEventStateReconcile) && pe.BillingOperationID > 0 {
@@ -3075,4 +3159,16 @@ func ledgerSafeAddQuota(a, b int64) (int64, error) {
 		return 0, fmt.Errorf("%w: quota exceeds max wallet quota %d", ErrInvalidInput, int64(common.MaxWalletQuota))
 	}
 	return sum, nil
+}
+
+func isRetryableDeadlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "error 1213") ||
+		strings.Contains(msg, "deadlock found") ||
+		strings.Contains(msg, "sqlstate 40p01") ||
+		strings.Contains(msg, "deadlock detected") ||
+		strings.Contains(msg, "database is locked")
 }

@@ -1558,7 +1558,113 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 		assert.Equal(t, OutboxStateCompleted, evt.State)
 	})
 
-	t.Run("orphan_output_assets_deleted_on_settle_error", func(t *testing.T) {
+	t.Run("conflict_settle_preserves_output_assets_for_image_and_audio", func(t *testing.T) {
+		ctx := context.Background()
+		store := DefaultAssetStorage()
+		require.NotNil(t, store)
+
+		// Image ErrConflict must preserve generated output asset and complete outbox cleanly.
+		imgFx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		prevImgExec := getDefaultImageJobExecutor()
+		t.Cleanup(func() { SetDefaultImageJobExecutor(prevImgExec) })
+
+		imgKey := fmt.Sprintf("org_1/prj_1/conflict_img_%d.png", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), imgKey) })
+		SetDefaultImageJobExecutor(func(callCtx context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, imgKey, bytes.NewReader([]byte("png-bytes")), 1024)
+			require.NoError(t, putErr)
+			require.NoError(t, imgFx.db.Model(&Operation{}).
+				Where("id = ?", req.OperationID).
+				Update("execution_state", ExecStateFailed).Error)
+			return &ImageJobExecutionResult{
+				HTTPStatus:        200,
+				ActualImageCount:  1,
+				OutputBase64Count: 1,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: imgKey,
+					MimeType:   "image/png",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		imgAdmitted, err := imgFx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      imgFx.principal,
+			ModelID:        imgFx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-conflict-preserve"),
+			IdempotencyKey: "img-conflict-preserve",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+
+		processed, err := RunOutboxTick(ctx, imgFx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		rc, openErr := store.Open(ctx, imgKey)
+		require.NoError(t, openErr, "image output asset must NOT be deleted on ErrConflict")
+		_ = rc.Close()
+
+		var imgEvt OutboxEvent
+		require.NoError(t, imgFx.db.Where("aggregate_id = ? AND event_type = ?", imgAdmitted.Operation.ID, OutboxEventTypeImageJobExecute).First(&imgEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, imgEvt.State)
+
+		// Audio ErrConflict must preserve generated output asset and complete outbox cleanly.
+		audFx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 500_000)
+		prevAudExec := getDefaultAudioJobExecutor()
+		t.Cleanup(func() { SetDefaultAudioJobExecutor(prevAudExec) })
+
+		audKey := fmt.Sprintf("org_1/prj_1/conflict_aud_%d.mp3", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), audKey) })
+		SetDefaultAudioJobExecutor(func(callCtx context.Context, req AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, audKey, bytes.NewReader([]byte("mp3-bytes")), 1024)
+			require.NoError(t, putErr)
+			require.NoError(t, audFx.db.Model(&Operation{}).
+				Where("id = ?", req.OperationID).
+				Update("execution_state", ExecStateFailed).Error)
+			return &AudioJobExecutionResult{
+				HTTPStatus:       200,
+				ActualCharacters: 100,
+				OutputAudioBytes: size,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: audKey,
+					MimeType:   "audio/mpeg",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		audAdmitted, err := audFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       audFx.principal,
+			ModelID:         audFx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("aud-conflict-preserve"),
+			IdempotencyKey:  "aud-conflict-preserve",
+			InputCharacters: 100,
+			Async:           true,
+		})
+		require.NoError(t, err)
+
+		audProcessed, err := RunOutboxTick(ctx, audFx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, audProcessed)
+
+		audRC, audOpenErr := store.Open(ctx, audKey)
+		require.NoError(t, audOpenErr, "audio output asset must NOT be deleted on ErrConflict")
+		_ = audRC.Close()
+
+		var audEvt OutboxEvent
+		require.NoError(t, audFx.db.Where("aggregate_id = ? AND event_type = ?", audAdmitted.Operation.ID, OutboxEventTypeAudioJobExecute).First(&audEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, audEvt.State)
+	})
+
+	t.Run("orphan_output_assets_deleted_on_non_conflict_settle_error", func(t *testing.T) {
 		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
 		ctx := context.Background()
 
@@ -1570,15 +1676,12 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 
 		orphanKey := fmt.Sprintf("org_1/prj_1/orphan_img_%d.png", time.Now().UnixNano())
 		t.Cleanup(func() { _ = store.Delete(context.Background(), orphanKey) })
-		SetDefaultImageJobExecutor(func(callCtx context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+		SetDefaultImageJobExecutor(func(callCtx context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
 			size, sha, putErr := store.Put(callCtx, orphanKey, bytes.NewReader([]byte("png-bytes")), 1024)
 			require.NoError(t, putErr)
-			// Simulate concurrent terminal failure before settlement runs.
-			require.NoError(t, fx.db.Model(&Operation{}).
-				Where("id = ?", req.OperationID).
-				Update("execution_state", ExecStateFailed).Error)
 			return &ImageJobExecutionResult{
 				HTTPStatus:        200,
+				LatencyMs:         -1, // triggers ErrInvalidInput (non-conflict) during SettleImageOperation
 				ActualImageCount:  1,
 				OutputBase64Count: 1,
 				OutputAssets: []GeneratedOutputAsset{{
@@ -1603,14 +1706,14 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 		require.NoError(t, err)
 
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
-		require.NoError(t, err)
-		assert.Equal(t, 1, processed)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		assert.Equal(t, 0, processed)
 
 		_, openErr := store.Open(ctx, orphanKey)
-		assert.Error(t, openErr, "orphan storage object must be deleted when settlement fails")
+		assert.Error(t, openErr, "orphan storage object must be deleted when settlement fails with non-conflict error")
 	})
 
-	t.Run("lease_constants_and_batch_cap", func(t *testing.T) {
+	t.Run("lease_constants_and_sqlite_batch_cap", func(t *testing.T) {
 		assert.Equal(t, 180*time.Second, workerOutboxLease)
 		assert.Equal(t, 180*time.Second, videoPollLease)
 
@@ -1618,6 +1721,10 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 		require.NoError(t, MigrateMaaS(db))
 		ctx := context.Background()
 		now := time.Now().UTC().Unix()
+
+		assert.Equal(t, 1, workerRPCConcurrency(db))
+		expectedMaxBatch := 2 * workerRPCConcurrency(db)
+		assert.Equal(t, 2, expectedMaxBatch)
 
 		for i := range 10 {
 			evt := OutboxEvent{
@@ -1639,7 +1746,22 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 
 		processed, err := RunOutboxTick(ctx, db, 50)
 		require.NoError(t, err)
-		assert.Equal(t, workerMaxRPCClaimBatch, processed)
+		assert.Equal(t, expectedMaxBatch, processed)
+	})
+
+	t.Run("concurrent_worker_batch_recovers_executor_panic", func(t *testing.T) {
+		items := []int{1, 2, 3, 4, 5, 6}
+		processed, errs := runWorkerBatch(items, 4, "outbox_test", func(v int) (bool, error) {
+			if v == 2 || v == 5 {
+				panic(fmt.Sprintf("boom-%d", v))
+			}
+			return true, nil
+		})
+		assert.Equal(t, 4, processed)
+		require.Len(t, errs, 2)
+		for _, err := range errs {
+			assert.Contains(t, err.Error(), "worker panic: boom-")
+		}
 	})
 }
 

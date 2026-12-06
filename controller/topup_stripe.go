@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -512,26 +513,27 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	if maasOrgPublicID == "" && model.DB != nil {
 		candidates := make([]string, 0, 3)
 		for _, ref := range []string{paymentIntentID, chargeID, objectID} {
-			if ref != "" && !strings.Contains(ref, " ") {
-				dup := false
-				for _, c := range candidates {
-					if c == ref {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					candidates = append(candidates, ref)
-				}
+			if ref != "" && !strings.Contains(ref, " ") && !slices.Contains(candidates, ref) {
+				candidates = append(candidates, ref)
 			}
 		}
 		if len(candidates) > 0 {
 			var depOp maas.BillingOperation
-			if err := model.DB.WithContext(ctx).
+			depErr := model.DB.WithContext(ctx).
 				Where("type = ? AND charge_ref IN ?", maas.BillingOpTypeDeposit, candidates).
 				Order("id DESC").
-				First(&depOp).Error; err == nil && depOp.OrganizationID > 0 {
-				if orgErr := model.DB.WithContext(ctx).Where("id = ?", depOp.OrganizationID).First(&org).Error; orgErr == nil {
+				First(&depOp).Error
+			if depErr != nil && !errors.Is(depErr, gorm.ErrRecordNotFound) {
+				logger.LogError(ctx, common.LogText("Stripe reversal fallback deposit lookup failed event_type=%s event_id=%s client_ip=%s error=%q", string(event.Type), event.ID, callerIp, depErr.Error()))
+				return depErr
+			}
+			if depErr == nil && depOp.OrganizationID > 0 {
+				orgErr := model.DB.WithContext(ctx).Where("id = ?", depOp.OrganizationID).First(&org).Error
+				if orgErr != nil && !errors.Is(orgErr, gorm.ErrRecordNotFound) {
+					logger.LogError(ctx, common.LogText("Stripe reversal fallback organization lookup failed org_id=%d event_type=%s event_id=%s client_ip=%s error=%q", depOp.OrganizationID, string(event.Type), event.ID, callerIp, orgErr.Error()))
+					return orgErr
+				}
+				if orgErr == nil {
 					maasOrgPublicID = org.PublicID
 					orgLoaded = true
 				}
@@ -661,71 +663,30 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	}
 
 	requestedQuota := int64(quota)
+	var cumulativeCeilingQuota int64
 	if event.Type == stripe.EventTypeChargeRefunded {
-		if chargeRef != "" {
-			lockKey := "maas_refund:" + chargeRef
-			LockOrder(lockKey)
-			defer UnlockOrder(lockKey)
-		}
-
-		// Idempotent replay check before computing incremental delta.
-		var existingOp maas.BillingOperation
-		if err := model.DB.WithContext(ctx).Where("business_key = ?", businessKey).First(&existingOp).Error; err == nil {
-			logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund already processed org_public_id=%s org_id=%d event_id=%s charge_ref=%s client_ip=%s", maasOrgPublicID, org.ID, eventID, chargeRef, callerIp))
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			logger.LogError(ctx, common.LogText("Stripe MaaS org refund lookup failed org_public_id=%s org_id=%d event_id=%s error=%q", maasOrgPublicID, org.ID, eventID, err.Error()))
-			return err
-		}
-
-		if chargeRef != "" {
-			var priorAgg struct {
-				AlreadyReversedQuota int64 `gorm:"column:already_reversed_quota"`
-			}
-			if err := model.DB.WithContext(ctx).
-				Table(maas.BillingOperation{}.TableName()).
-				Select("COALESCE(SUM(requested_quota), 0) AS already_reversed_quota").
-				Where(
-					"organization_id = ? AND type = ? AND charge_ref = ? AND state IN ?",
-					org.ID,
-					maas.BillingOpTypeAdjustment,
-					chargeRef,
-					[]string{maas.BillingOpStateApplied, maas.BillingOpStateReconcile},
-				).
-				Scan(&priorAgg).Error; err != nil {
-				logger.LogError(ctx, common.LogText("Stripe MaaS org refund prior sum failed org_public_id=%s org_id=%d charge_ref=%s event_id=%s error=%q", maasOrgPublicID, org.ID, chargeRef, eventID, err.Error()))
-				return err
-			}
-			deltaQuota := int64(quota) - priorAgg.AlreadyReversedQuota
-			if deltaQuota <= 0 {
-				logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund delta is non-positive, idempotent no-op org_public_id=%s org_id=%d charge_ref=%s event_id=%s cumulative=%d already_reversed=%d client_ip=%s", maasOrgPublicID, org.ID, chargeRef, eventID, quota, priorAgg.AlreadyReversedQuota, callerIp))
-				return nil
-			}
-			requestedQuota = deltaQuota
-			if common.QuotaPerUnit > 0 {
-				sourceAmountStr = decimal.NewFromInt(deltaQuota).Div(decimal.NewFromFloat(common.QuotaPerUnit)).StringFixed(2)
-			}
-		}
+		cumulativeCeilingQuota = int64(quota)
 	}
 
 	bop, err := ledgerSvc.ApplyPaymentReversal(ctx, maas.PaymentReversalInput{
-		BusinessKey:     businessKey,
-		OrganizationID:  org.ID,
-		Type:            reversalType,
-		RequestedQuota:  requestedQuota,
-		ChargeRef:       chargeRef,
-		FreezeAccount:   freezeAccount,
-		FreezeReason:    freezeReason,
-		Currency:        currency,
-		SourceAmount:    sourceAmountStr,
-		Provider:        "stripe",
-		ProviderEventID: eventID,
-		ProviderOrderID: providerOrderID,
-		EventType:       string(event.Type),
-		Payload:         auditPayload,
+		BusinessKey:            businessKey,
+		OrganizationID:         org.ID,
+		Type:                   reversalType,
+		RequestedQuota:         requestedQuota,
+		CumulativeCeilingQuota: cumulativeCeilingQuota,
+		ChargeRef:              chargeRef,
+		FreezeAccount:          freezeAccount,
+		FreezeReason:           freezeReason,
+		Currency:               currency,
+		SourceAmount:           sourceAmountStr,
+		Provider:               "stripe",
+		ProviderEventID:        eventID,
+		ProviderOrderID:        providerOrderID,
+		EventType:              string(event.Type),
+		Payload:                auditPayload,
 	})
 	if err != nil {
-		if errors.Is(err, maas.ErrBillingIntentMismatch) || errors.Is(err, maas.ErrInvalidInput) || errors.Is(err, maas.ErrNotFound) {
+		if errors.Is(err, maas.ErrBillingIntentMismatch) || errors.Is(err, maas.ErrInvalidInput) {
 			logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, err.Error()))
 			return recordRejected(org.ID, requestedQuota, sourceAmountStr, err.Error())
 		}
