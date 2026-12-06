@@ -124,6 +124,8 @@ type ReconcileOutcomeUnknownInput struct {
 	Decision              string
 	EvidenceNote          string
 	ActualDurationSeconds int
+	ActualImageCount      int
+	ActualCharacters      int64
 	OutputURLs            []string
 	ActorUserID           int64
 }
@@ -423,6 +425,16 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 		return s.loadReplayedAdmission(ctx, db, op, *estimate, *selectedBinding)
 	}
 
+	budgetScopes := input.BudgetScopes
+	if len(budgetScopes) == 0 {
+		resolvedScopes, scopeErr := ResolveProjectBudgetScopes(ctx, db, op.OrganizationID, op.ProjectID, nowUnix)
+		if scopeErr != nil {
+			_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(scopeErr), "", "")
+			return nil, scopeErr
+		}
+		budgetScopes = resolvedScopes
+	}
+
 	reserveBizKey := fmt.Sprintf("reserve:op:%d", op.ID)
 	reservation, _, err := s.ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
 		BusinessKey:    reserveBizKey,
@@ -430,7 +442,7 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultVideoReservationTTL.Seconds()),
-		BudgetScopes:   input.BudgetScopes,
+		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -1405,20 +1417,60 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 		return toJobView(&updatedOp, assets, false), nil
 
 	case ReconcileDecisionConfirmSucceededSettle:
-		if !isVideoOperation(op.OperationType) {
-			return nil, fmt.Errorf("%w: confirm_succeeded_settle is only supported for video operations, got %q", ErrConflict, op.OperationType)
-		}
 		origBody := s.loadOriginalJobRequestBody(ctx, db, op.ID)
-		settled, err := s.settleVideoOperation(ctx, SettleVideoInput{
-			OrganizationID:        op.OrganizationID,
-			OperationID:           op.ID,
-			AttemptID:             attempt.ID,
-			ExpectedVersion:       int(op.Version),
-			HTTPStatus:            200,
-			ActualDurationSeconds: input.ActualDurationSeconds,
-			OutputURLs:            input.OutputURLs,
-			Body:                  origBody,
-		}, true, UsageSourceReconciled, evidenceRef)
+		var settled *SettledLanguageOperation
+		switch {
+		case isVideoOperation(op.OperationType):
+			if input.ActualDurationSeconds < 0 || input.ActualDurationSeconds > MaxVideoDurationSeconds {
+				return nil, fmt.Errorf("%w: actual_duration_seconds must be between 0 and %d", ErrInvalidInput, MaxVideoDurationSeconds)
+			}
+			settled, err = s.settleVideoOperation(ctx, SettleVideoInput{
+				OrganizationID:        op.OrganizationID,
+				OperationID:           op.ID,
+				AttemptID:             attempt.ID,
+				ExpectedVersion:       int(op.Version),
+				HTTPStatus:            200,
+				ActualDurationSeconds: input.ActualDurationSeconds,
+				OutputURLs:            input.OutputURLs,
+				Body:                  origBody,
+			}, true, UsageSourceReconciled, evidenceRef)
+		case isImageOperation(op.OperationType):
+			if input.ActualImageCount < 0 || input.ActualImageCount > MaxImageCount {
+				return nil, fmt.Errorf("%w: actual_image_count must be between 0 and %d", ErrInvalidInput, MaxImageCount)
+			}
+			settled, err = s.settleImageOperation(ctx, SettleImageInput{
+				OrganizationID:   op.OrganizationID,
+				OperationID:      op.ID,
+				AttemptID:        attempt.ID,
+				ExpectedVersion:  int(op.Version),
+				HTTPStatus:       200,
+				ActualImageCount: input.ActualImageCount,
+				OutputURLs:       input.OutputURLs,
+				Body:             origBody,
+			}, true, UsageSourceReconciled, evidenceRef)
+		case isAudioOperation(op.OperationType):
+			if op.OperationType == OperationAudioSynthesize {
+				if input.ActualCharacters < 0 || input.ActualCharacters > MaxTTSInputCharacters {
+					return nil, fmt.Errorf("%w: actual_characters must be between 0 and %d", ErrInvalidInput, MaxTTSInputCharacters)
+				}
+			} else {
+				if input.ActualDurationSeconds < 0 || int64(input.ActualDurationSeconds) > MaxASRAudioDurationSeconds {
+					return nil, fmt.Errorf("%w: actual_duration_seconds must be between 0 and %d", ErrInvalidInput, MaxASRAudioDurationSeconds)
+				}
+			}
+			settled, err = s.settleAudioOperation(ctx, SettleAudioInput{
+				OrganizationID:        op.OrganizationID,
+				OperationID:           op.ID,
+				AttemptID:             attempt.ID,
+				ExpectedVersion:       int(op.Version),
+				HTTPStatus:            200,
+				ActualCharacters:      input.ActualCharacters,
+				ActualDurationSeconds: int64(input.ActualDurationSeconds),
+				Body:                  origBody,
+			}, true, UsageSourceReconciled, evidenceRef)
+		default:
+			return nil, fmt.Errorf("%w: confirm_succeeded_settle is not supported for operation %q", ErrConflict, op.OperationType)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1488,12 +1540,18 @@ func (s *JobService) loadOperationInputAssetPublicIDs(ctx context.Context, db *g
 func (s *JobService) loadOriginalJobRequestBody(ctx context.Context, db *gorm.DB, opID int64) []byte {
 	var evt OutboxEvent
 	if err := db.WithContext(ctx).
-		Where("aggregate_type = ? AND aggregate_id = ? AND event_type = ?", "operation", opID, OutboxEventTypeVideoJobSubmit).
+		Where("aggregate_type = ? AND aggregate_id = ? AND event_type IN ?", "operation", opID, []string{
+			OutboxEventTypeVideoJobSubmit,
+			OutboxEventTypeImageJobExecute,
+			OutboxEventTypeAudioJobExecute,
+		}).
 		Order("id ASC").
 		First(&evt).Error; err != nil {
 		return nil
 	}
-	var payload videoJobSubmitOutboxPayload
+	var payload struct {
+		RequestBody string `json:"request_body"`
+	}
 	if err := common.UnmarshalJsonStr(evt.Payload, &payload); err != nil || payload.RequestBody == "" {
 		return nil
 	}

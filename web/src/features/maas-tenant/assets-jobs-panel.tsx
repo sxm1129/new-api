@@ -1501,6 +1501,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
                   value={jobOperation}
                   onChange={(event) => {
                     setJobOperation(event.target.value as MaaSJobOperation)
+                    setJobModelId('')
                     setSelectedInputAssetIds([])
                   }}
                 >

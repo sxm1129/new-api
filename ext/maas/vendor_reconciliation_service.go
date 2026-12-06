@@ -16,13 +16,23 @@ import (
 // during a non-replayed MigrateLegacyBalance operation.
 type LegacyUserQuotaDebiter func(ctx context.Context, legacyUserID, amountQuota int64) error
 
+// LegacyUserQuotaTxDebiter debits amountQuota from a legacy host user's quota balance inside
+// the same database transaction as the MaaS opening-balance deposit so failures roll back atomically.
+type LegacyUserQuotaTxDebiter func(ctx context.Context, tx *gorm.DB, legacyUserID, amountQuota int64) error
+
+// LegacyUserQuotaPostCommit runs after a non-replayed MigrateLegacyBalance transaction commits
+// (for example, to invalidate or decrement the host's Redis user quota cache).
+type LegacyUserQuotaPostCommit func(ctx context.Context, legacyUserID, amountQuota int64)
+
 var (
-	defaultLegacyUserQuotaDebiterMu sync.RWMutex
-	defaultLegacyUserQuotaDebiter   LegacyUserQuotaDebiter
+	defaultLegacyUserQuotaDebiterMu  sync.RWMutex
+	defaultLegacyUserQuotaDebiter    LegacyUserQuotaDebiter
+	defaultLegacyUserQuotaTxDebiter  LegacyUserQuotaTxDebiter
+	defaultLegacyUserQuotaPostCommit LegacyUserQuotaPostCommit
 )
 
 // SetDefaultLegacyUserQuotaDebiter registers the host callback used by MigrateLegacyBalance
-// to atomically debit legacy users.quota. Pass nil to clear (e.g. in isolated unit tests).
+// to debit legacy users.quota when no transactional debiter is registered. Pass nil to clear.
 func SetDefaultLegacyUserQuotaDebiter(fn LegacyUserQuotaDebiter) {
 	defaultLegacyUserQuotaDebiterMu.Lock()
 	defaultLegacyUserQuotaDebiter = fn
@@ -32,6 +42,36 @@ func SetDefaultLegacyUserQuotaDebiter(fn LegacyUserQuotaDebiter) {
 func getDefaultLegacyUserQuotaDebiter() LegacyUserQuotaDebiter {
 	defaultLegacyUserQuotaDebiterMu.RLock()
 	fn := defaultLegacyUserQuotaDebiter
+	defaultLegacyUserQuotaDebiterMu.RUnlock()
+	return fn
+}
+
+// SetDefaultLegacyUserQuotaTxDebiter registers the transactional host callback used by
+// MigrateLegacyBalance to debit legacy users.quota inside the same DB transaction as Deposit.
+func SetDefaultLegacyUserQuotaTxDebiter(fn LegacyUserQuotaTxDebiter) {
+	defaultLegacyUserQuotaDebiterMu.Lock()
+	defaultLegacyUserQuotaTxDebiter = fn
+	defaultLegacyUserQuotaDebiterMu.Unlock()
+}
+
+func getDefaultLegacyUserQuotaTxDebiter() LegacyUserQuotaTxDebiter {
+	defaultLegacyUserQuotaDebiterMu.RLock()
+	fn := defaultLegacyUserQuotaTxDebiter
+	defaultLegacyUserQuotaDebiterMu.RUnlock()
+	return fn
+}
+
+// SetDefaultLegacyUserQuotaPostCommit registers the post-commit callback invoked after a
+// non-replayed MigrateLegacyBalance transaction commits (e.g. Redis quota cache invalidation).
+func SetDefaultLegacyUserQuotaPostCommit(fn LegacyUserQuotaPostCommit) {
+	defaultLegacyUserQuotaDebiterMu.Lock()
+	defaultLegacyUserQuotaPostCommit = fn
+	defaultLegacyUserQuotaDebiterMu.Unlock()
+}
+
+func getDefaultLegacyUserQuotaPostCommit() LegacyUserQuotaPostCommit {
+	defaultLegacyUserQuotaDebiterMu.RLock()
+	fn := defaultLegacyUserQuotaPostCommit
 	defaultLegacyUserQuotaDebiterMu.RUnlock()
 	return fn
 }
@@ -1060,42 +1100,34 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		return nil, fmt.Errorf("%w: legacy migration metadata exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
 	}
 
-	// Check prior existence to report Replayed accurately and avoid debiting legacy users.quota
-	// on idempotent replays, while letting LedgerService.Deposit remain the authoritative
-	// idempotency & intent-hash enforcer.
-	var priorOp BillingOperation
-	priorErr := db.Select("id").Where("business_key = ?", bizKey).First(&priorOp).Error
-	if priorErr != nil && !errors.Is(priorErr, gorm.ErrRecordNotFound) {
-		return nil, fmt.Errorf("%w: check legacy migration operation: %v", ErrMaaSUnavailable, priorErr)
-	}
-	replayed := priorErr == nil
-
-	if !replayed {
-		if debiter := getDefaultLegacyUserQuotaDebiter(); debiter != nil {
-			var org Organization
-			if err := db.Select("id").Where("id = ?", input.OrganizationID).First(&org).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return nil, ErrNotFound
-				}
-				return nil, fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
-			}
-			if err := debiter(ctx, input.LegacyUserID, input.AmountQuota); err != nil {
-				return nil, err
-			}
+	var preApplyTx func(tx *gorm.DB) error
+	if txDebiter := getDefaultLegacyUserQuotaTxDebiter(); txDebiter != nil {
+		preApplyTx = func(tx *gorm.DB) error {
+			return txDebiter(ctx, tx, input.LegacyUserID, input.AmountQuota)
+		}
+	} else if legacyDebiter := getDefaultLegacyUserQuotaDebiter(); legacyDebiter != nil {
+		preApplyTx = func(_ *gorm.DB) error {
+			return legacyDebiter(ctx, input.LegacyUserID, input.AmountQuota)
 		}
 	}
 
 	ledgerSvc := NewLedgerService(s.db, s.clock)
-	bop, err := ledgerSvc.Deposit(ctx, DepositInput{
+	bop, replayed, err := ledgerSvc.depositWithPreApplyHook(ctx, DepositInput{
 		BusinessKey:    bizKey,
 		OrganizationID: input.OrganizationID,
 		AmountQuota:    input.AmountQuota,
 		Currency:       currency,
 		ChargeRef:      fmt.Sprintf("legacy_user:%d:%s", input.LegacyUserID, fundingSource),
 		Metadata:       string(metaBytes),
-	})
+	}, preApplyTx)
 	if err != nil {
 		return nil, err
+	}
+
+	if !replayed {
+		if postCommit := getDefaultLegacyUserQuotaPostCommit(); postCommit != nil {
+			postCommit(ctx, input.LegacyUserID, input.AmountQuota)
+		}
 	}
 
 	var availAfter int64

@@ -807,6 +807,8 @@ func (s *PricingService) ValidateAntiInversion(_ context.Context, saleRev *Price
 	probeAudioSeconds := (isTaskExpr && (saleUnit == PriceUnitAudio || costUnit == PriceUnitAudio)) ||
 		saleUsageKeys["audio_seconds"] ||
 		costUsageKeys["audio_seconds"] ||
+		saleUsageKeys["audio_duration_seconds"] ||
+		costUsageKeys["audio_duration_seconds"] ||
 		saleUsageKeys["minutes"] ||
 		costUsageKeys["minutes"]
 
@@ -983,9 +985,10 @@ func (s *PricingService) ValidateAntiInversion(_ context.Context, saleRev *Price
 	if probeAudioSeconds {
 		for _, sec := range audioProbeSeconds {
 			taskUsage := map[string]any{
-				"seconds":       float64(sec),
-				"audio_seconds": float64(sec),
-				"minutes":       float64(sec) / 60.0,
+				"seconds":                float64(sec),
+				"audio_seconds":          float64(sec),
+				"audio_duration_seconds": float64(sec),
+				"minutes":                float64(sec) / 60.0,
 			}
 			for key := range saleUsageKeys {
 				if _, exists := taskUsage[key]; !exists {

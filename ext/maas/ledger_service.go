@@ -115,7 +115,83 @@ type BudgetScopeInput struct {
 	ScopeID        int64  `json:"scope_id"`
 	PeriodKey      string `json:"period_key"`
 	LimitQuota     int64  `json:"limit_quota"`
+	HardCapQuota   int64  `json:"hard_cap_quota,omitempty"`
+	SoftCapQuota   int64  `json:"soft_cap_quota,omitempty"`
 	ConfigSnapshot string `json:"config_snapshot,omitempty"`
+}
+
+// ResolveProjectBudgetScopes loads a project's live budget_config JSON and converts any active
+// hard/monthly quota cap into a monthly BudgetScopeInput for ReserveFunds.
+// Returns nil, nil when the project has no budget_config or no positive hard/monthly cap.
+func ResolveProjectBudgetScopes(ctx context.Context, db *gorm.DB, orgID, projectID int64, nowUnix int64) ([]BudgetScopeInput, error) {
+	if db == nil {
+		return nil, ErrMaaSUnavailable
+	}
+	if orgID <= 0 || projectID <= 0 {
+		return nil, nil
+	}
+
+	var proj Project
+	if err := db.WithContext(ctx).
+		Select("id", "organization_id", "budget_config").
+		Where("id = ? AND organization_id = ?", projectID, orgID).
+		First(&proj).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: load project budget config: %v", ErrMaaSUnavailable, err)
+	}
+
+	raw := strings.TrimSpace(proj.BudgetConfig)
+	if raw == "" || raw == "{}" {
+		return nil, nil
+	}
+
+	var cfg struct {
+		SoftCapQuota    int64 `json:"soft_cap_quota"`
+		HardCapQuota    int64 `json:"hard_cap_quota"`
+		MonthlyCapQuota int64 `json:"monthly_cap_quota"`
+	}
+	if err := common.UnmarshalJsonStr(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("%w: parse project budget_config: %v", ErrInvalidInput, err)
+	}
+
+	var effectiveCap int64
+	switch {
+	case cfg.HardCapQuota > 0 && cfg.MonthlyCapQuota > 0:
+		effectiveCap = min(cfg.HardCapQuota, cfg.MonthlyCapQuota)
+	case cfg.HardCapQuota > 0:
+		effectiveCap = cfg.HardCapQuota
+	case cfg.MonthlyCapQuota > 0:
+		effectiveCap = cfg.MonthlyCapQuota
+	default:
+		return nil, nil
+	}
+	if effectiveCap > int64(common.MaxWalletQuota) {
+		effectiveCap = int64(common.MaxWalletQuota)
+	}
+
+	var softCap int64
+	if cfg.SoftCapQuota > 0 {
+		softCap = min(cfg.SoftCapQuota, int64(common.MaxWalletQuota))
+	}
+
+	if nowUnix <= 0 {
+		nowUnix = time.Now().UTC().Unix()
+	}
+	periodKey := time.Unix(nowUnix, 0).UTC().Format("2006-01")
+
+	return []BudgetScopeInput{
+		{
+			ScopeType:      BudgetScopeProject,
+			ScopeID:        projectID,
+			PeriodKey:      periodKey,
+			LimitQuota:     effectiveCap,
+			HardCapQuota:   effectiveCap,
+			SoftCapQuota:   softCap,
+			ConfigSnapshot: raw,
+		},
+	}, nil
 }
 
 // ReserveFundsInput defines an idempotent reservation of funds and optional budget holds.
@@ -375,27 +451,39 @@ func (s *LedgerService) UpdateLowBalanceThreshold(ctx context.Context, orgID, th
 // Deposit credits AvailableQuota idempotently by BusinessKey (and optional PaymentEvent inbox dedup),
 // appending a BillingOperation and LedgerEntry in the same transaction.
 func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*BillingOperation, error) {
+	op, _, err := s.depositWithPreApplyHook(ctx, input, nil)
+	return op, err
+}
+
+// depositWithPreApplyHook executes Deposit and, for non-replayed operations, invokes preApplyTx
+// inside the same database transaction after locking BillingAccount and validating balances.
+// Returns the BillingOperation, whether the operation was replayed idempotently, and any error.
+func (s *LedgerService) depositWithPreApplyHook(
+	ctx context.Context,
+	input DepositInput,
+	preApplyTx func(tx *gorm.DB) error,
+) (*BillingOperation, bool, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	businessKey, err := ledgerValidateBusinessKey(input.BusinessKey)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if input.OrganizationID <= 0 {
-		return nil, fmt.Errorf("%w: organization_id must be positive", ErrInvalidInput)
+		return nil, false, fmt.Errorf("%w: organization_id must be positive", ErrInvalidInput)
 	}
 	if input.AmountQuota <= 0 || input.AmountQuota > int64(common.MaxWalletQuota) {
-		return nil, fmt.Errorf("%w: amount_quota must be between 1 and %d", ErrInvalidInput, int64(common.MaxWalletQuota))
+		return nil, false, fmt.Errorf("%w: amount_quota must be between 1 and %d", ErrInvalidInput, int64(common.MaxWalletQuota))
 	}
 	if len(input.Metadata) > ledgerMaxTextBytes || len(input.Payload) > ledgerMaxTextBytes {
-		return nil, fmt.Errorf("%w: metadata or payload exceeds %d bytes", ErrInvalidInput, ledgerMaxTextBytes)
+		return nil, false, fmt.Errorf("%w: metadata or payload exceeds %d bytes", ErrInvalidInput, ledgerMaxTextBytes)
 	}
 	provider, providerEventID, providerOrderID, err := ledgerValidatePaymentInbox(input.Provider, input.ProviderEventID, input.ProviderOrderID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	rawCurrency := strings.TrimSpace(input.Currency)
@@ -404,22 +492,22 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 		currency = "USD"
 	}
 	if len(currency) > ledgerMaxCurrencyLen {
-		return nil, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, ledgerMaxCurrencyLen)
+		return nil, false, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, ledgerMaxCurrencyLen)
 	}
 	sourceAmount := strings.TrimSpace(input.SourceAmount)
 	if len(sourceAmount) > ledgerMaxSourceAmount {
-		return nil, fmt.Errorf("%w: source_amount exceeds %d characters", ErrInvalidInput, ledgerMaxSourceAmount)
+		return nil, false, fmt.Errorf("%w: source_amount exceeds %d characters", ErrInvalidInput, ledgerMaxSourceAmount)
 	}
 	chargeRef := strings.TrimSpace(input.ChargeRef)
 	if len(chargeRef) > ledgerMaxChargeRefLen {
-		return nil, fmt.Errorf("%w: charge_ref exceeds %d characters", ErrInvalidInput, ledgerMaxChargeRefLen)
+		return nil, false, fmt.Errorf("%w: charge_ref exceeds %d characters", ErrInvalidInput, ledgerMaxChargeRefLen)
 	}
 	eventType := strings.TrimSpace(input.EventType)
 	if eventType == "" && provider != "" {
 		eventType = BillingOpTypeDeposit
 	}
 	if len(eventType) > ledgerMaxEventTypeLen {
-		return nil, fmt.Errorf("%w: event_type exceeds %d characters", ErrInvalidInput, ledgerMaxEventTypeLen)
+		return nil, false, fmt.Errorf("%w: event_type exceeds %d characters", ErrInvalidInput, ledgerMaxEventTypeLen)
 	}
 
 	intentHash, err := ledgerComputeIntentHash(struct {
@@ -442,12 +530,15 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 		ProviderOrderID: providerOrderID,
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	now := s.currentUnix()
-	var result BillingOperation
+	var (
+		result   BillingOperation
+		replayed bool
+	)
 	for attempt := range 2 {
+		replayed = false
 		err = db.Transaction(func(tx *gorm.DB) error {
 			existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
 			if err != nil {
@@ -458,6 +549,7 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 					return ErrBillingIntentMismatch
 				}
 				result = *existing
+				replayed = true
 				return nil
 			}
 
@@ -484,6 +576,7 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 						}
 						if pe.State == PaymentEventStateApplied {
 							result = linkedOp
+							replayed = true
 							return nil
 						}
 					}
@@ -491,7 +584,11 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 				}
 			}
 
-			acct, err := s.loadOrEnsureAccountTx(tx, input.OrganizationID, now)
+			acct, err := s.loadOrEnsureAccountTx(tx, input.OrganizationID, s.currentUnix())
+			if err != nil {
+				return err
+			}
+			now, err := s.monotonicAccountNowTx(tx, acct)
 			if err != nil {
 				return err
 			}
@@ -509,6 +606,12 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 			}
 			if _, err := ledgerSafeAddQuota(newAvail, acct.ReservedQuota); err != nil {
 				return err
+			}
+
+			if preApplyTx != nil {
+				if err := preApplyTx(tx); err != nil {
+					return err
+				}
 			}
 
 			entrySeq := acct.NextEntrySeq
@@ -603,41 +706,41 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 			return nil
 		})
 		if err == nil {
-			return &result, nil
+			return &result, replayed, nil
 		}
 		if !isUniqueConstraintError(err) {
-			return nil, err
+			return nil, false, err
 		}
 
 		// Transaction rolled back cleanly; recover concurrent duplicate race outside tx (PG 25P02-safe).
 		var existing BillingOperation
 		if reloadErr := db.Where("business_key = ?", businessKey).First(&existing).Error; reloadErr == nil {
 			if existing.IntentHash != intentHash {
-				return nil, ErrBillingIntentMismatch
+				return nil, false, ErrBillingIntentMismatch
 			}
-			return &existing, nil
+			return &existing, true, nil
 		} else if !errors.Is(reloadErr, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("%w: reload billing operation: %v", ErrMaaSUnavailable, reloadErr)
+			return nil, false, fmt.Errorf("%w: reload billing operation: %v", ErrMaaSUnavailable, reloadErr)
 		}
 
 		if provider != "" {
 			var pe PaymentEvent
 			if peErr := db.Where("provider = ? AND provider_event_id = ?", provider, providerEventID).First(&pe).Error; peErr == nil {
 				if pe.OrganizationID != input.OrganizationID || pe.AmountQuota != input.AmountQuota || pe.EventType != eventType {
-					return nil, ErrBillingIntentMismatch
+					return nil, false, ErrBillingIntentMismatch
 				}
 				if pe.State == PaymentEventStateApplied && pe.BillingOperationID > 0 {
 					var linkedOp BillingOperation
 					if opErr := db.Where("id = ?", pe.BillingOperationID).First(&linkedOp).Error; opErr != nil {
-						return nil, fmt.Errorf("%w: load linked billing operation: %v", ErrMaaSUnavailable, opErr)
+						return nil, false, fmt.Errorf("%w: load linked billing operation: %v", ErrMaaSUnavailable, opErr)
 					}
 					if linkedOp.Type != BillingOpTypeDeposit {
-						return nil, ErrBillingIntentMismatch
+						return nil, false, ErrBillingIntentMismatch
 					}
-					return &linkedOp, nil
+					return &linkedOp, true, nil
 				}
 			} else if !errors.Is(peErr, gorm.ErrRecordNotFound) {
-				return nil, fmt.Errorf("%w: reload payment event: %v", ErrMaaSUnavailable, peErr)
+				return nil, false, fmt.Errorf("%w: reload payment event: %v", ErrMaaSUnavailable, peErr)
 			}
 		}
 
@@ -645,9 +748,9 @@ func (s *LedgerService) Deposit(ctx context.Context, input DepositInput) (*Billi
 		if attempt == 0 {
 			continue
 		}
-		return nil, err
+		return nil, false, err
 	}
-	return &result, nil
+	return &result, replayed, nil
 }
 
 // RecordRejectedPaymentEvent idempotently persists a maas_payment_events audit row for a
@@ -811,7 +914,6 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 		return nil, nil, err
 	}
 
-	now := s.currentUnix()
 	var (
 		resResult FundReservation
 		opResult  BillingOperation
@@ -840,6 +942,10 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 				return ErrNotFound
 			}
 			return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
+		}
+		now, err := s.monotonicAccountNowTx(tx, &acct)
+		if err != nil {
+			return err
 		}
 		if acct.Status != BillingAccountStatusActive {
 			return ErrAccountFrozen
@@ -1201,6 +1307,13 @@ func (s *LedgerService) settleReservationTx(
 			return nil, nil, nil, nil, ErrNotFound
 		}
 		return nil, nil, nil, nil, fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
+	}
+	monoNow, err := s.monotonicAccountNowTx(tx, &acct)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if monoNow > now {
+		now = monoNow
 	}
 
 	var res FundReservation
@@ -1679,6 +1792,13 @@ func (s *LedgerService) releaseReservationTx(
 		}
 		return nil, nil, fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
 	}
+	monoNow, err := s.monotonicAccountNowTx(tx, &acct)
+	if err != nil {
+		return nil, nil, err
+	}
+	if monoNow > now {
+		now = monoNow
+	}
 
 	var res FundReservation
 	if err := lockForUpdate(tx).Where("operation_id = ?", input.OperationID).First(&res).Error; err != nil {
@@ -1881,6 +2001,10 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				}
 				return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
 			}
+			now, err := s.monotonicAccountNowTx(tx, &acct)
+			if err != nil {
+				return err
+			}
 
 			var res FundReservation
 			if err := lockForUpdate(tx).Where("operation_id = ?", candidate.OperationID).First(&res).Error; err != nil {
@@ -2057,7 +2181,6 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 		return nil, err
 	}
 
-	now := s.currentUnix()
 	var result BillingOperation
 	err = db.Transaction(func(tx *gorm.DB) error {
 		existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
@@ -2078,6 +2201,10 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 				return ErrNotFound
 			}
 			return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
+		}
+		now, err := s.monotonicAccountNowTx(tx, &acct)
+		if err != nil {
+			return err
 		}
 
 		newAvail, err := ledgerSafeAddQuota(acct.AvailableQuota, input.AmountQuota)
@@ -2250,7 +2377,6 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 		return nil, err
 	}
 
-	now := s.currentUnix()
 	var result BillingOperation
 	err = db.Transaction(func(tx *gorm.DB) error {
 		existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
@@ -2301,6 +2427,10 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 				return ErrNotFound
 			}
 			return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, err)
+		}
+		now, err := s.monotonicAccountNowTx(tx, &acct)
+		if err != nil {
+			return err
 		}
 		acctCurrency := strings.ToUpper(strings.TrimSpace(acct.Currency))
 		if acctCurrency == "" {
@@ -2696,6 +2826,33 @@ func (s *LedgerService) ListBillingOperations(ctx context.Context, orgID int64, 
 	return ops, total, nil
 }
 
+func (s *LedgerService) monotonicAccountNowTx(tx *gorm.DB, acct *BillingAccount) (int64, error) {
+	now := s.currentUnix()
+	if acct == nil || acct.ID <= 0 {
+		return now, nil
+	}
+	if acct.UpdatedAt > now {
+		now = acct.UpdatedAt
+	}
+	if acct.NextEntrySeq > 1 {
+		var lastEntry struct {
+			CreatedAt int64 `gorm:"column:created_at"`
+		}
+		if err := tx.Table(LedgerEntry{}.TableName()).
+			Select("created_at").
+			Where("account_id = ?", acct.ID).
+			Order("entry_seq DESC").
+			Limit(1).
+			Scan(&lastEntry).Error; err != nil {
+			return 0, fmt.Errorf("%w: load last ledger entry timestamp: %v", ErrMaaSUnavailable, err)
+		}
+		if lastEntry.CreatedAt > now {
+			now = lastEntry.CreatedAt
+		}
+	}
+	return now, nil
+}
+
 func (s *LedgerService) loadOrEnsureAccountTx(tx *gorm.DB, orgID int64, now int64) (*BillingAccount, error) {
 	var acct BillingAccount
 	err := lockForUpdate(tx).Where("organization_id = ?", orgID).First(&acct).Error
@@ -2851,8 +3008,18 @@ func ledgerNormalizeBudgetScopes(scopes []BudgetScopeInput) ([]BudgetScopeInput,
 		if sc.LimitQuota < 0 || sc.LimitQuota > int64(common.MaxWalletQuota) {
 			return nil, fmt.Errorf("%w: budget limit_quota out of range", ErrInvalidInput)
 		}
+		if sc.HardCapQuota < 0 || sc.HardCapQuota > int64(common.MaxWalletQuota) {
+			return nil, fmt.Errorf("%w: budget hard_cap_quota out of range", ErrInvalidInput)
+		}
+		if sc.SoftCapQuota < 0 || sc.SoftCapQuota > int64(common.MaxWalletQuota) {
+			return nil, fmt.Errorf("%w: budget soft_cap_quota out of range", ErrInvalidInput)
+		}
 		if len(sc.ConfigSnapshot) > ledgerMaxTextBytes {
 			return nil, fmt.Errorf("%w: budget config_snapshot exceeds %d bytes", ErrInvalidInput, ledgerMaxTextBytes)
+		}
+		effectiveLimit := sc.LimitQuota
+		if sc.HardCapQuota > 0 && (effectiveLimit == 0 || sc.HardCapQuota < effectiveLimit) {
+			effectiveLimit = sc.HardCapQuota
 		}
 		k := scopeKey{scopeType: sc.ScopeType, scopeID: sc.ScopeID, periodKey: periodKey}
 		if _, dup := seen[k]; dup {
@@ -2863,7 +3030,9 @@ func ledgerNormalizeBudgetScopes(scopes []BudgetScopeInput) ([]BudgetScopeInput,
 			ScopeType:      sc.ScopeType,
 			ScopeID:        sc.ScopeID,
 			PeriodKey:      periodKey,
-			LimitQuota:     sc.LimitQuota,
+			LimitQuota:     effectiveLimit,
+			HardCapQuota:   sc.HardCapQuota,
+			SoftCapQuota:   sc.SoftCapQuota,
 			ConfigSnapshot: sc.ConfigSnapshot,
 		})
 	}

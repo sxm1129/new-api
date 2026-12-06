@@ -86,6 +86,7 @@ type MonthlyStatementView struct {
 	TotalOperations            int64  `json:"total_operations"`
 	GrossSalesQuota            int64  `json:"gross_sales_quota"`
 	RefundsAndAdjustmentsQuota int64  `json:"refunds_and_adjustments_quota"`
+	UncoveredQuota             int64  `json:"uncovered_quota"`
 	NetSalesQuota              int64  `json:"net_sales_quota"`
 	DepositsQuota              int64  `json:"deposits_quota"`
 	OpeningBalanceQuota        int64  `json:"opening_balance_quota"`
@@ -99,6 +100,17 @@ type MonthlyStatementView struct {
 }
 
 func toMonthlyStatementView(stmt *MonthlyStatement, replayed bool) MonthlyStatementView {
+	uncoveredQuota := stmt.GrossSalesQuota - stmt.RefundsAndAdjustmentsQuota - stmt.NetSalesQuota
+	if stmt.CanonicalPayload != "" {
+		var doc struct {
+			Summary struct {
+				UncoveredQuota *int64 `json:"uncovered_quota"`
+			} `json:"summary"`
+		}
+		if err := common.UnmarshalJsonStr(stmt.CanonicalPayload, &doc); err == nil && doc.Summary.UncoveredQuota != nil {
+			uncoveredQuota = *doc.Summary.UncoveredQuota
+		}
+	}
 	return MonthlyStatementView{
 		ID:                         stmt.ID,
 		PublicID:                   stmt.PublicID,
@@ -114,6 +126,7 @@ func toMonthlyStatementView(stmt *MonthlyStatement, replayed bool) MonthlyStatem
 		TotalOperations:            stmt.TotalOperations,
 		GrossSalesQuota:            stmt.GrossSalesQuota,
 		RefundsAndAdjustmentsQuota: stmt.RefundsAndAdjustmentsQuota,
+		UncoveredQuota:             uncoveredQuota,
 		NetSalesQuota:              stmt.NetSalesQuota,
 		DepositsQuota:              stmt.DepositsQuota,
 		OpeningBalanceQuota:        stmt.OpeningBalanceQuota,
@@ -246,6 +259,15 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 					return ErrNotFound
 				}
 				return fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
+			}
+
+			// Lock BillingAccount (if it exists) before reading charge records, billing operations,
+			// and ledger entries so PostgreSQL READ COMMITTED cannot observe read-skew across
+			// concurrent ledger commits. Follows global lock order: Organization -> BillingAccount.
+			var acct BillingAccount
+			acctErr := lockForUpdate(tx).Where("organization_id = ?", org.ID).First(&acct).Error
+			if acctErr != nil && !errors.Is(acctErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, acctErr)
 			}
 
 			var existingStatements []MonthlyStatement
@@ -411,11 +433,6 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 				openingBalanceQuota int64
 				closingBalanceQuota int64
 			)
-			var acct BillingAccount
-			acctErr := tx.Where("organization_id = ?", org.ID).First(&acct).Error
-			if acctErr != nil && !errors.Is(acctErr, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, acctErr)
-			}
 			if acctErr == nil {
 				acctCurr := strings.ToUpper(strings.TrimSpace(acct.Currency))
 				if acctCurr == "" {

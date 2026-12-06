@@ -546,6 +546,8 @@ type reconcileOutcomeUnknownRequest struct {
 	Decision              string   `json:"decision"`
 	EvidenceNote          string   `json:"evidence_note,omitempty"`
 	ActualDurationSeconds int      `json:"actual_duration_seconds,omitempty"`
+	ActualImageCount      int      `json:"actual_image_count,omitempty"`
+	ActualCharacters      int64    `json:"actual_characters,omitempty"`
 	OutputURLs            []string `json:"output_urls,omitempty"`
 }
 
@@ -1009,16 +1011,16 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 		return
 	}
 	decision := strings.TrimSpace(req.Decision)
-	if decision != "confirm_failed_release" && decision != "confirm_succeeded_settle" {
+	if decision != maas.ReconcileDecisionConfirmFailedRelease && decision != maas.ReconcileDecisionConfirmSucceededSettle {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
-	if req.ActualDurationSeconds < 0 || req.ActualDurationSeconds > maas.MaxVideoDurationSeconds {
+	if req.ActualDurationSeconds < 0 || req.ActualImageCount < 0 || req.ActualCharacters < 0 {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
 
-	// Pre-check target existence and state BEFORE consuming one-time Step-Up MFA proof.
+	// Pre-check target existence, state, and modality bounds BEFORE consuming one-time Step-Up MFA proof.
 	var op maas.Operation
 	if err := h.db.WithContext(c.Request.Context()).Where("public_id = ?", opPublicID).First(&op).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -1031,6 +1033,33 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 	if op.ExecutionState != maas.ExecStateOutcomeUnknown {
 		writeError(c, maas.ErrConflict)
 		return
+	}
+	if decision == maas.ReconcileDecisionConfirmSucceededSettle {
+		switch {
+		case strings.HasPrefix(op.OperationType, "video."):
+			if req.ActualDurationSeconds > maas.MaxVideoDurationSeconds {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		case op.OperationType == maas.OperationAudioTranscribe:
+			if int64(req.ActualDurationSeconds) > maas.MaxASRAudioDurationSeconds {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		case op.OperationType == maas.OperationAudioSynthesize || op.OperationType == "audio.speech":
+			if req.ActualCharacters > maas.MaxTTSInputCharacters {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		case strings.HasPrefix(op.OperationType, "image."):
+			if req.ActualImageCount > maas.MaxImageCount {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		default:
+			writeError(c, maas.ErrConflict)
+			return
+		}
 	}
 
 	proofCtx, err := common.Marshal(service.MaaSBillingOperationReconcileContext{
@@ -1053,6 +1082,8 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 		Decision:              decision,
 		EvidenceNote:          strings.TrimSpace(req.EvidenceNote),
 		ActualDurationSeconds: req.ActualDurationSeconds,
+		ActualImageCount:      req.ActualImageCount,
+		ActualCharacters:      req.ActualCharacters,
 		OutputURLs:            req.OutputURLs,
 		ActorUserID:           int64(actorUserIDFromContext(c)),
 	})

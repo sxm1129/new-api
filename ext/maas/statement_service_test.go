@@ -586,9 +586,14 @@ func TestStatementService_UncoveredShortfallConservationAndLedgerGuards(t *testi
 	assert.Equal(t, int64(0), stmt.OpeningBalanceQuota)
 	assert.Equal(t, int64(1000), stmt.DepositsQuota)
 	assert.Equal(t, int64(1300), stmt.GrossSalesQuota)
+	assert.Equal(t, int64(300), stmt.UncoveredQuota)
 	assert.Equal(t, int64(1000), stmt.NetSalesQuota)
 	assert.Equal(t, int64(0), stmt.ClosingBalanceQuota)
 	assert.Equal(t, stmt.ClosingBalanceQuota, stmt.OpeningBalanceQuota+stmt.DepositsQuota-stmt.NetSalesQuota)
+
+	fetched, err := stmtSvc.GetMonthlyStatement(ctx, org.ID, stmt.PublicID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(300), fetched.UncoveredQuota)
 
 	var decoded canonicalStatementDocument
 	require.NoError(t, common.UnmarshalJsonStr(stmt.CanonicalPayload, &decoded))
@@ -598,4 +603,91 @@ func TestStatementService_UncoveredShortfallConservationAndLedgerGuards(t *testi
 	truncated := ledgerTruncateBytes("你好世界", 5)
 	assert.True(t, utf8.ValidString(truncated))
 	assert.Equal(t, "你", truncated)
+}
+
+func TestStatementService_MonotonicLedgerTimestampsAndProjectBudgetBridge(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	orgPubID, err := NewPublicID(PrefixOrganization)
+	require.NoError(t, err)
+	org := Organization{
+		PublicID:    orgPubID,
+		Name:        "Budget & Monotonic Org",
+		OwnerUserID: 700,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	projPubID, err := NewPublicID(PrefixProject)
+	require.NoError(t, err)
+	proj := Project{
+		PublicID:       projPubID,
+		OrganizationID: org.ID,
+		Name:           "Capped Project",
+		BudgetConfig:   `{"soft_cap_quota":400,"hard_cap_quota":800,"monthly_cap_quota":600}`,
+		Status:         StatusActive,
+		Version:        1,
+		CreatedAt:      now.Unix(),
+		UpdatedAt:      now.Unix(),
+	}
+	require.NoError(t, db.Create(&proj).Error)
+
+	ledgerSvc := NewLedgerService(db, clock)
+
+	// First deposit at T0.
+	t0 := now.Unix()
+	_, err = ledgerSvc.Deposit(ctx, DepositInput{
+		BusinessKey:    "mono:dep:1",
+		OrganizationID: org.ID,
+		AmountQuota:    2000,
+		Currency:       "USD",
+	})
+	require.NoError(t, err)
+
+	// Move clock backward by 30 seconds; next ledger entry must remain monotonic (>= t0).
+	now = now.Add(-30 * time.Second)
+	scopes, err := ResolveProjectBudgetScopes(ctx, db, org.ID, proj.ID, now.Unix())
+	require.NoError(t, err)
+	require.Len(t, scopes, 1)
+	assert.Equal(t, BudgetScopeProject, scopes[0].ScopeType)
+	assert.Equal(t, proj.ID, scopes[0].ScopeID)
+	assert.Equal(t, "2026-11", scopes[0].PeriodKey)
+	assert.Equal(t, int64(600), scopes[0].LimitQuota)
+	assert.Equal(t, int64(600), scopes[0].HardCapQuota)
+	assert.Equal(t, int64(400), scopes[0].SoftCapQuota)
+
+	// Reserve 400 succeeds and auto-creates the monthly BudgetPeriod.
+	_, _, err = ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "mono:res:1",
+		OrganizationID: org.ID,
+		OperationID:    701,
+		AmountQuota:    400,
+		BudgetScopes:   scopes,
+	})
+	require.NoError(t, err)
+
+	// Second reservation of 250 exceeds effective cap 600 -> ErrBudgetExceeded.
+	_, _, err = ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "mono:res:2",
+		OrganizationID: org.ID,
+		OperationID:    702,
+		AmountQuota:    250,
+		BudgetScopes:   scopes,
+	})
+	assert.ErrorIs(t, err, ErrBudgetExceeded)
+
+	// Verify LedgerEntry timestamps are monotonically non-decreasing with entry_seq.
+	var entries []LedgerEntry
+	require.NoError(t, db.Where("organization_id = ?", org.ID).Order("entry_seq ASC").Find(&entries).Error)
+	require.Len(t, entries, 2)
+	assert.Equal(t, int64(1), entries[0].EntrySeq)
+	assert.Equal(t, t0, entries[0].CreatedAt)
+	assert.Equal(t, int64(2), entries[1].EntrySeq)
+	assert.GreaterOrEqual(t, entries[1].CreatedAt, entries[0].CreatedAt)
 }

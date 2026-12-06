@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81"
 	"gorm.io/gorm"
 )
 
@@ -385,5 +388,157 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		nonMaaSRefund := `{"id":"evt_legacy_refund_1","type":"charge.refunded","data":{"object":{"id":"ch_legacy_1","amount_refunded":500,"currency":"usd","metadata":{}}}}`
 		rec = sendWebhook(nonMaaSRefund)
 		assert.Equal(t, http.StatusOK, rec.Code)
+	})
+}
+
+func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+
+	oldAPISecret := setting.StripeApiSecret
+	oldWebhookSecret := setting.StripeWebhookSecret
+	oldPriceID := setting.StripePriceId
+	oldDB := model.DB
+	oldLogDB := model.LOG_DB
+	oldQuotaPerUnit := common.QuotaPerUnit
+
+	const webhookSecret = "whsec_test_maas_delta_refund"
+	setting.StripeApiSecret = "sk_test_maas_delta_refund"
+	setting.StripeWebhookSecret = webhookSecret
+	setting.StripePriceId = "price_test_maas_delta_refund"
+	common.QuotaPerUnit = 500000
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, maas.MigrateMaaS(db))
+	model.DB = db
+	model.LOG_DB = db
+
+	t.Cleanup(func() {
+		setting.StripeApiSecret = oldAPISecret
+		setting.StripeWebhookSecret = oldWebhookSecret
+		setting.StripePriceId = oldPriceID
+		model.DB = oldDB
+		model.LOG_DB = oldLogDB
+		common.QuotaPerUnit = oldQuotaPerUnit
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+
+	now := time.Now().Unix()
+	org := maas.Organization{
+		PublicID:    "org_stripe_delta_1",
+		Name:        "Delta Refund Org",
+		OwnerUserID: 301,
+		Status:      maas.StatusActive,
+		Version:     1,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	gin.SetMode(gin.TestMode)
+	sendWebhook := func(payload string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(payload))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		ctx.Request.Header.Set("Stripe-Signature", signStripeWebhookPayload(payload, webhookSecret, now))
+		StripeWebhook(ctx)
+		return recorder
+	}
+
+	// Deposit $100 (50,000,000 quota) with payment_intent pi_maas_delta_1.
+	depositPayload := `{"id":"evt_delta_dep_1","type":"checkout.session.completed","data":{"object":{"id":"cs_delta_1","payment_intent":"pi_maas_delta_1","status":"complete","payment_status":"paid","amount_total":10000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+	rec := sendWebhook(depositPayload)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var acct maas.BillingAccount
+	require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+	assert.Equal(t, int64(50_000_000), acct.AvailableQuota)
+
+	t.Run("zero amount_refunded is a 200 no-op and never falls back to full amount", func(t *testing.T) {
+		zeroPayload := `{"id":"evt_delta_zero_1","type":"charge.refunded","data":{"object":{"id":"ch_delta_1","amount":10000,"amount_refunded":0,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+		rec := sendWebhook(zeroPayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		missingPayload := `{"id":"evt_delta_empty_1","type":"charge.refunded","data":{"object":{"id":"ch_delta_1","amount":10000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+		rec = sendWebhook(missingPayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+		assert.Equal(t, int64(50_000_000), acct.AvailableQuota)
+	})
+
+	t.Run("two partial refunds ($30 then $20 -> cumulative $50) debit $50 total not $80", func(t *testing.T) {
+		refund1 := `{"id":"evt_delta_ref_1","type":"charge.refunded","data":{"object":{"id":"ch_delta_1","amount":10000,"amount_refunded":3000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+		rec := sendWebhook(refund1)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+		assert.Equal(t, int64(35_000_000), acct.AvailableQuota, "first partial refund of $30 debits 15,000,000")
+
+		refund2 := `{"id":"evt_delta_ref_2","type":"charge.refunded","data":{"object":{"id":"ch_delta_1","amount":10000,"amount_refunded":5000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+		rec = sendWebhook(refund2)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+		assert.Equal(t, int64(25_000_000), acct.AvailableQuota, "second partial refund ($50 cumulative) must only debit incremental $20 (10,000,000)")
+
+		// Replaying refund2 or sending a new event with the same cumulative $50 is a no-op.
+		rec = sendWebhook(refund2)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		refund3DupCumulative := `{"id":"evt_delta_ref_3","type":"charge.refunded","data":{"object":{"id":"ch_delta_1","amount":10000,"amount_refunded":5000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_delta_1"}}}}`
+		rec = sendWebhook(refund3DupCumulative)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+		assert.Equal(t, int64(25_000_000), acct.AvailableQuota)
+	})
+
+	t.Run("dispute without metadata correlates organization via payment_intent deposit charge_ref", func(t *testing.T) {
+		disputeNoMeta := `{"id":"evt_delta_dispute_nometa","type":"charge.dispute.created","data":{"object":{"id":"dp_delta_1","charge":"ch_delta_1","payment_intent":"pi_maas_delta_1","amount":1000,"currency":"usd","metadata":{}}}}`
+		rec := sendWebhook(disputeNoMeta)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+		assert.Equal(t, int64(20_000_000), acct.AvailableQuota, "$10 dispute debits 5,000,000 via payment_intent correlation")
+		assert.Equal(t, maas.BillingAccountStatusFrozen, acct.Status)
+	})
+
+	t.Run("CreateMaaSOrgStripeCheckoutSession sets PaymentIntentData.Metadata", func(t *testing.T) {
+		var capturedForm url.Values
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.ParseForm())
+			capturedForm = r.PostForm
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cs_test_meta_1","url":"https://checkout.stripe.test/c/pay/cs_test_meta_1"}`))
+		}))
+		defer srv.Close()
+
+		oldBackend := stripe.GetBackend(stripe.APIBackend)
+		stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+			URL: stripe.String(srv.URL),
+		}))
+		t.Cleanup(func() {
+			stripe.SetBackend(stripe.APIBackend, oldBackend)
+		})
+
+		checkoutURL, sessionID, err := CreateMaaSOrgStripeCheckoutSession(
+			context.Background(),
+			"org_stripe_delta_1",
+			"Delta Refund Org",
+			0,
+			25.0,
+			"",
+			"",
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "cs_test_meta_1", sessionID)
+		assert.Equal(t, "https://checkout.stripe.test/c/pay/cs_test_meta_1", checkoutURL)
+		assert.Equal(t, "org_stripe_delta_1", capturedForm.Get("metadata[maas_org_id]"))
+		assert.Equal(t, "org_stripe_delta_1", capturedForm.Get("payment_intent_data[metadata][maas_org_id]"))
+		assert.NotEmpty(t, capturedForm.Get("payment_intent_data[metadata][maas_org_reference_id]"))
+		assert.Equal(t, capturedForm.Get("client_reference_id"), capturedForm.Get("payment_intent_data[metadata][maas_org_reference_id]"))
 	})
 }

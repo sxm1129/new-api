@@ -286,7 +286,7 @@ func (s *AssetService) CreateUploadIntent(ctx context.Context, in CreateUploadIn
 	if base == "" {
 		base = defaultAssetURLBase
 	}
-	uploadURL := fmt.Sprintf("%s/%s/content?token=%s", base, asset.PublicID, url.QueryEscape(token))
+	uploadURL := fmt.Sprintf("%s/%s/upload?token=%s", base, asset.PublicID, url.QueryEscape(token))
 
 	return &UploadIntentView{
 		Asset:       toAssetView(&asset),
@@ -665,7 +665,7 @@ func (s *AssetService) CreateDownloadURL(ctx context.Context, in CreateDownloadU
 	if base == "" {
 		base = defaultAssetURLBase
 	}
-	downloadURL := fmt.Sprintf("%s/%s/content?token=%s", base, asset.PublicID, url.QueryEscape(token))
+	downloadURL := fmt.Sprintf("%s/%s/download?token=%s", base, asset.PublicID, url.QueryEscape(token))
 	return &DownloadURLView{
 		AssetPublicID: asset.PublicID,
 		Audience:      in.Audience,

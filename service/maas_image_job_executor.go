@@ -242,6 +242,18 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 	var outputAssets []maas.GeneratedOutputAsset
 	if len(b64Payloads) > 0 {
 		storage := maas.DefaultAssetStorage()
+		cleanupWrittenAssets := func() {
+			if len(outputAssets) == 0 || storage == nil {
+				return
+			}
+			delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer delCancel()
+			for _, a := range outputAssets {
+				if key := strings.TrimSpace(a.StorageKey); key != "" {
+					_ = storage.Delete(delCtx, key)
+				}
+			}
+		}
 		for idx, rawB64 := range b64Payloads {
 			mimeType := "image/png"
 			encoded := rawB64
@@ -258,12 +270,14 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 				decoded, decErr = base64.RawStdEncoding.DecodeString(encoded)
 			}
 			if decErr != nil {
+				cleanupWrittenAssets()
 				return nil, fmt.Errorf("%w: decode upstream image b64_json[%d]: %v", maas.ErrMaaSUnavailable, idx, decErr)
 			}
 			storageKey := fmt.Sprintf("org_%d/prj_%d/op_%d_att_%d_img_%d%s",
 				req.OrganizationID, req.ProjectID, req.OperationID, req.AttemptID, idx, imageExtensionForMime(mimeType))
 			size, sha256Hex, putErr := storage.Put(ctx, storageKey, bytes.NewReader(decoded), maxMaaSImageResponseBytes)
 			if putErr != nil {
+				cleanupWrittenAssets()
 				return nil, fmt.Errorf("%w: persist image b64_json[%d] output asset: %v", maas.ErrMaaSUnavailable, idx, putErr)
 			}
 			outputAssets = append(outputAssets, maas.GeneratedOutputAsset{
@@ -310,12 +324,11 @@ func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int, []string
 		urlVal, hasURL := nonEmptyOJSONString(data, "url")
 		b64Val, hasB64 := nonEmptyOJSONString(data, "b64_json")
 		var urls []string
-		if hasURL {
-			urls = []string{urlVal}
-		}
 		var b64s []string
 		if hasB64 {
 			b64s = []string{b64Val}
+		} else if hasURL {
+			urls = []string{urlVal}
 		}
 		if hasURL || hasB64 {
 			b64Only := 0
@@ -342,7 +355,6 @@ func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int, []string
 		b64Val, hasB64 := nonEmptyOJSONString(item, "b64_json")
 		if hasURL {
 			urlCount++
-			urls = append(urls, urlVal)
 		}
 		if hasB64 {
 			b64Count++
@@ -350,6 +362,8 @@ func parseMaaSOpenAIImagePayloads(respBody []byte) (int, []string, int, []string
 			if !hasURL {
 				b64Only++
 			}
+		} else if hasURL {
+			urls = append(urls, urlVal)
 		}
 		return true
 	})

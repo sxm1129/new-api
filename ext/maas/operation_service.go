@@ -1046,9 +1046,58 @@ func (s *OperationService) ListOperations(ctx context.Context, input ListOperati
 	return ops, total, nil
 }
 
+// sanitizeCustomerOperationError maps an operation's terminal error state to a safe,
+// customer-facing message without exposing internal channel IDs, upstream URLs,
+// filesystem paths, raw provider bodies, or admin reconciliation notes.
+func sanitizeCustomerOperationError(op Operation, _ string) string {
+	switch op.ExecutionState {
+	case ExecStateOutcomeUnknown:
+		return "Operation outcome is pending reconciliation"
+	case ExecStateCancelled:
+		return "Operation was canceled"
+	case ExecStateFailed:
+		switch strings.ToLower(strings.TrimSpace(op.ErrorCode)) {
+		case "insufficient_funds", "insufficient_balance":
+			return "Insufficient balance"
+		case "budget_exceeded":
+			return "Project budget limit exceeded"
+		case "account_frozen":
+			return "Billing account is frozen"
+		case "invalid_input", "bad_request", "invalid_request":
+			return "Invalid request"
+		case "unauthorized", "key_revoked", "key_expired":
+			return "Authentication failed"
+		case "forbidden":
+			return "Access denied"
+		case "not_found":
+			return "Requested resource was not found"
+		case "rate_limited", "too_many_requests", "rate_limit_exceeded":
+			return "Rate limit exceeded"
+		case "timeout", "timed_out", "request_timeout", "gateway_timeout", "deadline_exceeded":
+			return "Request timed out"
+		case "reconciled_failed":
+			return "Operation failed during reconciliation"
+		case "maas_unavailable", "service_unavailable", "invocation_not_ready":
+			return "Service temporarily unavailable"
+		case "upstream_failed", "upstream_error", "provider_error", "bad_gateway":
+			return "Upstream provider error"
+		case "content_filtered", "content_policy_violation", "safety_blocked":
+			return "Request blocked by content policy"
+		case "cost_exposure_exceeded":
+			return "Operation exceeded cost safety limit"
+		case "idempotency_conflict", "conflict", "version_conflict":
+			return "Request conflict"
+		default:
+			return "Operation failed"
+		}
+	default:
+		return ""
+	}
+}
+
 // ListProjectOperations returns a paginated list of project operations hydrated with
-// latest-attempt error_message, FundReservation.CapturedQuota (settled_quota), and
-// BillingOperation.UncoveredQuota (uncovered_quota) via deduplicated batched IN queries (<= 500).
+// a sanitized customer-facing error_message, FundReservation.CapturedQuota (settled_quota),
+// and BillingOperation.UncoveredQuota (uncovered_quota) via deduplicated batched IN queries (<= 500).
 func (s *OperationService) ListProjectOperations(ctx context.Context, input ListOperationsInput) ([]ProjectOperationItem, int64, error) {
 	ops, total, err := s.ListOperations(ctx, input)
 	if err != nil {
@@ -1127,7 +1176,7 @@ func (s *OperationService) ListProjectOperations(ctx context.Context, input List
 	for _, op := range ops {
 		items = append(items, ProjectOperationItem{
 			Operation:      op,
-			ErrorMessage:   latestAttemptByOp[op.ID].errMsg,
+			ErrorMessage:   sanitizeCustomerOperationError(op, latestAttemptByOp[op.ID].errMsg),
 			SettledQuota:   settledByOp[op.ID],
 			UncoveredQuota: uncoveredByOp[op.ID],
 		})

@@ -201,7 +201,7 @@ export interface AdminOutboxEvent {
 export interface AdminDeadLetterOutboxItem {
   id: number
   event_type: string
-  aggregate_id: string
+  aggregate_id: number
   attempts: number
   last_error: string
   created_at: number
@@ -256,6 +256,8 @@ export interface ReconcileAdminOutcomeUnknownPayload {
   decision: OutcomeUnknownReconcileDecision
   evidence_note: string
   actual_duration_seconds?: number
+  actual_image_count?: number
+  actual_characters?: number
   output_urls?: string[]
 }
 
@@ -285,6 +287,7 @@ export interface AdminMonthlyStatement {
   deposits_quota: number
   opening_balance_quota: number
   closing_balance_quota: number
+  uncovered_quota?: number
   canonical_payload: string
   content_sha256: string
   sealed_by_user_id: number

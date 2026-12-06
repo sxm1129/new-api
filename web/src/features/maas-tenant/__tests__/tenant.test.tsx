@@ -4515,10 +4515,11 @@ describe('MaaSTenantWorkspace', () => {
     fireEvent.change(modelSelect, { target: { value: 'gpt-image-1' } })
     expect(screen.getByLabelText('Model ID')).toHaveValue('gpt-image-1')
 
-    // Switch operation to video.generate -> dropdown updates to video models
+    // Switch operation to video.generate -> clears stale model ID and updates dropdown to video models
     fireEvent.change(screen.getByLabelText('Operation'), {
       target: { value: 'video.generate' },
     })
+    expect(screen.getByLabelText('Model ID')).toHaveValue('')
     await waitFor(() => {
       expect(
         screen.getByRole('option', { name: 'sora-2' })

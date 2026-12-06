@@ -818,10 +818,15 @@ describe('MaaSCatalogWorkspace & MaaSModelDetail', () => {
       )
     })
 
-    // 3. Switch to audio.synthesize -> Input Characters
+    // 3. Switch to audio.synthesize -> Input Characters (up to 100000)
     fireEvent.change(opSelect, { target: { value: 'audio.synthesize' } })
     const charsInput = screen.getByLabelText('Input Characters')
-    fireEvent.change(charsInput, { target: { value: '2500' } })
+    expect(charsInput).toHaveAttribute('max', '100000')
+    fireEvent.change(charsInput, { target: { value: '100001' } })
+    expect(
+      screen.getByRole('button', { name: 'Estimate Cost' })
+    ).toBeDisabled()
+    fireEvent.change(charsInput, { target: { value: '80000' } })
     fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
 
     await waitFor(() => {
@@ -831,7 +836,7 @@ describe('MaaSCatalogWorkspace & MaaSModelDetail', () => {
           model_id: 'mdl_multimodal_01',
           operation: 'audio.synthesize',
           estimated_prompt_tokens: 0,
-          input_characters: 2500,
+          input_characters: 80000,
         },
         expect.any(Object)
       )

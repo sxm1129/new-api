@@ -1139,6 +1139,32 @@ func TestPricingService_PriceUnitAudioAntiInversionProbes(t *testing.T) {
 	require.NotEmpty(t, invSecReport.Inversions)
 	assert.Equal(t, "audio_seconds_600", invSecReport.Inversions[0].Name)
 
+	// 4b. Inverted ASR audio_duration_seconds pricing is also caught by ValidateAntiInversion.
+	asrDurSale := &PriceRevision{
+		PublicID:     "prc_audio_asr_dur_sale",
+		Kind:         PriceKindSale,
+		Unit:         PriceUnitAudio,
+		Currency:     "USD",
+		QuotaPerUnit: DefaultQuotaPerUnit,
+		RoundingMode: RoundingModeHalfUp,
+		Expression:   `u("audio_duration_seconds") <= 120 ? u("audio_duration_seconds") * 0.0002 : u("audio_duration_seconds") * 0.00005`,
+	}
+	asrDurCost := &PriceRevision{
+		PublicID:     "prc_audio_asr_dur_cost",
+		Kind:         PriceKindCost,
+		Unit:         PriceUnitAudio,
+		Currency:     "USD",
+		QuotaPerUnit: DefaultQuotaPerUnit,
+		RoundingMode: RoundingModeHalfUp,
+		Expression:   `u("audio_duration_seconds") * 0.0001`,
+	}
+	invDurReport, err := svc.ValidateAntiInversion(ctx, asrDurSale, asrDurCost, nil)
+	require.ErrorIs(t, err, ErrPriceInversion)
+	require.NotNil(t, invDurReport)
+	assert.False(t, invDurReport.Passed)
+	require.NotEmpty(t, invDurReport.Inversions)
+	assert.Equal(t, "audio_seconds_600", invDurReport.Inversions[0].Name)
+
 	// 5. Token-billed PriceUnitAudio (no u(...)) evaluates at $/1M-token scale (TaskUsageBilling=false),
 	// runs the full antiInversionProbeMatrix (including audio_input_heavy / audio_output_heavy),
 	// and enforces $/1M-token magnitude checks.

@@ -1,6 +1,7 @@
 package maas
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -1508,5 +1509,314 @@ func TestVideoJobWorkers_SubmitPollSettleUnknownAndCancel(t *testing.T) {
 		var permOp Operation
 		require.NoError(t, fx.db.First(&permOp, permJob.OperationID).Error)
 		assert.Equal(t, ExecStateOutcomeUnknown, permOp.ExecutionState)
+	})
+}
+
+func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
+	t.Run("post_rpc_settlement_survives_shutdown_cancel", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		prevExec := getDefaultImageJobExecutor()
+		t.Cleanup(func() { SetDefaultImageJobExecutor(prevExec) })
+
+		SetDefaultImageJobExecutor(func(_ context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			// Simulate SIGTERM cancelling worker context right as upstream returns 200 OK.
+			cancel()
+			return &ImageJobExecutionResult{
+				ProviderRequestID: "req_shutdown_200",
+				HTTPStatus:        200,
+				LatencyMs:         55,
+				ActualImageCount:  1,
+				OutputBase64Count: 1,
+			}, nil
+		})
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(context.Background(), AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("shutdown-200"),
+			IdempotencyKey: "img-shutdown-200",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+
+		processed, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateSucceeded, op.ExecutionState)
+		assert.Equal(t, FundingStateSettled, op.FundingState)
+
+		var evt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", admitted.Operation.ID, OutboxEventTypeImageJobExecute).First(&evt).Error)
+		assert.Equal(t, OutboxStateCompleted, evt.State)
+	})
+
+	t.Run("orphan_output_assets_deleted_on_settle_error", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		ctx := context.Background()
+
+		store := DefaultAssetStorage()
+		require.NotNil(t, store)
+
+		prevExec := getDefaultImageJobExecutor()
+		t.Cleanup(func() { SetDefaultImageJobExecutor(prevExec) })
+
+		orphanKey := fmt.Sprintf("org_1/prj_1/orphan_img_%d.png", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), orphanKey) })
+		SetDefaultImageJobExecutor(func(callCtx context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, orphanKey, bytes.NewReader([]byte("png-bytes")), 1024)
+			require.NoError(t, putErr)
+			// Simulate concurrent terminal failure before settlement runs.
+			require.NoError(t, fx.db.Model(&Operation{}).
+				Where("id = ?", req.OperationID).
+				Update("execution_state", ExecStateFailed).Error)
+			return &ImageJobExecutionResult{
+				HTTPStatus:        200,
+				ActualImageCount:  1,
+				OutputBase64Count: 1,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: orphanKey,
+					MimeType:   "image/png",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		_, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("orphan-cleanup"),
+			IdempotencyKey: "img-orphan-cleanup",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+
+		processed, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		_, openErr := store.Open(ctx, orphanKey)
+		assert.Error(t, openErr, "orphan storage object must be deleted when settlement fails")
+	})
+
+	t.Run("lease_constants_and_batch_cap", func(t *testing.T) {
+		assert.Equal(t, 180*time.Second, workerOutboxLease)
+		assert.Equal(t, 180*time.Second, videoPollLease)
+
+		db := openTestDB(t)
+		require.NoError(t, MigrateMaaS(db))
+		ctx := context.Background()
+		now := time.Now().UTC().Unix()
+
+		for i := range 10 {
+			evt := OutboxEvent{
+				EventKey:      fmt.Sprintf("maas.billing.settled:batch-cap-%d", i),
+				AggregateType: "billing_operation",
+				AggregateID:   int64(200 + i),
+				EventType:     outboxEventTypeBillingSettled,
+				Destination:   outboxDestinationInternal,
+				Payload:       `{}`,
+				State:         OutboxStatePending,
+				MaxAttempts:   3,
+				NextRunAt:     now - 5,
+				LeaseVersion:  1,
+				CreatedAt:     now - 5,
+				UpdatedAt:     now - 5,
+			}
+			require.NoError(t, db.Create(&evt).Error)
+		}
+
+		processed, err := RunOutboxTick(ctx, db, 50)
+		require.NoError(t, err)
+		assert.Equal(t, workerMaxRPCClaimBatch, processed)
+	})
+}
+
+func TestRunOutboxTick_GA3ReconcileImageAndAudioOutcomeUnknown(t *testing.T) {
+	t.Run("image_outcome_unknown_confirm_succeeded_settle", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		ctx := context.Background()
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-reconcile"),
+			IdempotencyKey: "img-reconcile-1",
+			ImageCount:     3,
+			Async:          true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(60_000), admitted.Operation.MaxChargeQuota) // 3 * $0.04 * 500,000
+
+		require.NoError(t, fx.jobSvc.MarkJobOutcomeUnknown(ctx, fx.org.ID, admitted.Operation.ID, admitted.Attempt.ID, "timeout"))
+
+		// Out-of-range actual_image_count rejected with ErrInvalidInput.
+		_, err = fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: admitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			ActualImageCount:  MaxImageCount + 1,
+			ActorUserID:       9,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		reconciled, err := fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: admitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "upstream billed 2 images",
+			ActualImageCount:  2,
+			ActorUserID:       9,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, reconciled.FundingState)
+
+		acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+		assert.Equal(t, int64(460_000), acct.Account.AvailableQuota) // 500,000 - 40,000 (2 images)
+
+		var usageEvt UsageEvent
+		require.NoError(t, fx.db.Where("operation_id = ?", admitted.Operation.ID).First(&usageEvt).Error)
+		assert.Equal(t, UsageSourceReconciled, usageEvt.Source)
+	})
+
+	t.Run("audio_tts_and_asr_outcome_unknown_confirm_succeeded_settle", func(t *testing.T) {
+		ctx := context.Background()
+
+		// TTS reconcile with ActualCharacters.
+		ttsFx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") / 1000 * 0.02`, `u("characters") / 1000 * 0.01`, 500_000)
+		ttsAdmitted, err := ttsFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       ttsFx.principal,
+			ModelID:         ttsFx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("tts-reconcile"),
+			IdempotencyKey:  "tts-reconcile-1",
+			InputCharacters: 2000,
+			Async:           true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, ttsFx.jobSvc.MarkJobOutcomeUnknown(ctx, ttsFx.org.ID, ttsAdmitted.Operation.ID, ttsAdmitted.Attempt.ID, "timeout"))
+
+		ttsReconciled, err := ttsFx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: ttsAdmitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "provider billed 1000 chars",
+			ActualCharacters:  1000,
+			ActorUserID:       10,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, ttsReconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, ttsReconciled.FundingState)
+
+		ttsAcct, err := ttsFx.ledgerSvc.GetAccountSummary(ctx, ttsFx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(490_000), ttsAcct.Account.AvailableQuota) // 500,000 - 10,000 (1k chars * $0.02)
+
+		// ASR reconcile with u("audio_duration_seconds") pricing key parity (P1 #2) + ActualDurationSeconds (P0 #5).
+		asrFx := setupAudioJobTestFixture(t, OperationAudioTranscribe, `u("audio_duration_seconds") * 0.01`, `u("audio_duration_seconds") * 0.005`, 1_000_000)
+		asrAdmitted, err := asrFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:            asrFx.principal,
+			ModelID:              asrFx.model.PublicModelID,
+			Operation:            OperationAudioTranscribe,
+			PayloadHash:          SHA256Hex("asr-reconcile"),
+			IdempotencyKey:       "asr-reconcile-1",
+			AudioDurationSeconds: 120,
+			Async:                true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(600_000), asrAdmitted.Operation.MaxChargeQuota) // 120 * $0.01 * 500,000
+		require.NoError(t, asrFx.jobSvc.MarkJobOutcomeUnknown(ctx, asrFx.org.ID, asrAdmitted.Operation.ID, asrAdmitted.Attempt.ID, "timeout"))
+
+		asrReconciled, err := asrFx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID:     asrAdmitted.Operation.PublicID,
+			Decision:              ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:          "provider billed 60s",
+			ActualDurationSeconds: 60,
+			ActorUserID:           10,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, asrReconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, asrReconciled.FundingState)
+
+		asrAcct, err := asrFx.ledgerSvc.GetAccountSummary(ctx, asrFx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(700_000), asrAcct.Account.AvailableQuota) // 1,000,000 - 300,000 (60s * $0.01)
+	})
+}
+
+func TestRunOutboxTick_GA3MediaProjectBudgetAndAssetURLs(t *testing.T) {
+	t.Run("media_admission_enforces_project_budget_config", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		ctx := context.Background()
+
+		require.NoError(t, fx.db.Model(&Project{}).
+			Where("id = ?", fx.project.ID).
+			Update("budget_config", `{"hard_cap_quota":30000}`).Error)
+
+		// 2 images = 40,000 quota > 30,000 project hard cap -> ErrBudgetExceeded even with empty BudgetScopes.
+		_, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:   fx.principal,
+			ModelID:     fx.model.PublicModelID,
+			Operation:   OperationImageGenerate,
+			PayloadHash: SHA256Hex("over-budget-image"),
+			ImageCount:  2,
+		})
+		require.ErrorIs(t, err, ErrBudgetExceeded)
+
+		// 1 image = 20,000 quota <= 30,000 -> admitted cleanly.
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:   fx.principal,
+			ModelID:     fx.model.PublicModelID,
+			Operation:   OperationImageGenerate,
+			PayloadHash: SHA256Hex("within-budget-image"),
+			ImageCount:  1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(20_000), admitted.Operation.MaxChargeQuota)
+	})
+
+	t.Run("asset_service_uses_upload_and_download_url_templates", func(t *testing.T) {
+		db := openTestDB(t)
+		require.NoError(t, MigrateMaaS(db))
+		store, err := NewLocalPrivateAssetStorage(t.TempDir())
+		require.NoError(t, err)
+		svc := NewAssetService(db, store, nil)
+		ctx := context.Background()
+
+		intent, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+			OrganizationID: 1,
+			ProjectID:      2,
+			OwnerUserID:    3,
+			Kind:           AssetKindInput,
+			MimeType:       "image/png",
+		})
+		require.NoError(t, err)
+		assert.Contains(t, intent.UploadURL, "/upload?token=")
+		assert.NotContains(t, intent.UploadURL, "/content?token=")
+
+		_, err = svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, bytes.NewReader([]byte("\x89PNG\r\n\x1a\n1234")), "image/png")
+		require.NoError(t, err)
+
+		dl, err := svc.CreateDownloadURL(ctx, CreateDownloadURLInput{
+			OrganizationID: 1,
+			ProjectID:      2,
+			AssetPublicID:  intent.Asset.PublicID,
+			Audience:       AssetDownloadAudienceUser,
+		})
+		require.NoError(t, err)
+		assert.Contains(t, dl.URL, "/download?token=")
+		assert.NotContains(t, dl.URL, "/content?token=")
 	})
 }

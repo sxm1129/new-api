@@ -3583,7 +3583,7 @@ func TestGASprint1SecurityRBACAuditHydrationAndDepositPreChecks(t *testing.T) {
 	require.Equal(t, int64(1), hydratedPage.Total)
 	require.Len(t, hydratedPage.Items, 1)
 	assert.Equal(t, op.PublicID, hydratedPage.Items[0].PublicID)
-	assert.Equal(t, "upstream 502 bad gateway", hydratedPage.Items[0].ErrorMessage)
+	assert.Equal(t, "Upstream provider error", hydratedPage.Items[0].ErrorMessage)
 	assert.Equal(t, int64(8000), hydratedPage.Items[0].SettledQuota)
 	assert.Equal(t, int64(2500), hydratedPage.Items[0].UncoveredQuota)
 }
@@ -3918,4 +3918,225 @@ func TestGA2AdminListsMultiModalEstimateAndProjectKeyV1Models(t *testing.T) {
 	assert.Equal(t, "model", modelsList.Data[0].Object)
 	assert.GreaterOrEqual(t, modelsList.Data[0].Created, now-5)
 	assert.Equal(t, "openai", modelsList.Data[0].OwnedBy)
+}
+
+func TestGA2Sprint3SanitizedErrorsAndReconcilePreChecks(t *testing.T) {
+	env := setupHTTPAPITest(t)
+	_, rootToken, _ := env.createUserAndSession(t, "ga3-root", common.RoleRootUser)
+
+	rec, envResp := env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", rootToken, nil, map[string]any{
+		"name": "GA3 Org",
+	})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var org struct {
+		ID       int64  `json:"id"`
+		PublicID string `json:"public_id"`
+	}
+	require.NoError(t, common.Unmarshal(envResp.Data, &org))
+
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/projects", rootToken, nil, map[string]any{
+		"name": "GA3 Project",
+	})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var proj struct {
+		ID       int64  `json:"id"`
+		PublicID string `json:"public_id"`
+	}
+	require.NoError(t, common.Unmarshal(envResp.Data, &proj))
+
+	now := time.Now().Unix()
+
+	// 1. Tenant listProjectOperations must sanitize internal error details.
+	cases := []struct {
+		pubID       string
+		opType      string
+		execState   string
+		errorCode   string
+		rawErr      string
+		expectedMsg string
+	}{
+		{
+			pubID:       "op_ga3_san_failed_upstream",
+			opType:      maas.OperationVideoGenerate,
+			execState:   maas.ExecStateFailed,
+			errorCode:   "upstream_failed",
+			rawErr:      `channel 42 Post "https://internal-vendor.lan:8443/v1/videos": dial tcp 10.0.0.5:8443: open /var/lib/maas/tmp.mp4`,
+			expectedMsg: "Upstream provider error",
+		},
+		{
+			pubID:       "op_ga3_san_reconciled",
+			opType:      maas.OperationImageGenerate,
+			execState:   maas.ExecStateFailed,
+			errorCode:   "reconciled_failed",
+			rawErr:      "admin_reconcile:actor=99:decision=confirm_failed_release:secret internal ops note",
+			expectedMsg: "Operation failed during reconciliation",
+		},
+		{
+			pubID:       "op_ga3_san_unknown",
+			opType:      maas.OperationAudioTranscribe,
+			execState:   maas.ExecStateOutcomeUnknown,
+			errorCode:   "",
+			rawErr:      "channel 77 timeout at https://asr.internal/transcribe",
+			expectedMsg: "Operation outcome is pending reconciliation",
+		},
+		{
+			pubID:       "op_ga3_san_cancelled",
+			opType:      maas.OperationVideoGenerate,
+			execState:   maas.ExecStateCancelled,
+			errorCode:   "",
+			rawErr:      "channel 12 canceled by internal worker",
+			expectedMsg: "Operation was canceled",
+		},
+		{
+			pubID:       "op_ga3_san_succeeded",
+			opType:      maas.OperationChat,
+			execState:   maas.ExecStateSucceeded,
+			errorCode:   "",
+			rawErr:      "channel 8 transient retry error",
+			expectedMsg: "",
+		},
+	}
+
+	for i, tc := range cases {
+		op := maas.Operation{
+			PublicID:       tc.pubID,
+			RootRequestID:  "req_root_" + tc.pubID,
+			RequestID:      "req_" + tc.pubID,
+			OrganizationID: org.ID,
+			ProjectID:      proj.ID,
+			OperationType:  tc.opType,
+			Scenario:       maas.DefaultScenario,
+			RequestedModel: "mdl_ga3_test",
+			CatalogModelID: 1,
+			PayloadHash:    maas.SHA256Hex(tc.pubID),
+			MaxChargeQuota: 1000,
+			ExecutionState: tc.execState,
+			DeliveryState:  maas.DeliveryStatePending,
+			FundingState:   maas.FundingStateReleased,
+			ErrorCode:      tc.errorCode,
+			CreatedAt:      now + int64(i),
+			UpdatedAt:      now + int64(i),
+		}
+		require.NoError(t, env.db.Create(&op).Error)
+		require.NoError(t, env.db.Create(&maas.OperationAttempt{
+			OperationID:  op.ID,
+			AttemptNo:    1,
+			BindingID:    1,
+			ChannelID:    42,
+			SubmitState:  maas.AttemptSubmitFailed,
+			HTTPStatus:   502,
+			ErrorMessage: tc.rawErr,
+			NextRunAt:    now,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}).Error)
+	}
+
+	rec, envResp = env.doJSON(t, http.MethodGet, fmt.Sprintf("/api/maas/v1/organizations/%s/projects/%s/operations?size=20", org.PublicID, proj.PublicID), rootToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var page PageResponse[maas.ProjectOperationItem]
+	require.NoError(t, common.Unmarshal(envResp.Data, &page))
+	byPubID := make(map[string]maas.ProjectOperationItem, len(page.Items))
+	for _, item := range page.Items {
+		byPubID[item.PublicID] = item
+	}
+	for _, tc := range cases {
+		item, ok := byPubID[tc.pubID]
+		require.True(t, ok, "missing operation %s", tc.pubID)
+		assert.Equal(t, tc.expectedMsg, item.ErrorMessage)
+		assert.NotContains(t, item.ErrorMessage, "channel ")
+		assert.NotContains(t, item.ErrorMessage, "https://")
+		assert.NotContains(t, item.ErrorMessage, "/var/lib/")
+		assert.NotContains(t, item.ErrorMessage, "admin_reconcile:")
+	}
+
+	// 2. reconcileOutcomeUnknownOperation validates modality & bounds BEFORE Step-Up MFA.
+	seedUnknownOp := func(pubID, opType string) {
+		require.NoError(t, env.db.Create(&maas.Operation{
+			PublicID:       pubID,
+			RootRequestID:  "req_root_" + pubID,
+			RequestID:      "req_" + pubID,
+			OrganizationID: org.ID,
+			ProjectID:      proj.ID,
+			OperationType:  opType,
+			Scenario:       maas.DefaultScenario,
+			RequestedModel: "mdl_ga3_test",
+			CatalogModelID: 1,
+			PayloadHash:    maas.SHA256Hex(pubID),
+			MaxChargeQuota: 5000,
+			ExecutionState: maas.ExecStateOutcomeUnknown,
+			DeliveryState:  maas.DeliveryStatePending,
+			FundingState:   maas.FundingStateReconciliationRequired,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}).Error)
+	}
+	seedUnknownOp("op_ga3_unk_video", maas.OperationVideoGenerate)
+	seedUnknownOp("op_ga3_unk_asr", maas.OperationAudioTranscribe)
+	seedUnknownOp("op_ga3_unk_tts", maas.OperationAudioSynthesize)
+	seedUnknownOp("op_ga3_unk_img", maas.OperationImageGenerate)
+	seedUnknownOp("op_ga3_unk_chat", maas.OperationChat)
+
+	// Video > 300s -> 400 invalid_input before MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_video/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":                maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_duration_seconds": maas.MaxVideoDurationSeconds + 1,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
+	// ASR > 7200s -> 400 invalid_input before MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_asr/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":                maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_duration_seconds": int(maas.MaxASRAudioDurationSeconds) + 1,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
+	// ASR with 600s (> 300 video cap, <= 7200 ASR cap) passes pre-checks and hits Step-Up MFA (403).
+	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_asr/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":                maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_duration_seconds": 600,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+	// TTS > 100000 chars -> 400 invalid_input before MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_tts/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":          maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_characters": maas.MaxTTSInputCharacters + 1,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
+	// TTS valid chars -> passes pre-checks and hits Step-Up MFA (403).
+	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_tts/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":          maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_characters": 2500,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+	// Image > 10 -> 400 invalid_input before MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_img/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":           maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_image_count": maas.MaxImageCount + 1,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
+	// Image valid count -> passes pre-checks and hits Step-Up MFA (403).
+	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_img/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":           maas.ReconcileDecisionConfirmSucceededSettle,
+		"actual_image_count": 2,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+	// Unsupported op (chat) confirm_succeeded_settle -> 409 conflict BEFORE MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_chat/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision": maas.ReconcileDecisionConfirmSucceededSettle,
+	})
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "conflict", envResp.Code)
 }

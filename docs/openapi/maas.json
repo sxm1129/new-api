@@ -10438,14 +10438,14 @@
           },
           "input_characters": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "minimum": 1,
-            "maximum": 54000,
-            "description": "Optional input character count for audio.speech / audio.synthesize cost estimation (1..54000)."
+            "maximum": 100000,
+            "description": "Optional input character count for audio.speech / audio.synthesize cost estimation (1..100000)."
           },
           "audio_duration_seconds": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "minimum": 1,
             "maximum": 7200,
             "description": "Optional audio duration in seconds for audio.transcribe cost estimation (1..7200)."
@@ -12040,6 +12040,38 @@
           }
         }
       },
+      "ProjectOperationItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Operation"
+          },
+          {
+            "type": "object",
+            "required": [
+              "settled_quota",
+              "uncovered_quota"
+            ],
+            "properties": {
+              "error_message": {
+                "type": "string",
+                "description": "Sanitized customer-facing error message for failed, cancelled, or outcome_unknown operations."
+              },
+              "settled_quota": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "description": "Captured/settled quota for the operation."
+              },
+              "uncovered_quota": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0,
+                "description": "Uncovered quota requiring reconciliation if settlement exceeded reserved funds."
+              }
+            }
+          }
+        ]
+      },
       "PageOperation": {
         "type": "object",
         "required": [
@@ -12052,7 +12084,7 @@
           "items": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Operation"
+              "$ref": "#/components/schemas/ProjectOperationItem"
             }
           },
           "total": {
@@ -13677,8 +13709,22 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0,
-            "maximum": 300,
-            "description": "Actual delivered video duration in seconds used for settlement when decision is confirm_succeeded_settle (0..300)."
+            "maximum": 7200,
+            "description": "Actual delivered media duration in seconds used for settlement when decision is confirm_succeeded_settle (1-300 for video.*, 1-7200 for audio.transcribe; 0 defaults to reserved duration)."
+          },
+          "actual_image_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Optional actual delivered image count used for settlement of image.* operations when decision is confirm_succeeded_settle (1-10)."
+          },
+          "actual_characters": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Optional actual delivered character count used for settlement of audio.speech / audio.synthesize operations when decision is confirm_succeeded_settle (1-100000)."
           },
           "output_urls": {
             "type": "array",
@@ -13821,6 +13867,12 @@
           "closing_balance_quota": {
             "type": "integer",
             "format": "int64"
+          },
+          "uncovered_quota": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Total uncovered quota accumulated during the billing period."
           },
           "canonical_payload": {
             "type": "string",
@@ -14793,7 +14845,8 @@
             "maxLength": 64
           },
           "aggregate_id": {
-            "type": "string"
+            "type": "integer",
+            "format": "int64"
           },
           "attempts": {
             "type": "integer",

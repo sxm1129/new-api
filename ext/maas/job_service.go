@@ -483,6 +483,16 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 		return s.loadReplayedAdmission(ctx, db, op, *estimate, *selectedBinding)
 	}
 
+	budgetScopes := input.BudgetScopes
+	if len(budgetScopes) == 0 {
+		resolvedScopes, scopeErr := ResolveProjectBudgetScopes(ctx, db, op.OrganizationID, op.ProjectID, nowUnix)
+		if scopeErr != nil {
+			_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(scopeErr), "", "")
+			return nil, scopeErr
+		}
+		budgetScopes = resolvedScopes
+	}
+
 	reserveBizKey := fmt.Sprintf("reserve:op:%d", op.ID)
 	reservation, _, err := s.ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
 		BusinessKey:    reserveBizKey,
@@ -490,7 +500,7 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultImageReservationTTL.Seconds()),
-		BudgetScopes:   input.BudgetScopes,
+		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -634,6 +644,16 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 // creating output Assets and OperationAsset links, and enqueueing maas.asset.transfer outbox events
 // for any upstream OutputURLs so transfer retries never re-generate images.
 func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImageInput) (*SettledLanguageOperation, error) {
+	return s.settleImageOperation(ctx, input, false, UsageSourceUpstream, "")
+}
+
+func (s *JobService) settleImageOperation(
+	ctx context.Context,
+	input SettleImageInput,
+	allowOutcomeUnknown bool,
+	usageSource string,
+	evidenceRef string,
+) (*SettledLanguageOperation, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
 		return nil, err
@@ -655,7 +675,9 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 	alreadySettled := op.ExecutionState == ExecStateSucceeded &&
 		(op.FundingState == FundingStateSettled || op.FundingState == FundingStateReconciliationRequired)
 	if !alreadySettled {
-		if slices.Contains(validTerminalExecStates, op.ExecutionState) {
+		isBlockedTerminal := slices.Contains(validTerminalExecStates, op.ExecutionState) &&
+			!(allowOutcomeUnknown && op.ExecutionState == ExecStateOutcomeUnknown)
+		if isBlockedTerminal {
 			return nil, fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, op.ID, op.ExecutionState)
 		}
 		if input.ExpectedVersion > 0 && op.Version != int64(input.ExpectedVersion) {
@@ -785,11 +807,15 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 		Confidence:        ChargeConfidenceConfirmed,
 	}
 
+	if usageSource == "" {
+		usageSource = UsageSourceUpstream
+	}
 	usageEvt, err := validateUsageEventInput(RecordUsageEventInput{
 		OperationID:     op.ID,
 		AttemptID:       attempt.ID,
-		Source:          UsageSourceUpstream,
+		Source:          usageSource,
 		EventKey:        fmt.Sprintf("usage:op:%d:attempt:%d", op.ID, attempt.ID),
+		EvidenceRef:     truncateText(evidenceRef, maxOperationTextBytes),
 		NormalizedUsage: usageSnapshot,
 		Completeness:    UsageCompletenessComplete,
 	})
@@ -841,7 +867,9 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 			opAlreadySettled := lockedOp.ExecutionState == ExecStateSucceeded &&
 				(lockedOp.FundingState == FundingStateSettled || lockedOp.FundingState == FundingStateReconciliationRequired)
 			if !opAlreadySettled {
-				if slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
+				isBlockedTerminal := slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) &&
+					!(allowOutcomeUnknown && lockedOp.ExecutionState == ExecStateOutcomeUnknown)
+				if isBlockedTerminal {
 					return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
 				}
 				if input.ExpectedVersion > 0 && lockedOp.Version != int64(input.ExpectedVersion) {
@@ -858,6 +886,7 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 						"delivery_state":  targetDeliveryState,
 						"funding_state":   fundingState,
 						"latency_ms":      input.LatencyMs,
+						"error_code":      "",
 						"version":         lockedOp.Version + 1,
 						"updated_at":      nowUnix,
 					})
@@ -871,6 +900,7 @@ func (s *JobService) SettleImageOperation(ctx context.Context, input SettleImage
 				lockedOp.DeliveryState = targetDeliveryState
 				lockedOp.FundingState = fundingState
 				lockedOp.LatencyMs = input.LatencyMs
+				lockedOp.ErrorCode = ""
 				lockedOp.Version++
 				lockedOp.UpdatedAt = nowUnix
 			}

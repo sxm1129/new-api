@@ -304,7 +304,7 @@ func main() {
 		select {
 		case <-workerDone:
 			common.SysLog(common.LogText("MaaS background workers stopped"))
-		case <-time.After(10 * time.Second):
+		case <-time.After(65 * time.Second):
 			common.SysError(common.LogText("timed out waiting for MaaS background workers to stop"))
 		}
 	}

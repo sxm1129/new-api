@@ -764,7 +764,11 @@ func TestVideoService_Hardening_ExpiredReleaseNonVideoGuardsRetryAndUTF8(t *test
 	require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("aggregate_id = ? AND event_type = ?", imgOp.ID, OutboxEventTypeVideoJobCancel).Count(&cancelOutboxCount).Error)
 	assert.Equal(t, int64(0), cancelOutboxCount)
 
-	require.NoError(t, fx.db.Model(&Operation{}).Where("id = ?", imgOp.ID).Update("execution_state", ExecStateOutcomeUnknown).Error)
+	// Non-media operations (e.g. chat) still cannot use confirm_succeeded_settle via media job reconciliation.
+	require.NoError(t, fx.db.Model(&Operation{}).Where("id = ?", imgOp.ID).Updates(map[string]any{
+		"operation_type":  OperationChat,
+		"execution_state": ExecStateOutcomeUnknown,
+	}).Error)
 	_, err = fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
 		OperationPublicID:     imgOp.PublicID,
 		Decision:              ReconcileDecisionConfirmSucceededSettle,

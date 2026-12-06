@@ -344,7 +344,9 @@ function resolveP2DefaultGet(
     marginSummary?: MarginSummaryReport
     stuckPayments?: AdminPaymentEvent[]
     deadLetterOutbox?: AdminDeadLetterOutboxItem[]
+    deadLetterOutboxTotal?: number
     outcomeUnknownOps?: AdminOutcomeUnknownOperation[]
+    outcomeUnknownOpsTotal?: number
     channels?: AdminChannelPickerItem[]
     organizations?: AdminOrganizationItem[]
     vendorBatches?: AdminVendorReconciliationBatch[]
@@ -356,7 +358,7 @@ function resolveP2DefaultGet(
     return Promise.resolve({
       data: {
         success: true,
-        data: { items, total: items.length },
+        data: { items, total: overrides?.deadLetterOutboxTotal ?? items.length },
       },
     })
   }
@@ -365,7 +367,10 @@ function resolveP2DefaultGet(
     return Promise.resolve({
       data: {
         success: true,
-        data: { items, total: items.length },
+        data: {
+          items,
+          total: overrides?.outcomeUnknownOpsTotal ?? items.length,
+        },
       },
     })
   }
@@ -451,7 +456,9 @@ function setupDefaultGets(overrides?: {
   marginSummary?: MarginSummaryReport
   stuckPayments?: AdminPaymentEvent[]
   deadLetterOutbox?: AdminDeadLetterOutboxItem[]
+  deadLetterOutboxTotal?: number
   outcomeUnknownOps?: AdminOutcomeUnknownOperation[]
+  outcomeUnknownOpsTotal?: number
   channels?: AdminChannelPickerItem[]
   organizations?: AdminOrganizationItem[]
   vendorBatches?: AdminVendorReconciliationBatch[]
@@ -3465,13 +3472,14 @@ describe('MaaSAdminWorkspace', () => {
         {
           id: 404,
           event_type: 'billing.settled',
-          aggregate_id: 'op_dlq_404',
+          aggregate_id: 40401,
           attempts: 5,
           last_error: 'downstream timeout',
           created_at: 1700000000,
           updated_at: 1700000500,
         },
       ],
+      deadLetterOutboxTotal: 75,
       outcomeUnknownOps: [
         {
           public_id: 'op_unk_909',
@@ -3486,6 +3494,7 @@ describe('MaaSAdminWorkspace', () => {
           updated_at: 1700000600,
         },
       ],
+      outcomeUnknownOpsTotal: 62,
     })
 
     mockedApi.post.mockResolvedValueOnce({
@@ -3516,10 +3525,13 @@ describe('MaaSAdminWorkspace', () => {
       await screen.findByRole('tab', { name: /Deposits & Operations/i })
     )
 
-    // 1. Dead-Letter Outbox table + one-click Replay
+    // 1. Dead-Letter Outbox table + truncation hint + one-click Replay
     expect(await screen.findByText('billing.settled')).toBeInTheDocument()
-    expect(screen.getByText('op_dlq_404')).toBeInTheDocument()
+    expect(screen.getByText('40401')).toBeInTheDocument()
     expect(screen.getByText('downstream timeout')).toBeInTheDocument()
+    expect(screen.getByTestId('maas-dead-letter-truncated')).toHaveTextContent(
+      'Showing 1 of 75 items'
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Replay' }))
 
     await waitFor(() => {
@@ -3530,22 +3542,49 @@ describe('MaaSAdminWorkspace', () => {
       )
     })
 
-    // 2. Outcome-Unknown Operations table + one-click Reconcile pre-fills Operation Public ID
+    // 2. Outcome-Unknown Operations table displays scope + truncation hint + one-click Reconcile pre-fills Operation Public ID & video cap (300)
     expect(await screen.findByText('op_unk_909')).toBeInTheDocument()
+    expect(screen.getByText('org_alpha')).toBeInTheDocument()
+    expect(screen.getByText('proj_one')).toBeInTheDocument()
     expect(screen.getByText('sora-2')).toBeInTheDocument()
+    expect(
+      screen.getByTestId('maas-outcome-unknown-truncated')
+    ).toHaveTextContent('Showing 1 of 62 items')
     fireEvent.click(screen.getByRole('button', { name: 'Reconcile' }))
 
     const opIdInput = await screen.findByLabelText('Operation Public ID')
     expect(opIdInput).toHaveValue('op_unk_909')
+    fireEvent.change(screen.getByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    expect(
+      screen.getByLabelText('Actual Duration (Seconds)')
+    ).toHaveAttribute('max', '300')
     fireEvent.keyDown(document, { key: 'Escape' })
 
-    // 3. Vendor Reconciliation Import Dialog CSV upload helper
+    // 3. Vendor Reconciliation Import Dialog CSV upload helper:
+    //    derives decimal vendor_amount_str, supports explicit vendor_amount column,
+    //    replaces sample period_key/import_batch_key, and rejects scientific notation quotas.
     fireEvent.click(screen.getByRole('button', { name: /Import Batch JSON/i }))
     const csvInput = await screen.findByTestId('maas-vendor-csv-input')
+
+    const badCsv = [
+      'external_item_id,billed_cost_quota',
+      'ext_bad,1e5',
+    ].join('\n')
+    const badFile = new File([badCsv], 'bad.csv', { type: 'text/csv' })
+    Object.defineProperty(badFile, 'text', {
+      value: () => Promise.resolve(badCsv),
+    })
+    fireEvent.change(csvInput, { target: { files: [badFile] } })
+    expect(
+      await screen.findByTestId('maas-vendor-import-error')
+    ).toBeInTheDocument()
+
     const csvContent = [
-      'external_item_id,provider_request_id,provider_task_id,billed_cost_quota,currency,usage_summary',
-      'ext_01,req_csv_01,,750000,USD,1000 tokens',
-      'ext_02,,task_csv_02,500000,EUR,5s video',
+      'external_item_id,provider_request_id,provider_task_id,billed_cost_quota,vendor_amount,currency,usage_summary',
+      'ext_01,req_csv_01,,750000,,USD,1000 tokens',
+      'ext_02,,task_csv_02,500000,1.25,EUR,5s video',
     ].join('\n')
     const csvFile = new File([csvContent], 'vendor-bill.csv', {
       type: 'text/csv',
@@ -3561,13 +3600,20 @@ describe('MaaSAdminWorkspace', () => {
     ) as HTMLTextAreaElement
     await waitFor(() => {
       const parsed = JSON.parse(jsonTextarea.value) as {
+        period_key: string
+        import_batch_key: string
         items: Array<Record<string, unknown>>
       }
+      expect(parsed.period_key).toMatch(/^\d{4}-\d{2}$/)
+      expect(parsed.period_key).not.toBe('2026-04')
+      expect(parsed.import_batch_key).not.toBe('batch_2026_04_001')
+      expect(parsed.import_batch_key).toMatch(/^batch_\d{4}_\d{2}_\d+$/)
       expect(parsed.items).toHaveLength(2)
       expect(parsed.items[0]).toMatchObject({
         line_key: 'ext_01',
         match_mode: 'attempt',
         provider_request_id: 'req_csv_01',
+        vendor_amount_str: '1.5000',
         vendor_cost_quota: 750000,
         vendor_currency: 'USD',
         evidence_note: '1000 tokens',
@@ -3576,10 +3622,150 @@ describe('MaaSAdminWorkspace', () => {
         line_key: 'ext_02',
         match_mode: 'task',
         provider_task_id: 'task_csv_02',
+        vendor_amount_str: '1.25',
         vendor_cost_quota: 500000,
         vendor_currency: 'EUR',
         evidence_note: '5s video',
       })
+    })
+  })
+
+  test('renders modality-aware Outcome-Unknown Reconcile inputs for image.generate and audio.synthesize', async () => {
+    setupDefaultGets({
+      outcomeUnknownOps: [
+        {
+          public_id: 'op_img_01',
+          organization_public_id: 'org_alpha',
+          project_public_id: 'proj_one',
+          operation: 'image.generate',
+          model_id: 'gpt-image-1',
+          max_charge_quota: 50000,
+          execution_state: 'outcome_unknown',
+          funding_state: 'reserved',
+          created_at: 1700000000,
+          updated_at: 1700000600,
+        },
+        {
+          public_id: 'op_tts_02',
+          organization_public_id: 'org_alpha',
+          project_public_id: 'proj_one',
+          operation: 'audio.synthesize',
+          model_id: 'tts-1',
+          max_charge_quota: 30000,
+          execution_state: 'outcome_unknown',
+          funding_state: 'reserved',
+          created_at: 1700000000,
+          updated_at: 1700000700,
+        },
+      ],
+    })
+
+    mockRequestVerification
+      .mockResolvedValueOnce({
+        proof_token: 'proof_img_01',
+        expires_at: 1700003600,
+        method: '2fa',
+        scope: 'maas.billing.operation.reconcile',
+      })
+      .mockResolvedValueOnce({
+        proof_token: 'proof_tts_02',
+        expires_at: 1700003600,
+        method: '2fa',
+        scope: 'maas.billing.operation.reconcile',
+      })
+    mockedApi.post
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { id: 'op_img_01', execution_state: 'succeeded' },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { id: 'op_tts_02', execution_state: 'succeeded' },
+        },
+      })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace canReadBilling canWriteBilling />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+    expect(await screen.findByText('op_img_01')).toBeInTheDocument()
+
+    // 1. Image operation -> Actual Image Count (1-10)
+    const reconcileButtons = screen.getAllByRole('button', {
+      name: 'Reconcile',
+    })
+    fireEvent.click(reconcileButtons[0])
+    fireEvent.change(await screen.findByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Verified 2 images generated upstream' },
+    })
+    const imgCountInput = screen.getByLabelText('Actual Image Count')
+    expect(imgCountInput).toHaveAttribute('max', '10')
+    fireEvent.change(imgCountInput, { target: { value: '11' } })
+    expect(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    ).toBeDisabled()
+    fireEvent.change(imgCountInput, { target: { value: '2' } })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_img_01/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Verified 2 images generated upstream',
+          actual_image_count: 2,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_img_01' },
+        })
+      )
+    })
+
+    // 2. TTS operation -> Actual Characters (1-100000)
+    fireEvent.click(reconcileButtons[1])
+    fireEvent.change(await screen.findByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Verified 4500 characters synthesized upstream' },
+    })
+    const charsInput = screen.getByLabelText('Actual Characters')
+    expect(charsInput).toHaveAttribute('max', '100000')
+    fireEvent.change(charsInput, { target: { value: '100001' } })
+    expect(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    ).toBeDisabled()
+    fireEvent.change(charsInput, { target: { value: '4500' } })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_tts_02/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Verified 4500 characters synthesized upstream',
+          actual_characters: 4500,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_tts_02' },
+        })
+      )
     })
   })
 })

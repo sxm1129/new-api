@@ -134,6 +134,42 @@ type KindFilter = 'all' | PriceRevisionKind
 const STUCK_PAYMENT_THRESHOLD_SECONDS = 300
 const WATCHDOG_LIST_LIMIT = 50
 const MAX_RECONCILE_DURATION_SECONDS = 7200
+const MAX_RECONCILE_VIDEO_DURATION_SECONDS = 300
+const MAX_RECONCILE_IMAGE_COUNT = 10
+const MAX_RECONCILE_CHARACTERS = 100_000
+const DEFAULT_VENDOR_QUOTA_PER_UNIT = 500_000
+const SAMPLE_VENDOR_PERIOD_KEY = '2026-04'
+const SAMPLE_VENDOR_IMPORT_BATCH_KEY = 'batch_2026_04_001'
+
+type ReconcileUsageMode = 'image' | 'audio_speech' | 'video' | 'audio_transcribe'
+
+function resolveReconcileUsageMode(operation: string): ReconcileUsageMode {
+  if (operation.startsWith('image.')) return 'image'
+  if (operation === 'audio.speech' || operation === 'audio.synthesize') {
+    return 'audio_speech'
+  }
+  if (operation.startsWith('video.')) return 'video'
+  return 'audio_transcribe'
+}
+
+function parseOptionalBoundedInteger(
+  raw: string,
+  min: number,
+  max: number
+): { valid: boolean; value?: number } {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    return { valid: true }
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return { valid: false }
+  }
+  const num = Number(trimmed)
+  if (!Number.isSafeInteger(num) || num < min || num > max) {
+    return { valid: false }
+  }
+  return { valid: true, value: num }
+}
 
 function splitCsvLine(line: string): string[] {
   const fields: string[] = []
@@ -185,6 +221,11 @@ function parseVendorReconciliationCsv(
   const idxProviderReqId = headers.indexOf('provider_request_id')
   const idxProviderTaskId = headers.indexOf('provider_task_id')
   const idxBilledCostQuota = headers.indexOf('billed_cost_quota')
+  const idxVendorAmountStr = headers.indexOf('vendor_amount_str')
+  const idxVendorAmount =
+    idxVendorAmountStr >= 0
+      ? idxVendorAmountStr
+      : headers.indexOf('vendor_amount')
   const idxCurrency = headers.indexOf('currency')
   const idxUsageSummary = headers.indexOf('usage_summary')
 
@@ -203,17 +244,23 @@ function parseVendorReconciliationCsv(
     const providerReqId = idxProviderReqId >= 0 ? (cols[idxProviderReqId] ?? '') : ''
     const providerTaskId = idxProviderTaskId >= 0 ? (cols[idxProviderTaskId] ?? '') : ''
     const billedQuotaRaw = cols[idxBilledCostQuota] ?? ''
+    const vendorAmountRaw =
+      idxVendorAmount >= 0 ? (cols[idxVendorAmount] ?? '').trim() : ''
     const currency = idxCurrency >= 0 ? (cols[idxCurrency] ?? '') : ''
     const usageSummary = idxUsageSummary >= 0 ? (cols[idxUsageSummary] ?? '') : ''
 
-    const parsedQuota = Number(billedQuotaRaw)
-    if (
-      billedQuotaRaw === '' ||
-      !Number.isInteger(parsedQuota) ||
-      parsedQuota < 0
-    ) {
+    if (!/^\d+$/.test(billedQuotaRaw)) {
       return { ok: false, error: 'invalid_quota', row: i + 1 }
     }
+    const parsedQuota = Number(billedQuotaRaw)
+    if (!Number.isSafeInteger(parsedQuota) || parsedQuota < 0) {
+      return { ok: false, error: 'invalid_quota', row: i + 1 }
+    }
+
+    const vendorAmountStr =
+      vendorAmountRaw !== ''
+        ? vendorAmountRaw
+        : (parsedQuota / DEFAULT_VENDOR_QUOTA_PER_UNIT).toFixed(4)
 
     const lineKey = externalId || `line_${String(i).padStart(3, '0')}`
     const matchMode =
@@ -225,7 +272,7 @@ function parseVendorReconciliationCsv(
       ...(providerReqId ? { provider_request_id: providerReqId } : {}),
       ...(providerTaskId ? { provider_task_id: providerTaskId } : {}),
       vendor_currency: currency || 'USD',
-      vendor_amount_str: billedQuotaRaw,
+      vendor_amount_str: vendorAmountStr,
       vendor_cost_quota: parsedQuota,
       ...(usageSummary ? { evidence_note: usageSummary } : {}),
     })
@@ -405,10 +452,15 @@ export function MaaSAdminPricingWatchdogPanel(
   const [reconcileOpDialogOpen, setReconcileOpDialogOpen] =
     React.useState(false)
   const [reconcileOpPublicId, setReconcileOpPublicId] = React.useState('')
+  const [reconcileOpType, setReconcileOpType] = React.useState('')
   const [reconcileDecision, setReconcileDecision] =
     React.useState<OutcomeUnknownReconcileDecision>('confirm_failed_release')
   const [reconcileEvidenceNote, setReconcileEvidenceNote] = React.useState('')
   const [reconcileActualDuration, setReconcileActualDuration] =
+    React.useState('')
+  const [reconcileActualImageCount, setReconcileActualImageCount] =
+    React.useState('')
+  const [reconcileActualCharacters, setReconcileActualCharacters] =
     React.useState('')
 
   // Seal Monthly Statement dialog state
@@ -820,6 +872,8 @@ export function MaaSAdminPricingWatchdogPanel(
       decision: OutcomeUnknownReconcileDecision
       evidence_note: string
       actual_duration_seconds?: number
+      actual_image_count?: number
+      actual_characters?: number
     }) => {
       const proof = await verification.requestVerification({
         scope: 'maas.billing.operation.reconcile',
@@ -844,6 +898,12 @@ export function MaaSAdminPricingWatchdogPanel(
           ...(input.actual_duration_seconds !== undefined
             ? { actual_duration_seconds: input.actual_duration_seconds }
             : {}),
+          ...(input.actual_image_count !== undefined
+            ? { actual_image_count: input.actual_image_count }
+            : {}),
+          ...(input.actual_characters !== undefined
+            ? { actual_characters: input.actual_characters }
+            : {}),
         },
         proofToken
       )
@@ -852,9 +912,12 @@ export function MaaSAdminPricingWatchdogPanel(
       if (!job) return
       setReconcileOpDialogOpen(false)
       setReconcileOpPublicId('')
+      setReconcileOpType('')
       setReconcileDecision('confirm_failed_release')
       setReconcileEvidenceNote('')
       setReconcileActualDuration('')
+      setReconcileActualImageCount('')
+      setReconcileActualCharacters('')
       toast.success(
         t('Operation {{id}} reconciled ({{state}})', {
           id: job.id,
@@ -871,11 +934,14 @@ export function MaaSAdminPricingWatchdogPanel(
   })
 
   const handleOpenReconcileOpDialog = React.useCallback(
-    (initialOperationPublicId = '') => {
+    (initialOperationPublicId = '', initialOperationType = '') => {
       setReconcileOpPublicId(initialOperationPublicId)
+      setReconcileOpType(initialOperationType)
       setReconcileDecision('confirm_failed_release')
       setReconcileEvidenceNote('')
       setReconcileActualDuration('')
+      setReconcileActualImageCount('')
+      setReconcileActualCharacters('')
       setReconcileOpDialogOpen(true)
     },
     []
@@ -1844,6 +1910,20 @@ export function MaaSAdminPricingWatchdogPanel(
         ),
       },
       {
+        id: 'scope',
+        header: t('Scope'),
+        cell: (row) => (
+          <div className='flex flex-col font-mono text-xs'>
+            <span>{row.organization_public_id || '-'}</span>
+            {row.project_public_id && (
+              <span className='text-muted-foreground'>
+                {row.project_public_id}
+              </span>
+            )}
+          </div>
+        ),
+      },
+      {
         id: 'operation',
         header: t('Operation'),
         cell: (row) => (
@@ -1884,7 +1964,9 @@ export function MaaSAdminPricingWatchdogPanel(
             size='sm'
             variant='outline'
             disabled={!canWrite}
-            onClick={() => handleOpenReconcileOpDialog(row.public_id)}
+            onClick={() =>
+              handleOpenReconcileOpDialog(row.public_id, row.operation)
+            }
           >
             <ShieldAlert className='mr-1.5 size-3.5' aria-hidden='true' />
             {t('Reconcile')}
@@ -1908,18 +1990,32 @@ export function MaaSAdminPricingWatchdogPanel(
       )
     }
     const items = deadLetterOutboxQuery.data?.items ?? []
+    const total = deadLetterOutboxQuery.data?.total ?? items.length
     return (
-      <StaticDataTable
-        columns={deadLetterOutboxColumns}
-        data={items}
-        getRowKey={(row) => row.id}
-        emptyContent={
-          <EmptyState
-            className='min-h-[100px]'
-            title={t('No dead-letter outbox events')}
-          />
-        }
-      />
+      <div className='flex flex-col gap-2'>
+        {total > items.length && (
+          <p
+            className='text-muted-foreground text-xs'
+            data-testid='maas-dead-letter-truncated'
+          >
+            {t('Showing {{shown}} of {{total}} items', {
+              shown: formatNumber(items.length, locale),
+              total: formatNumber(total, locale),
+            })}
+          </p>
+        )}
+        <StaticDataTable
+          columns={deadLetterOutboxColumns}
+          data={items}
+          getRowKey={(row) => row.id}
+          emptyContent={
+            <EmptyState
+              className='min-h-[100px]'
+              title={t('No dead-letter outbox events')}
+            />
+          }
+        />
+      </div>
     )
   }
 
@@ -1938,18 +2034,32 @@ export function MaaSAdminPricingWatchdogPanel(
       )
     }
     const items = outcomeUnknownOpsQuery.data?.items ?? []
+    const total = outcomeUnknownOpsQuery.data?.total ?? items.length
     return (
-      <StaticDataTable
-        columns={outcomeUnknownColumns}
-        data={items}
-        getRowKey={(row) => row.public_id}
-        emptyContent={
-          <EmptyState
-            className='min-h-[100px]'
-            title={t('No outcome-unknown operations')}
-          />
-        }
-      />
+      <div className='flex flex-col gap-2'>
+        {total > items.length && (
+          <p
+            className='text-muted-foreground text-xs'
+            data-testid='maas-outcome-unknown-truncated'
+          >
+            {t('Showing {{shown}} of {{total}} items', {
+              shown: formatNumber(items.length, locale),
+              total: formatNumber(total, locale),
+            })}
+          </p>
+        )}
+        <StaticDataTable
+          columns={outcomeUnknownColumns}
+          data={items}
+          getRowKey={(row) => row.public_id}
+          emptyContent={
+            <EmptyState
+              className='min-h-[100px]'
+              title={t('No outcome-unknown operations')}
+            />
+          }
+        />
+      </div>
     )
   }
 
@@ -2000,26 +2110,36 @@ export function MaaSAdminPricingWatchdogPanel(
         baseObj = { ...fallback }
       }
 
+      const now = new Date()
+      const currentPeriodKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+      const currentPeriodSlug = currentPeriodKey.replace('-', '_')
+
+      const rawVendorAccount =
+        typeof baseObj.vendor_account === 'string'
+          ? baseObj.vendor_account.trim()
+          : ''
+      const rawPeriodKey =
+        typeof baseObj.period_key === 'string' ? baseObj.period_key.trim() : ''
+      const rawImportBatchKey =
+        typeof baseObj.import_batch_key === 'string'
+          ? baseObj.import_batch_key.trim()
+          : ''
+      const rawCurrency =
+        typeof baseObj.currency === 'string' ? baseObj.currency.trim() : ''
+
       const nextPayload = {
-        vendor_account:
-          typeof baseObj.vendor_account === 'string' &&
-          baseObj.vendor_account.trim()
-            ? baseObj.vendor_account
-            : 'openai-prod',
-        period_key:
-          typeof baseObj.period_key === 'string' && baseObj.period_key.trim()
-            ? baseObj.period_key
-            : '2026-04',
-        import_batch_key:
-          typeof baseObj.import_batch_key === 'string' &&
-          baseObj.import_batch_key.trim()
-            ? baseObj.import_batch_key
-            : `batch_${Date.now()}`,
-        currency:
-          typeof baseObj.currency === 'string' && baseObj.currency.trim()
-            ? baseObj.currency
-            : (parsed.items[0]?.vendor_currency ?? 'USD'),
         ...baseObj,
+        vendor_account: rawVendorAccount || 'openai-prod',
+        period_key:
+          rawPeriodKey && rawPeriodKey !== SAMPLE_VENDOR_PERIOD_KEY
+            ? rawPeriodKey
+            : currentPeriodKey,
+        import_batch_key:
+          rawImportBatchKey &&
+          rawImportBatchKey !== SAMPLE_VENDOR_IMPORT_BATCH_KEY
+            ? rawImportBatchKey
+            : `batch_${currentPeriodSlug}_${Date.now()}`,
+        currency: rawCurrency || (parsed.items[0]?.vendor_currency ?? 'USD'),
         items: parsed.items,
       }
 
@@ -3023,158 +3143,245 @@ export function MaaSAdminPricingWatchdogPanel(
       )}
 
       {/* Reconcile Outcome-Unknown Operation Dialog */}
-      {showOperations && (
-        <Dialog
-          open={reconcileOpDialogOpen}
-          onOpenChange={(open) => {
-            setReconcileOpDialogOpen(open)
-            if (!open) {
-              setReconcileOpPublicId('')
-              setReconcileDecision('confirm_failed_release')
-              setReconcileEvidenceNote('')
-              setReconcileActualDuration('')
-            }
-          }}
-          title={t('Reconcile Outcome-Unknown Operation')}
-          description={t(
-            'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
-          )}
-        >
-          <form
-            className='flex flex-col gap-4'
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!canWrite) return
-              const trimmedOpId = reconcileOpPublicId.trim()
-              const trimmedNote = reconcileEvidenceNote.trim()
-              if (!trimmedOpId || !trimmedNote) return
-              let parsedDuration: number | undefined
-              if (reconcileDecision === 'confirm_succeeded_settle') {
-                const trimmedDur = reconcileActualDuration.trim()
-                if (trimmedDur !== '') {
-                  const num = Number(trimmedDur)
-                  if (
-                    !Number.isInteger(num) ||
-                    num < 1 ||
-                    num > MAX_RECONCILE_DURATION_SECONDS
-                  ) {
-                    return
-                  }
-                  parsedDuration = num
-                }
+      {showOperations && (() => {
+        const reconcileUsageMode = resolveReconcileUsageMode(reconcileOpType)
+        const reconcileDurationMax =
+          reconcileUsageMode === 'video'
+            ? MAX_RECONCILE_VIDEO_DURATION_SECONDS
+            : MAX_RECONCILE_DURATION_SECONDS
+
+        let reconcileActualValid = true
+        let parsedDuration: number | undefined
+        let parsedImageCount: number | undefined
+        let parsedCharacters: number | undefined
+
+        if (reconcileDecision === 'confirm_succeeded_settle') {
+          if (reconcileUsageMode === 'image') {
+            const res = parseOptionalBoundedInteger(
+              reconcileActualImageCount,
+              1,
+              MAX_RECONCILE_IMAGE_COUNT
+            )
+            reconcileActualValid = res.valid
+            parsedImageCount = res.value
+          } else if (reconcileUsageMode === 'audio_speech') {
+            const res = parseOptionalBoundedInteger(
+              reconcileActualCharacters,
+              1,
+              MAX_RECONCILE_CHARACTERS
+            )
+            reconcileActualValid = res.valid
+            parsedCharacters = res.value
+          } else {
+            const res = parseOptionalBoundedInteger(
+              reconcileActualDuration,
+              1,
+              reconcileDurationMax
+            )
+            reconcileActualValid = res.valid
+            parsedDuration = res.value
+          }
+        }
+
+        return (
+          <Dialog
+            open={reconcileOpDialogOpen}
+            onOpenChange={(open) => {
+              setReconcileOpDialogOpen(open)
+              if (!open) {
+                setReconcileOpPublicId('')
+                setReconcileOpType('')
+                setReconcileDecision('confirm_failed_release')
+                setReconcileEvidenceNote('')
+                setReconcileActualDuration('')
+                setReconcileActualImageCount('')
+                setReconcileActualCharacters('')
               }
-              reconcileOutcomeUnknownMutation.mutate({
-                operationPublicId: trimmedOpId,
-                decision: reconcileDecision,
-                evidence_note: trimmedNote,
-                ...(parsedDuration !== undefined
-                  ? { actual_duration_seconds: parsedDuration }
-                  : {}),
-              })
             }}
+            title={t('Reconcile Outcome-Unknown Operation')}
+            description={t(
+              'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
+            )}
           >
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-reconcile-op-id'>
-                {t('Operation Public ID')}
-              </Label>
-              <Input
-                id='maas-admin-reconcile-op-id'
-                value={reconcileOpPublicId}
-                onChange={(event) => setReconcileOpPublicId(event.target.value)}
-                placeholder='op_...'
-                required
-              />
-            </div>
-
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-reconcile-decision'>
-                {t('Decision')}
-              </Label>
-              <NativeSelect
-                id='maas-admin-reconcile-decision'
-                aria-label={t('Decision')}
-                className='w-full'
-                value={reconcileDecision}
-                onChange={(event) =>
-                  setReconcileDecision(
-                    event.target.value as OutcomeUnknownReconcileDecision
-                  )
+            <form
+              className='flex flex-col gap-4'
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (!canWrite) return
+                const trimmedOpId = reconcileOpPublicId.trim()
+                const trimmedNote = reconcileEvidenceNote.trim()
+                if (!trimmedOpId || !trimmedNote || !reconcileActualValid) {
+                  return
                 }
-              >
-                <NativeSelectOption value='confirm_failed_release'>
-                  {t('Confirm Failed (Release Funds)')}
-                </NativeSelectOption>
-                <NativeSelectOption value='confirm_succeeded_settle'>
-                  {t('Confirm Succeeded (Settle Funds)')}
-                </NativeSelectOption>
-              </NativeSelect>
-            </div>
-
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-reconcile-evidence'>
-                {t('Evidence Note')}
-              </Label>
-              <Textarea
-                id='maas-admin-reconcile-evidence'
-                className='min-h-[80px]'
-                value={reconcileEvidenceNote}
-                onChange={(event) =>
-                  setReconcileEvidenceNote(event.target.value)
-                }
-                placeholder={t('Describe upstream verification evidence...')}
-                required
-              />
-            </div>
-
-            {reconcileDecision === 'confirm_succeeded_settle' && (
+                reconcileOutcomeUnknownMutation.mutate({
+                  operationPublicId: trimmedOpId,
+                  decision: reconcileDecision,
+                  evidence_note: trimmedNote,
+                  ...(parsedDuration !== undefined
+                    ? { actual_duration_seconds: parsedDuration }
+                    : {}),
+                  ...(parsedImageCount !== undefined
+                    ? { actual_image_count: parsedImageCount }
+                    : {}),
+                  ...(parsedCharacters !== undefined
+                    ? { actual_characters: parsedCharacters }
+                    : {}),
+                })
+              }}
+            >
               <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-reconcile-duration'>
-                  {t('Actual Duration (Seconds)')}
+                <Label htmlFor='maas-admin-reconcile-op-id'>
+                  {t('Operation Public ID')}
                 </Label>
                 <Input
-                  id='maas-admin-reconcile-duration'
-                  type='number'
-                  min={1}
-                  max={MAX_RECONCILE_DURATION_SECONDS}
-                  step={1}
-                  value={reconcileActualDuration}
-                  onChange={(event) =>
-                    setReconcileActualDuration(event.target.value)
-                  }
-                  placeholder={t('Optional (1-7200)')}
+                  id='maas-admin-reconcile-op-id'
+                  value={reconcileOpPublicId}
+                  onChange={(event) => {
+                    const nextId = event.target.value
+                    setReconcileOpPublicId(nextId)
+                    const matchedOp = (
+                      outcomeUnknownOpsQuery.data?.items ?? []
+                    ).find((item) => item.public_id === nextId.trim())
+                    setReconcileOpType(matchedOp?.operation ?? '')
+                  }}
+                  placeholder='op_...'
+                  required
                 />
               </div>
-            )}
 
-            <div className='flex justify-end gap-2 pt-2'>
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => setReconcileOpDialogOpen(false)}
-              >
-                {t('Cancel')}
-              </Button>
-              <Button
-                type='submit'
-                disabled={
-                  !canWrite ||
-                  reconcileOutcomeUnknownMutation.isPending ||
-                  !reconcileOpPublicId.trim() ||
-                  !reconcileEvidenceNote.trim() ||
-                  (reconcileDecision === 'confirm_succeeded_settle' &&
-                    reconcileActualDuration.trim() !== '' &&
-                    (!Number.isInteger(Number(reconcileActualDuration.trim())) ||
-                      Number(reconcileActualDuration.trim()) < 1 ||
-                      Number(reconcileActualDuration.trim()) >
-                        MAX_RECONCILE_DURATION_SECONDS))
-                }
-              >
-                {t('Confirm Reconciliation')}
-              </Button>
-            </div>
-          </form>
-        </Dialog>
-      )}
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-reconcile-decision'>
+                  {t('Decision')}
+                </Label>
+                <NativeSelect
+                  id='maas-admin-reconcile-decision'
+                  aria-label={t('Decision')}
+                  className='w-full'
+                  value={reconcileDecision}
+                  onChange={(event) =>
+                    setReconcileDecision(
+                      event.target.value as OutcomeUnknownReconcileDecision
+                    )
+                  }
+                >
+                  <NativeSelectOption value='confirm_failed_release'>
+                    {t('Confirm Failed (Release Funds)')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='confirm_succeeded_settle'>
+                    {t('Confirm Succeeded (Settle Funds)')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
+
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-reconcile-evidence'>
+                  {t('Evidence Note')}
+                </Label>
+                <Textarea
+                  id='maas-admin-reconcile-evidence'
+                  className='min-h-[80px]'
+                  value={reconcileEvidenceNote}
+                  onChange={(event) =>
+                    setReconcileEvidenceNote(event.target.value)
+                  }
+                  placeholder={t('Describe upstream verification evidence...')}
+                  required
+                />
+              </div>
+
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                reconcileUsageMode === 'image' && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-reconcile-image-count'>
+                      {t('Actual Image Count')}
+                    </Label>
+                    <Input
+                      id='maas-admin-reconcile-image-count'
+                      type='number'
+                      min={1}
+                      max={MAX_RECONCILE_IMAGE_COUNT}
+                      step={1}
+                      value={reconcileActualImageCount}
+                      onChange={(event) =>
+                        setReconcileActualImageCount(event.target.value)
+                      }
+                      placeholder={t('Optional (1-10)')}
+                    />
+                  </div>
+                )}
+
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                reconcileUsageMode === 'audio_speech' && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-reconcile-characters'>
+                      {t('Actual Characters')}
+                    </Label>
+                    <Input
+                      id='maas-admin-reconcile-characters'
+                      type='number'
+                      min={1}
+                      max={MAX_RECONCILE_CHARACTERS}
+                      step={1}
+                      value={reconcileActualCharacters}
+                      onChange={(event) =>
+                        setReconcileActualCharacters(event.target.value)
+                      }
+                      placeholder={t('Optional (1-100000)')}
+                    />
+                  </div>
+                )}
+
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                (reconcileUsageMode === 'video' ||
+                  reconcileUsageMode === 'audio_transcribe') && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-reconcile-duration'>
+                      {t('Actual Duration (Seconds)')}
+                    </Label>
+                    <Input
+                      id='maas-admin-reconcile-duration'
+                      type='number'
+                      min={1}
+                      max={reconcileDurationMax}
+                      step={1}
+                      value={reconcileActualDuration}
+                      onChange={(event) =>
+                        setReconcileActualDuration(event.target.value)
+                      }
+                      placeholder={
+                        reconcileUsageMode === 'video'
+                          ? t('Optional (1-300)')
+                          : t('Optional (1-7200)')
+                      }
+                    />
+                  </div>
+                )}
+
+              <div className='flex justify-end gap-2 pt-2'>
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={() => setReconcileOpDialogOpen(false)}
+                >
+                  {t('Cancel')}
+                </Button>
+                <Button
+                  type='submit'
+                  disabled={
+                    !canWrite ||
+                    reconcileOutcomeUnknownMutation.isPending ||
+                    !reconcileOpPublicId.trim() ||
+                    !reconcileEvidenceNote.trim() ||
+                    !reconcileActualValid
+                  }
+                >
+                  {t('Confirm Reconciliation')}
+                </Button>
+              </div>
+            </form>
+          </Dialog>
+        )
+      })()}
 
       {/* Seal Monthly Statement Dialog */}
       {showOperations && (

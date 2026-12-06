@@ -341,11 +341,12 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		reservedChars = input.InputCharacters
 		promptTokens = reservedChars
 		taskUsage = map[string]any{
-			"characters":     float64(reservedChars),
-			"tts_characters": float64(reservedChars),
-			"seconds":        float64(0),
-			"audio_seconds":  float64(0),
-			"minutes":        float64(0),
+			"characters":             float64(reservedChars),
+			"tts_characters":         float64(reservedChars),
+			"seconds":                float64(0),
+			"audio_seconds":          float64(0),
+			"audio_duration_seconds": float64(0),
+			"minutes":                float64(0),
 		}
 		assumption = fmt.Sprintf("reserved_characters=%d", reservedChars)
 
@@ -365,11 +366,12 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 			reservedDuration = estimateASRDurationSeconds(input.AudioBytes, preloadedAssets)
 		}
 		taskUsage = map[string]any{
-			"characters":     float64(0),
-			"tts_characters": float64(0),
-			"seconds":        float64(reservedDuration),
-			"audio_seconds":  float64(reservedDuration),
-			"minutes":        float64(reservedDuration) / 60.0,
+			"characters":             float64(0),
+			"tts_characters":         float64(0),
+			"seconds":                float64(reservedDuration),
+			"audio_seconds":          float64(reservedDuration),
+			"audio_duration_seconds": float64(reservedDuration),
+			"minutes":                float64(reservedDuration) / 60.0,
 		}
 		assumption = fmt.Sprintf("reserved_duration_seconds=%d", reservedDuration)
 	}
@@ -606,6 +608,16 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		return s.loadReplayedAdmission(ctx, db, op, *estimate, *selectedBinding)
 	}
 
+	budgetScopes := input.BudgetScopes
+	if len(budgetScopes) == 0 {
+		resolvedScopes, scopeErr := ResolveProjectBudgetScopes(ctx, db, op.OrganizationID, op.ProjectID, nowUnix)
+		if scopeErr != nil {
+			_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(scopeErr), "", "")
+			return nil, scopeErr
+		}
+		budgetScopes = resolvedScopes
+	}
+
 	reserveBizKey := fmt.Sprintf("reserve:op:%d", op.ID)
 	reservation, _, err := s.ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
 		BusinessKey:    reserveBizKey,
@@ -613,7 +625,7 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(defaultAudioReservationTTL.Seconds()),
-		BudgetScopes:   input.BudgetScopes,
+		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")
@@ -761,6 +773,16 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 // upstream omits usage <= 0 or reports out-of-range values), recording PartialOutput and normalized
 // usage in UsageEvent, supporting expired-reservation shortfall fallback, and invalidating the job status cache.
 func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudioInput) (*SettledLanguageOperation, error) {
+	return s.settleAudioOperation(ctx, input, false, "", "")
+}
+
+func (s *JobService) settleAudioOperation(
+	ctx context.Context,
+	input SettleAudioInput,
+	allowOutcomeUnknown bool,
+	usageSourceOverride string,
+	evidenceRef string,
+) (*SettledLanguageOperation, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
 		return nil, err
@@ -790,7 +812,9 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 	alreadySettled := op.ExecutionState == ExecStateSucceeded &&
 		(op.FundingState == FundingStateSettled || op.FundingState == FundingStateReconciliationRequired)
 	if !alreadySettled {
-		if slices.Contains(validTerminalExecStates, op.ExecutionState) {
+		isBlockedTerminal := slices.Contains(validTerminalExecStates, op.ExecutionState) &&
+			!(allowOutcomeUnknown && op.ExecutionState == ExecStateOutcomeUnknown)
+		if isBlockedTerminal {
 			return nil, fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, op.ID, op.ExecutionState)
 		}
 		if input.ExpectedVersion > 0 && op.Version != int64(input.ExpectedVersion) {
@@ -843,11 +867,12 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 			promptTokens = billableChars
 		}
 		taskUsage = map[string]any{
-			"characters":     float64(billableChars),
-			"tts_characters": float64(billableChars),
-			"seconds":        float64(0),
-			"audio_seconds":  float64(0),
-			"minutes":        float64(0),
+			"characters":             float64(billableChars),
+			"tts_characters":         float64(billableChars),
+			"seconds":                float64(0),
+			"audio_seconds":          float64(0),
+			"audio_duration_seconds": float64(0),
+			"minutes":                float64(0),
 		}
 		usageMap = map[string]any{
 			"operation":           op.OperationType,
@@ -872,11 +897,12 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 			}
 		}
 		taskUsage = map[string]any{
-			"characters":     float64(0),
-			"tts_characters": float64(0),
-			"seconds":        float64(billableDuration),
-			"audio_seconds":  float64(billableDuration),
-			"minutes":        float64(billableDuration) / 60.0,
+			"characters":             float64(0),
+			"tts_characters":         float64(0),
+			"seconds":                float64(billableDuration),
+			"audio_seconds":          float64(billableDuration),
+			"audio_duration_seconds": float64(billableDuration),
+			"minutes":                float64(billableDuration) / 60.0,
 		}
 		usageMap = map[string]any{
 			"operation":                 op.OperationType,
@@ -964,6 +990,9 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 		return nil, fmt.Errorf("%w: marshal sale price snapshot: %v", ErrMaaSUnavailable, err)
 	}
 
+	if usageSourceOverride != "" {
+		usageSource = usageSourceOverride
+	}
 	httpStatus := input.HTTPStatus
 	if httpStatus == 0 {
 		httpStatus = 200
@@ -995,6 +1024,7 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 		AttemptID:       attempt.ID,
 		Source:          usageSource,
 		EventKey:        fmt.Sprintf("usage:op:%d:attempt:%d", op.ID, attempt.ID),
+		EvidenceRef:     truncateText(evidenceRef, maxOperationTextBytes),
 		NormalizedUsage: usageSnapshot,
 		Completeness:    completeness,
 	})
@@ -1045,7 +1075,9 @@ func (s *JobService) SettleAudioOperation(ctx context.Context, input SettleAudio
 			opAlreadySettled := lockedOp.ExecutionState == ExecStateSucceeded &&
 				(lockedOp.FundingState == FundingStateSettled || lockedOp.FundingState == FundingStateReconciliationRequired)
 			if !opAlreadySettled {
-				if slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
+				isBlockedTerminal := slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) &&
+					!(allowOutcomeUnknown && lockedOp.ExecutionState == ExecStateOutcomeUnknown)
+				if isBlockedTerminal {
 					return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
 				}
 				if input.ExpectedVersion > 0 && lockedOp.Version != int64(input.ExpectedVersion) {

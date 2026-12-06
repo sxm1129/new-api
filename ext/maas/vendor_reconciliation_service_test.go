@@ -2,12 +2,14 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestVendorReconciliation_ImportMatchApproveAndZeroCustomerMutation(t *testing.T) {
@@ -678,4 +680,105 @@ func TestVendorReconciliation_BoundsSummaryCurrencyAndAutoClose(t *testing.T) {
 	assert.Equal(t, VendorBatchStatusClosed, closedBatch.Status, "batch must auto-close when 0 pending items remain")
 	assert.Equal(t, 2, closedBatch.Version)
 	assert.Equal(t, now.Unix(), closedBatch.UpdatedAt)
+}
+
+func TestVendorReconciliation_MigrateLegacyBalanceAtomicTxAndPostCommit(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	type legacyTestUser struct {
+		ID    int64 `gorm:"primaryKey"`
+		Quota int64 `gorm:"not null"`
+	}
+	require.NoError(t, db.AutoMigrate(&legacyTestUser{}))
+	require.NoError(t, db.Create(&legacyTestUser{ID: 501, Quota: 10000}).Error)
+	require.NoError(t, db.Create(&legacyTestUser{ID: 502, Quota: 10000}).Error)
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	vrecSvc := NewVendorReconciliationService(db, func() time.Time { return now })
+
+	orgPubID, err := NewPublicID(PrefixOrganization)
+	require.NoError(t, err)
+	org := Organization{
+		PublicID:    orgPubID,
+		Name:        "Atomic Migration Org",
+		OwnerUserID: 501,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	txDebitCalls := 0
+	postCommitCalls := 0
+	SetDefaultLegacyUserQuotaTxDebiter(func(ctx context.Context, tx *gorm.DB, legacyUserID, amountQuota int64) error {
+		txDebitCalls++
+		res := tx.WithContext(ctx).Model(&legacyTestUser{}).
+			Where("id = ? AND quota >= ?", legacyUserID, amountQuota).
+			Update("quota", gorm.Expr("quota - ?", amountQuota))
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrInsufficientFunds
+		}
+		return nil
+	})
+	SetDefaultLegacyUserQuotaPostCommit(func(_ context.Context, _, _ int64) {
+		postCommitCalls++
+	})
+	t.Cleanup(func() {
+		SetDefaultLegacyUserQuotaTxDebiter(nil)
+		SetDefaultLegacyUserQuotaPostCommit(nil)
+	})
+
+	// 1. Atomic rollback: inject failure on BillingOperation create after txDebiter ran.
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail-bop-create", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == (BillingOperation{}).TableName() {
+			tx.AddError(errors.New("injected deposit failure"))
+		}
+	}))
+	_, err = vrecSvc.MigrateLegacyBalance(ctx, MigrateLegacyBalanceInput{
+		OrganizationID:   org.ID,
+		LegacyUserID:     501,
+		AmountQuota:      4000,
+		Currency:         "USD",
+		FundingSource:    LegacyFundingSourcePaid,
+		ResponsibleParty: "finance-ops",
+		ActorUserID:      9001,
+	})
+	require.Error(t, err)
+	require.NoError(t, db.Callback().Create().Remove("test:fail-bop-create"))
+
+	var u501 legacyTestUser
+	require.NoError(t, db.First(&u501, 501).Error)
+	assert.Equal(t, int64(10000), u501.Quota, "legacy user quota debit must roll back atomically on Deposit failure")
+	assert.Equal(t, 0, postCommitCalls, "postCommit must not run when transaction rolls back")
+
+	// 2. Successful migration debits inside tx and invokes postCommit once; replay invokes neither.
+	txDebitCalls = 0
+	in := MigrateLegacyBalanceInput{
+		OrganizationID:   org.ID,
+		LegacyUserID:     502,
+		AmountQuota:      6000,
+		Currency:         "USD",
+		FundingSource:    LegacyFundingSourcePaid,
+		ResponsibleParty: "finance-ops",
+		ActorUserID:      9001,
+	}
+	res1, err := vrecSvc.MigrateLegacyBalance(ctx, in)
+	require.NoError(t, err)
+	assert.False(t, res1.Replayed)
+	assert.Equal(t, 1, txDebitCalls)
+	assert.Equal(t, 1, postCommitCalls)
+
+	var u502 legacyTestUser
+	require.NoError(t, db.First(&u502, 502).Error)
+	assert.Equal(t, int64(4000), u502.Quota)
+
+	res2, err := vrecSvc.MigrateLegacyBalance(ctx, in)
+	require.NoError(t, err)
+	assert.True(t, res2.Replayed)
+	assert.Equal(t, 1, txDebitCalls, "replay must not re-run txDebiter")
+	assert.Equal(t, 1, postCommitCalls, "replay must not re-run postCommit")
 }

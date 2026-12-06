@@ -6,9 +6,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/ext/maas/httpapi"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"gorm.io/gorm"
@@ -18,22 +20,30 @@ func init() {
 	httpapi.SetDefaultControlRouteOptions(httpapi.ControlRouteOptions{
 		ChannelLister:         listHostChannelsForMaaSAdmin,
 		StripeCheckoutCreator: createMaaSOrgStripeCheckout,
+		AuditRecorder:         recordMaaSControlAudit,
 	})
 	maas.SetDefaultImageJobExecutor(service.ExecuteMaaSImageJob)
 	maas.SetDefaultVideoJobExecutors(service.SubmitMaaSVideoJob, service.PollMaaSVideoJob, service.CancelMaaSVideoJob)
 	maas.SetDefaultAudioJobExecutor(service.ExecuteMaaSAudioJob)
 	maas.SetDefaultJobStatusCacheStore(service.NewRedisJobStatusCacheStore())
-	maas.SetDefaultLegacyUserQuotaDebiter(debitLegacyUserQuota)
+	maas.SetDefaultLegacyUserQuotaTxDebiter(debitLegacyUserQuotaTx)
+	maas.SetDefaultLegacyUserQuotaPostCommit(invalidateLegacyUserQuotaCache)
 }
 
-func debitLegacyUserQuota(ctx context.Context, legacyUserID, amountQuota int64) error {
-	if model.DB == nil {
+func debitLegacyUserQuotaTx(ctx context.Context, tx *gorm.DB, legacyUserID, amountQuota int64) error {
+	if tx == nil {
+		tx = model.DB
+	}
+	if tx == nil {
 		return maas.ErrMaaSUnavailable
 	}
 	if legacyUserID <= 0 || amountQuota <= 0 {
 		return maas.ErrInvalidInput
 	}
-	res := model.DB.WithContext(ctx).
+	if common.BatchUpdateEnabled && tx.Dialector != nil && tx.Dialector.Name() != "sqlite" {
+		model.FlushBatchUpdate()
+	}
+	res := tx.WithContext(ctx).
 		Model(&model.User{}).
 		Where("id = ? AND quota >= ?", legacyUserID, amountQuota).
 		Update("quota", gorm.Expr("quota - ?", amountQuota))
@@ -44,6 +54,53 @@ func debitLegacyUserQuota(ctx context.Context, legacyUserID, amountQuota int64) 
 		return maas.ErrInsufficientFunds
 	}
 	return nil
+}
+
+func invalidateLegacyUserQuotaCache(ctx context.Context, legacyUserID, _ int64) {
+	if !common.RedisEnabled || legacyUserID <= 0 {
+		return
+	}
+	if err := common.RedisDelKey(fmt.Sprintf("user:%d", legacyUserID)); err != nil {
+		logger.LogWarn(ctx, common.LogText("failed to invalidate legacy user quota cache user_id=%d error=%q", legacyUserID, err.Error()))
+	}
+}
+
+func recordMaaSControlAudit(ctx context.Context, actorUserID int, method, path string, statusCode int, requestID string) {
+	if model.DB == nil || model.LOG_DB == nil {
+		common.SysLog(common.LogText("maas control audit: actor_user_id=%d method=%s path=%s status=%d request_id=%s", actorUserID, method, path, statusCode, requestID))
+		return
+	}
+
+	var (
+		actorRole int
+		username  string
+	)
+	if actorUserID > 0 {
+		if user, err := model.GetUserById(actorUserID, false); err == nil && user != nil {
+			actorRole = user.Role
+			username = user.Username
+		}
+	}
+
+	route := path
+	if len(route) > 255 {
+		route = route[:255]
+	}
+
+	model.RecordAuditLog(nil, model.AuditLog{
+		UserId:     actorUserID,
+		Username:   username,
+		ActorRole:  actorRole,
+		Category:   model.AuditCategoryOperation,
+		Action:     fmt.Sprintf("maas.%s", strings.ToLower(strings.TrimSpace(method))),
+		AuthMethod: "session",
+		Method:     method,
+		Route:      route,
+		Status:     statusCode,
+		Success:    statusCode >= 200 && statusCode < 400,
+		RequestId:  requestID,
+		Content:    fmt.Sprintf("%s %s", method, route),
+	})
 }
 
 func listHostChannelsForMaaSAdmin(ctx context.Context, query string, limit int) ([]httpapi.ChannelPickerItem, error) {

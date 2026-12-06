@@ -400,6 +400,16 @@ func (s *AdmissionService) AdmitLanguageOperation(ctx context.Context, input Adm
 		return s.loadReplayedAdmission(ctx, db, op, *estimate, *selectedBinding)
 	}
 
+	budgetScopes := input.BudgetScopes
+	if len(budgetScopes) == 0 {
+		resolvedScopes, scopeErr := ResolveProjectBudgetScopes(ctx, db, op.OrganizationID, op.ProjectID, nowUnix)
+		if scopeErr != nil {
+			_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(scopeErr), "", "")
+			return nil, scopeErr
+		}
+		budgetScopes = resolvedScopes
+	}
+
 	resTTL := input.ReservationTTL
 	if resTTL <= 0 {
 		resTTL = defaultLanguageReservationTTL
@@ -411,7 +421,7 @@ func (s *AdmissionService) AdmitLanguageOperation(ctx context.Context, input Adm
 		OperationID:    op.ID,
 		AmountQuota:    estimate.MaxChargeQuota,
 		ExpiresAt:      nowUnix + int64(resTTL.Seconds()),
-		BudgetScopes:   input.BudgetScopes,
+		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
 		_ = s.compensateFailedAdmission(ctx, db, op, ErrorCode(err), "", "")

@@ -263,10 +263,10 @@ func SubmitMaaSVideoJob(ctx context.Context, req maas.VideoJobSubmitRequest) (*m
 					return nil, fmt.Errorf("%w: sign supplier download token for asset %q: %v", maas.ErrMaaSUnavailable, assetPubID, signErr)
 				}
 				serverAddr := strings.TrimRight(strings.TrimSpace(system_setting.ServerAddress), "/")
-				refURL := fmt.Sprintf("/maas/v1/assets/%s/content?token=%s", url.PathEscape(asset.PublicID), url.QueryEscape(token))
-				if serverAddr != "" {
-					refURL = serverAddr + refURL
+				if serverAddr == "" {
+					return nil, fmt.Errorf("%w: server address must be configured to forward input asset references to upstream video provider", maas.ErrInvalidInput)
 				}
+				refURL := fmt.Sprintf("%s/maas/v1/assets/%s/download?token=%s", serverAddr, url.PathEscape(asset.PublicID), url.QueryEscape(token))
 				payload["input_reference"] = refURL
 			}
 		}
