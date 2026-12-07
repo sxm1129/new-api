@@ -97,9 +97,10 @@ type AdmitOperationInput struct {
 	ActorScopeHash     string
 	RootRequestID      string
 	RequestID          string
-	ParentRequestID    string
-	ParentOperationID  int64
-	OperationType      string
+	ParentRequestID          string
+	ParentOperationID        int64
+	EnforceSingleActiveChild bool
+	OperationType            string
 	Scenario           string
 	RequestedModel     string
 	CatalogModelID     int64
@@ -322,6 +323,27 @@ func (s *OperationService) AdmitOperation(ctx context.Context, input AdmitOperat
 		rootReqID := strings.TrimSpace(input.RootRequestID)
 		if rootReqID == "" {
 			rootReqID = reqID
+		}
+
+		if input.EnforceSingleActiveChild && input.ParentOperationID > 0 {
+			var parentOp Operation
+			if err := lockForUpdate(tx).
+				Where("id = ? AND organization_id = ? AND project_id = ?", input.ParentOperationID, input.OrganizationID, input.ProjectID).
+				First(&parentOp).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: parent operation %d not found", ErrNotFound, input.ParentOperationID)
+				}
+				return fmt.Errorf("%w: lock parent operation: %v", ErrMaaSUnavailable, err)
+			}
+			var activeChildCount int64
+			if err := tx.Model(&Operation{}).
+				Where("parent_operation_id = ? AND execution_state NOT IN (?, ?)", parentOp.ID, ExecStateFailed, ExecStateCancelled).
+				Count(&activeChildCount).Error; err != nil {
+				return fmt.Errorf("%w: check active child operations: %v", ErrMaaSUnavailable, err)
+			}
+			if activeChildCount > 0 {
+				return fmt.Errorf("%w: retry operation already active or succeeded for parent %s", ErrConflict, parentOp.PublicID)
+			}
 		}
 
 		op := Operation{

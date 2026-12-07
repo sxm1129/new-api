@@ -1050,7 +1050,7 @@ func (s *LedgerService) ReserveFunds(ctx context.Context, input ReserveFundsInpu
 			}
 
 			effectiveLimit := period.LimitQuota
-			if scope.LimitQuota > 0 {
+			if scope.ConfigSnapshot != "" || scope.LimitQuota > 0 {
 				effectiveLimit = scope.LimitQuota
 			}
 
@@ -2500,6 +2500,18 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			}
 			delta := input.CumulativeCeilingQuota - priorAgg.AlreadyReversedQuota
 			if delta <= 0 {
+				if input.FreezeAccount && (acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != ledgerFreezeReasonDrift) {
+					if err := tx.Model(&BillingAccount{}).
+						Where("id = ?", acct.ID).
+						Updates(map[string]any{
+							"status":        BillingAccountStatusFrozen,
+							"freeze_reason": ledgerFreezeReasonDrift,
+							"version":       acct.Version + 1,
+							"updated_at":    now,
+						}).Error; err != nil {
+						return fmt.Errorf("%w: freeze billing account on zero-delta reversal: %v", ErrMaaSUnavailable, err)
+					}
+				}
 				currency := currencyInput
 				if currency == "" {
 					currency = acctCurrency

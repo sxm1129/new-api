@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
@@ -830,10 +832,10 @@ func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgNam
 
 	successURL = strings.TrimSpace(successURL)
 	cancelURL = strings.TrimSpace(cancelURL)
-	if successURL != "" && common.ValidateRedirectURL(successURL) != nil {
+	if successURL != "" && !isValidMaaSStripeRedirectURL(successURL) {
 		return "", "", maas.ErrInvalidInput
 	}
-	if cancelURL != "" && common.ValidateRedirectURL(cancelURL) != nil {
+	if cancelURL != "" && !isValidMaaSStripeRedirectURL(cancelURL) {
 		return "", "", maas.ErrInvalidInput
 	}
 	if successURL == "" {
@@ -957,4 +959,26 @@ func getStripeMinTopup() int64 {
 		minTopup = minTopup * int(common.QuotaPerUnit)
 	}
 	return int64(minTopup)
+}
+
+func isValidMaaSStripeRedirectURL(rawURL string) bool {
+	if common.ValidateRedirectURL(rawURL) == nil {
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.User != nil || parsed.Host == "" {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	serverBase := strings.TrimSpace(system_setting.ServerAddress)
+	if serverBase == "" {
+		return false
+	}
+	baseParsed, err := url.Parse(serverBase)
+	if err != nil || baseParsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, baseParsed.Scheme) && strings.EqualFold(parsed.Host, baseParsed.Host)
 }

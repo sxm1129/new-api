@@ -377,7 +377,16 @@ func runWorkerBatch[T any](items []T, concurrency int, label string, fn func(T) 
 			errs      []error
 		)
 		for _, item := range items {
-			handled, err := fn(item)
+			handled, err := func() (handled bool, err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						common.SysError(common.LogText("maas %s worker panic: %v", label, r))
+						handled = false
+						err = fmt.Errorf("worker panic: %v", r)
+					}
+				}()
+				return fn(item)
+			}()
 			if err != nil {
 				errs = append(errs, err)
 			}

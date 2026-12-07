@@ -609,18 +609,10 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
 
   const stripeCheckoutMutation = useMutation({
     retry: false,
-    mutationFn: (input: { organizationId: string; amount_usd: number }) => {
-      const currentUrl =
-        typeof window !== 'undefined' && window.location?.href
-          ? window.location.href
-          : undefined
-      return createOrgStripeCheckout(input.organizationId, {
+    mutationFn: (input: { organizationId: string; amount_usd: number }) =>
+      createOrgStripeCheckout(input.organizationId, {
         amount_usd: input.amount_usd,
-        ...(currentUrl
-          ? { success_url: currentUrl, cancel_url: currentUrl }
-          : {}),
-      })
-    },
+      }),
     onSuccess: (result) => {
       if (typeof window !== 'undefined' && result.checkout_url) {
         const popup = window.open(
