@@ -2500,16 +2500,25 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			}
 			delta := input.CumulativeCeilingQuota - priorAgg.AlreadyReversedQuota
 			if delta <= 0 {
-				if input.FreezeAccount && (acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != ledgerFreezeReasonDrift) {
-					if err := tx.Model(&BillingAccount{}).
-						Where("id = ?", acct.ID).
-						Updates(map[string]any{
-							"status":        BillingAccountStatusFrozen,
-							"freeze_reason": ledgerFreezeReasonDrift,
-							"version":       acct.Version + 1,
-							"updated_at":    now,
-						}).Error; err != nil {
-						return fmt.Errorf("%w: freeze billing account on zero-delta reversal: %v", ErrMaaSUnavailable, err)
+				if input.FreezeAccount {
+					targetReason := freezeReason
+					if targetReason == "" {
+						targetReason = ledgerFreezeReasonReversal
+					}
+					if acct.FreezeReason == ledgerFreezeReasonDrift {
+						targetReason = ledgerFreezeReasonDrift
+					}
+					if acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != targetReason {
+						if err := tx.Model(&BillingAccount{}).
+							Where("id = ?", acct.ID).
+							Updates(map[string]any{
+								"status":        BillingAccountStatusFrozen,
+								"freeze_reason": targetReason,
+								"version":       acct.Version + 1,
+								"updated_at":    now,
+							}).Error; err != nil {
+							return fmt.Errorf("%w: freeze billing account on zero-delta reversal: %v", ErrMaaSUnavailable, err)
+						}
 					}
 				}
 				currency := currencyInput

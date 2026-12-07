@@ -437,7 +437,11 @@ type TransferExternalURLResult struct {
 }
 
 func isExternalAssetFetchEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH")), "true")
+	raw := strings.TrimSpace(os.Getenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH"))
+	if raw == "" {
+		return true
+	}
+	return !strings.EqualFold(raw, "false") && raw != "0"
 }
 
 func validateExternalAssetURL(rawURL string) (*url.URL, error) {
@@ -482,7 +486,7 @@ func isBlockedExternalIP(ip net.IP) bool {
 }
 
 // TransferExternalURL downloads an external http/https asset into storage under storageKey.
-// Disabled by default unless MAAS_ALLOW_EXTERNAL_ASSET_FETCH=true.
+// Enabled by default unless MAAS_ALLOW_EXTERNAL_ASSET_FETCH=false (or 0).
 // Enforces http/https, blocks loopback/private/link-local IPs (including on redirects),
 // allows at most 3 redirects, and bounds the stream to maxBytes (default 25 MiB).
 func TransferExternalURL(ctx context.Context, storage AssetStorage, storageKey, rawURL string, maxBytes int64) (*TransferExternalURLResult, error) {

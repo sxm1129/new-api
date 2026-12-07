@@ -570,6 +570,7 @@ export interface EditRevisionSchemaDialogProps {
   revision: AdminModelRevision | null
   salePriceRevisions?: AdminPriceRevision[]
   canWrite: boolean
+  canWriteBilling?: boolean
   isPending: boolean
   onClose: () => void
   onSubmit: (input: {
@@ -586,12 +587,14 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   const [salePriceRevisionIdText, setSalePriceRevisionIdText] =
     React.useState('0')
 
+  const canWriteBilling = props.canWriteBilling ?? props.canWrite
   const canEditSchema =
     props.revision?.lifecycle === 'draft' && props.canWrite
   const canEditPricing =
     (props.revision?.lifecycle === 'draft' ||
       props.revision?.lifecycle === 'validated') &&
-    props.canWrite
+    props.canWrite &&
+    canWriteBilling
 
   React.useEffect(() => {
     if (props.revision) {
@@ -651,7 +654,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
         className='flex flex-col gap-4'
         onSubmit={(event) => {
           event.preventDefault()
-          if (!props.revision || !canEditPricing) return
+          if (!props.revision || (!canEditSchema && !canEditPricing)) return
           const trimmedSalePriceId = salePriceRevisionIdText.trim()
           const parsedSalePriceId =
             trimmedSalePriceId === '' ? 0 : Number(trimmedSalePriceId)
@@ -682,9 +685,9 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
             )
             return
           }
+          const currentSaleId = props.revision.sale_price_revision_id ?? 0
           const shouldSendSalePrice =
-            parsedSalePriceId > 0 ||
-            (props.revision.sale_price_revision_id ?? 0) > 0
+            canEditPricing && parsedSalePriceId !== currentSaleId
           setSchemaError(null)
           props.onSubmit({
             revision: props.revision,
@@ -741,9 +744,9 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
         </div>
         <div className='flex justify-end gap-2 pt-2'>
           <Button type='button' variant='outline' onClick={props.onClose}>
-            {canEditPricing ? t('Cancel') : t('Close')}
+            {canEditSchema || canEditPricing ? t('Cancel') : t('Close')}
           </Button>
-          {canEditPricing && (
+          {(canEditSchema || canEditPricing) && (
             <Button
               type='submit'
               disabled={
@@ -762,6 +765,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
 export interface EditBindingDialogProps {
   binding: AdminEndpointBinding | null
   costPriceRevisions?: AdminPriceRevision[]
+  canWriteBilling?: boolean
   canPublish?: boolean
   isPending: boolean
   onClose: () => void
@@ -780,6 +784,7 @@ export interface EditBindingDialogProps {
 
 export function EditBindingDialog(props: EditBindingDialogProps) {
   const { t } = useTranslation()
+  const canWriteBilling = props.canWriteBilling ?? true
   const canPublish = props.canPublish ?? false
   const [upstreamModel, setUpstreamModel] = React.useState('')
   const [protocol, setProtocol] = React.useState('openai')
@@ -866,29 +871,33 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             executionConfig = result.value
           }
           let costPriceRevisionId: number | undefined
-          const trimmedCostPriceId = costPriceRevisionIdText.trim()
-          const parsedCostPriceId =
-            trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
-          if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
-            return
-          }
-          if (
-            parsedCostPriceId > 0 ||
-            (props.binding.cost_price_revision_id ?? 0) > 0
-          ) {
-            costPriceRevisionId = parsedCostPriceId
+          if (canWriteBilling) {
+            const trimmedCostPriceId = costPriceRevisionIdText.trim()
+            const parsedCostPriceId =
+              trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
+            if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
+              return
+            }
+            if (parsedCostPriceId !== (props.binding.cost_price_revision_id ?? 0)) {
+              costPriceRevisionId = parsedCostPriceId
+            }
           }
 
           let maxCostPerOp: number | undefined
-          const trimmedMaxCost = maxCostPerOpText.trim()
-          if (trimmedMaxCost !== '') {
-            const parsedMaxCost = Number(trimmedMaxCost)
-            if (!Number.isInteger(parsedMaxCost) || parsedMaxCost < 0) {
-              return
+          if (canWriteBilling) {
+            const currentMaxCost = props.binding.max_cost_per_operation ?? 0
+            const trimmedMaxCost = maxCostPerOpText.trim()
+            if (trimmedMaxCost !== '') {
+              const parsedMaxCost = Number(trimmedMaxCost)
+              if (!Number.isInteger(parsedMaxCost) || parsedMaxCost < 0) {
+                return
+              }
+              if (parsedMaxCost !== currentMaxCost) {
+                maxCostPerOp = parsedMaxCost
+              }
+            } else if (currentMaxCost > 0) {
+              maxCostPerOp = 0
             }
-            maxCostPerOp = parsedMaxCost
-          } else if ((props.binding.max_cost_per_operation ?? 0) > 0) {
-            maxCostPerOp = 0
           }
           const shouldSendSubsidy = canPublish && subsidyTouched
           setExecutionConfigError(null)
@@ -958,6 +967,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               aria-label={t('Cost Price Revision ID')}
               className='w-full'
               value={costPriceRevisionIdText}
+              disabled={!canWriteBilling}
               onChange={(event) =>
                 setCostPriceRevisionIdText(event.target.value)
               }
@@ -985,6 +995,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               min={0}
               step={1}
               value={maxCostPerOpText}
+              disabled={!canWriteBilling}
               onChange={(event) => setMaxCostPerOpText(event.target.value)}
               placeholder={t('Optional per-operation quota ceiling')}
             />
@@ -1020,6 +1031,9 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             }}
             placeholder={t('Leave empty to keep existing config')}
           />
+          <p className='text-muted-foreground text-xs'>
+            {t('Reserved metadata (not enforced at runtime yet).')}
+          </p>
           {executionConfigError && (
             <p className='text-destructive text-xs'>{executionConfigError}</p>
           )}

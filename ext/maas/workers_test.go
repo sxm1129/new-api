@@ -244,7 +244,7 @@ func TestStartBackgroundWorkersProcessesAndExitsOnCancel(t *testing.T) {
 }
 
 func TestRunOutboxTick_AssetTransferDisabledTransitionsDeterministically(t *testing.T) {
-	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "")
+	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "false")
 
 	db := openTestDB(t)
 	require.NoError(t, MigrateMaaS(db))

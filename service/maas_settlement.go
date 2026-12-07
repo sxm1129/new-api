@@ -97,6 +97,9 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		audioInputTokens    int64
 		audioOutputTokens   int64
 		contextLength       int64
+		usageSource         string
+		usageCompleteness   string
+		chargeConfidence    string
 	)
 	if usage != nil {
 		promptTokens = max(int64(usage.PromptTokens), int64(0))
@@ -262,6 +265,25 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		return
 	}
 
+	if usage == nil {
+		estimatedPrompt := int64(0)
+		if relayInfo != nil {
+			estimatedPrompt = int64(relayInfo.GetEstimatePromptTokens())
+		}
+		if estimatedPrompt <= 0 && c != nil {
+			if raw, exists := c.Get("maas_estimated_prompt_tokens"); exists {
+				if v, ok := raw.(int64); ok && v > 0 {
+					estimatedPrompt = v
+				}
+			}
+		}
+		promptTokens = max(estimatedPrompt, int64(0))
+		contextLength = promptTokens
+		usageSource = maas.UsageSourceEstimated
+		usageCompleteness = maas.UsageCompletenessPartial
+		chargeConfidence = maas.ChargeConfidenceEstimated
+	}
+
 	_, err := maas.NewAdmissionService(model.DB, nil).SettleLanguageOperation(ctx, maas.SettleLanguageInput{
 		OrganizationID:      admitted.Operation.OrganizationID,
 		OperationID:         admitted.Operation.ID,
@@ -281,6 +303,9 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		ImageOutputTokens:   imageOutputTokens,
 		AudioInputTokens:    audioInputTokens,
 		AudioOutputTokens:   audioOutputTokens,
+		UsageSource:         usageSource,
+		UsageCompleteness:   usageCompleteness,
+		Confidence:          chargeConfidence,
 		Headers:             reqHeaders,
 		Body:                reqBody,
 	})

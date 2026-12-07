@@ -676,13 +676,27 @@ func matchVendorLineTx(
 		return 0, 0, 0, false, fmt.Errorf("%w: load attempt cost charge records: %v", ErrMaaSUnavailable, qErr)
 	}
 	if len(costCharges) > 0 {
-		var sumCost int64
+		var (
+			sumCost         int64
+			matchedCurrency bool
+		)
 		for _, ch := range costCharges {
+			chCurr := strings.ToUpper(strings.TrimSpace(ch.Currency))
+			if chCurr == "" {
+				chCurr = "USD"
+			}
+			if chCurr != batchCurrency {
+				continue
+			}
+			matchedCurrency = true
 			var addErr error
 			sumCost, addErr = ledgerSafeAddInt64(sumCost, ch.AmountQuota)
 			if addErr != nil {
 				return 0, 0, 0, false, addErr
 			}
+		}
+		if !matchedCurrency {
+			return 0, 0, 0, false, nil
 		}
 		return attempt.OperationID, attempt.ID, sumCost, true, nil
 	}

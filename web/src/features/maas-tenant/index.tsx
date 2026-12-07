@@ -2339,6 +2339,9 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
               }}
               placeholder='{"rpm": 60, "tpm": 100000}'
             />
+            <p className='text-muted-foreground text-xs'>
+              {t('Reserved metadata (not enforced at runtime yet).')}
+            </p>
             {policyLimitsError && (
               <p
                 className='text-destructive text-xs'

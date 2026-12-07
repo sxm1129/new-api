@@ -360,7 +360,7 @@ func TestJobService_AdmitImageOperation_BoundsAssetsAndIdempotency(t *testing.T)
 }
 
 func TestJobService_SettleImageOperation_OutputsOutboxAndBoundedCount(t *testing.T) {
-	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "")
+	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "false")
 	// Sale: $0.04/image (20,000 quota/image); Cost: $0.02/image (10,000 quota/image).
 	fx := setupImageJobTestFixture(t, `tier("image", fixed(0.04)) * image_count`, `tier("image", fixed(0.02)) * image_count`, 1_000_000)
 	ctx := context.Background()

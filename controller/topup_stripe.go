@@ -844,6 +844,9 @@ func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgNam
 	if cancelURL == "" {
 		cancelURL = paymentReturnPath("/maas")
 	}
+	if !isAbsoluteHTTPURL(successURL) || !isAbsoluteHTTPURL(cancelURL) {
+		return "", "", fmt.Errorf("%w: server address must be a valid http(s) URL for stripe checkout redirects", maas.ErrMaaSUnavailable)
+	}
 
 	stripeSecret := setting.StripeApiSecret
 	if !strings.HasPrefix(stripeSecret, "sk_") && !strings.HasPrefix(stripeSecret, "rk_") {
@@ -959,6 +962,14 @@ func getStripeMinTopup() int64 {
 		minTopup = minTopup * int(common.QuotaPerUnit)
 	}
 	return int64(minTopup)
+}
+
+func isAbsoluteHTTPURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.User != nil || parsed.Host == "" {
+		return false
+	}
+	return parsed.Scheme == "http" || parsed.Scheme == "https"
 }
 
 func isValidMaaSStripeRedirectURL(rawURL string) bool {

@@ -884,6 +884,7 @@
     "Welcome to our New API...": "欢迎使用我们的 HMaas...",
     "You do not have permission to view or manage project keys. Contact a project or organization administrator.": "您没有查看或管理项目密钥的权限，请联系项目或组织管理员。",
     "You will no longer be the owner of this organization once ownership is transferred.": "所有权转移完成后，您将不再是此组织的所有者。",
-    "Your browser blocked the Stripe Checkout window. Click the link below to continue.": "浏览器已阻止打开 Stripe 结账窗口，请点击下方链接继续。"
+    "Your browser blocked the Stripe Checkout window. Click the link below to continue.": "浏览器已阻止打开 Stripe 结账窗口，请点击下方链接继续。",
+    "Reserved metadata (not enforced at runtime yet).": "预留元数据（当前版本暂不在运行时强制拦截）。"
   }
 }

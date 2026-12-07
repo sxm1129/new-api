@@ -1306,7 +1306,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
           let schemaBtnLabel = t('View Schema')
           if (row.lifecycle === 'draft') {
             schemaBtnLabel = t('Edit Schema')
-          } else if (row.lifecycle === 'validated' && canWrite) {
+          } else if (row.lifecycle === 'validated' && canWrite && canWriteBilling) {
             schemaBtnLabel = t('Edit Pricing')
           }
           return (
@@ -1402,6 +1402,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     [
       canPublish,
       canWrite,
+      canWriteBilling,
       locale,
       publishMutation,
       selectedModel,
@@ -2278,6 +2279,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         revision={editingSchemaRevision}
         salePriceRevisions={publishedSalePrices}
         canWrite={canWrite}
+        canWriteBilling={canWriteBilling}
         isPending={updateRevisionSchemaMutation.isPending}
         onClose={() => setEditingSchemaRevision(null)}
         onSubmit={(input) => updateRevisionSchemaMutation.mutate(input)}
@@ -2329,7 +2331,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               upstream_model: trimmedUpstream,
               protocol: trimmedProtocol,
               operation_scenarios: bindingScenarios,
-              ...(parsedCostPriceId > 0
+              ...(canWriteBilling && parsedCostPriceId > 0
                 ? { cost_price_revision_id: parsedCostPriceId }
                 : {}),
             })
@@ -2417,6 +2419,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               aria-label={t('Cost Price Revision ID')}
               className='w-full'
               value={bindingCostPriceRevisionId}
+              disabled={!canWriteBilling}
               onChange={(event) =>
                 setBindingCostPriceRevisionId(event.target.value)
               }
@@ -2457,7 +2460,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       <EditBindingDialog
         binding={editingBinding}
         costPriceRevisions={publishedCostPrices}
-        canPublish={canPublish}
+        canWriteBilling={canWriteBilling}
+        canPublish={canPublishBilling}
         isPending={updateBindingMutation.isPending}
         onClose={() => setEditingBinding(null)}
         onSubmit={(input) => updateBindingMutation.mutate(input)}

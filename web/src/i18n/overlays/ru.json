@@ -881,6 +881,7 @@
     "Welcome to our New API...": "Добро пожаловать в наш HMaas...",
     "You do not have permission to view or manage project keys. Contact a project or organization administrator.": "У вас нет прав на просмотр или управление ключами проекта. Обратитесь к администратору.",
     "You will no longer be the owner of this organization once ownership is transferred.": "После передачи прав вы больше не будете владельцем этой организации.",
-    "Your browser blocked the Stripe Checkout window. Click the link below to continue.": "Ваш браузер заблокировал окно Stripe Checkout. Нажмите на ссылку ниже, чтобы продолжить."
+    "Your browser blocked the Stripe Checkout window. Click the link below to continue.": "Ваш браузер заблокировал окно Stripe Checkout. Нажмите на ссылку ниже, чтобы продолжить.",
+    "Reserved metadata (not enforced at runtime yet).": "Зарезервированные метаданные (пока не применяются во время выполнения)."
   }
 }

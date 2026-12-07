@@ -305,7 +305,7 @@ func TestTransferExternalURLGuards(t *testing.T) {
 	defer srv.Close()
 
 	// Disabled by default.
-	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "")
+	t.Setenv("MAAS_ALLOW_EXTERNAL_ASSET_FETCH", "false")
 	_, err = TransferExternalURL(ctx, storage, "org_1/proj_1/ext", srv.URL, 1024)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrForbidden)
