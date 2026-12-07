@@ -1,6 +1,7 @@
 package maas
 
 import (
+	"context"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -50,4 +51,57 @@ func TestTenantValidateBudgetConfig(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "", empty)
 	})
+}
+
+func TestTenantAddOrganizationMemberHostUserValidation(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+	svc := NewTenantService(db)
+	ctx := t.Context()
+
+	org, err := svc.CreateOrganization(ctx, 100, CreateOrganizationInput{Name: "HostCheck Org"})
+	require.NoError(t, err)
+
+	prevChecker := DefaultHostUserExistsChecker()
+	t.Cleanup(func() {
+		SetDefaultHostUserExistsChecker(prevChecker)
+	})
+
+	var checkedIDs []int
+	SetDefaultHostUserExistsChecker(func(_ context.Context, userID int) (bool, error) {
+		checkedIDs = append(checkedIDs, userID)
+		return userID == 200, nil
+	})
+
+	// Non-existent host user is rejected with ErrNotFound and no ghost row is created.
+	_, err = svc.AddOrganizationMember(ctx, 100, org.Organization.PublicID, AddOrganizationMemberInput{
+		UserID: 999999,
+		Role:   OrgRoleMember,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.Equal(t, []int{999999}, checkedIDs)
+
+	var count int64
+	require.NoError(t, db.Model(&OrganizationMember{}).Where("organization_id = ? AND user_id = ?", org.Organization.ID, 999999).Count(&count).Error)
+	assert.Zero(t, count)
+
+	// Existing host user succeeds.
+	member, err := svc.AddOrganizationMember(ctx, 100, org.Organization.PublicID, AddOrganizationMemberInput{
+		UserID: 200,
+		Role:   OrgRoleMember,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 200, member.UserID)
+	assert.Equal(t, OrgRoleMember, member.Role)
+
+	// Non-admin caller gets ErrForbidden BEFORE invoking the host user checker (anti-enumeration).
+	checkedIDs = nil
+	_, err = svc.AddOrganizationMember(ctx, 200, org.Organization.PublicID, AddOrganizationMemberInput{
+		UserID: 888888,
+		Role:   OrgRoleMember,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrForbidden)
+	assert.Empty(t, checkedIDs)
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -192,9 +193,14 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 			}
 		}
 
-		if isClaude {
+		isOpenRouterClaudeBilling := relayInfo != nil &&
+			relayInfo.ChannelMeta != nil &&
+			relayInfo.ChannelType == constant.ChannelTypeOpenRouter &&
+			isClaude
+		if isClaude && !isOpenRouterClaudeBilling {
 			// Claude reports prompt_tokens exclusive of cache read/creation tokens;
 			// SettleLanguageOperation evaluates expressions using inclusive prompt_tokens.
+			// OpenRouter already reports inclusive prompt_tokens, so skip adding cache tokens.
 			promptTokens += cacheReadTokens + cacheCreationTokens + cacheCreation1h + cacheCreation12h
 		}
 		contextLength = promptTokens
@@ -265,17 +271,24 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		return
 	}
 
-	if usage == nil {
+	missingUsage := usage == nil || (promptTokens == 0 &&
+		completionTokens == 0 &&
+		cacheReadTokens == 0 &&
+		cacheCreationTokens == 0 &&
+		cacheCreation1h == 0 &&
+		cacheCreation12h == 0 &&
+		imageInputTokens == 0 &&
+		imageCacheTokens == 0 &&
+		imageOutputTokens == 0 &&
+		audioInputTokens == 0 &&
+		audioOutputTokens == 0)
+	if missingUsage {
 		estimatedPrompt := int64(0)
 		if relayInfo != nil {
 			estimatedPrompt = int64(relayInfo.GetEstimatePromptTokens())
 		}
 		if estimatedPrompt <= 0 && c != nil {
-			if raw, exists := c.Get("maas_estimated_prompt_tokens"); exists {
-				if v, ok := raw.(int64); ok && v > 0 {
-					estimatedPrompt = v
-				}
-			}
+			estimatedPrompt = c.GetInt64("maas_estimated_prompt_tokens")
 		}
 		promptTokens = max(estimatedPrompt, int64(0))
 		contextLength = promptTokens
@@ -421,10 +434,11 @@ func FailAndReleaseMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.
 		ErrorMessage:   errMsg,
 		ReleaseReason:  "relay_failed",
 	})
-	if c != nil {
-		c.Set(maasOperationFinalizedKey, true)
-	}
 	if err != nil {
 		common.SysError(common.LogText("failed to fail/release MaaS operation %d: %v", admitted.Operation.ID, err))
+		return
+	}
+	if c != nil {
+		c.Set(maasOperationFinalizedKey, true)
 	}
 }

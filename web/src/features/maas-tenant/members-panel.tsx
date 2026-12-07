@@ -220,14 +220,14 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
     queryKey: maasQueryKeys.organizationMembers(activeOrgId ?? ''),
     queryFn: ({ signal }) =>
       listOrganizationMembers(activeOrgId as string, undefined, signal),
-    enabled: Boolean(activeOrgId),
+    enabled: Boolean(activeOrgId) && props.canManageOrg,
   })
 
   const projectMembersQuery = useQuery({
     queryKey: maasQueryKeys.projectMembers(activeOrgId, activeProjectId ?? ''),
     queryFn: ({ signal }) =>
       listProjectMembers(activeProjectId as string, undefined, signal),
-    enabled: Boolean(activeProjectId),
+    enabled: Boolean(activeProjectId) && props.canManageProject,
   })
 
   const activeNonOwnerOrgMembers = React.useMemo(
@@ -609,6 +609,19 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
   )
 
   const renderOrgMembersContent = () => {
+    if (!props.canManageOrg) {
+      return (
+        <Alert data-testid='maas-org-members-readonly-notice'>
+          <Users className='size-4' aria-hidden='true' />
+          <AlertTitle>{t('Read-only access')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'Organization member management requires organization admin or owner permissions.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )
+    }
     if (orgMembersQuery.isLoading) {
       return <LoadingState message={t('Loading organization members...')} />
     }
@@ -636,6 +649,19 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
   }
 
   const renderProjectMembersContent = () => {
+    if (!props.canManageProject) {
+      return (
+        <Alert data-testid='maas-project-members-readonly-notice'>
+          <Users className='size-4' aria-hidden='true' />
+          <AlertTitle>{t('Read-only access')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'Project member management requires project admin permissions.'
+            )}
+          </AlertDescription>
+        </Alert>
+      )
+    }
     if (projectMembersQuery.isLoading) {
       return <LoadingState message={t('Loading project members...')} />
     }

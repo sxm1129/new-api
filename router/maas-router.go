@@ -2,12 +2,15 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/ext/maas/httpapi"
@@ -30,6 +33,110 @@ func init() {
 	maas.SetDefaultLegacyUserQuotaPreTxHook(flushLegacyUserQuotaBeforeMigration)
 	maas.SetDefaultLegacyUserQuotaTxDebiter(debitLegacyUserQuotaTx)
 	maas.SetDefaultLegacyUserQuotaPostCommit(invalidateLegacyUserQuotaCache)
+	maas.SetDefaultContractTestRunner(runHostBindingContractTest)
+	maas.SetDefaultHostUserExistsChecker(checkHostUserExists)
+}
+
+func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeInput) (*maas.ContractTestProbeResult, error) {
+	startedAt := time.Now()
+	if model.DB == nil {
+		return nil, maas.ErrMaaSUnavailable
+	}
+	if in.Binding.ChannelID <= 0 {
+		return &maas.ContractTestProbeResult{
+			Passed:    false,
+			Summary:   "binding channel_id must be positive",
+			LatencyMs: time.Since(startedAt).Milliseconds(),
+		}, nil
+	}
+
+	var ch model.Channel
+	err := model.DB.WithContext(ctx).
+		Select("id", "name", "type", "status", "key", "models").
+		Where("id = ?", in.Binding.ChannelID).
+		First(&ch).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return &maas.ContractTestProbeResult{
+				Passed:    false,
+				Summary:   fmt.Sprintf("channel %d not found", in.Binding.ChannelID),
+				LatencyMs: time.Since(startedAt).Milliseconds(),
+				EvidencePayload: map[string]any{
+					"channel_id": in.Binding.ChannelID,
+				},
+			}, nil
+		}
+		return nil, fmt.Errorf("%w: load channel: %v", maas.ErrMaaSUnavailable, err)
+	}
+
+	payload := map[string]any{
+		"channel_id":     ch.Id,
+		"channel_name":   ch.Name,
+		"channel_type":   ch.Type,
+		"upstream_model": in.Binding.UpstreamModel,
+		"operation":      in.Operation,
+		"scenario":       in.Scenario,
+	}
+
+	if ch.Status != common.ChannelStatusEnabled {
+		return &maas.ContractTestProbeResult{
+			Passed:          false,
+			Summary:         fmt.Sprintf("channel %d is not enabled (status=%d)", ch.Id, ch.Status),
+			LatencyMs:       time.Since(startedAt).Milliseconds(),
+			EvidencePayload: payload,
+		}, nil
+	}
+	if strings.TrimSpace(ch.Key) == "" && !service.ChannelSupportsPluginLogin(&ch) && ch.Type != constant.ChannelTypeOllama {
+		return &maas.ContractTestProbeResult{
+			Passed:          false,
+			Summary:         fmt.Sprintf("channel %d has empty credentials", ch.Id),
+			LatencyMs:       time.Since(startedAt).Milliseconds(),
+			EvidencePayload: payload,
+		}, nil
+	}
+
+	upstreamModel := strings.TrimSpace(in.Binding.UpstreamModel)
+	if strings.TrimSpace(ch.Models) != "" {
+		supported := false
+		for part := range strings.SplitSeq(ch.Models, ",") {
+			if strings.TrimSpace(part) == upstreamModel {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("channel %d does not support upstream model %q", ch.Id, upstreamModel),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+	}
+
+	return &maas.ContractTestProbeResult{
+		Passed:          true,
+		Summary:         fmt.Sprintf("channel %d verified for %s (%s/%s)", ch.Id, upstreamModel, in.Operation, in.Scenario),
+		LatencyMs:       time.Since(startedAt).Milliseconds(),
+		EvidencePayload: payload,
+	}, nil
+}
+
+func checkHostUserExists(ctx context.Context, userID int) (bool, error) {
+	if model.DB == nil {
+		return false, maas.ErrMaaSUnavailable
+	}
+	if userID <= 0 {
+		return false, nil
+	}
+	var count int64
+	if err := model.DB.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ? AND deleted_at IS NULL", userID).
+		Count(&count).Error; err != nil {
+		return false, fmt.Errorf("%w: check host user existence: %v", maas.ErrMaaSUnavailable, err)
+	}
+	return count > 0, nil
 }
 
 func flushLegacyUserQuotaBeforeMigration(_ context.Context, _ int64) error {

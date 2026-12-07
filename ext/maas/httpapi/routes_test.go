@@ -1456,7 +1456,7 @@ func TestMaaSControlRoutesHaveAccessTokenSessionRules(t *testing.T) {
 		}
 	}
 
-	assert.Equal(t, 72, len(registered), "expected exact 72 MaaS control-plane routes")
+	assert.Equal(t, 73, len(registered), "expected exact 73 MaaS control-plane routes")
 	for _, key := range middleware.AccessTokenRouteRuleKeys() {
 		if len(key) > 0 && (containsMaaSControlPath(key)) {
 			assert.True(t, registered[key], "declared MaaS rule %s has no registered route", key)
@@ -4139,4 +4139,229 @@ func TestGA2Sprint3SanitizedErrorsAndReconcilePreChecks(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusConflict, rec.Code)
 	assert.Equal(t, "conflict", envResp.Code)
+}
+
+func TestGA5ContractTestProbeAndAdminSoDRelief(t *testing.T) {
+	env := setupHTTPAPITest(t)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() {
+		common.IsMasterNode = wasMaster
+	})
+	require.NoError(t, env.db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(env.db))
+
+	// Seed users with strictly separated permissions:
+	// - catalogWriter: MaaSCatalogWrite only (no publish, no billing)
+	// - catalogPublisher: MaaSCatalogRead + MaaSCatalogWrite + MaaSCatalogPublish (no billing)
+	// - billingOnlyWriter: MaaSBillingWrite only (NO MaaSCatalogWrite, NO MaaSBillingPublish)
+	// - billingOnlyPublisher: MaaSBillingPublish only (NO MaaSCatalogWrite, NO MaaSBillingWrite)
+	catalogWriter, catWriterToken, _ := env.createUserAndSession(t, "ga5-cat-writer", common.RoleAdminUser)
+	catalogPublisher, catPubToken, _ := env.createUserAndSession(t, "ga5-cat-pub", common.RoleAdminUser)
+	billingOnlyWriter, billWriterToken, _ := env.createUserAndSession(t, "ga5-bill-writer", common.RoleAdminUser)
+	billingOnlyPublisher, billPubToken, _ := env.createUserAndSession(t, "ga5-bill-pub", common.RoleAdminUser)
+
+	require.NoError(t, authz.SetUserPermissions(catalogWriter.Id, authz.PermissionsMap{
+		authz.ResourceMaaSCatalog: {
+			authz.ActionWrite: true,
+		},
+	}))
+	require.NoError(t, authz.SetUserPermissions(catalogPublisher.Id, authz.PermissionsMap{
+		authz.ResourceMaaSCatalog: {
+			authz.ActionRead:    true,
+			authz.ActionWrite:   true,
+			authz.ActionPublish: true,
+		},
+	}))
+	require.NoError(t, authz.SetUserPermissions(billingOnlyWriter.Id, authz.PermissionsMap{
+		authz.ResourceMaaSBilling: {
+			authz.ActionWrite: true,
+		},
+	}))
+	require.NoError(t, authz.SetUserPermissions(billingOnlyPublisher.Id, authz.PermissionsMap{
+		authz.ResourceMaaSBilling: {
+			authz.ActionPublish: true,
+		},
+	}))
+
+	// Seed product, model, revision, binding, and published sale/cost prices.
+	catSvc := maas.NewCatalogService(env.db)
+	prod, err := catSvc.CreateProduct(t.Context(), maas.CreateProductInput{
+		ProductKey:   "ga5-prod",
+		Name:         "GA5 Product",
+		DeveloperKey: "acme",
+	})
+	require.NoError(t, err)
+	mdl, err := catSvc.CreateCatalogModel(t.Context(), maas.CreateCatalogModelInput{
+		PublicModelID: "acme/ga5-model",
+		ProductID:     prod.ID,
+		Visibility:    maas.VisibilityPublic,
+	})
+	require.NoError(t, err)
+	rev, err := catSvc.CreateRevision(t.Context(), mdl.PublicID, maas.CreateRevisionInput{
+		Revision:         "v1",
+		CapabilitySchema: `{"modalities":["text"],"operations":[{"operation":"chat","scenario":"text_generation","input_modalities":["text"],"output_modalities":["text"]},{"operation":"responses","scenario":"text_generation","input_modalities":["text"],"output_modalities":["text"]}]}`,
+		SchemaVersion:    1,
+	})
+	require.NoError(t, err)
+	rev, err = catSvc.UpdateOrValidateRevision(t.Context(), rev.PublicID, maas.UpdateRevisionInput{
+		Validate:        true,
+		ExpectedVersion: rev.Version,
+	})
+	require.NoError(t, err)
+
+	binding, err := catSvc.CreateBinding(t.Context(), rev.PublicID, maas.CreateBindingInput{
+		ChannelID:     42,
+		UpstreamModel: "ga5-upstream",
+		Protocol:      "openai",
+		OperationScenarios: []maas.OperationScenario{
+			{Operation: maas.OperationChat, Scenario: "text_generation"},
+			{Operation: maas.OperationResponses, Scenario: "text_generation"},
+		},
+	})
+	require.NoError(t, err)
+
+	pricingSvc := maas.NewPricingService(env.db, nil)
+	salePrice, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{
+		Kind:       maas.PriceKindSale,
+		TargetType: maas.PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "sale-ga5",
+		Expression: `tier("base", p * 2 + c * 6)`,
+	})
+	require.NoError(t, err)
+	salePrice, err = pricingSvc.PublishPriceRevision(t.Context(), salePrice.PublicID, salePrice.Version)
+	require.NoError(t, err)
+
+	costPrice, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{
+		Kind:       maas.PriceKindCost,
+		TargetType: maas.PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "cost-ga5",
+		Expression: `tier("base", p * 1 + c * 3)`,
+	})
+	require.NoError(t, err)
+	costPrice, err = pricingSvc.PublishPriceRevision(t.Context(), costPrice.PublicID, costPrice.Version)
+	require.NoError(t, err)
+
+	// --- P1 #10: Admin SoD Relief ---
+	// 1. Billing-only admin (NO MaaSCatalogWrite) CAN attach sale_price_revision_id to a revision.
+	rec, envResp := env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/model-revisions/"+rev.PublicID, billWriterToken, nil, map[string]any{
+		"sale_price_revision_id": salePrice.ID,
+		"expected_version":       rev.Version,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, common.Unmarshal(envResp.Data, &rev))
+	assert.Equal(t, salePrice.ID, rev.SalePriceRevisionID)
+
+	// 2. Billing-only admin CANNOT modify catalog fields on a revision.
+	rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/model-revisions/"+rev.PublicID, billWriterToken, nil, map[string]any{
+		"capability_schema": `{"modalities":["text"],"operations":[{"operation":"chat","scenario":"text_generation"}]}`,
+		"expected_version":  rev.Version,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, "forbidden", envResp.Code)
+
+	// 3. Billing-only admin (NO MaaSCatalogWrite) CAN attach cost_price_revision_id & max_cost_per_operation to a binding.
+	rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/endpoint-bindings/"+binding.PublicID, billWriterToken, nil, map[string]any{
+		"cost_price_revision_id": costPrice.ID,
+		"max_cost_per_operation": 40000,
+		"expected_version":       binding.Version,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, common.Unmarshal(envResp.Data, &binding))
+	assert.Equal(t, costPrice.ID, binding.CostPriceRevisionID)
+	assert.Equal(t, int64(40000), binding.MaxCostPerOperation)
+
+	// 4. Billing-only admin CANNOT modify catalog fields on a binding (upstream_model, protocol, status, etc.).
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{name: "upstream_model", payload: map[string]any{"upstream_model": "hijacked-model", "expected_version": binding.Version}},
+		{name: "protocol", payload: map[string]any{"protocol": "anthropic", "expected_version": binding.Version}},
+		{name: "status", payload: map[string]any{"status": maas.BindingStatusDisabled, "expected_version": binding.Version}},
+		{name: "execution_config", payload: map[string]any{"execution_config": map[string]any{"timeout": 10}, "expected_version": binding.Version}},
+		{name: "subsidy_approved", payload: map[string]any{"subsidy_approved": 1, "expected_version": binding.Version}},
+	} {
+		rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/endpoint-bindings/"+binding.PublicID, billWriterToken, nil, tc.payload)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "case=%s", tc.name)
+		assert.Equal(t, "forbidden", envResp.Code, "case=%s", tc.name)
+	}
+
+	// 5. Billing-publish-only admin CAN approve subsidy_approved without MaaSCatalogWrite or MaaSBillingWrite.
+	rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/endpoint-bindings/"+binding.PublicID, billPubToken, nil, map[string]any{
+		"subsidy_approved": 1,
+		"expected_version": binding.Version,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, common.Unmarshal(envResp.Data, &binding))
+	assert.Equal(t, 1, binding.SubsidyApproved)
+
+	// --- P0 #1: Production contract_test Verification Path ---
+	prevRunner := maas.DefaultContractTestRunner()
+	t.Cleanup(func() {
+		maas.SetDefaultContractTestRunner(prevRunner)
+	})
+
+	maas.SetDefaultContractTestRunner(func(_ context.Context, in maas.ContractTestProbeInput) (*maas.ContractTestProbeResult, error) {
+		return &maas.ContractTestProbeResult{
+			Passed:    true,
+			Summary:   "host channel verified for " + in.Binding.UpstreamModel,
+			LatencyMs: 12,
+			EvidencePayload: map[string]any{
+				"channel_id": in.Binding.ChannelID,
+				"operation":  in.Operation,
+				"scenario":   in.Scenario,
+			},
+		}, nil
+	})
+
+	// Catalog-write-only admin lacks MaaSCatalogPublish -> 403 Forbidden.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/bindings/"+binding.PublicID+"/contract-test", catWriterToken, nil, map[string]any{})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, "forbidden", envResp.Code)
+
+	// Catalog publisher runs contract test across all binding scenarios -> 201 Created.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/bindings/"+binding.PublicID+"/contract-test", catPubToken, nil, map[string]any{})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var ctResp struct {
+		Verifications []maas.CapabilityVerification `json:"verifications"`
+	}
+	require.NoError(t, common.Unmarshal(envResp.Data, &ctResp))
+	require.Len(t, ctResp.Verifications, 2)
+	for _, v := range ctResp.Verifications {
+		assert.Equal(t, maas.EvidenceKindContractTest, v.EvidenceKind)
+		assert.Equal(t, maas.VerificationResultPassed, v.Result)
+		assert.Equal(t, binding.ConfigFingerprint, v.ConfigFingerprint)
+		assert.Equal(t, rev.SchemaHash, v.ContractHash)
+		assert.Equal(t, catalogPublisher.Id, v.ActorUserID)
+		assert.Greater(t, v.ExpiresAt, v.VerifiedAt)
+		assert.Contains(t, v.EvidenceRef, "host channel verified")
+	}
+
+	// Revision readiness now reports evidence=ready!
+	rec, envResp = env.doJSON(t, http.MethodGet, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/readiness", catPubToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var readiness maas.RevisionReadinessResult
+	require.NoError(t, common.Unmarshal(envResp.Data, &readiness))
+	assert.Equal(t, maas.ReadinessStatusReady, readiness.Checks["evidence"].Status)
+
+	// Filtered probe for a single operation returning Passed=false records a failed contract_test row.
+	maas.SetDefaultContractTestRunner(func(_ context.Context, _ maas.ContractTestProbeInput) (*maas.ContractTestProbeResult, error) {
+		return &maas.ContractTestProbeResult{
+			Passed:    false,
+			Summary:   "channel disabled",
+			LatencyMs: 5,
+		}, nil
+	})
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/bindings/"+binding.PublicID+"/contract-test", catPubToken, nil, map[string]any{
+		"operation": maas.OperationChat,
+		"scenario":  "text_generation",
+	})
+	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, common.Unmarshal(envResp.Data, &ctResp))
+	require.Len(t, ctResp.Verifications, 1)
+	assert.Equal(t, maas.OperationChat, ctResp.Verifications[0].Operation)
+	assert.Equal(t, maas.VerificationResultFailed, ctResp.Verifications[0].Result)
 }

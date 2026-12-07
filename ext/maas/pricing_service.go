@@ -48,6 +48,9 @@ const (
 	maxMarginSummaryRows = 50_000
 )
 
+// marginSummaryRowLimit defaults to maxMarginSummaryRows and may be overridden in tests.
+var marginSummaryRowLimit = maxMarginSummaryRows
+
 // PricingService manages immutable sale/cost price revisions, billingexpr-backed
 // evaluation and pre-flight estimation, static anti-inversion publish gating,
 // per-operation cost exposure guards, and commercial margin inspection.
@@ -201,11 +204,12 @@ type OperationEstimate struct {
 	Assumptions              []string `json:"assumptions"`
 }
 
-// MarginSummaryItem aggregates sale, cost, and gross margin for one organization/model bucket.
+// MarginSummaryItem aggregates sale, cost, and gross margin for one organization/model/currency bucket.
 type MarginSummaryItem struct {
 	OrganizationID   int64   `json:"organization_id"`
 	CatalogModelID   int64   `json:"catalog_model_id"`
 	RequestedModel   string  `json:"requested_model,omitempty"`
+	Currency         string  `json:"currency"`
 	BindingIDs       []int64 `json:"binding_ids,omitempty"`
 	SaleQuota        int64   `json:"sale_quota"`
 	CostQuota        int64   `json:"cost_quota"`
@@ -220,6 +224,7 @@ type MarginSummaryItem struct {
 type MarginSummaryReport struct {
 	FromUnix             int64               `json:"from_unix"`
 	ToUnix               int64               `json:"to_unix"`
+	Truncated            bool                `json:"truncated"`
 	TotalSaleQuota       int64               `json:"total_sale_quota"`
 	TotalCostQuota       int64               `json:"total_cost_quota"`
 	TotalAdjustmentQuota int64               `json:"total_adjustment_quota"`
@@ -1246,13 +1251,22 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 		return nil, fmt.Errorf("%w: from_unix (%d) must be less than to_unix (%d)", ErrInvalidInput, fromUnix, toUnix)
 	}
 
+	rowLimit := marginSummaryRowLimit
+	if rowLimit <= 0 {
+		rowLimit = maxMarginSummaryRows
+	}
 	var records []ChargeRecord
 	if err := s.db.WithContext(ctx).
 		Where("created_at >= ? AND created_at < ?", fromUnix, toUnix).
 		Order("id ASC").
-		Limit(maxMarginSummaryRows).
+		Limit(rowLimit + 1).
 		Find(&records).Error; err != nil {
 		return nil, err
+	}
+	truncated := false
+	if len(records) > rowLimit {
+		truncated = true
+		records = records[:rowLimit]
 	}
 
 	opIDSet := make(map[int64]struct{})
@@ -1279,6 +1293,7 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 		orgID          int64
 		catalogModelID int64
 		requestedModel string
+		currency       string
 	}
 	type bucketAgg struct {
 		item       MarginSummaryItem
@@ -1289,6 +1304,7 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 	report := &MarginSummaryReport{
 		FromUnix:            fromUnix,
 		ToUnix:              toUnix,
+		Truncated:           truncated,
 		Items:               make([]MarginSummaryItem, 0),
 		NegativeMarginItems: make([]MarginSummaryItem, 0),
 	}
@@ -1302,10 +1318,15 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 			catalogModelID = op.CatalogModelID
 			requestedModel = op.RequestedModel
 		}
+		currency := strings.ToUpper(strings.TrimSpace(rec.Currency))
+		if currency == "" {
+			currency = "USD"
+		}
 		key := bucketKey{
 			orgID:          rec.OrganizationID,
 			catalogModelID: catalogModelID,
 			requestedModel: requestedModel,
+			currency:       currency,
 		}
 		agg, ok := buckets[key]
 		if !ok {
@@ -1314,6 +1335,7 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 					OrganizationID: rec.OrganizationID,
 					CatalogModelID: catalogModelID,
 					RequestedModel: requestedModel,
+					Currency:       currency,
 				},
 				bindingSet: make(map[int64]struct{}),
 			}
@@ -1371,7 +1393,10 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 		if c := cmp.Compare(a.CatalogModelID, b.CatalogModelID); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.RequestedModel, b.RequestedModel)
+		if c := cmp.Compare(a.RequestedModel, b.RequestedModel); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Currency, b.Currency)
 	}
 	slices.SortFunc(report.Items, sortMarginItems)
 	slices.SortFunc(report.NegativeMarginItems, sortMarginItems)

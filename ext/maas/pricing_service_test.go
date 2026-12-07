@@ -1375,3 +1375,136 @@ func TestPricingService_EstimateOperationMultiModalAndSchemaIndexes(t *testing.T
 		require.ErrorIs(t, err, ErrInvalidInput)
 	}
 }
+
+func TestPricingService_GenerateMarginSummary_CurrencyGroupingTruncationAndVendorSummaryNorm(t *testing.T) {
+	db, svc := setupPricingTestEnv(t)
+	ctx := context.Background()
+	ts := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC).Unix()
+
+	op := Operation{
+		PublicID:       "op_margin_curr_1",
+		RootRequestID:  "req_margin_curr_1",
+		RequestID:      "req_margin_curr_1",
+		OrganizationID: 10,
+		ProjectID:      20,
+		OperationType:  OperationChat,
+		RequestedModel: "acme/model-x",
+		CatalogModelID: 77,
+		PayloadHash:    SHA256Hex("margin-curr"),
+		ExecutionState: ExecStateSucceeded,
+		DeliveryState:  DeliveryStateReady,
+		FundingState:   FundingStateSettled,
+		Version:        1,
+		CreatedAt:      ts,
+		UpdatedAt:      ts,
+	}
+	require.NoError(t, db.Create(&op).Error)
+
+	charges := []ChargeRecord{
+		{
+			PublicID:       "chg_mc_1",
+			BusinessKey:    "mc:sale:usd",
+			RecordType:     ChargeTypeSale,
+			OrganizationID: 10,
+			ProjectID:      20,
+			OperationID:    op.ID,
+			AmountQuota:    1000,
+			Currency:       "USD",
+			Confidence:     ChargeConfidenceConfirmed,
+			CreatedAt:      ts,
+		},
+		{
+			PublicID:       "chg_mc_2",
+			BusinessKey:    "mc:cost:empty",
+			RecordType:     ChargeTypeCost,
+			OrganizationID: 10,
+			ProjectID:      20,
+			OperationID:    op.ID,
+			AmountQuota:    400,
+			Currency:       "", // empty currency must normalize to USD
+			Confidence:     ChargeConfidenceConfirmed,
+			CreatedAt:      ts,
+		},
+		{
+			PublicID:       "chg_mc_3",
+			BusinessKey:    "mc:sale:eur",
+			RecordType:     ChargeTypeSale,
+			OrganizationID: 10,
+			ProjectID:      20,
+			OperationID:    op.ID,
+			AmountQuota:    500,
+			Currency:       "EUR",
+			Confidence:     ChargeConfidenceConfirmed,
+			CreatedAt:      ts,
+		},
+		{
+			PublicID:       "chg_mc_4",
+			BusinessKey:    "mc:cost:eur",
+			RecordType:     ChargeTypeCost,
+			OrganizationID: 10,
+			ProjectID:      20,
+			OperationID:    op.ID,
+			AmountQuota:    600,
+			Currency:       "eur",
+			Confidence:     ChargeConfidenceConfirmed,
+			CreatedAt:      ts,
+		},
+	}
+	for i := range charges {
+		require.NoError(t, db.Create(&charges[i]).Error)
+	}
+
+	report, err := svc.GenerateMarginSummary(ctx, ts-60, ts+60)
+	require.NoError(t, err)
+	assert.False(t, report.Truncated)
+	require.Len(t, report.Items, 2)
+
+	// Sorted deterministically by Currency ASC: EUR then USD.
+	assert.Equal(t, "EUR", report.Items[0].Currency)
+	assert.Equal(t, int64(500), report.Items[0].SaleQuota)
+	assert.Equal(t, int64(600), report.Items[0].CostQuota)
+	assert.Equal(t, int64(-100), report.Items[0].GrossMarginQuota)
+	assert.True(t, report.Items[0].NegativeMargin)
+
+	assert.Equal(t, "USD", report.Items[1].Currency)
+	assert.Equal(t, int64(1000), report.Items[1].SaleQuota)
+	assert.Equal(t, int64(400), report.Items[1].CostQuota)
+	assert.Equal(t, int64(600), report.Items[1].GrossMarginQuota)
+	assert.False(t, report.Items[1].NegativeMargin)
+
+	// Verify Truncated flag when row count exceeds marginSummaryRowLimit.
+	origLimit := marginSummaryRowLimit
+	marginSummaryRowLimit = 2
+	defer func() { marginSummaryRowLimit = origLimit }()
+
+	truncReport, err := svc.GenerateMarginSummary(ctx, ts-60, ts+60)
+	require.NoError(t, err)
+	assert.True(t, truncReport.Truncated)
+	require.Len(t, truncReport.Items, 1)
+	assert.Equal(t, int64(2), truncReport.Items[0].RecordCount)
+
+	// Verify VendorReconciliationService summary mode normalizes empty currency -> USD.
+	vrecSvc := NewVendorReconciliationService(db, func() time.Time { return time.Unix(ts, 0).UTC() })
+	batch, err := vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:    "openai-prod",
+		PeriodKey:        "2026-06",
+		ImportBatchKey:   "vrec:summary:empty-curr",
+		Currency:         "USD",
+		ImportedByUserID: 1,
+		Items: []VendorBillLineInput{
+			{
+				LineKey:         "line-summary-usd",
+				MatchMode:       VendorMatchModeSummary,
+				ModelName:       "acme/model-x",
+				VendorCurrency:  "USD",
+				VendorAmountStr: "0.0008",
+				VendorCostQuota: 400,
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, batch.MatchedItems)
+	assert.Equal(t, 0, batch.UnmatchedItems)
+	assert.Equal(t, int64(400), batch.TotalInternalCostQuota)
+	assert.Equal(t, int64(0), batch.TotalVarianceQuota)
+}

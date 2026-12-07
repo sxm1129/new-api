@@ -563,6 +563,9 @@ func TransferExternalURL(ctx context.Context, storage AssetStorage, storageKey, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: external asset fetch returned status %d", ErrInvalidInput, resp.StatusCode)
 	}
+	if resp.ContentLength == 0 {
+		return nil, fmt.Errorf("%w: external asset must not be empty", ErrInvalidInput)
+	}
 	if resp.ContentLength > maxBytes {
 		return nil, fmt.Errorf("%w: external asset exceeds maximum allowed size of %d bytes", ErrInvalidInput, maxBytes)
 	}
@@ -578,6 +581,16 @@ func TransferExternalURL(ctx context.Context, storage AssetStorage, storageKey, 
 	size, digest, err := storage.Put(ctx, storageKey, resp.Body, maxBytes)
 	if err != nil {
 		return nil, err
+	}
+	if size <= 0 {
+		delParent := ctx
+		if delParent == nil {
+			delParent = context.Background()
+		}
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
+		defer cancel()
+		_ = storage.Delete(delCtx, storageKey)
+		return nil, fmt.Errorf("%w: external asset must not be empty", ErrInvalidInput)
 	}
 	return &TransferExternalURLResult{
 		SizeBytes: size,

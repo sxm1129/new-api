@@ -160,9 +160,16 @@ func TestRunWatchdogTick(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, report)
 
-	// 1. Expired reservation released and funds restored.
-	assert.Equal(t, 1, report.ExpiredReservations)
+	// 1. Watchdog tick no longer runs redundant reservation expiry (dedicated reservation_expiry worker owns it).
+	assert.Equal(t, 0, report.ExpiredReservations)
 	var reloadedRes FundReservation
+	require.NoError(t, db.First(&reloadedRes, res.ID).Error)
+	assert.Equal(t, ReservationStateReserved, reloadedRes.State)
+
+	// Dedicated ExpireStaleReservations still releases the expired reservation and restores funds.
+	expiredCount, err := ledgerSvc.ExpireStaleReservations(ctx, 50)
+	require.NoError(t, err)
+	assert.Equal(t, 1, expiredCount)
 	require.NoError(t, db.First(&reloadedRes, res.ID).Error)
 	assert.Equal(t, ReservationStateExpired, reloadedRes.State)
 
@@ -1941,4 +1948,126 @@ func TestRunOutboxTick_GA3MediaProjectBudgetAndAssetURLs(t *testing.T) {
 		assert.Contains(t, dl.URL, "/download?token=")
 		assert.NotContains(t, dl.URL, "/content?token=")
 	})
+}
+
+func TestRunExpiredAssetGCTick_AndDetachedCleanup(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	storageDir := t.TempDir()
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", storageDir)
+	store, err := NewLocalPrivateAssetStorage(storageDir)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	now := time.Now().UTC().Unix()
+
+	// Helper to seed an Asset row + optional file on disk.
+	seedAsset := func(pubID string, expiresAt int64, writeFile bool) Asset {
+		t.Helper()
+		key := "org_1/proj_1/" + pubID
+		if writeFile {
+			_, _, putErr := store.Put(ctx, key, bytes.NewReader([]byte("asset-bytes-"+pubID)), DefaultMaxAssetBytes)
+			require.NoError(t, putErr)
+		}
+		a := Asset{
+			PublicID:        pubID,
+			OrganizationID:  1,
+			ProjectID:       1,
+			Kind:            AssetKindOutput,
+			Source:          AssetSourceUpload,
+			StorageBackend:  AssetStorageBackendLocal,
+			StorageKey:      key,
+			MimeType:        "image/png",
+			SizeBytes:       16,
+			ValidationState: AssetValidationValidated,
+			DeliveryState:   DeliveryStateReady,
+			ExpiresAt:       expiresAt,
+			Version:         1,
+			CreatedAt:       now - 7200,
+			UpdatedAt:       now - 7200,
+		}
+		require.NoError(t, db.Create(&a).Error)
+		return a
+	}
+
+	seedOp := func(pubID, execState string) Operation {
+		t.Helper()
+		op := Operation{
+			PublicID:       pubID,
+			RootRequestID:  "req_" + pubID,
+			RequestID:      "req_" + pubID,
+			OrganizationID: 1,
+			ProjectID:      1,
+			OperationType:  OperationImageGenerate,
+			RequestedModel: "img-model",
+			PayloadHash:    SHA256Hex(pubID),
+			ExecutionState: execState,
+			DeliveryState:  DeliveryStateReady,
+			FundingState:   FundingStateReserved,
+			Version:        1,
+			CreatedAt:      now - 3600,
+			UpdatedAt:      now - 3600,
+		}
+		require.NoError(t, db.Create(&op).Error)
+		return op
+	}
+
+	// 1. Expired unreferenced asset with file on disk -> reclaimed.
+	aExpired := seedAsset("ast_gc_expired", now-120, true)
+	// 2. Expired asset whose file is already missing on disk -> marked expired cleanly.
+	aMissingFile := seedAsset("ast_gc_missing", now-90, false)
+	// 3. Expired asset referenced by non-terminal running op -> skipped.
+	aRunningRef := seedAsset("ast_gc_running", now-80, true)
+	opRunning := seedOp("op_gc_running", ExecStateRunning)
+	require.NoError(t, db.Create(&OperationAsset{
+		OperationID: opRunning.ID,
+		AssetID:     aRunningRef.ID,
+		Role:        OperationAssetRoleOutput,
+		CreatedAt:   now - 3600,
+	}).Error)
+	// 4. Expired asset referenced by outcome_unknown op -> skipped.
+	aUnknownRef := seedAsset("ast_gc_unknown", now-70, true)
+	opUnknown := seedOp("op_gc_unknown", ExecStateOutcomeUnknown)
+	require.NoError(t, db.Create(&OperationAsset{
+		OperationID: opUnknown.ID,
+		AssetID:     aUnknownRef.ID,
+		Role:        OperationAssetRoleOutput,
+		CreatedAt:   now - 3600,
+	}).Error)
+	// 5. Expired asset referenced only by terminal succeeded op -> reclaimed.
+	aSucceededRef := seedAsset("ast_gc_succeeded", now-60, true)
+	opSucceeded := seedOp("op_gc_succeeded", ExecStateSucceeded)
+	require.NoError(t, db.Create(&OperationAsset{
+		OperationID: opSucceeded.ID,
+		AssetID:     aSucceededRef.ID,
+		Role:        OperationAssetRoleOutput,
+		CreatedAt:   now - 3600,
+	}).Error)
+	// 6. Active non-expired asset -> untouched.
+	aActive := seedAsset("ast_gc_active", now+3600, true)
+
+	reclaimed, err := RunExpiredAssetGCTick(ctx, db, 100)
+	require.NoError(t, err)
+	assert.Equal(t, 3, reclaimed)
+
+	// Verify DB states and disk presence.
+	for _, id := range []int64{aExpired.ID, aMissingFile.ID, aSucceededRef.ID} {
+		var reloaded Asset
+		require.NoError(t, db.First(&reloaded, id).Error)
+		assert.Equal(t, DeliveryStateExpired, reloaded.DeliveryState)
+		_, openErr := store.Open(ctx, reloaded.StorageKey)
+		assert.ErrorIs(t, openErr, ErrNotFound)
+	}
+	for _, id := range []int64{aRunningRef.ID, aUnknownRef.ID, aActive.ID} {
+		var reloaded Asset
+		require.NoError(t, db.First(&reloaded, id).Error)
+		assert.Equal(t, DeliveryStateReady, reloaded.DeliveryState)
+		rc, openErr := store.Open(ctx, reloaded.StorageKey)
+		require.NoError(t, openErr)
+		_ = rc.Close()
+	}
+
+	// Verify default worker config includes 15-minute AssetGCInterval.
+	assert.Equal(t, 15*time.Minute, DefaultBackgroundWorkerConfig().AssetGCInterval)
 }

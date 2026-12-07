@@ -189,6 +189,14 @@ func parsePeriodKeyBounds(periodKey, timezone string) (periodStartAt, periodEndA
 	if len(periodKey) != 7 || periodKey[4] != '-' {
 		return 0, 0, "", fmt.Errorf("%w: period_key must be YYYY-MM", ErrInvalidInput)
 	}
+	for i := range len(periodKey) {
+		if i == 4 {
+			continue
+		}
+		if periodKey[i] < '0' || periodKey[i] > '9' {
+			return 0, 0, "", fmt.Errorf("%w: period_key must be YYYY-MM", ErrInvalidInput)
+		}
+	}
 	year, err := strconv.Atoi(periodKey[0:4])
 	if err != nil || year < 1970 || year > 9999 {
 		return 0, 0, "", fmt.Errorf("%w: invalid year in period_key", ErrInvalidInput)
@@ -301,11 +309,13 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 
 			// Aggregate primary customer sale ChargeRecords within [periodStartAt, periodEndAt) and <= cutoffWatermark.
 			// Procurement cost/adjustment ChargeRecords are strictly excluded from customer statements.
+			// Project only lightweight columns (omitting usage_snapshot/price_snapshot TEXT blobs) while holding locks.
 			var saleCharges []ChargeRecord
-			if err := tx.Where(
-				"organization_id = ? AND currency = ? AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
-				org.ID, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
-			).Order("created_at ASC, id ASC").Find(&saleCharges).Error; err != nil {
+			if err := tx.Select("id", "public_id", "operation_id", "project_id", "amount_quota", "created_at").
+				Where(
+					"organization_id = ? AND currency = ? AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
+					org.ID, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
+				).Order("created_at ASC, id ASC").Find(&saleCharges).Error; err != nil {
 				return fmt.Errorf("%w: load sale charge records: %v", ErrMaaSUnavailable, err)
 			}
 
@@ -345,16 +355,18 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 
 			// Aggregate applied and partially applied (reconciliation_required) customer BillingOperations
 			// (deposits, service refunds, and payment reversals) in the period up to watermark.
+			// Project only lightweight columns (omitting metadata TEXT blobs) while holding locks.
 			var billingOps []BillingOperation
-			if err := tx.Where(
-				"organization_id = ? AND state IN ? AND type IN ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
-				org.ID,
-				[]string{BillingOpStateApplied, BillingOpStateReconcile},
-				[]string{BillingOpTypeDeposit, BillingOpTypeRefund, BillingOpTypeAdjustment, BillingOpTypeChargeback},
-				periodStartAt,
-				periodEndAt,
-				cutoffWatermark,
-			).Order("created_at ASC, id ASC").Find(&billingOps).Error; err != nil {
+			if err := tx.Select("id", "public_id", "operation_id", "type", "applied_quota", "currency", "created_at").
+				Where(
+					"organization_id = ? AND state IN ? AND type IN ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
+					org.ID,
+					[]string{BillingOpStateApplied, BillingOpStateReconcile},
+					[]string{BillingOpTypeDeposit, BillingOpTypeRefund, BillingOpTypeAdjustment, BillingOpTypeChargeback},
+					periodStartAt,
+					periodEndAt,
+					cutoffWatermark,
+				).Order("created_at ASC, id ASC").Find(&billingOps).Error; err != nil {
 				return fmt.Errorf("%w: load billing operations: %v", ErrMaaSUnavailable, err)
 			}
 

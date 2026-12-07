@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -294,6 +295,7 @@ type BackgroundWorkerConfig struct {
 	VideoPollInterval         time.Duration
 	ReservationExpiryInterval time.Duration
 	WatchdogInterval          time.Duration
+	AssetGCInterval           time.Duration
 	StuckPaymentThreshold     time.Duration
 	BatchLimit                int
 }
@@ -305,6 +307,7 @@ func DefaultBackgroundWorkerConfig() BackgroundWorkerConfig {
 		VideoPollInterval:         10 * time.Second,
 		ReservationExpiryInterval: 2 * time.Minute,
 		WatchdogInterval:          5 * time.Minute,
+		AssetGCInterval:           15 * time.Minute,
 		StuckPaymentThreshold:     5 * time.Minute,
 		BatchLimit:                50,
 	}
@@ -323,6 +326,9 @@ func normalizeBackgroundWorkerConfig(cfg BackgroundWorkerConfig) BackgroundWorke
 	}
 	if cfg.WatchdogInterval <= 0 {
 		cfg.WatchdogInterval = def.WatchdogInterval
+	}
+	if cfg.AssetGCInterval <= 0 {
+		cfg.AssetGCInterval = def.AssetGCInterval
 	}
 	if cfg.StuckPaymentThreshold <= 0 {
 		cfg.StuckPaymentThreshold = def.StuckPaymentThreshold
@@ -1953,8 +1959,136 @@ func recomputeOperationDeliveryStateTx(tx *gorm.DB, opID, now int64) (*Operation
 	return &op, nil
 }
 
-// RunWatchdogTick expires stale fund reservations, reconciles all billing accounts (logging any drift),
-// and queries stuck payment events older than stuckThreshold (logging each stuck event).
+// RunExpiredAssetGCTick reclaims expired private media assets whose retention window has elapsed,
+// skipping any asset still referenced by a non-terminal or outcome_unknown Operation.
+// Storage deletion uses a detached timeout context so shutdown cancellation does not leak files,
+// and missing storage objects (os.ErrNotExist) are treated as already deleted.
+func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
+	if db == nil {
+		return 0, ErrMaaSUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	now := time.Now().UTC().Unix()
+	opAssetTable := OperationAsset{}.TableName()
+	opTable := Operation{}.TableName()
+	deletableTerminalExecStates := []string{
+		ExecStateSucceeded,
+		ExecStateFailed,
+		ExecStateCancelled,
+	}
+	storage := DefaultAssetStorage()
+
+	var (
+		reclaimed int
+		errs      []error
+		lastID    int64
+	)
+	for reclaimed < limit {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		var expiredAssets []Asset
+		if err := db.WithContext(ctx).
+			Where("id > ? AND expires_at > 0 AND expires_at <= ? AND delivery_state NOT IN ? AND deleted_at = 0",
+				lastID, now, []string{DeliveryStateExpired, DeliveryStateDeleted}).
+			Order("id ASC").
+			Limit(limit).
+			Find(&expiredAssets).Error; err != nil {
+			return reclaimed, fmt.Errorf("%w: list expired assets: %v", ErrMaaSUnavailable, err)
+		}
+		if len(expiredAssets) == 0 {
+			break
+		}
+
+		for _, asset := range expiredAssets {
+			lastID = asset.ID
+			if reclaimed >= limit {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, err)
+				break
+			}
+
+			var (
+				updated    bool
+				storageKey string
+			)
+			txErr := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				var locked Asset
+				if err := lockForUpdate(tx).Where("id = ?", asset.ID).First(&locked).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return nil
+					}
+					return err
+				}
+				if locked.DeletedAt > 0 || locked.DeliveryState == DeliveryStateExpired || locked.DeliveryState == DeliveryStateDeleted {
+					return nil
+				}
+				if locked.ExpiresAt <= 0 || locked.ExpiresAt > now {
+					return nil
+				}
+				var txActiveRefCount int64
+				if err := tx.Table(opAssetTable).
+					Joins("JOIN "+opTable+" ON "+opTable+".id = "+opAssetTable+".operation_id").
+					Where(opAssetTable+".asset_id = ? AND "+opTable+".execution_state NOT IN ?", locked.ID, deletableTerminalExecStates).
+					Count(&txActiveRefCount).Error; err != nil {
+					return err
+				}
+				if txActiveRefCount > 0 {
+					return nil
+				}
+				res := tx.Model(&Asset{}).
+					Where("id = ? AND version = ?", locked.ID, locked.Version).
+					Updates(map[string]any{
+						"delivery_state": DeliveryStateExpired,
+						"version":        locked.Version + 1,
+						"updated_at":     now,
+					})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected > 0 {
+					updated = true
+					storageKey = strings.TrimSpace(locked.StorageKey)
+				}
+				return nil
+			})
+			if txErr != nil {
+				errs = append(errs, fmt.Errorf("mark expired asset %d: %w", asset.ID, txErr))
+				continue
+			}
+			if !updated {
+				continue
+			}
+			if storage != nil && storageKey != "" {
+				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				delErr := storage.Delete(delCtx, storageKey)
+				cancel()
+				if delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("delete expired asset %d object: %w", asset.ID, delErr))
+				}
+			}
+			reclaimed++
+		}
+		if len(expiredAssets) < limit {
+			break
+		}
+	}
+
+	return reclaimed, errors.Join(errs...)
+}
+
+// RunWatchdogTick reconciles all billing accounts (logging any drift) and queries stuck
+// payment events older than stuckThreshold (logging each stuck event).
+// Stale reservation expiry runs on its own dedicated reservation_expiry worker goroutine.
 func RunWatchdogTick(ctx context.Context, db *gorm.DB, stuckThreshold time.Duration, limit int) (*WatchdogTickReport, error) {
 	if db == nil {
 		return nil, ErrMaaSUnavailable
@@ -1967,9 +2101,6 @@ func RunWatchdogTick(ctx context.Context, db *gorm.DB, stuckThreshold time.Durat
 		DriftedAccounts:    []ReconciliationResult{},
 		StuckPaymentEvents: []PaymentEvent{},
 	}
-
-	expired, expireErr := ledgerSvc.ExpireStaleReservations(ctx, limit)
-	report.ExpiredReservations = expired
 
 	recResults, recErr := ledgerSvc.RunReconciliationWatchdog(ctx)
 	report.ReconciledAccounts = len(recResults)
@@ -1992,17 +2123,18 @@ func RunWatchdogTick(ctx context.Context, db *gorm.DB, stuckThreshold time.Durat
 		))
 	}
 
-	return report, errors.Join(expireErr, recErr, stuckErr)
+	return report, errors.Join(recErr, stuckErr)
 }
 
-// StartBackgroundWorkers spawns 4 independent master-node goroutines running the MaaS outbox,
-// video poll, reservation expiry, and reconciliation/stuck-payment watchdog tickers until ctx is cancelled.
+// StartBackgroundWorkers spawns 5 independent master-node goroutines running the MaaS outbox,
+// video poll, reservation expiry, reconciliation/stuck-payment watchdog, and expired asset GC
+// tickers until ctx is cancelled.
 func StartBackgroundWorkers(ctx context.Context, db *gorm.DB, cfg BackgroundWorkerConfig) {
 	_ = StartBackgroundWorkersWithWait(ctx, db, cfg)
 }
 
-// StartBackgroundWorkersWithWait spawns 4 independent panic-recovered goroutines (outbox, video_poll,
-// reservation_expiry, watchdog) tracked by a sync.WaitGroup and returns a wait function that blocks
+// StartBackgroundWorkersWithWait spawns 5 independent panic-recovered goroutines (outbox, video_poll,
+// reservation_expiry, watchdog, asset_gc) tracked by a sync.WaitGroup and returns a wait function that blocks
 // until all worker goroutines have exited after ctx cancellation.
 func StartBackgroundWorkersWithWait(ctx context.Context, db *gorm.DB, cfg BackgroundWorkerConfig) func() {
 	if db == nil {
@@ -2048,6 +2180,11 @@ func StartBackgroundWorkersWithWait(ctx context.Context, db *gorm.DB, cfg Backgr
 	spawnLoop("watchdog", cfg.WatchdogInterval, func() {
 		if _, err := RunWatchdogTick(ctx, db, cfg.StuckPaymentThreshold, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
 			common.SysError(common.LogText("maas watchdog worker tick failed: %v", err))
+		}
+	})
+	spawnLoop("asset_gc", cfg.AssetGCInterval, func() {
+		if _, err := RunExpiredAssetGCTick(ctx, db, cfg.BatchLimit); err != nil && !errors.Is(err, context.Canceled) {
+			common.SysError(common.LogText("maas asset gc worker tick failed: %v", err))
 		}
 	})
 

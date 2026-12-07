@@ -65,6 +65,7 @@ import {
 } from '@/features/auth/secure-verification'
 import { maasBillingQueryKeys } from '@/features/maas-tenant/billing-api'
 import { toIntlLocale } from '@/i18n/languages'
+import { getCurrencyDisplay } from '@/lib/currency'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -137,7 +138,6 @@ const MAX_RECONCILE_DURATION_SECONDS = 7200
 const MAX_RECONCILE_VIDEO_DURATION_SECONDS = 300
 const MAX_RECONCILE_IMAGE_COUNT = 10
 const MAX_RECONCILE_CHARACTERS = 100_000
-const DEFAULT_VENDOR_QUOTA_PER_UNIT = 500_000
 const SAMPLE_VENDOR_PERIOD_KEY = '2026-04'
 const SAMPLE_VENDOR_IMPORT_BATCH_KEY = 'batch_2026_04_001'
 
@@ -262,18 +262,17 @@ function parseVendorReconciliationCsv(
       return { ok: false, error: 'invalid_quota', row: i + 1 }
     }
 
+    const quotaPerUnit = getCurrencyDisplay().config.quotaPerUnit || 500_000
     const vendorAmountStr =
       vendorAmountRaw !== ''
         ? vendorAmountRaw
-        : (parsedQuota / DEFAULT_VENDOR_QUOTA_PER_UNIT).toFixed(4)
+        : (parsedQuota / quotaPerUnit).toFixed(4)
 
     const lineKey = externalId || `line_${String(i).padStart(3, '0')}`
-    const matchMode =
-      providerTaskId && !providerReqId ? 'task' : 'attempt'
 
     items.push({
       line_key: lineKey,
-      match_mode: matchMode,
+      match_mode: 'attempt',
       ...(providerReqId ? { provider_request_id: providerReqId } : {}),
       ...(providerTaskId ? { provider_task_id: providerTaskId } : {}),
       vendor_currency: currency || 'USD',

@@ -344,11 +344,20 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
+			return
 		}
 	})
 	info.StreamStatus.RequireTerminal()
 	if err != nil {
-		return nil, err
+		hasDeliveredOutput := claudeInfo.ResponseText.Len() > 0 ||
+			claudeInfo.ToolUseCount > 0 ||
+			(claudeInfo.Usage != nil && claudeInfo.Usage.CompletionTokens > 0)
+		if !hasDeliveredOutput {
+			return nil, err
+		}
+		logger.LogWarn(c, common.LogText("claude stream failed after delivering output; settling partial usage: %s", err.Error()))
+		HandleStreamFinalResponse(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)

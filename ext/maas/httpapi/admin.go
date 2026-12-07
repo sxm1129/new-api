@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -279,6 +280,10 @@ func (h *adminHandler) updateRevision(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	if (req.CapabilitySchema != nil || req.SchemaVersion != nil || req.Validate) && !hasPlatformPermission(c, authz.MaaSCatalogWrite) {
+		writeError(c, maas.ErrForbidden)
+		return
+	}
 	if req.SalePriceRevisionID != nil && !hasPlatformPermission(c, authz.MaaSBillingWrite) {
 		writeError(c, maas.ErrForbidden)
 		return
@@ -397,7 +402,19 @@ func (h *adminHandler) updateBinding(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if req.SubsidyApproved != nil && *req.SubsidyApproved == 1 && !hasPlatformPermission(c, authz.MaaSBillingPublish) {
+	hasCatalogChange := req.OperationScenarios != nil ||
+		req.ChannelID != nil ||
+		req.UpstreamModel != nil ||
+		req.Protocol != nil ||
+		req.PluginVersionID != nil ||
+		req.ProviderNamespaceHash != nil ||
+		req.ExecutionConfig != nil ||
+		req.Status != nil
+	if hasCatalogChange && !hasPlatformPermission(c, authz.MaaSCatalogWrite) {
+		writeError(c, maas.ErrForbidden)
+		return
+	}
+	if req.SubsidyApproved != nil && !hasPlatformPermission(c, authz.MaaSBillingPublish) {
 		writeError(c, maas.ErrForbidden)
 		return
 	}
@@ -473,6 +490,42 @@ func (h *adminHandler) createManualAttestation(c *gin.Context) {
 		return
 	}
 	writeSuccess(c, http.StatusCreated, verif)
+}
+
+type runBindingContractTestRequest struct {
+	Operation string `json:"operation,omitempty"`
+	Scenario  string `json:"scenario,omitempty"`
+}
+
+// POST /api/maas/v1/admin/bindings/:binding/contract-test
+func (h *adminHandler) runBindingContractTest(c *gin.Context) {
+	var req runBindingContractTestRequest
+	if c.Request != nil && c.Request.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxJSONBodyBytes+1))
+		if err != nil || len(body) > maxJSONBodyBytes {
+			writeError(c, maas.ErrInvalidInput)
+			return
+		}
+		if len(strings.TrimSpace(string(body))) > 0 {
+			if err := common.Unmarshal(body, &req); err != nil {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		}
+	}
+	verifications, err := h.svc.RunBindingContractTest(c.Request.Context(), maas.RunBindingContractTestInput{
+		BindingPublicID: c.Param("binding"),
+		Operation:       strings.TrimSpace(req.Operation),
+		Scenario:        strings.TrimSpace(req.Scenario),
+		ActorUserID:     actorUserIDFromContext(c),
+	})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	writeSuccess(c, http.StatusCreated, map[string]any{
+		"verifications": verifications,
+	})
 }
 
 // --- A06: Revision Readiness ---

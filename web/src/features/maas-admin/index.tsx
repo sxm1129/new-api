@@ -31,6 +31,7 @@ import {
   Link2,
   Lock,
   Pencil,
+  Play,
   Plus,
   Rocket,
 } from 'lucide-react'
@@ -88,6 +89,7 @@ import {
   listAdminRevisionBindings,
   parseOperationScenarios,
   publishAdminModelRevision,
+  runBindingContractTest,
   updateAdminCatalogModel,
   updateAdminEndpointBinding,
   updateAdminModelProduct,
@@ -1125,6 +1127,44 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     },
   })
 
+  const runContractTestMutation = useMutation({
+    retry: false,
+    mutationFn: (bindingPublicId: string) =>
+      runBindingContractTest(bindingPublicId),
+    onSuccess: (result, bindingPublicId) => {
+      const verifications = result?.verifications ?? []
+      const count = verifications.length
+      const failedCount = verifications.filter(
+        (v) => v.result && v.result !== 'passed'
+      ).length
+      if (failedCount > 0) {
+        toast.error(t('Failed to run contract test'))
+      } else {
+        toast.success(
+          count > 0
+            ? t('Contract test passed ({{count}} verifications recorded)', {
+                count,
+              })
+            : t('Contract test completed')
+        )
+      }
+      if (selectedRevisionId) {
+        void queryClient.invalidateQueries({
+          queryKey: maasQueryKeys.adminRevisionBindings(selectedRevisionId),
+        })
+        void queryClient.invalidateQueries({
+          queryKey: maasQueryKeys.adminRevisionReadiness(selectedRevisionId),
+        })
+      }
+      void queryClient.invalidateQueries({
+        queryKey: maasQueryKeys.adminBindingVerifications(bindingPublicId),
+      })
+    },
+    onError: (error) => {
+      handleServerError(error, t('Failed to run contract test'))
+    },
+  })
+
   const productColumns = React.useMemo<
     StaticDataTableColumn<AdminModelProduct>[]
   >(
@@ -1510,11 +1550,35 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
             >
               {t('Record Manual Attestation')}
             </Button>
+            {row.status === 'active' && (
+              <Button
+                type='button'
+                size='sm'
+                variant='secondary'
+                disabled={
+                  !canPublish ||
+                  (runContractTestMutation.isPending &&
+                    runContractTestMutation.variables === row.public_id)
+                }
+                onClick={() => runContractTestMutation.mutate(row.public_id)}
+              >
+                <Play className='mr-1 size-3.5' aria-hidden='true' />
+                {t('Run Contract Test')}
+              </Button>
+            )}
           </div>
         ),
       },
     ],
-    [canWrite, handleOpenAttestDialog, locale, selectedBindingId, t]
+    [
+      canPublish,
+      canWrite,
+      handleOpenAttestDialog,
+      locale,
+      runContractTestMutation,
+      selectedBindingId,
+      t,
+    ]
   )
 
   const readinessEntries: Array<[string, ReadinessCheckItem]> =

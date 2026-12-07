@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/ext/maas"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -59,6 +60,59 @@ func MarkMaaSOperationFinalized(c *gin.Context) {
 	if c != nil {
 		c.Set(MaaSOperationFinalizedKey, true)
 	}
+}
+
+func cleanupUnfinalizedMaaSOperation(c *gin.Context, admissionSvc *maas.AdmissionService, admitted *maas.AdmittedLanguageOperation, panicked any) {
+	if c == nil || admitted == nil || c.GetBool(MaaSOperationFinalizedKey) {
+		return
+	}
+	status := 0
+	if c.Writer != nil {
+		status = c.Writer.Status()
+	}
+	clientDisconnected := c.Request != nil && c.Request.Context().Err() != nil
+
+	errCode := "unfinalized_operation"
+	errMsg := "downstream handler returned without finalizing operation"
+	switch {
+	case panicked != nil:
+		errCode = "handler_panic"
+		errMsg = "downstream handler panicked before operation settlement"
+		if status < http.StatusInternalServerError {
+			status = http.StatusInternalServerError
+		}
+	case c.IsAborted() || status >= http.StatusBadRequest:
+		errCode = "handler_aborted"
+		errMsg = "downstream handler aborted or failed before operation settlement"
+	case clientDisconnected:
+		errCode = "client_disconnected"
+		errMsg = "client disconnected before operation settlement"
+		if status == 0 {
+			status = 499
+		}
+	default:
+		logger.LogWarn(c, common.LogText("maas operation %d returned with status %d without finalization; releasing reservation", admitted.Operation.ID, status))
+	}
+
+	cleanupBase := context.Background()
+	if c.Request != nil {
+		cleanupBase = context.WithoutCancel(c.Request.Context())
+	}
+	cleanupCtx, cancel := context.WithTimeout(cleanupBase, 5*time.Second)
+	defer cancel()
+	if err := admissionSvc.FailAndReleaseLanguageOperation(cleanupCtx, maas.FailLanguageInput{
+		OrganizationID: admitted.Operation.OrganizationID,
+		OperationID:    admitted.Operation.ID,
+		AttemptID:      admitted.Attempt.ID,
+		HTTPStatus:     status,
+		ErrorCode:      errCode,
+		ErrorMessage:   errMsg,
+		ReleaseReason:  "middleware_cleanup_guard",
+	}); err != nil {
+		common.SysError(common.LogText("failed to release unfinalized MaaS operation %d in middleware cleanup guard: %v", admitted.Operation.ID, err))
+		return
+	}
+	c.Set(MaaSOperationFinalizedKey, true)
 }
 
 // MaaSPrincipalFromContext returns the authenticated MaaS principal stored on the Gin context, if any.
@@ -361,48 +415,8 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 		c.Set(MaaSAdmittedOperationKey, admitted)
 
 		defer func() {
-			if c.GetBool(MaaSOperationFinalizedKey) {
-				return
-			}
 			panicked := recover()
-			status := 0
-			if c.Writer != nil {
-				status = c.Writer.Status()
-			}
-			clientDisconnected := c.Request != nil && c.Request.Context().Err() != nil
-			if panicked != nil || c.IsAborted() || status >= http.StatusBadRequest || clientDisconnected {
-				errCode := "handler_aborted"
-				errMsg := "downstream handler aborted or failed before operation settlement"
-				if panicked != nil {
-					errCode = "handler_panic"
-					errMsg = "downstream handler panicked before operation settlement"
-					if status < http.StatusInternalServerError {
-						status = http.StatusInternalServerError
-					}
-				} else if clientDisconnected && !c.IsAborted() && status < http.StatusBadRequest {
-					errCode = "client_disconnected"
-					errMsg = "client disconnected before operation settlement"
-					if status == 0 {
-						status = 499
-					}
-				}
-				cleanupBase := context.Background()
-				if c.Request != nil {
-					cleanupBase = context.WithoutCancel(c.Request.Context())
-				}
-				cleanupCtx, cancel := context.WithTimeout(cleanupBase, 5*time.Second)
-				defer cancel()
-				_ = admissionSvc.FailAndReleaseLanguageOperation(cleanupCtx, maas.FailLanguageInput{
-					OrganizationID: admitted.Operation.OrganizationID,
-					OperationID:    admitted.Operation.ID,
-					AttemptID:      admitted.Attempt.ID,
-					HTTPStatus:     status,
-					ErrorCode:      errCode,
-					ErrorMessage:   errMsg,
-					ReleaseReason:  "middleware_cleanup_guard",
-				})
-				c.Set(MaaSOperationFinalizedKey, true)
-			}
+			cleanupUnfinalizedMaaSOperation(c, admissionSvc, admitted, panicked)
 			if panicked != nil {
 				panic(panicked)
 			}
@@ -683,48 +697,8 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 
 		admissionSvc := maas.NewAdmissionService(model.DB, nil)
 		defer func() {
-			if c.GetBool(MaaSOperationFinalizedKey) {
-				return
-			}
 			panicked := recover()
-			status := 0
-			if c.Writer != nil {
-				status = c.Writer.Status()
-			}
-			clientDisconnected := c.Request != nil && c.Request.Context().Err() != nil
-			if panicked != nil || c.IsAborted() || status >= http.StatusBadRequest || clientDisconnected {
-				errCode := "handler_aborted"
-				errMsg := "downstream handler aborted or failed before operation settlement"
-				if panicked != nil {
-					errCode = "handler_panic"
-					errMsg = "downstream handler panicked before operation settlement"
-					if status < http.StatusInternalServerError {
-						status = http.StatusInternalServerError
-					}
-				} else if clientDisconnected && !c.IsAborted() && status < http.StatusBadRequest {
-					errCode = "client_disconnected"
-					errMsg = "client disconnected before operation settlement"
-					if status == 0 {
-						status = 499
-					}
-				}
-				cleanupBase := context.Background()
-				if c.Request != nil {
-					cleanupBase = context.WithoutCancel(c.Request.Context())
-				}
-				cleanupCtx, cancel := context.WithTimeout(cleanupBase, 5*time.Second)
-				defer cancel()
-				_ = admissionSvc.FailAndReleaseLanguageOperation(cleanupCtx, maas.FailLanguageInput{
-					OrganizationID: admitted.Operation.OrganizationID,
-					OperationID:    admitted.Operation.ID,
-					AttemptID:      admitted.Attempt.ID,
-					HTTPStatus:     status,
-					ErrorCode:      errCode,
-					ErrorMessage:   errMsg,
-					ReleaseReason:  "middleware_cleanup_guard",
-				})
-				c.Set(MaaSOperationFinalizedKey, true)
-			}
+			cleanupUnfinalizedMaaSOperation(c, admissionSvc, admitted, panicked)
 			if panicked != nil {
 				panic(panicked)
 			}
@@ -1441,48 +1415,8 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 
 		admissionSvc := maas.NewAdmissionService(model.DB, nil)
 		defer func() {
-			if c.GetBool(MaaSOperationFinalizedKey) {
-				return
-			}
 			panicked := recover()
-			status := 0
-			if c.Writer != nil {
-				status = c.Writer.Status()
-			}
-			clientDisconnected := c.Request != nil && c.Request.Context().Err() != nil
-			if panicked != nil || c.IsAborted() || status >= http.StatusBadRequest || clientDisconnected {
-				errCode := "handler_aborted"
-				errMsg := "downstream handler aborted or failed before operation settlement"
-				if panicked != nil {
-					errCode = "handler_panic"
-					errMsg = "downstream handler panicked before operation settlement"
-					if status < http.StatusInternalServerError {
-						status = http.StatusInternalServerError
-					}
-				} else if clientDisconnected && !c.IsAborted() && status < http.StatusBadRequest {
-					errCode = "client_disconnected"
-					errMsg = "client disconnected before operation settlement"
-					if status == 0 {
-						status = 499
-					}
-				}
-				cleanupBase := context.Background()
-				if c.Request != nil {
-					cleanupBase = context.WithoutCancel(c.Request.Context())
-				}
-				cleanupCtx, cancel := context.WithTimeout(cleanupBase, 5*time.Second)
-				defer cancel()
-				_ = admissionSvc.FailAndReleaseLanguageOperation(cleanupCtx, maas.FailLanguageInput{
-					OrganizationID: admitted.Operation.OrganizationID,
-					OperationID:    admitted.Operation.ID,
-					AttemptID:      admitted.Attempt.ID,
-					HTTPStatus:     status,
-					ErrorCode:      errCode,
-					ErrorMessage:   errMsg,
-					ReleaseReason:  "middleware_cleanup_guard",
-				})
-				c.Set(MaaSOperationFinalizedKey, true)
-			}
+			cleanupUnfinalizedMaaSOperation(c, admissionSvc, admitted, panicked)
 			if panicked != nil {
 				panic(panicked)
 			}

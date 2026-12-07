@@ -2921,6 +2921,74 @@
         }
       }
     },
+    "/api/maas/v1/admin/bindings/{binding}/contract-test": {
+      "post": {
+        "tags": [
+          "P1-Admin"
+        ],
+        "operationId": "runBindingContractTest",
+        "summary": "Execute server-side contract test probes for an active endpoint binding and record trusted contract_test evidence (maas.catalog:publish).",
+        "security": [
+          {
+            "SessionBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BindingPathParam"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunBindingContractTestInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Server-side contract test verification records created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvelopeRunBindingContractTestResult"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "description": "Control plane and private project views must never be cached by shared caches.",
+                "schema": {
+                  "type": "string",
+                  "example": "private, no-store"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/MaaSUnavailable"
+          }
+        }
+      }
+    },
     "/api/maas/v1/admin/endpoint-bindings/{binding}/verifications": {
       "get": {
         "tags": [
@@ -10154,6 +10222,61 @@
           },
           "data": {
             "$ref": "#/components/schemas/AdminCapabilityVerification"
+          }
+        }
+      },
+      "RunBindingContractTestInput": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "description": "Optional operation filter; when omitted all binding operation_scenarios are probed."
+          },
+          "scenario": {
+            "type": "string",
+            "description": "Optional scenario filter; when omitted all binding operation_scenarios are probed."
+          }
+        }
+      },
+      "RunBindingContractTestResult": {
+        "type": "object",
+        "required": [
+          "verifications"
+        ],
+        "properties": {
+          "verifications": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminCapabilityVerification"
+            }
+          }
+        }
+      },
+      "EnvelopeRunBindingContractTestResult": {
+        "type": "object",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "example": true
+          },
+          "message": {
+            "type": "string",
+            "example": ""
+          },
+          "code": {
+            "type": "string",
+            "description": "Optional machine-readable code."
+          },
+          "request_id": {
+            "type": "string",
+            "example": "req_01j9example"
+          },
+          "data": {
+            "$ref": "#/components/schemas/RunBindingContractTestResult"
           }
         }
       },

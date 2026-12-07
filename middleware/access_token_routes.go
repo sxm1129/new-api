@@ -363,6 +363,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/maas/v1/admin/model-revisions/:revision/bindings":                  accessTokenSessionRule,
 	"POST /api/maas/v1/admin/model-revisions/:revision/bindings":                 accessTokenSessionRule,
 	"PATCH /api/maas/v1/admin/endpoint-bindings/:binding":                        accessTokenSessionRule,
+	"POST /api/maas/v1/admin/bindings/:binding/contract-test":                    accessTokenSessionRule,
 	"GET /api/maas/v1/admin/endpoint-bindings/:binding/verifications":            accessTokenSessionRule,
 	"POST /api/maas/v1/admin/endpoint-bindings/:binding/verifications":           accessTokenSessionRule,
 	"GET /api/maas/v1/admin/model-revisions/:revision/readiness":                 accessTokenSessionRule,

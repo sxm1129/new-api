@@ -83,6 +83,24 @@ func resolveControlRouteOptions(opts []ControlRouteOptions) ControlRouteOptions 
 	return resolved
 }
 
+func requireAnyPlatformPermission(perms ...authz.Permission) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		identity, ok := middleware.GetSessionAuthIdentity(c)
+		if !ok {
+			writeErrorWithStatus(c, http.StatusUnauthorized, "unauthorized", "dashboard login session required")
+			return
+		}
+		role := c.GetInt("role")
+		for _, perm := range perms {
+			if authz.Can(identity.UserID, role, perm) {
+				c.Next()
+				return
+			}
+		}
+		writeErrorWithStatus(c, http.StatusForbidden, "forbidden", maas.ErrForbidden.Error())
+	}
+}
+
 func maasControlAuditMiddleware(recorder func(ctx context.Context, actorUserID int, method, path string, statusCode int, requestID string)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request == nil {
@@ -191,6 +209,8 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 			canRead := RequirePlatformPermission(authz.MaaSCatalogRead)
 			canWrite := RequirePlatformPermission(authz.MaaSCatalogWrite)
 			canPublish := RequirePlatformPermission(authz.MaaSCatalogPublish)
+			canRevisionPatch := requireAnyPlatformPermission(authz.MaaSCatalogWrite, authz.MaaSBillingWrite)
+			canBindingPatch := requireAnyPlatformPermission(authz.MaaSCatalogWrite, authz.MaaSBillingWrite, authz.MaaSBillingPublish)
 
 			// A01: Model Products
 			admin.GET("/model-products", canRead, adminH.listProducts)
@@ -207,12 +227,13 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 			admin.GET("/catalog-models/:id/revisions", canRead, adminH.listRevisions)
 			admin.POST("/catalog-models/:id/revisions", canWrite, adminH.createRevision)
 			admin.GET("/model-revisions/:revision", canRead, adminH.getRevision)
-			admin.PATCH("/model-revisions/:revision", canWrite, adminH.updateRevision)
+			admin.PATCH("/model-revisions/:revision", canRevisionPatch, adminH.updateRevision)
 
 			// A04: Endpoint Bindings
 			admin.GET("/model-revisions/:revision/bindings", canRead, adminH.listBindings)
 			admin.POST("/model-revisions/:revision/bindings", canWrite, adminH.createBinding)
-			admin.PATCH("/endpoint-bindings/:binding", canWrite, adminH.updateBinding)
+			admin.PATCH("/endpoint-bindings/:binding", canBindingPatch, adminH.updateBinding)
+			admin.POST("/bindings/:binding/contract-test", canPublish, adminH.runBindingContractTest)
 
 			// A05: Capability Verifications (Manual Attestation)
 			admin.GET("/endpoint-bindings/:binding/verifications", canRead, adminH.listVerifications)

@@ -32,6 +32,10 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { Route as maasAdminRoute } from '@/routes/_authenticated/maas-admin/route'
 import { useAuthStore } from '@/stores/auth-store'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+} from '@/stores/system-config-store'
 
 import type {
   AdminCapabilityVerification,
@@ -3620,7 +3624,7 @@ describe('MaaSAdminWorkspace', () => {
       })
       expect(parsed.items[1]).toMatchObject({
         line_key: 'ext_02',
-        match_mode: 'task',
+        match_mode: 'attempt',
         provider_task_id: 'task_csv_02',
         vendor_amount_str: '1.25',
         vendor_cost_quota: 500000,
@@ -3928,5 +3932,134 @@ describe('MaaSAdminWorkspace', () => {
         })
       )
     })
+  })
+
+  test('runs contract test for active bindings when canPublish is true and gates button on canPublish', async () => {
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          verifications: [
+            {
+              public_id: 'ver_ct_01',
+              operation: 'chat',
+              scenario: 'default',
+              evidence_kind: 'contract_test',
+              status: 'passed',
+              expires_at: 1702593000,
+            },
+          ],
+        },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace
+          canRead
+          canWrite
+          canPublish={false}
+          canReadBilling={false}
+        />
+      </QueryClientProvider>
+    )
+
+    const disabledBtn = await screen.findByRole('button', {
+      name: 'Run Contract Test',
+    })
+    expect(disabledBtn).toBeDisabled()
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace
+          canRead
+          canWrite
+          canPublish
+          canReadBilling={false}
+        />
+      </QueryClientProvider>
+    )
+
+    const enabledBtn = await screen.findByRole('button', {
+      name: 'Run Contract Test',
+    })
+    expect(enabledBtn).toBeEnabled()
+    fireEvent.click(enabledBtn)
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/bindings/bnd_01/contract-test',
+        {},
+        expect.any(Object)
+      )
+    })
+  })
+
+  test('derives vendor_amount_str in CSV upload using dynamic quotaPerUnit from system config', async () => {
+    const prevConfig = useSystemConfigStore.getState().config
+    useSystemConfigStore.setState({
+      config: {
+        ...(prevConfig ?? ({} as NonNullable<typeof prevConfig>)),
+        currency: {
+          ...DEFAULT_CURRENCY_CONFIG,
+          quotaPerUnit: 1_000_000,
+        },
+      },
+    })
+
+    try {
+      const queryClient = createTestQueryClient()
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MaaSAdminWorkspace
+            canRead={false}
+            canWrite={false}
+            canPublish={false}
+            canReadBilling
+            canWriteBilling
+            canPublishBilling
+          />
+        </QueryClientProvider>
+      )
+
+      fireEvent.click(await screen.findByRole('tab', { name: /Operations/i }))
+      fireEvent.click(
+        await screen.findByRole('button', { name: /Import Batch JSON/i })
+      )
+      const csvInput = await screen.findByTestId('maas-vendor-csv-input')
+
+      const csvContent = [
+        'external_item_id,provider_request_id,provider_task_id,billed_cost_quota,vendor_amount,currency',
+        'ext_dyn_01,,task_dyn_01,750000,,USD',
+      ].join('\n')
+      const csvFile = new File([csvContent], 'vendor-dyn.csv', {
+        type: 'text/csv',
+      })
+      Object.defineProperty(csvFile, 'text', {
+        value: () => Promise.resolve(csvContent),
+      })
+
+      fireEvent.change(csvInput, { target: { files: [csvFile] } })
+
+      const jsonTextarea = screen.getByLabelText(
+        'Batch Payload (JSON)'
+      ) as HTMLTextAreaElement
+      await waitFor(() => {
+        const parsed = JSON.parse(jsonTextarea.value) as {
+          items: Array<Record<string, unknown>>
+        }
+        expect(parsed.items).toHaveLength(1)
+        expect(parsed.items[0]).toMatchObject({
+          line_key: 'ext_dyn_01',
+          match_mode: 'attempt',
+          provider_task_id: 'task_dyn_01',
+          vendor_amount_str: '0.7500',
+          vendor_cost_quota: 750000,
+        })
+      })
+    } finally {
+      useSystemConfigStore.setState({ config: prevConfig })
+    }
   })
 })

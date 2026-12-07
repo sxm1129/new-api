@@ -691,3 +691,29 @@ func TestStatementService_MonotonicLedgerTimestampsAndProjectBudgetBridge(t *tes
 	assert.Equal(t, int64(2), entries[1].EntrySeq)
 	assert.GreaterOrEqual(t, entries[1].CreatedAt, entries[0].CreatedAt)
 }
+
+func TestStatementService_ParsePeriodKeyBoundsStrictDigits(t *testing.T) {
+	invalidKeys := []string{
+		"",
+		"2026-+1",
+		"2026--1",
+		"+026-01",
+		"2026-1",
+		"2026-00",
+		"2026-13",
+		"2026/01",
+		"202a-01",
+		"2026-0a",
+		"2026-01-01",
+	}
+	for _, key := range invalidKeys {
+		_, _, _, err := parsePeriodKeyBounds(key, "UTC")
+		assert.ErrorIs(t, err, ErrInvalidInput, "expected ErrInvalidInput for period_key %q", key)
+	}
+
+	start, end, tz, err := parsePeriodKeyBounds("2026-01", "UTC")
+	require.NoError(t, err)
+	assert.Equal(t, "UTC", tz)
+	assert.Equal(t, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), start)
+	assert.Equal(t, time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC).Unix(), end)
+}

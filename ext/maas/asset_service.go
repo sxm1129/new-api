@@ -351,7 +351,13 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 	cleanupStaging := true
 	defer func() {
 		if cleanupStaging {
-			_ = s.Storage().Delete(ctx, stagingKey)
+			delParent := ctx
+			if delParent == nil {
+				delParent = context.Background()
+			}
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
+			defer cancel()
+			_ = s.Storage().Delete(delCtx, stagingKey)
 		}
 	}()
 
@@ -784,7 +790,13 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 		return err
 	}
 	if storageKey != "" {
-		_ = s.Storage().Delete(ctx, storageKey)
+		delParent := ctx
+		if delParent == nil {
+			delParent = context.Background()
+		}
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
+		defer cancel()
+		_ = s.Storage().Delete(delCtx, storageKey)
 	}
 	return nil
 }

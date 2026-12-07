@@ -625,8 +625,10 @@ func matchVendorLineTx(
 		for start := 0; start < len(opIDs); start += vendorInBatchLimit {
 			end := min(start+vendorInBatchLimit, len(opIDs))
 			var costCharges []ChargeRecord
-			if qErr := tx.Where("operation_id IN ? AND record_type = ? AND currency = ?", opIDs[start:end], ChargeTypeCost, batchCurrency).
-				Find(&costCharges).Error; qErr != nil {
+			if qErr := tx.Where(
+				"operation_id IN ? AND record_type = ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD'))",
+				opIDs[start:end], ChargeTypeCost, batchCurrency, batchCurrency,
+			).Find(&costCharges).Error; qErr != nil {
 				return 0, 0, 0, false, fmt.Errorf("%w: query cost charge records for summary match: %v", ErrMaaSUnavailable, qErr)
 			}
 			for _, ch := range costCharges {

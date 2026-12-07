@@ -26,6 +26,7 @@ import { api } from '@/lib/api'
 import { MaaSAssetsJobsPanel } from '../assets-jobs-panel'
 import { MaaSTenantProvider } from '../context'
 import { MaaSTenantWorkspace } from '../index'
+import { MaaSMembersPanel } from '../members-panel'
 import type {
   MaaSOrganization,
   MaaSOrganizationDetail,
@@ -4535,5 +4536,28 @@ describe('MaaSTenantWorkspace', () => {
       target: { value: 'custom-video-v9' },
     })
     expect(screen.getByLabelText('Model ID')).toHaveValue('custom-video-v9')
+  })
+
+  test('MaaSMembersPanel skips org and project member queries when management permissions are false and shows read-only notices', () => {
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSMembersPanel
+          organization={orgAlpha}
+          project={projectViewer}
+          canManageOrg={false}
+          canManageProject={false}
+          canTransferOwnership={false}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      screen.getByTestId('maas-org-members-readonly-notice')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTestId('maas-project-members-readonly-notice')
+    ).toBeInTheDocument()
+    expect(mockedApi.get).not.toHaveBeenCalled()
   })
 })

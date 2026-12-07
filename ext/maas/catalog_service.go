@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1953,6 +1954,216 @@ func (s *CatalogService) AppendManualAttestation(ctx context.Context, bindingPub
 		return nil, fmt.Errorf("%w: create verification: %v", ErrMaaSUnavailable, err)
 	}
 	return &verif, nil
+}
+
+// --- P0 #1: Server-side Contract Test Verification Path ---
+
+// ContractTestProbeInput carries the target binding, revision, and scenario for a server-side probe.
+type ContractTestProbeInput struct {
+	Binding   EndpointBinding
+	Revision  ModelRevision
+	Operation string
+	Scenario  string
+}
+
+// ContractTestProbeResult holds the outcome of a server-side contract test probe.
+type ContractTestProbeResult struct {
+	Passed          bool
+	Summary         string
+	LatencyMs       int64
+	EvidencePayload map[string]any
+}
+
+// ContractTestRunner executes a server-side contract test probe for one (operation, scenario).
+type ContractTestRunner func(ctx context.Context, in ContractTestProbeInput) (*ContractTestProbeResult, error)
+
+var (
+	defaultContractTestRunnerMu sync.RWMutex
+	defaultContractTestRunner   ContractTestRunner
+)
+
+// SetDefaultContractTestRunner installs the host-level contract test runner.
+func SetDefaultContractTestRunner(runner ContractTestRunner) {
+	defaultContractTestRunnerMu.Lock()
+	defaultContractTestRunner = runner
+	defaultContractTestRunnerMu.Unlock()
+}
+
+// DefaultContractTestRunner returns the currently configured host-level contract test runner.
+func DefaultContractTestRunner() ContractTestRunner {
+	defaultContractTestRunnerMu.RLock()
+	runner := defaultContractTestRunner
+	defaultContractTestRunnerMu.RUnlock()
+	return runner
+}
+
+// RunBindingContractTestInput defines inputs for CatalogService.RunBindingContractTest.
+type RunBindingContractTestInput struct {
+	BindingPublicID string
+	Operation       string
+	Scenario        string
+	ActorUserID     int
+	Runner          ContractTestRunner
+}
+
+// RunBindingContractTest executes server-side contract test probes for an active EndpointBinding
+// and appends trusted EvidenceKindContractTest records to maas_capability_verifications.
+func (s *CatalogService) RunBindingContractTest(ctx context.Context, in RunBindingContractTestInput) ([]CapabilityVerification, error) {
+	db, err := s.requireDB(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bindingPublicID := strings.TrimSpace(in.BindingPublicID)
+	if bindingPublicID == "" {
+		return nil, fmt.Errorf("%w: binding public_id is required", ErrCatalogInvalidInput)
+	}
+	if in.ActorUserID <= 0 {
+		return nil, fmt.Errorf("%w: actor_user_id must be > 0", ErrCatalogInvalidInput)
+	}
+	filterOp := strings.TrimSpace(in.Operation)
+	if filterOp != "" && !IsValidOperation(filterOp) {
+		return nil, fmt.Errorf("%w: invalid operation %q", ErrCatalogInvalidInput, filterOp)
+	}
+	filterSc := strings.TrimSpace(in.Scenario)
+	if filterSc != "" && !IsValidScenario(filterSc) {
+		return nil, fmt.Errorf("%w: invalid scenario %q", ErrCatalogInvalidInput, filterSc)
+	}
+
+	runner := in.Runner
+	if runner == nil {
+		runner = DefaultContractTestRunner()
+	}
+	if runner == nil {
+		return nil, fmt.Errorf("%w: contract test runner is not configured", ErrMaaSUnavailable)
+	}
+
+	var binding EndpointBinding
+	if err := db.Where("public_id = ?", bindingPublicID).First(&binding).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrCatalogNotFound
+		}
+		return nil, fmt.Errorf("%w: load binding: %v", ErrMaaSUnavailable, err)
+	}
+	if binding.Status != BindingStatusActive {
+		return nil, fmt.Errorf("%w: endpoint binding must be active to run contract test", ErrCatalogConflict)
+	}
+
+	bindingScenarios, err := UnmarshalOperationScenarios(binding.OperationScenarios)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode binding scenarios: %v", ErrMaaSUnavailable, err)
+	}
+	if len(bindingScenarios) == 0 {
+		return nil, fmt.Errorf("%w: binding has no operation_scenarios", ErrCatalogInvalidInput)
+	}
+
+	var rev ModelRevision
+	if err := db.Where("id = ?", binding.RevisionID).First(&rev).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrCatalogNotFound
+		}
+		return nil, fmt.Errorf("%w: load revision: %v", ErrMaaSUnavailable, err)
+	}
+
+	var execCfg map[string]any
+	if strings.TrimSpace(binding.ExecutionConfig) != "" {
+		if err := common.UnmarshalJsonStr(binding.ExecutionConfig, &execCfg); err != nil {
+			return nil, fmt.Errorf("%w: decode binding execution_config: %v", ErrMaaSUnavailable, err)
+		}
+	}
+	configFP, err := ComputeBindingFingerprint(BindingFingerprintInput{
+		ChannelID:             binding.ChannelID,
+		UpstreamModel:         binding.UpstreamModel,
+		Protocol:              binding.Protocol,
+		PluginVersionID:       binding.PluginVersionID,
+		ProviderNamespaceHash: binding.ProviderNamespaceHash,
+		OperationScenarios:    bindingScenarios,
+		ExecutionConfig:       execCfg,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	targets := make([]OperationScenario, 0, len(bindingScenarios))
+	for _, sc := range bindingScenarios {
+		if filterOp != "" && sc.Operation != filterOp {
+			continue
+		}
+		if filterSc != "" && sc.Scenario != filterSc {
+			continue
+		}
+		targets = append(targets, sc)
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: no matching operation_scenarios declared on binding", ErrCatalogInvalidInput)
+	}
+
+	results := make([]CapabilityVerification, 0, len(targets))
+	for _, sc := range targets {
+		probeRes, err := runner(ctx, ContractTestProbeInput{
+			Binding:   binding,
+			Revision:  rev,
+			Operation: sc.Operation,
+			Scenario:  sc.Scenario,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if probeRes == nil {
+			probeRes = &ContractTestProbeResult{
+				Passed:  false,
+				Summary: "empty contract test probe result",
+			}
+		}
+
+		evidence := map[string]any{
+			"passed":     probeRes.Passed,
+			"summary":    probeRes.Summary,
+			"latency_ms": probeRes.LatencyMs,
+		}
+		if len(probeRes.EvidencePayload) > 0 {
+			evidence["payload"] = probeRes.EvidencePayload
+		}
+		evidenceBytes, err := common.Marshal(evidence)
+		if err != nil || len(evidenceBytes) > maxCapabilitySchemaBytes {
+			fallbackBytes, fbErr := common.Marshal(map[string]any{
+				"passed":     probeRes.Passed,
+				"summary":    probeRes.Summary,
+				"latency_ms": probeRes.LatencyMs,
+			})
+			if fbErr != nil {
+				return nil, fmt.Errorf("%w: encode contract test evidence: %v", ErrMaaSUnavailable, fbErr)
+			}
+			evidenceBytes = fallbackBytes
+			if len(evidenceBytes) > maxCapabilitySchemaBytes {
+				evidenceBytes = evidenceBytes[:maxCapabilitySchemaBytes]
+			}
+		}
+
+		result := VerificationResultFailed
+		if probeRes.Passed {
+			result = VerificationResultPassed
+		}
+		now := s.currentTime()
+		verif := CapabilityVerification{
+			BindingID:         binding.ID,
+			Operation:         sc.Operation,
+			Scenario:          sc.Scenario,
+			ContractHash:      rev.SchemaHash,
+			ConfigFingerprint: configFP,
+			EvidenceKind:      EvidenceKindContractTest,
+			EvidenceRef:       string(evidenceBytes),
+			Result:            result,
+			VerifiedAt:        now,
+			ExpiresAt:         now + defaultManualAttestationTTLSecs,
+			ActorUserID:       in.ActorUserID,
+			CreatedAt:         now,
+		}
+		if err := db.Create(&verif).Error; err != nil {
+			return nil, fmt.Errorf("%w: create contract test verification: %v", ErrMaaSUnavailable, err)
+		}
+		results = append(results, verif)
+	}
+	return results, nil
 }
 
 // --- A06: Revision Readiness ---

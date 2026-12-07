@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -126,6 +127,29 @@ type UpdateProjectMemberInput struct {
 	Role            *string `json:"role,omitempty"`
 	Status          *string `json:"status,omitempty"`
 	ExpectedVersion int64   `json:"expected_version"`
+}
+
+// HostUserExistsChecker checks whether a host user ID exists and is not soft-deleted.
+type HostUserExistsChecker func(ctx context.Context, userID int) (bool, error)
+
+var (
+	defaultHostUserExistsCheckerMu sync.RWMutex
+	defaultHostUserExistsChecker   HostUserExistsChecker
+)
+
+// SetDefaultHostUserExistsChecker installs the host user existence checker used when adding members.
+func SetDefaultHostUserExistsChecker(checker HostUserExistsChecker) {
+	defaultHostUserExistsCheckerMu.Lock()
+	defaultHostUserExistsChecker = checker
+	defaultHostUserExistsCheckerMu.Unlock()
+}
+
+// DefaultHostUserExistsChecker returns the currently configured host user existence checker.
+func DefaultHostUserExistsChecker() HostUserExistsChecker {
+	defaultHostUserExistsCheckerMu.RLock()
+	checker := defaultHostUserExistsChecker
+	defaultHostUserExistsCheckerMu.RUnlock()
+	return checker
 }
 
 // TenantService implements MaaS organization and project tenant operations (T01–T17).
@@ -602,6 +626,15 @@ func (s *TenantService) AddOrganizationMember(ctx context.Context, actorUserID i
 	}
 	if input.Role == OrgRoleOwner {
 		return nil, fmt.Errorf("%w: cannot assign owner role directly; use transfer ownership", ErrForbidden)
+	}
+	if checker := DefaultHostUserExistsChecker(); checker != nil {
+		exists, err := checker(ctx, input.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("%w: user %d not found", ErrNotFound, input.UserID)
+		}
 	}
 
 	now := s.currentUnix()

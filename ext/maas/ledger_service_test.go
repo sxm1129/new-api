@@ -3,6 +3,7 @@ package maas
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -948,4 +949,153 @@ func TestLedgerReserveFundsSoftCapDoesNotBlock(t *testing.T) {
 		BudgetScopes:   scopes,
 	})
 	assert.ErrorIs(t, err, ErrBudgetExceeded)
+}
+
+func TestLedgerExpireStaleReservations_PoisonPillCursorAndOpConvergence(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "Expiry Cursor Org", 114)
+	_, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:cursor:init",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+	})
+	require.NoError(t, err)
+
+	now := clock.Unix()
+	// Insert 2 poison-pill expired reservations pointing to a non-existent AccountID so they fail every time.
+	for i := range 2 {
+		poison := FundReservation{
+			OperationID:   int64(90001 + i),
+			AccountID:     999999,
+			ReservedQuota: 100,
+			State:         ReservationStateReserved,
+			ExpiresAt:     now - 300,
+			Version:       1,
+			CreatedAt:     now - 600,
+			UpdatedAt:     now - 600,
+		}
+		require.NoError(t, db.Create(&poison).Error)
+	}
+
+	// Create 2 real operations: one still admitted, one already running.
+	admittedOp := Operation{
+		PublicID:       "op_exp_admitted",
+		RootRequestID:  "req_exp_admitted",
+		RequestID:      "req_exp_admitted",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationType:  OperationChat,
+		RequestedModel: "gpt-test",
+		PayloadHash:    SHA256Hex("exp-admitted"),
+		ExecutionState: ExecStateAdmitted,
+		DeliveryState:  DeliveryStatePending,
+		FundingState:   FundingStateReserved,
+		Version:        1,
+		CreatedAt:      now - 400,
+		UpdatedAt:      now - 400,
+	}
+	runningOp := Operation{
+		PublicID:       "op_exp_running",
+		RootRequestID:  "req_exp_running",
+		RequestID:      "req_exp_running",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationType:  OperationChat,
+		RequestedModel: "gpt-test",
+		PayloadHash:    SHA256Hex("exp-running"),
+		ExecutionState: ExecStateRunning,
+		DeliveryState:  DeliveryStatePending,
+		FundingState:   FundingStateReserved,
+		Version:        1,
+		CreatedAt:      now - 400,
+		UpdatedAt:      now - 400,
+	}
+	require.NoError(t, db.Create(&admittedOp).Error)
+	require.NoError(t, db.Create(&runningOp).Error)
+
+	// Reserve funds for both operations with past ExpiresAt.
+	resAdmitted, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:cursor:admitted",
+		OrganizationID: org.ID,
+		OperationID:    admittedOp.ID,
+		AmountQuota:    200,
+		ExpiresAt:      now - 4000,
+	})
+	require.NoError(t, err)
+	resRunning, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:cursor:running",
+		OrganizationID: org.ID,
+		OperationID:    runningOp.ID,
+		AmountQuota:    300,
+		ExpiresAt:      now - 30,
+	})
+	require.NoError(t, err)
+
+	// Expire with limit=2: batch 1 hits the 2 poison pills, cursor must advance to batch 2 and expire both healthy reservations.
+	expiredCount, err := svc.ExpireStaleReservations(ctx, 2)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrReconciliationRequired)
+	assert.Equal(t, 2, expiredCount)
+
+	var reloadedRes1, reloadedRes2 FundReservation
+	require.NoError(t, db.First(&reloadedRes1, resAdmitted.ID).Error)
+	require.NoError(t, db.First(&reloadedRes2, resRunning.ID).Error)
+	assert.Equal(t, ReservationStateExpired, reloadedRes1.State)
+	assert.Equal(t, ReservationStateExpired, reloadedRes2.State)
+
+	// Admitted op must converge to failed/released with error_code="reservation_expired".
+	var reloadedAdmitted Operation
+	require.NoError(t, db.First(&reloadedAdmitted, admittedOp.ID).Error)
+	assert.Equal(t, ExecStateFailed, reloadedAdmitted.ExecutionState)
+	assert.Equal(t, FundingStateReleased, reloadedAdmitted.FundingState)
+	assert.Equal(t, "reservation_expired", reloadedAdmitted.ErrorCode)
+	assert.Equal(t, int64(2), reloadedAdmitted.Version)
+
+	// Running op must remain running (only ExecStateAdmitted converges on expiry).
+	var reloadedRunning Operation
+	require.NoError(t, db.First(&reloadedRunning, runningOp.ID).Error)
+	assert.Equal(t, ExecStateRunning, reloadedRunning.ExecutionState)
+	assert.Equal(t, FundingStateReserved, reloadedRunning.FundingState)
+
+	summary, err := svc.GetAccountSummary(ctx, org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1000), summary.Account.AvailableQuota)
+	assert.Equal(t, int64(0), summary.Account.ReservedQuota)
+}
+
+func TestLedgerRunReconciliationWatchdog_PaginatedChunks(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+	now := clock.Unix()
+
+	// Seed 205 clean billing accounts to exercise multi-chunk pagination (page size = 200).
+	const totalAccounts = 205
+	accounts := make([]BillingAccount, 0, totalAccounts)
+	for i := range totalAccounts {
+		accounts = append(accounts, BillingAccount{
+			PublicID:       fmt.Sprintf("acct_page_%04d", i+1),
+			OrganizationID: int64(1000 + i + 1),
+			Currency:       "USD",
+			AvailableQuota: 0,
+			ReservedQuota:  0,
+			Status:         BillingAccountStatusActive,
+			NextEntrySeq:   1,
+			Version:        1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&accounts, 100).Error)
+
+	results, err := svc.RunReconciliationWatchdog(ctx)
+	require.NoError(t, err)
+	require.Len(t, results, totalAccounts)
+	for i := range totalAccounts {
+		assert.False(t, results[i].Drifted)
+		if i > 0 {
+			assert.Greater(t, results[i].AccountID, results[i-1].AccountID)
+		}
+	}
 }

@@ -143,6 +143,19 @@ export interface AdminCapabilityVerification {
   created_at: number
 }
 
+export interface ContractTestVerificationItem {
+  id: number
+  operation: string
+  scenario: string
+  evidence_kind: string
+  result: string
+  expires_at: number
+}
+
+export interface RunBindingContractTestResponse {
+  verifications: ContractTestVerificationItem[]
+}
+
 export interface ReadinessCheckItem {
   status: 'ready' | 'not_ready'
   reasons: string[]
@@ -450,6 +463,22 @@ export async function createAdminManualAttestation(
       ...payload,
       evidence_kind: 'manual_attestation',
     },
+    { signal }
+  )
+  return unwrapEnvelope(res.data)
+}
+
+/**
+ * Run server-side contract test probes for an active endpoint binding to
+ * generate trusted `contract_test` verification evidence.
+ */
+export async function runBindingContractTest(
+  bindingPublicId: string,
+  signal?: AbortSignal
+): Promise<RunBindingContractTestResponse> {
+  const res = await api.post<MaaSApiEnvelope<RunBindingContractTestResponse>>(
+    `${MAAS_ADMIN_BASE}/bindings/${encodeURIComponent(bindingPublicId)}/contract-test`,
+    {},
     { signal }
   )
   return unwrapEnvelope(res.data)
