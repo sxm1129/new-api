@@ -97,8 +97,8 @@ func getDefaultLegacyUserQuotaPostCommit() LegacyUserQuotaPostCommit {
 }
 
 const (
-	maxVendorAccountLen   = 128
-	maxImportBatchKeyLen  = 128
+	maxVendorAccountLen   = 96
+	maxImportBatchKeyLen  = 76
 	maxVendorLineKeyLen   = 128
 	maxVendorProvIDLen    = 128
 	maxVendorModelNameLen = 191
@@ -599,58 +599,40 @@ func matchVendorLineTx(
 	periodStartAt, periodEndAt int64,
 ) (operationID int64, attemptID int64, internalCostQuota int64, matched bool, err error) {
 	if line.MatchMode == VendorMatchModeSummary {
-		var ops []Operation
-		opQuery := tx.Model(&Operation{}).
-			Select("id").
-			Where("created_at >= ? AND created_at < ?", periodStartAt, periodEndAt)
+		chargeTable := ChargeRecord{}.TableName()
+		opTable := Operation{}.TableName()
+		var agg struct {
+			SumCost    int64 `gorm:"column:sum_cost"`
+			MatchCount int64 `gorm:"column:match_count"`
+		}
+		q := tx.Table(chargeTable).
+			Select("COALESCE(SUM("+chargeTable+".amount_quota), 0) AS sum_cost, COUNT(*) AS match_count").
+			Joins("JOIN "+opTable+" ON "+opTable+".id = "+chargeTable+".operation_id").
+			Where(
+				chargeTable+".record_type = ? AND (UPPER("+chargeTable+".currency) = ? OR ("+chargeTable+".currency = '' AND ? = 'USD')) AND "+
+					opTable+".created_at >= ? AND "+opTable+".created_at < ?",
+				ChargeTypeCost, batchCurrency, batchCurrency, periodStartAt, periodEndAt,
+			)
 		if line.ModelName != "" {
-			opQuery = opQuery.Where("requested_model = ?", line.ModelName)
+			q = q.Where(opTable+".requested_model = ?", line.ModelName)
 		}
-		if qErr := opQuery.Order("id ASC").Limit(maxMarginSummaryRows).Find(&ops).Error; qErr != nil {
-			return 0, 0, 0, false, fmt.Errorf("%w: query operations for summary match: %v", ErrMaaSUnavailable, qErr)
+		if qErr := q.Scan(&agg).Error; qErr != nil {
+			return 0, 0, 0, false, fmt.Errorf("%w: aggregate cost charge records for summary match: %v", ErrMaaSUnavailable, qErr)
 		}
-		if len(ops) == 0 {
+		if agg.MatchCount == 0 {
 			return 0, 0, 0, false, nil
 		}
-
-		opIDs := make([]int64, 0, len(ops))
-		for _, op := range ops {
-			opIDs = append(opIDs, op.ID)
-		}
-
-		var (
-			sumCost    int64
-			foundCount int
-		)
-		for start := 0; start < len(opIDs); start += vendorInBatchLimit {
-			end := min(start+vendorInBatchLimit, len(opIDs))
-			var costCharges []ChargeRecord
-			if qErr := tx.Where(
-				"operation_id IN ? AND record_type = ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD'))",
-				opIDs[start:end], ChargeTypeCost, batchCurrency, batchCurrency,
-			).Find(&costCharges).Error; qErr != nil {
-				return 0, 0, 0, false, fmt.Errorf("%w: query cost charge records for summary match: %v", ErrMaaSUnavailable, qErr)
-			}
-			for _, ch := range costCharges {
-				var addErr error
-				sumCost, addErr = ledgerSafeAddInt64(sumCost, ch.AmountQuota)
-				if addErr != nil {
-					return 0, 0, 0, false, addErr
-				}
-				foundCount++
-			}
-		}
-		if foundCount == 0 {
-			return 0, 0, 0, false, nil
-		}
-		return 0, 0, sumCost, true, nil
+		return 0, 0, agg.SumCost, true, nil
 	}
 
 	// Attempt-level matching by provider_request_id or provider_task_id.
 	var attempt OperationAttempt
 	found := false
 	if line.ProviderRequestID != "" {
-		qErr := tx.Where("provider_request_id = ?", line.ProviderRequestID).Order("id ASC").First(&attempt).Error
+		qErr := tx.Select("id", "operation_id", "actual_cost_quota").
+			Where("provider_request_id = ?", line.ProviderRequestID).
+			Order("id ASC").
+			First(&attempt).Error
 		if qErr != nil && !errors.Is(qErr, gorm.ErrRecordNotFound) {
 			return 0, 0, 0, false, fmt.Errorf("%w: lookup attempt by provider_request_id: %v", ErrMaaSUnavailable, qErr)
 		}
@@ -659,7 +641,10 @@ func matchVendorLineTx(
 		}
 	}
 	if !found && line.ProviderTaskID != "" {
-		qErr := tx.Where("provider_task_id = ?", line.ProviderTaskID).Order("id ASC").First(&attempt).Error
+		qErr := tx.Select("id", "operation_id", "actual_cost_quota").
+			Where("provider_task_id = ?", line.ProviderTaskID).
+			Order("id ASC").
+			First(&attempt).Error
 		if qErr != nil && !errors.Is(qErr, gorm.ErrRecordNotFound) {
 			return 0, 0, 0, false, fmt.Errorf("%w: lookup attempt by provider_task_id: %v", ErrMaaSUnavailable, qErr)
 		}
@@ -672,7 +657,8 @@ func matchVendorLineTx(
 	}
 
 	var costCharges []ChargeRecord
-	if qErr := tx.Where("operation_id = ? AND attempt_id = ? AND record_type = ?", attempt.OperationID, attempt.ID, ChargeTypeCost).
+	if qErr := tx.Select("amount_quota", "currency").
+		Where("operation_id = ? AND attempt_id = ? AND record_type = ?", attempt.OperationID, attempt.ID, ChargeTypeCost).
 		Order("id ASC").
 		Find(&costCharges).Error; qErr != nil {
 		return 0, 0, 0, false, fmt.Errorf("%w: load attempt cost charge records: %v", ErrMaaSUnavailable, qErr)
@@ -1099,9 +1085,6 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		return nil, fmt.Errorf("%w: responsible_party is required", ErrInvalidInput)
 	}
 	currency := strings.ToUpper(strings.TrimSpace(input.Currency))
-	if currency == "" {
-		currency = "USD"
-	}
 	if len(currency) > maxVendorCurrencyLen {
 		return nil, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, maxVendorCurrencyLen)
 	}

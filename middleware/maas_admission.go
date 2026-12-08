@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -52,7 +56,964 @@ const (
 
 	maxMaaSAdmissionInspectBytes = 64 * 1024
 	maxMaaSAudioHeaderInspect    = 4096
+	maxMaaSJSONScanDepth         = 512
+	maxMaaSJSONKeyBytes          = 4096
+	maxMaaSJSONCaptureFieldBytes = 16 * 1024
+
+	maasASRConservativeBytesPerSec int64 = 2000   // 16 kbps floor for unprobed/compressed/forged audio
+	maasASROpusMaxBytesPerSec      int64 = 16000  // ~128 kbps upper bound for Opus header plausibility
+	maasASRM4AMaxBytesPerSec       int64 = 32000  // ~256 kbps upper bound for M4A/AAC header plausibility
+	maasASRLossyMaxBytesPerSec     int64 = 40000  // ~320 kbps upper bound for frame-walked MP3 sanity floor
+	maasASRLosslessMaxBytesPerSec  int64 = 192000 // ~1.5 Mbps upper bound for lossless sanity floor
 )
+
+var maasBillingDuplicateCheckKeys = map[string]struct{}{
+	"model":                 {},
+	"max_tokens":            {},
+	"max_tokens_to_sample":  {},
+	"max_completion_tokens": {},
+	"max_output_tokens":     {},
+	"input":                 {},
+	"n":                     {},
+	"parameters":            {},
+	"quality":               {},
+	"size":                  {},
+	"response_format":       {},
+	"stream":                {},
+	"service_tier":          {},
+	"metadata":              {},
+	"voice":                 {},
+	"speed":                 {},
+	"background":            {},
+	"output_format":         {},
+	"moderation":            {},
+	"input_fidelity":        {},
+	"reasoning":             {},
+	"reasoning_effort":      {},
+	"seconds":               {},
+	"duration_seconds":      {},
+	"input_asset_ids":       {},
+}
+
+var maasLanguageCompactBodyKeys = map[string]struct{}{
+	"model":                 {},
+	"size":                  {},
+	"quality":               {},
+	"n":                     {},
+	"response_format":       {},
+	"background":            {},
+	"output_format":         {},
+	"moderation":            {},
+	"input_fidelity":        {},
+	"service_tier":          {},
+	"reasoning":             {},
+	"reasoning_effort":      {},
+	"max_tokens":            {},
+	"max_tokens_to_sample":  {},
+	"max_completion_tokens": {},
+	"max_output_tokens":     {},
+	"stream":                {},
+	"parameters":            {},
+}
+
+var maasAudioTTSCompactBodyKeys = map[string]struct{}{
+	"model":           {},
+	"voice":           {},
+	"response_format": {},
+	"speed":           {},
+	"service_tier":    {},
+}
+
+var maasVideoCompactBodyKeys = map[string]struct{}{
+	"model":            {},
+	"seconds":          {},
+	"duration_seconds": {},
+	"input_asset_ids":  {},
+	"size":             {},
+	"quality":          {},
+	"response_format":  {},
+	"service_tier":     {},
+	"parameters":       {},
+}
+
+var maasImageMultipartScalarKeys = []string{
+	"model",
+	"n",
+	"parameters",
+	"quality",
+	"size",
+	"response_format",
+	"stream",
+	"background",
+	"output_format",
+	"moderation",
+	"input_fidelity",
+}
+
+var maasAudioTranscribeMultipartScalarKeys = []string{
+	"model",
+	"response_format",
+}
+
+var maasVideoMultipartScalarKeys = []string{
+	"model",
+	"duration_seconds",
+	"seconds",
+}
+
+type maasJSONScanResult struct {
+	Empty         bool
+	Fields        map[string]json.RawMessage
+	HasInput      bool
+	InputRunes    int64
+	InputOverflow bool
+}
+
+func scanMaaSJSONObject(r io.Reader, duplicateKeys map[string]struct{}, captureKeys map[string]struct{}, countInputRunes bool) (*maasJSONScanResult, error) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	res := &maasJSONScanResult{
+		Fields: make(map[string]json.RawMessage, len(captureKeys)),
+	}
+
+	b, ok, err := jsonSkipWhitespace(br)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		res.Empty = true
+		return res, nil
+	}
+	if b != '{' {
+		return nil, errors.New("JSON request body must be an object")
+	}
+
+	seen := make(map[string]struct{}, len(duplicateKeys))
+	first := true
+	for {
+		b, ok, err = jsonSkipWhitespace(br)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if b == '}' {
+			if !first {
+				return nil, errors.New("trailing comma in JSON object")
+			}
+			break
+		}
+		if b != '"' {
+			return nil, errors.New("expected JSON object key")
+		}
+		first = false
+
+		key, oversizedKey, err := jsonReadKey(br)
+		if err != nil {
+			return nil, err
+		}
+
+		b, ok, err = jsonSkipWhitespace(br)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || b != ':' {
+			return nil, errors.New("expected ':' after JSON object key")
+		}
+
+		lowerKey := ""
+		if !oversizedKey {
+			lowerKey = foldMaaSJSONKey(key)
+			if _, checkDup := duplicateKeys[lowerKey]; checkDup {
+				if _, alreadySeen := seen[lowerKey]; alreadySeen {
+					return nil, fmt.Errorf("duplicate JSON key %q", key)
+				}
+				seen[lowerKey] = struct{}{}
+			}
+		}
+
+		_, capture := captureKeys[lowerKey]
+		if countInputRunes && lowerKey == "input" {
+			runes, overflow, err := jsonCountStringValueRunes(br, maas.MaxTTSInputCharacters)
+			if err != nil {
+				return nil, err
+			}
+			res.HasInput = true
+			res.InputRunes = runes
+			res.InputOverflow = overflow
+		} else if !oversizedKey && capture {
+			raw, err := jsonCaptureValue(br, maxMaaSJSONCaptureFieldBytes, 0)
+			if err != nil {
+				return nil, err
+			}
+			res.Fields[lowerKey] = raw
+		} else {
+			if err := jsonSkipValue(br, 0); err != nil {
+				return nil, err
+			}
+		}
+
+		b, ok, err = jsonSkipWhitespace(br)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if b == '}' {
+			break
+		}
+		if b != ',' {
+			return nil, errors.New("expected ',' or '}' in JSON object")
+		}
+		// Require another member after comma (reject trailing comma).
+		if peek, peekErr := jsonPeekNonWhitespace(br); peekErr != nil {
+			return nil, peekErr
+		} else if peek == '}' {
+			return nil, errors.New("trailing comma in JSON object")
+		}
+		first = true
+	}
+
+	if _, extra, err := jsonSkipWhitespace(br); err != nil {
+		return nil, err
+	} else if extra {
+		return nil, errors.New("unexpected trailing data after JSON object")
+	}
+
+	if rawParams, hasParams := res.Fields["parameters"]; hasParams {
+		trimmed := bytes.TrimSpace(rawParams)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if _, dupErr := scanMaaSJSONObject(bytes.NewReader(trimmed), map[string]struct{}{"n": {}}, nil, false); dupErr != nil {
+				return nil, dupErr
+			}
+		}
+	}
+
+	return res, nil
+}
+
+func jsonSkipWhitespace(br *bufio.Reader) (byte, bool, error) {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return b, true, nil
+		}
+	}
+}
+
+func jsonPeekNonWhitespace(br *bufio.Reader) (byte, error) {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			if unreadErr := br.UnreadByte(); unreadErr != nil {
+				return 0, unreadErr
+			}
+			return b, nil
+		}
+	}
+}
+
+func jsonReadKey(br *bufio.Reader) (string, bool, error) {
+	var raw []byte
+	raw = append(raw, '"')
+	hasEscape := false
+	oversized := false
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return "", false, io.ErrUnexpectedEOF
+		}
+		if b < 0x20 {
+			return "", false, errors.New("invalid control character in JSON string")
+		}
+		if !oversized {
+			if len(raw) < maxMaaSJSONKeyBytes {
+				raw = append(raw, b)
+			} else {
+				oversized = true
+			}
+		}
+		if b == '"' {
+			break
+		}
+		if b == '\\' {
+			hasEscape = true
+			esc, err := br.ReadByte()
+			if err != nil {
+				return "", false, io.ErrUnexpectedEOF
+			}
+			if !oversized && len(raw) < maxMaaSJSONKeyBytes {
+				raw = append(raw, esc)
+			} else if len(raw) >= maxMaaSJSONKeyBytes {
+				oversized = true
+			}
+			if esc == 'u' {
+				for range 4 {
+					hx, err := br.ReadByte()
+					if err != nil {
+						return "", false, io.ErrUnexpectedEOF
+					}
+					if !isJSONHexDigit(hx) {
+						return "", false, errors.New("invalid unicode escape in JSON string")
+					}
+					if !oversized && len(raw) < maxMaaSJSONKeyBytes {
+						raw = append(raw, hx)
+					} else if len(raw) >= maxMaaSJSONKeyBytes {
+						oversized = true
+					}
+				}
+			} else if !isJSONSimpleEscape(esc) {
+				return "", false, errors.New("invalid escape sequence in JSON string")
+			}
+		}
+	}
+	if oversized {
+		return "", true, nil
+	}
+	if !hasEscape {
+		return string(raw[1 : len(raw)-1]), false, nil
+	}
+	var decoded string
+	if err := common.Unmarshal(raw, &decoded); err != nil {
+		return "", false, err
+	}
+	return decoded, false, nil
+}
+
+func jsonCountStringValueRunes(br *bufio.Reader, limit int64) (int64, bool, error) {
+	b, ok, err := jsonSkipWhitespace(br)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ok {
+		return 0, false, io.ErrUnexpectedEOF
+	}
+	if b != '"' {
+		return 0, false, errors.New("input must be a JSON string")
+	}
+	var count int64
+	overflow := false
+	for {
+		r, _, err := br.ReadRune()
+		if err != nil {
+			return 0, false, io.ErrUnexpectedEOF
+		}
+		if r == '"' {
+			return count, overflow, nil
+		}
+		if r >= 0 && r < 0x20 {
+			return 0, false, errors.New("invalid control character in JSON string")
+		}
+		if r == '\\' {
+			esc, err := br.ReadByte()
+			if err != nil {
+				return 0, false, io.ErrUnexpectedEOF
+			}
+			if esc == 'u' {
+				r1, err := jsonReadHex4(br)
+				if err != nil {
+					return 0, false, err
+				}
+				if r1 >= 0xD800 && r1 <= 0xDBFF {
+					if peek, err := br.Peek(2); err == nil && len(peek) == 2 && peek[0] == '\\' && peek[1] == 'u' {
+						_, _ = br.Discard(2)
+						r2, err := jsonReadHex4(br)
+						if err != nil {
+							return 0, false, err
+						}
+						if !utf16.IsSurrogate(r2) || r2 < 0xDC00 || r2 > 0xDFFF {
+							// Invalid low surrogate pair still represents two code units.
+							count++
+						}
+					}
+				}
+			} else if !isJSONSimpleEscape(esc) {
+				return 0, false, errors.New("invalid escape sequence in JSON string")
+			}
+		}
+		if count <= limit {
+			count++
+		} else {
+			overflow = true
+		}
+	}
+}
+
+func jsonReadHex4(br *bufio.Reader) (rune, error) {
+	var val rune
+	for range 4 {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, io.ErrUnexpectedEOF
+		}
+		var d rune
+		switch {
+		case b >= '0' && b <= '9':
+			d = rune(b - '0')
+		case b >= 'a' && b <= 'f':
+			d = rune(b-'a') + 10
+		case b >= 'A' && b <= 'F':
+			d = rune(b-'A') + 10
+		default:
+			return 0, errors.New("invalid unicode escape in JSON string")
+		}
+		val = (val << 4) | d
+	}
+	return val, nil
+}
+
+func isJSONHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isJSONSimpleEscape(b byte) bool {
+	switch b {
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		return true
+	default:
+		return false
+	}
+}
+
+func jsonCaptureValue(br *bufio.Reader, maxBytes int, depth int) (json.RawMessage, error) {
+	var buf bytes.Buffer
+	if err := jsonScanValue(br, &buf, maxBytes, depth); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(buf.Bytes()), nil
+}
+
+func jsonSkipValue(br *bufio.Reader, depth int) error {
+	return jsonScanValue(br, nil, 0, depth)
+}
+
+func jsonScanValue(br *bufio.Reader, out *bytes.Buffer, maxBytes int, depth int) error {
+	if depth > maxMaaSJSONScanDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	b, ok, err := jsonSkipWhitespace(br)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return io.ErrUnexpectedEOF
+	}
+	writeByte := func(c byte) error {
+		if out == nil {
+			return nil
+		}
+		if out.Len() >= maxBytes {
+			return errors.New("JSON field exceeds maximum allowed length")
+		}
+		out.WriteByte(c)
+		return nil
+	}
+
+	switch b {
+	case '"':
+		if err := writeByte(b); err != nil {
+			return err
+		}
+		return jsonScanStringBody(br, out, maxBytes)
+	case '{':
+		if err := writeByte(b); err != nil {
+			return err
+		}
+		first := true
+		for {
+			nb, ok, err := jsonSkipWhitespace(br)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return io.ErrUnexpectedEOF
+			}
+			if nb == '}' {
+				if !first {
+					return errors.New("trailing comma in JSON object")
+				}
+				return writeByte(nb)
+			}
+			if nb != '"' {
+				return errors.New("expected JSON object key")
+			}
+			first = false
+			if err := writeByte(nb); err != nil {
+				return err
+			}
+			if err := jsonScanStringBody(br, out, maxBytes); err != nil {
+				return err
+			}
+			colon, ok, err := jsonSkipWhitespace(br)
+			if err != nil {
+				return err
+			}
+			if !ok || colon != ':' {
+				return errors.New("expected ':' in JSON object")
+			}
+			if err := writeByte(colon); err != nil {
+				return err
+			}
+			if err := jsonScanValue(br, out, maxBytes, depth+1); err != nil {
+				return err
+			}
+			sep, ok, err := jsonSkipWhitespace(br)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return io.ErrUnexpectedEOF
+			}
+			if sep == '}' {
+				return writeByte(sep)
+			}
+			if sep != ',' {
+				return errors.New("expected ',' or '}' in JSON object")
+			}
+			if err := writeByte(sep); err != nil {
+				return err
+			}
+			if peek, peekErr := jsonPeekNonWhitespace(br); peekErr != nil {
+				return peekErr
+			} else if peek == '}' {
+				return errors.New("trailing comma in JSON object")
+			}
+			first = true
+		}
+	case '[':
+		if err := writeByte(b); err != nil {
+			return err
+		}
+		first := true
+		for {
+			nb, ok, err := jsonSkipWhitespace(br)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return io.ErrUnexpectedEOF
+			}
+			if nb == ']' {
+				if !first {
+					return errors.New("trailing comma in JSON array")
+				}
+				return writeByte(nb)
+			}
+			if err := br.UnreadByte(); err != nil {
+				return err
+			}
+			first = false
+			if err := jsonScanValue(br, out, maxBytes, depth+1); err != nil {
+				return err
+			}
+			sep, ok, err := jsonSkipWhitespace(br)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return io.ErrUnexpectedEOF
+			}
+			if sep == ']' {
+				return writeByte(sep)
+			}
+			if sep != ',' {
+				return errors.New("expected ',' or ']' in JSON array")
+			}
+			if err := writeByte(sep); err != nil {
+				return err
+			}
+			if peek, peekErr := jsonPeekNonWhitespace(br); peekErr != nil {
+				return peekErr
+			} else if peek == ']' {
+				return errors.New("trailing comma in JSON array")
+			}
+			first = true
+		}
+	default:
+		return jsonScanLiteralOrNumber(br, b, writeByte)
+	}
+}
+
+func foldMaaSJSONKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		best := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f >= 'a' && f <= 'z' {
+				best = f
+				break
+			}
+			if f >= 'A' && f <= 'Z' {
+				best = f + ('a' - 'A')
+				break
+			}
+			if f < best {
+				best = f
+			}
+		}
+		b.WriteRune(best)
+	}
+	return b.String()
+}
+
+func isJSONDelimiterByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == '}' || b == ']'
+}
+
+func jsonScanLiteralOrNumber(br *bufio.Reader, first byte, writeByte func(byte) error) error {
+	var expected string
+	switch first {
+	case 't':
+		expected = "true"
+	case 'f':
+		expected = "false"
+	case 'n':
+		expected = "null"
+	}
+	if expected != "" {
+		if err := writeByte(first); err != nil {
+			return err
+		}
+		for i := 1; i < len(expected); i++ {
+			nb, err := br.ReadByte()
+			if err != nil {
+				return errors.New("invalid JSON literal")
+			}
+			if nb != expected[i] {
+				return errors.New("invalid JSON literal")
+			}
+			if err := writeByte(nb); err != nil {
+				return err
+			}
+		}
+		nb, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if !isJSONDelimiterByte(nb) {
+			return errors.New("invalid JSON literal")
+		}
+		return br.UnreadByte()
+	}
+
+	// RFC 8259 JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+	cur := first
+	if cur == '-' {
+		if err := writeByte(cur); err != nil {
+			return err
+		}
+		nb, err := br.ReadByte()
+		if err != nil {
+			return errors.New("invalid JSON literal")
+		}
+		cur = nb
+	}
+	if cur == '0' {
+		if err := writeByte(cur); err != nil {
+			return err
+		}
+	} else if cur >= '1' && cur <= '9' {
+		if err := writeByte(cur); err != nil {
+			return err
+		}
+		for {
+			nb, err := br.ReadByte()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			if nb >= '0' && nb <= '9' {
+				if err := writeByte(nb); err != nil {
+					return err
+				}
+				continue
+			}
+			if unreadErr := br.UnreadByte(); unreadErr != nil {
+				return unreadErr
+			}
+			break
+		}
+	} else {
+		return errors.New("invalid JSON literal")
+	}
+
+	// Optional fractional part
+	nb, err := br.ReadByte()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	if nb == '.' {
+		if err := writeByte(nb); err != nil {
+			return err
+		}
+		d, err := br.ReadByte()
+		if err != nil || d < '0' || d > '9' {
+			return errors.New("invalid JSON literal")
+		}
+		if err := writeByte(d); err != nil {
+			return err
+		}
+		for {
+			d, err = br.ReadByte()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			if d >= '0' && d <= '9' {
+				if err := writeByte(d); err != nil {
+					return err
+				}
+				continue
+			}
+			nb = d
+			break
+		}
+	}
+
+	// Optional exponent part
+	if nb == 'e' || nb == 'E' {
+		if err := writeByte(nb); err != nil {
+			return err
+		}
+		e, err := br.ReadByte()
+		if err != nil {
+			return errors.New("invalid JSON literal")
+		}
+		if e == '+' || e == '-' {
+			if err := writeByte(e); err != nil {
+				return err
+			}
+			e, err = br.ReadByte()
+			if err != nil {
+				return errors.New("invalid JSON literal")
+			}
+		}
+		if e < '0' || e > '9' {
+			return errors.New("invalid JSON literal")
+		}
+		if err := writeByte(e); err != nil {
+			return err
+		}
+		for {
+			d, err := br.ReadByte()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			if d >= '0' && d <= '9' {
+				if err := writeByte(d); err != nil {
+					return err
+				}
+				continue
+			}
+			nb = d
+			break
+		}
+	}
+
+	if !isJSONDelimiterByte(nb) {
+		return errors.New("invalid JSON literal")
+	}
+	return br.UnreadByte()
+}
+
+func jsonScanStringBody(br *bufio.Reader, out *bytes.Buffer, maxBytes int) error {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return io.ErrUnexpectedEOF
+		}
+		if b < 0x20 {
+			return errors.New("invalid control character in JSON string")
+		}
+		if out != nil {
+			if out.Len() >= maxBytes {
+				return errors.New("JSON field exceeds maximum allowed length")
+			}
+			out.WriteByte(b)
+		}
+		if b == '"' {
+			return nil
+		}
+		if b == '\\' {
+			esc, err := br.ReadByte()
+			if err != nil {
+				return io.ErrUnexpectedEOF
+			}
+			if out != nil {
+				if out.Len() >= maxBytes {
+					return errors.New("JSON field exceeds maximum allowed length")
+				}
+				out.WriteByte(esc)
+			}
+			if esc == 'u' {
+				for range 4 {
+					hx, err := br.ReadByte()
+					if err != nil {
+						return io.ErrUnexpectedEOF
+					}
+					if !isJSONHexDigit(hx) {
+						return errors.New("invalid unicode escape in JSON string")
+					}
+					if out != nil {
+						if out.Len() >= maxBytes {
+							return errors.New("JSON field exceeds maximum allowed length")
+						}
+						out.WriteByte(hx)
+					}
+				}
+			} else if !isJSONSimpleEscape(esc) {
+				return errors.New("invalid escape sequence in JSON string")
+			}
+		}
+	}
+}
+
+func parseOptionalInt64Raw(raw json.RawMessage) (*int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var v int64
+	if err := common.Unmarshal(trimmed, &v); err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func parseOptionalIntRaw(raw json.RawMessage) (*int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var v int
+	if err := common.Unmarshal(trimmed, &v); err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func parseOptionalStringRaw(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var s string
+	if err := common.Unmarshal(trimmed, &s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+func marshalCompactMaaSJSON(fields map[string]json.RawMessage) []byte {
+	if len(fields) == 0 {
+		return nil
+	}
+	compact, err := common.Marshal(fields)
+	if err != nil || len(compact) > maxMaaSAdmissionInspectBytes {
+		return nil
+	}
+	return compact
+}
+
+func resolveMaaSLanguageMaxTokens(path, operationType string, payload maasLanguageAdmissionPayload) (*int64, error) {
+	if payload.MaxTokens != nil && *payload.MaxTokens <= 0 {
+		return nil, errors.New("max_tokens must be greater than 0")
+	}
+	if payload.MaxTokensToSample != nil && *payload.MaxTokensToSample <= 0 {
+		return nil, errors.New("max_tokens_to_sample must be greater than 0")
+	}
+	if payload.MaxCompletionTokens != nil && *payload.MaxCompletionTokens <= 0 {
+		return nil, errors.New("max_completion_tokens must be greater than 0")
+	}
+	if payload.MaxOutputTokens != nil && *payload.MaxOutputTokens <= 0 {
+		return nil, errors.New("max_output_tokens must be greater than 0")
+	}
+
+	normPath := strings.TrimRight(strings.TrimSpace(path), "/")
+	switch {
+	case normPath == "/v1/messages":
+		if payload.MaxCompletionTokens != nil {
+			return nil, errors.New("max_completion_tokens is not supported on /v1/messages")
+		}
+		if payload.MaxOutputTokens != nil {
+			return nil, errors.New("max_output_tokens is not supported on /v1/messages")
+		}
+		if payload.MaxTokens != nil && payload.MaxTokensToSample != nil {
+			v := max(*payload.MaxTokens, *payload.MaxTokensToSample)
+			return &v, nil
+		}
+		if payload.MaxTokens != nil {
+			return payload.MaxTokens, nil
+		}
+		return payload.MaxTokensToSample, nil
+	case normPath == "/v1/responses" || operationType == maas.OperationResponses:
+		if payload.MaxTokens != nil {
+			return nil, errors.New("max_tokens is not supported on /v1/responses")
+		}
+		if payload.MaxTokensToSample != nil {
+			return nil, errors.New("max_tokens_to_sample is not supported on /v1/responses")
+		}
+		if payload.MaxCompletionTokens != nil {
+			return nil, errors.New("max_completion_tokens is not supported on /v1/responses")
+		}
+		return payload.MaxOutputTokens, nil
+	default:
+		if payload.MaxOutputTokens != nil {
+			return nil, errors.New("max_output_tokens is not supported on /v1/chat/completions")
+		}
+		if payload.MaxTokensToSample != nil {
+			return nil, errors.New("max_tokens_to_sample is not supported on /v1/chat/completions")
+		}
+		if payload.MaxCompletionTokens != nil && payload.MaxTokens != nil {
+			v := max(*payload.MaxCompletionTokens, *payload.MaxTokens)
+			return &v, nil
+		}
+		if payload.MaxCompletionTokens != nil {
+			return payload.MaxCompletionTokens, nil
+		}
+		return payload.MaxTokens, nil
+	}
+}
+
+func checkDuplicateMultipartFields(values map[string][]string, scalarKeys []string) error {
+	for _, key := range scalarKeys {
+		if len(values[key]) > 1 {
+			return fmt.Errorf("duplicate multipart form field %q", key)
+		}
+	}
+	return nil
+}
 
 // MarkMaaSOperationFinalized marks the current request's admitted MaaS operation as
 // settled or released so the post-handler cleanup guard will not release it again.
@@ -159,6 +1120,7 @@ type maasLanguageAdmissionPayload struct {
 	MaxCompletionTokens *int64 `json:"max_completion_tokens"`
 	MaxOutputTokens     *int64 `json:"max_output_tokens"`
 	MaxTokens           *int64 `json:"max_tokens"`
+	MaxTokensToSample   *int64 `json:"max_tokens_to_sample"`
 }
 
 type maasImageAdmissionPayload struct {
@@ -263,25 +1225,56 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 
 			if bodySize <= maxMaaSAdmissionInspectBytes {
 				if len(bytes.TrimSpace(body)) > 0 {
+					if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, nil, false); scanErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+						return
+					}
 					if err := common.Unmarshal(body, &payload); err != nil {
 						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
 						return
 					}
 				}
-			} else if fields, fieldErr := common.ReadBodyJSONFields(storage, "model", "max_completion_tokens", "max_output_tokens", "max_tokens"); fieldErr == nil && len(fields) == 4 {
-				payload.Model = fields[0].String()
-				if fields[1].Exists() {
-					v := fields[1].Int()
-					payload.MaxCompletionTokens = &v
+			} else {
+				scanned, scanErr := scanMaaSJSONObject(storage, maasBillingDuplicateCheckKeys, maasLanguageCompactBodyKeys, false)
+				_, _ = storage.Seek(0, io.SeekStart)
+				c.Request.Body = io.NopCloser(storage)
+				if scanErr != nil {
+					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+					return
 				}
-				if fields[2].Exists() {
-					v := fields[2].Int()
-					payload.MaxOutputTokens = &v
+				if rawModel, ok := scanned.Fields["model"]; ok {
+					parsedModel, parseErr := parseOptionalStringRaw(rawModel)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid model field")
+						return
+					}
+					payload.Model = parsedModel
 				}
-				if fields[3].Exists() {
-					v := fields[3].Int()
-					payload.MaxTokens = &v
+				if rawVal, ok := scanned.Fields["max_completion_tokens"]; ok {
+					parsedVal, parseErr := parseOptionalInt64Raw(rawVal)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid max_completion_tokens field")
+						return
+					}
+					payload.MaxCompletionTokens = parsedVal
 				}
+				if rawVal, ok := scanned.Fields["max_output_tokens"]; ok {
+					parsedVal, parseErr := parseOptionalInt64Raw(rawVal)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid max_output_tokens field")
+						return
+					}
+					payload.MaxOutputTokens = parsedVal
+				}
+				if rawVal, ok := scanned.Fields["max_tokens"]; ok {
+					parsedVal, parseErr := parseOptionalInt64Raw(rawVal)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid max_tokens field")
+						return
+					}
+					payload.MaxTokens = parsedVal
+				}
+				body = marshalCompactMaaSJSON(scanned.Fields)
 			}
 		}
 
@@ -293,12 +1286,14 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 			modelID = strings.TrimSpace(c.Param("model"))
 		}
 
-		maxTokens := payload.MaxCompletionTokens
-		if maxTokens == nil {
-			maxTokens = payload.MaxOutputTokens
+		reqPath := ""
+		if c.Request != nil && c.Request.URL != nil {
+			reqPath = c.Request.URL.Path
 		}
-		if maxTokens == nil {
-			maxTokens = payload.MaxTokens
+		maxTokens, maxTokensErr := resolveMaaSLanguageMaxTokens(reqPath, operationType, payload)
+		if maxTokensErr != nil {
+			abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", maxTokensErr.Error())
+			return
 		}
 
 		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
@@ -478,6 +1473,13 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 				}
 				defer form.RemoveAll()
 
+				if dupErr := checkDuplicateMultipartFields(form.Value, maasImageMultipartScalarKeys); dupErr != nil {
+					_, _ = storage.Seek(0, io.SeekStart)
+					c.Request.Body = io.NopCloser(storage)
+					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", dupErr.Error())
+					return
+				}
+
 				if vals := form.Value["model"]; len(vals) > 0 {
 					modelID = strings.TrimSpace(vals[0])
 				}
@@ -493,6 +1495,12 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 				}
 				if vals := form.Value["parameters"]; len(vals) > 0 {
 					if rawParams := strings.TrimSpace(vals[0]); rawParams != "" {
+						if _, scanErr := scanMaaSJSONObject(strings.NewReader(rawParams), map[string]struct{}{"n": {}}, nil, false); scanErr != nil {
+							_, _ = storage.Seek(0, io.SeekStart)
+							c.Request.Body = io.NopCloser(storage)
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid parameters field in multipart form")
+							return
+						}
 						var params struct {
 							N *int `json:"n"`
 						}
@@ -536,6 +1544,10 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 				bodySize := storage.Size()
 				if bodySize <= maxMaaSAdmissionInspectBytes {
 					if len(bytes.TrimSpace(body)) > 0 {
+						if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, maasLanguageCompactBodyKeys, false); scanErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+							return
+						}
 						var payload maasImageAdmissionPayload
 						if err := common.Unmarshal(body, &payload); err != nil {
 							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
@@ -557,29 +1569,56 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 							imageCount = max(imageCount, *payload.Parameters.N)
 						}
 					}
-				} else if fields, fieldErr := common.ReadBodyJSONFields(storage, "model", "n", "parameters.n"); fieldErr == nil && len(fields) == 3 {
+				} else {
+					scanned, scanErr := scanMaaSJSONObject(storage, maasBillingDuplicateCheckKeys, maasLanguageCompactBodyKeys, false)
 					_, _ = storage.Seek(0, io.SeekStart)
 					c.Request.Body = io.NopCloser(storage)
-					modelID = strings.TrimSpace(fields[0].String())
-					if fields[1].Exists() {
-						n, parseErr := strconv.Atoi(strings.TrimSpace(fields[1].Raw))
-						if parseErr != nil || n < 1 || n > kitdto.MaxImageN {
+					if scanErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+						return
+					}
+					if rawModel, ok := scanned.Fields["model"]; ok {
+						parsedModel, parseErr := parseOptionalStringRaw(rawModel)
+						if parseErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid model field")
+							return
+						}
+						modelID = strings.TrimSpace(parsedModel)
+					}
+					if rawN, ok := scanned.Fields["n"]; ok {
+						parsedN, parseErr := parseOptionalIntRaw(rawN)
+						if parseErr != nil {
 							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
 							return
 						}
-						imageCount = max(imageCount, n)
-					}
-					if fields[2].Exists() {
-						n, parseErr := strconv.Atoi(strings.TrimSpace(fields[2].Raw))
-						if parseErr != nil || n < 1 || n > kitdto.MaxImageN {
-							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", kitdto.MaxImageN))
-							return
+						if parsedN != nil {
+							if *parsedN < 1 || *parsedN > kitdto.MaxImageN {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
+								return
+							}
+							imageCount = max(imageCount, *parsedN)
 						}
-						imageCount = max(imageCount, n)
 					}
-				} else {
-					_, _ = storage.Seek(0, io.SeekStart)
-					c.Request.Body = io.NopCloser(storage)
+					if rawParams, ok := scanned.Fields["parameters"]; ok {
+						trimmedParams := bytes.TrimSpace(rawParams)
+						if len(trimmedParams) > 0 && !bytes.Equal(trimmedParams, []byte("null")) {
+							var params struct {
+								N *int `json:"n"`
+							}
+							if err := common.Unmarshal(trimmedParams, &params); err != nil {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid parameters field")
+								return
+							}
+							if params.N != nil {
+								if *params.N < 1 || *params.N > kitdto.MaxImageN {
+									abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", kitdto.MaxImageN))
+									return
+								}
+								imageCount = max(imageCount, *params.N)
+							}
+						}
+					}
+					body = marshalCompactMaaSJSON(scanned.Fields)
 				}
 			}
 		}
@@ -816,6 +1855,12 @@ func MaaSVideoAdmission() gin.HandlerFunc {
 					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "multipart file uploads are not supported on /v1/videos; upload media via /maas/v1/assets and pass input_asset_ids")
 					return
 				}
+				if dupErr := checkDuplicateMultipartFields(form.Value, maasVideoMultipartScalarKeys); dupErr != nil {
+					_, _ = storage.Seek(0, io.SeekStart)
+					c.Request.Body = io.NopCloser(storage)
+					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", dupErr.Error())
+					return
+				}
 
 				if vals := form.Value["model"]; len(vals) > 0 {
 					modelID = strings.TrimSpace(vals[0])
@@ -863,20 +1908,78 @@ func MaaSVideoAdmission() gin.HandlerFunc {
 					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "failed to read request body")
 					return
 				}
-				if len(bytes.TrimSpace(body)) > 0 {
-					var payload maasVideoAdmissionPayload
-					if err := common.Unmarshal(body, &payload); err != nil {
-						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
+				bodySize := storage.Size()
+				if bodySize <= maxMaaSAdmissionInspectBytes {
+					if len(bytes.TrimSpace(body)) > 0 {
+						if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, nil, false); scanErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+							return
+						}
+						var payload maasVideoAdmissionPayload
+						if err := common.Unmarshal(body, &payload); err != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
+							return
+						}
+						modelID = strings.TrimSpace(payload.Model)
+						inputAssetIDs = payload.InputAssetIDs
+						durVal, hasDur, durErr := parseVideoDurationRaw(payload.DurationSeconds)
+						if durErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid duration_seconds field")
+							return
+						}
+						secVal, hasSec, secErr := parseVideoDurationRaw(payload.Seconds)
+						if secErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid seconds field")
+							return
+						}
+						if hasDur {
+							if durVal < -1 || durVal == 0 || durVal > maas.MaxVideoDurationSeconds {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("duration_seconds must be -1 or an integer between 1 and %d", maas.MaxVideoDurationSeconds))
+								return
+							}
+							durationSeconds = durVal
+						}
+						if hasSec {
+							if secVal < -1 || secVal == 0 || secVal > maas.MaxVideoDurationSeconds {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("seconds must be -1 or an integer between 1 and %d", maas.MaxVideoDurationSeconds))
+								return
+							}
+							if !hasDur {
+								durationSeconds = secVal
+							}
+						}
+					}
+				} else {
+					scanned, scanErr := scanMaaSJSONObject(storage, maasBillingDuplicateCheckKeys, maasVideoCompactBodyKeys, false)
+					_, _ = storage.Seek(0, io.SeekStart)
+					c.Request.Body = io.NopCloser(storage)
+					if scanErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
 						return
 					}
-					modelID = strings.TrimSpace(payload.Model)
-					inputAssetIDs = payload.InputAssetIDs
-					durVal, hasDur, durErr := parseVideoDurationRaw(payload.DurationSeconds)
+					if rawModel, ok := scanned.Fields["model"]; ok {
+						parsedModel, parseErr := parseOptionalStringRaw(rawModel)
+						if parseErr != nil {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid model field")
+							return
+						}
+						modelID = strings.TrimSpace(parsedModel)
+					}
+					if rawAssets, ok := scanned.Fields["input_asset_ids"]; ok {
+						trimmedAssets := bytes.TrimSpace(rawAssets)
+						if len(trimmedAssets) > 0 && !bytes.Equal(trimmedAssets, []byte("null")) {
+							if err := common.Unmarshal(trimmedAssets, &inputAssetIDs); err != nil {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid input_asset_ids field")
+								return
+							}
+						}
+					}
+					durVal, hasDur, durErr := parseVideoDurationRaw(scanned.Fields["duration_seconds"])
 					if durErr != nil {
 						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid duration_seconds field")
 						return
 					}
-					secVal, hasSec, secErr := parseVideoDurationRaw(payload.Seconds)
+					secVal, hasSec, secErr := parseVideoDurationRaw(scanned.Fields["seconds"])
 					if secErr != nil {
 						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid seconds field")
 						return
@@ -897,6 +2000,7 @@ func MaaSVideoAdmission() gin.HandlerFunc {
 							durationSeconds = secVal
 						}
 					}
+					body = marshalCompactMaaSJSON(scanned.Fields)
 				}
 			}
 		}
@@ -1056,22 +2160,44 @@ func MaaSVideoRetrieve() gin.HandlerFunc {
 }
 
 // extractAudioDurationSeconds derives a bounded ASR audio duration (in seconds) from
-// WAV/RIFF header metadata (fmt ByteRate and data chunk size) with a deterministic
-// fileSize/16000 fallback, clamped strictly to 1..maas.MaxASRAudioDurationSeconds.
+// WAV/RIFF PCM format metadata (computing byte rate from SampleRate * Channels * BitsPerSample/8
+// and guarding data chunk size against actual payload bytes) with a conservative 16kbps (2000 B/s)
+// fallback for non-WAV or compressed audio, clamped strictly to 1..maas.MaxASRAudioDurationSeconds.
 func extractAudioDurationSeconds(header []byte, fileSize int64) int64 {
 	if len(header) >= 44 && bytes.Equal(header[0:4], []byte("RIFF")) && bytes.Equal(header[8:12], []byte("WAVE")) {
-		var byteRate uint64
-		var dataSize uint64
+		var (
+			effectiveByteRate uint64
+			dataSize          uint64
+			dataOffset        int64
+			foundData         bool
+		)
 		offset := 12
 		for offset+8 <= len(header) {
 			chunkID := header[offset : offset+4]
 			chunkSize := uint64(binary.LittleEndian.Uint32(header[offset+4 : offset+8]))
 			dataStart := offset + 8
 			if bytes.Equal(chunkID, []byte("fmt ")) && chunkSize >= 16 && dataStart+16 <= len(header) {
-				byteRate = uint64(binary.LittleEndian.Uint32(header[dataStart+8 : dataStart+12]))
+				audioFormat := binary.LittleEndian.Uint16(header[dataStart : dataStart+2])
+				channels := uint64(binary.LittleEndian.Uint16(header[dataStart+2 : dataStart+4]))
+				sampleRate := uint64(binary.LittleEndian.Uint32(header[dataStart+4 : dataStart+8]))
+				hdrByteRate := uint64(binary.LittleEndian.Uint32(header[dataStart+8 : dataStart+12]))
+				bitsPerSample := uint64(binary.LittleEndian.Uint16(header[dataStart+14 : dataStart+16]))
+				if (audioFormat == 1 || audioFormat == 3 || audioFormat == 0xFFFE) &&
+					channels >= 1 && channels <= 16 &&
+					sampleRate >= 1000 && sampleRate <= 384000 &&
+					bitsPerSample >= 8 && bitsPerSample <= 64 && bitsPerSample%8 == 0 {
+					computedByteRate := sampleRate * channels * (bitsPerSample / 8)
+					if hdrByteRate >= 1000 && hdrByteRate < computedByteRate {
+						effectiveByteRate = hdrByteRate
+					} else {
+						effectiveByteRate = computedByteRate
+					}
+				}
 			} else if bytes.Equal(chunkID, []byte("data")) {
+				foundData = true
 				dataSize = chunkSize
-				if byteRate > 0 {
+				dataOffset = int64(dataStart)
+				if effectiveByteRate > 0 {
 					break
 				}
 			}
@@ -1081,22 +2207,90 @@ func extractAudioDurationSeconds(header []byte, fileSize int64) int64 {
 			}
 			offset = dataStart + int(padded)
 		}
-		if byteRate > 0 && dataSize > 0 {
-			sec := dataSize / byteRate
-			if dataSize%byteRate != 0 {
-				sec++
+		if effectiveByteRate > 0 {
+			var actualPayloadBytes uint64
+			if foundData && fileSize > dataOffset {
+				actualPayloadBytes = uint64(fileSize - dataOffset)
+			} else if !foundData && fileSize > 44 {
+				actualPayloadBytes = uint64(fileSize - 44)
 			}
-			if sec >= uint64(maas.MaxASRAudioDurationSeconds) {
-				return maas.MaxASRAudioDurationSeconds
+			effectiveDataSize := max(dataSize, actualPayloadBytes)
+			if effectiveDataSize > 0 {
+				sec := effectiveDataSize / effectiveByteRate
+				if effectiveDataSize%effectiveByteRate != 0 {
+					sec++
+				}
+				if sec >= uint64(maas.MaxASRAudioDurationSeconds) {
+					return maas.MaxASRAudioDurationSeconds
+				}
+				return max(int64(sec), int64(1))
 			}
-			return max(int64(sec), int64(1))
 		}
 	}
 	if fileSize <= 0 {
 		return 1
 	}
-	estimated := max(fileSize/16000, int64(1))
+	estimated := max((fileSize+maasASRConservativeBytesPerSec-1)/maasASRConservativeBytesPerSec, int64(1))
 	return min(estimated, maas.MaxASRAudioDurationSeconds)
+}
+
+func probeAudioDurationSeconds(ctx context.Context, r io.ReadSeeker, header []byte, fileSize int64) int64 {
+	if len(header) >= 12 && bytes.Equal(header[0:4], []byte("RIFF")) && bytes.Equal(header[8:12], []byte("WAVE")) {
+		return extractAudioDurationSeconds(header, fileSize)
+	}
+	if r != nil && len(header) >= 4 {
+		var (
+			ext            string
+			maxBytesPerSec int64
+			headerTrusted  bool
+		)
+		switch {
+		case bytes.Equal(header[0:4], []byte("fLaC")):
+			ext = ".flac"
+			maxBytesPerSec = maasASRLosslessMaxBytesPerSec
+			headerTrusted = true
+		case len(header) >= 8 && bytes.Equal(header[4:8], []byte("ftyp")):
+			ext = ".m4a"
+			maxBytesPerSec = maasASRM4AMaxBytesPerSec
+			headerTrusted = true
+		case bytes.Equal(header[0:4], []byte("OggS")) && bytes.Contains(header, []byte("OpusHead")):
+			ext = ".opus"
+			maxBytesPerSec = maasASROpusMaxBytesPerSec
+			headerTrusted = true
+		default:
+			trimmed := bytes.TrimLeft(header, "\x00")
+			if (len(trimmed) >= 3 && bytes.Equal(trimmed[0:3], []byte("ID3"))) ||
+				(len(trimmed) >= 2 && trimmed[0] == 0xFF && (trimmed[1]&0xE0) == 0xE0 && (trimmed[1]&0x18) != 0x08 && (trimmed[1]&0x06) != 0x00) {
+				ext = ".mp3"
+				maxBytesPerSec = maasASRLossyMaxBytesPerSec
+			}
+		}
+		if ext != "" && maxBytesPerSec > 0 {
+			if _, seekErr := r.Seek(0, io.SeekStart); seekErr == nil {
+				if dur, durErr := common.GetAudioDuration(ctx, r, ext); durErr == nil && !math.IsNaN(dur) && !math.IsInf(dur, 0) && dur > 0 {
+					var probedSec int64
+					if dur >= float64(maas.MaxASRAudioDurationSeconds) {
+						probedSec = maas.MaxASRAudioDurationSeconds
+					} else {
+						probedSec = max(int64(math.Ceil(dur)), int64(1))
+					}
+					var minSec int64 = 1
+					if fileSize > 0 {
+						minSec = max((fileSize+maxBytesPerSec-1)/maxBytesPerSec, int64(1))
+					}
+					// For containers whose duration is parsed from single spoofable header fields
+					// (M4A mvhd, FLAC STREAMINFO, Opus granulePos), an impossibly high implied bitrate
+					// (probedSec < minSec) indicates a forged/corrupted header -> reject the header
+					// completely and fall back to the conservative 16 kbps floor.
+					if headerTrusted && fileSize > 0 && probedSec < minSec {
+						return extractAudioDurationSeconds(header, fileSize)
+					}
+					return min(max(probedSec, minSec), maas.MaxASRAudioDurationSeconds)
+				}
+			}
+		}
+	}
+	return extractAudioDurationSeconds(header, fileSize)
 }
 
 // MaaSAudioAdmission returns a thin host admission middleware for P5 audio operations
@@ -1170,6 +2364,10 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
 					return
 				}
+				if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, nil, false); scanErr != nil {
+					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
+					return
+				}
 				var payload maasAudioSynthesizePayload
 				if err := common.Unmarshal(body, &payload); err != nil {
 					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
@@ -1180,38 +2378,47 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 				format = strings.TrimSpace(payload.ResponseFormat)
 				inputCharacters = int64(utf8.RuneCountInString(payload.Input))
 			} else {
-				fields, fieldErr := common.ReadBodyJSONFields(storage, "model", "input", "voice", "response_format", "speed")
+				scanned, scanErr := scanMaaSJSONObject(storage, maasBillingDuplicateCheckKeys, maasAudioTTSCompactBodyKeys, true)
 				_, _ = storage.Seek(0, io.SeekStart)
 				c.Request.Body = io.NopCloser(storage)
-				if fieldErr != nil || len(fields) != 5 {
-					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid JSON request body")
+				if scanErr != nil || scanned.Empty {
+					msg := "invalid JSON request body"
+					if scanErr != nil {
+						msg = scanErr.Error()
+					}
+					abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", msg)
 					return
 				}
-				modelID = strings.TrimSpace(fields[0].String())
-				inputCharacters = int64(utf8.RuneCountInString(fields[1].String()))
-				voice = strings.TrimSpace(fields[2].String())
-				format = strings.TrimSpace(fields[3].String())
-
-				meta := make(map[string]any, 4)
-				if modelID != "" {
-					meta["model"] = modelID
-				}
-				if voice != "" {
-					meta["voice"] = voice
-				}
-				if format != "" {
-					meta["response_format"] = format
-				}
-				if fields[4].Exists() {
-					if speedVal := fields[4].Value(); speedVal != nil {
-						meta["speed"] = speedVal
+				if rawModel, ok := scanned.Fields["model"]; ok {
+					parsedModel, parseErr := parseOptionalStringRaw(rawModel)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid model field")
+						return
 					}
+					modelID = strings.TrimSpace(parsedModel)
 				}
-				if compact, encErr := common.Marshal(meta); encErr == nil {
-					body = compact
+				if rawVoice, ok := scanned.Fields["voice"]; ok {
+					parsedVoice, parseErr := parseOptionalStringRaw(rawVoice)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid voice field")
+						return
+					}
+					voice = strings.TrimSpace(parsedVoice)
+				}
+				if rawFormat, ok := scanned.Fields["response_format"]; ok {
+					parsedFormat, parseErr := parseOptionalStringRaw(rawFormat)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid response_format field")
+						return
+					}
+					format = strings.TrimSpace(parsedFormat)
+				}
+				if scanned.InputOverflow {
+					inputCharacters = maas.MaxTTSInputCharacters + 1
 				} else {
-					body = nil
+					inputCharacters = scanned.InputRunes
 				}
+				body = marshalCompactMaaSJSON(scanned.Fields)
 			}
 			if inputCharacters < 1 || inputCharacters > maas.MaxTTSInputCharacters {
 				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("input must contain between 1 and %d characters", maas.MaxTTSInputCharacters))
@@ -1232,6 +2439,13 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 				return
 			}
 			defer form.RemoveAll()
+
+			if dupErr := checkDuplicateMultipartFields(form.Value, maasAudioTranscribeMultipartScalarKeys); dupErr != nil {
+				_, _ = storage.Seek(0, io.SeekStart)
+				c.Request.Body = io.NopCloser(storage)
+				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", dupErr.Error())
+				return
+			}
 
 			if vals := form.Value["model"]; len(vals) > 0 {
 				modelID = strings.TrimSpace(vals[0])
@@ -1263,8 +2477,8 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 			}
 			var headerBuf [maxMaaSAudioHeaderInspect]byte
 			n, readErr := io.ReadFull(f, headerBuf[:])
-			_ = f.Close()
 			if readErr != nil && !errors.Is(readErr, io.ErrUnexpectedEOF) && !errors.Is(readErr, io.EOF) {
+				_ = f.Close()
 				_, _ = storage.Seek(0, io.SeekStart)
 				c.Request.Body = io.NopCloser(storage)
 				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "failed to read uploaded audio file")
@@ -1272,13 +2486,15 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 			}
 			mimeType := strings.TrimSpace(fh.Header.Get("Content-Type"))
 			if sanityErr := maas.ValidateAudioHeaderSanity(mimeType, headerBuf[:min(n, 64)]); sanityErr != nil {
+				_ = f.Close()
 				_, _ = storage.Seek(0, io.SeekStart)
 				c.Request.Body = io.NopCloser(storage)
 				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", sanityErr.Error())
 				return
 			}
 			audioBytes = fh.Size
-			audioDurationSeconds = extractAudioDurationSeconds(headerBuf[:n], fh.Size)
+			audioDurationSeconds = probeAudioDurationSeconds(c.Request.Context(), f, headerBuf[:n], fh.Size)
+			_ = f.Close()
 
 			if len(form.Value) > 0 {
 				formMap := make(map[string]any, len(form.Value))

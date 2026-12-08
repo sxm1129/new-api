@@ -1202,6 +1202,12 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 	return doc.Set(path, value)
 }
 
+// MarkResponseFailed marks the stream outcome as failed while preserving any
+// structured error details already recorded on the StreamStatus.
+func (s *StreamStatus) MarkResponseFailed() {
+	s.MarkFailed("", "", 0)
+}
+
 // RemoveDisabledFields 从请求 JSON 数据中移除渠道设置中禁用的字段
 // service_tier: 服务层级字段，可能导致额外计费（OpenAI、Claude、Responses API 支持）
 // inference_geo: Claude 数据驻留推理区域字段（仅 Claude 支持，默认过滤）
@@ -1210,7 +1216,18 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
 func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled {
+	return RemoveDisabledFieldsWithPassThrough(
+		jsonData,
+		channelOtherSettings,
+		model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled,
+	)
+}
+
+// RemoveDisabledFieldsWithPassThrough applies disabled-field filtering using the
+// caller's effective pass-through state (for example, false on MaaS-admitted operations
+// even when global or channel pass-through flags are configured).
+func RemoveDisabledFieldsWithPassThrough(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, passThroughEnabled bool) ([]byte, error) {
+	if passThroughEnabled {
 		return jsonData, nil
 	}
 	if !hasRemovableDisabledField(jsonData, channelOtherSettings) {

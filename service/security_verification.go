@@ -170,6 +170,8 @@ type MaaSBillingVendorApproveContext struct {
 type MaaSBillingMigrateContext struct {
 	OrganizationID string `json:"organization_id"`
 	AmountQuota    int64  `json:"amount_quota"`
+	LegacyUserID   int64  `json:"legacy_user_id"`
+	FundingSource  string `json:"funding_source"`
 }
 
 const (
@@ -399,13 +401,18 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		normalized = context
 	case VerificationScopeMaaSBillingMigrate:
 		var context MaaSBillingMigrateContext
-		if len(fields) != 2 || fields["organization_id"] == nil || fields["amount_quota"] == nil ||
+		if len(fields) != 4 || fields["organization_id"] == nil || fields["amount_quota"] == nil ||
+			fields["legacy_user_id"] == nil || fields["funding_source"] == nil ||
 			common.Unmarshal(fields["organization_id"], &context.OrganizationID) != nil ||
-			common.Unmarshal(fields["amount_quota"], &context.AmountQuota) != nil {
+			common.Unmarshal(fields["amount_quota"], &context.AmountQuota) != nil ||
+			common.Unmarshal(fields["legacy_user_id"], &context.LegacyUserID) != nil ||
+			common.Unmarshal(fields["funding_source"], &context.FundingSource) != nil {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		context.OrganizationID = strings.TrimSpace(context.OrganizationID)
-		if context.OrganizationID == "" || context.AmountQuota <= 0 {
+		context.FundingSource = strings.TrimSpace(context.FundingSource)
+		if context.OrganizationID == "" || context.AmountQuota <= 0 || context.LegacyUserID <= 0 ||
+			(context.FundingSource != "legacy_paid" && context.FundingSource != "legacy_grant") {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context

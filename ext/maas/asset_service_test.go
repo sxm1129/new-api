@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -688,4 +689,162 @@ func TestDeleteAssetProtectsOutcomeUnknownOperations(t *testing.T) {
 	require.NoError(t, svc.db.Model(&Operation{}).Where("id = ?", op.ID).Update("execution_state", ExecStateFailed).Error)
 	require.NoError(t, svc.DeleteAsset(ctx, orgID, projID, inputAsset.PublicID))
 	require.NoError(t, svc.DeleteAsset(ctx, orgID, projID, outputAsset.PublicID))
+}
+
+type hookableRenameStorage struct {
+	*LocalPrivateAssetStorage
+	onRename func(srcKey, dstKey string) error
+	onDelete func(key string) error
+}
+
+func (s *hookableRenameStorage) Rename(ctx context.Context, srcKey, dstKey string) error {
+	if s.onRename != nil {
+		if err := s.onRename(srcKey, dstKey); err != nil {
+			return err
+		}
+	}
+	return s.LocalPrivateAssetStorage.Rename(ctx, srcKey, dstKey)
+}
+
+func (s *hookableRenameStorage) Delete(ctx context.Context, key string) error {
+	if s.onDelete != nil {
+		if err := s.onDelete(key); err != nil {
+			return err
+		}
+	}
+	return s.LocalPrivateAssetStorage.Delete(ctx, key)
+}
+
+func TestAssetStorageSymlinkContainmentSecretChainAndOutOfTxUploadDelete(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Symlink traversal containment via os.OpenRoot.
+	baseDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("top-secret-outside"), 0o600))
+
+	storage, err := NewLocalPrivateAssetStorage(baseDir)
+	require.NoError(t, err)
+
+	// Directory symlink escaping baseDir.
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(baseDir, "org_escape")))
+	_, err = storage.Open(ctx, "org_escape/secret.txt")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	_, _, err = storage.Put(ctx, "org_escape/pwn.txt", strings.NewReader("overwrite"), 1024)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	err = storage.Delete(ctx, "org_escape/secret.txt")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	// Outside file must remain untouched.
+	gotOutside, err := os.ReadFile(outsideFile)
+	require.NoError(t, err)
+	assert.Equal(t, "top-secret-outside", string(gotOutside))
+
+	// File symlink inside a valid directory pointing outside baseDir.
+	require.NoError(t, os.MkdirAll(filepath.Join(baseDir, "org_1", "proj_1"), 0o700))
+	require.NoError(t, os.Symlink(outsideFile, filepath.Join(baseDir, "org_1", "proj_1", "sym_asset")))
+	_, err = storage.Open(ctx, "org_1/proj_1/sym_asset")
+	require.ErrorIs(t, err, ErrInvalidInput)
+	_, _, err = storage.Put(ctx, "org_1/proj_1/sym_asset", strings.NewReader("overwrite"), 1024)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 2. Signing secret resolution chain: MAAS_ASSET_SIGNING_SECRET > SESSION_SECRET > CRYPTO_SECRET > common.CryptoSecret.
+	origCrypto := common.CryptoSecret
+	t.Cleanup(func() { common.CryptoSecret = origCrypto })
+	common.CryptoSecret = "common-crypto-fallback"
+
+	t.Setenv("MAAS_ASSET_SIGNING_SECRET", "")
+	t.Setenv("SESSION_SECRET", "")
+	t.Setenv("CRYPTO_SECRET", "")
+	wantCommon := sha256.Sum256([]byte(assetSigningSecretDomain + "common-crypto-fallback"))
+	assert.Equal(t, wantCommon[:], resolveAssetSigningSecret(nil))
+
+	t.Setenv("CRYPTO_SECRET", "env-crypto-secret")
+	wantCrypto := sha256.Sum256([]byte(assetSigningSecretDomain + "env-crypto-secret"))
+	assert.Equal(t, wantCrypto[:], resolveAssetSigningSecret(nil))
+
+	t.Setenv("SESSION_SECRET", "env-session-secret")
+	wantSession := sha256.Sum256([]byte(assetSigningSecretDomain + "env-session-secret"))
+	assert.Equal(t, wantSession[:], resolveAssetSigningSecret(nil))
+
+	t.Setenv("MAAS_ASSET_SIGNING_SECRET", "env-maas-secret")
+	wantMaaS := sha256.Sum256([]byte(assetSigningSecretDomain + "env-maas-secret"))
+	assert.Equal(t, wantMaaS[:], resolveAssetSigningSecret(nil))
+
+	// 3. DefaultAssetStorage defaults to persistent data/maas-assets (not os.TempDir) and respects MAAS_ASSET_LOCAL_DIR.
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", "")
+	t.Setenv("MAAS_ASSET_LOCAL_DIR", "")
+	defStore, ok := DefaultAssetStorage().(*LocalPrivateAssetStorage)
+	require.True(t, ok)
+	assert.True(t, strings.HasSuffix(filepath.ToSlash(defStore.baseDir), "data/maas-assets"))
+
+	localDir := t.TempDir()
+	t.Setenv("MAAS_ASSET_LOCAL_DIR", localDir)
+	envStore, ok := DefaultAssetStorage().(*LocalPrivateAssetStorage)
+	require.True(t, ok)
+	assert.Equal(t, localDir, envStore.baseDir)
+
+	// 4. PutSignedUpload executes Rename outside DB tx (observing transferring state) and reverts to pending on move failure;
+	// DeleteAsset keeps retryable "deleting" state when storage.Delete fails and GC finishes reclamation.
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+	now := time.Unix(1_760_000_000, 0).UTC()
+	hookStore := &hookableRenameStorage{LocalPrivateAssetStorage: storage}
+	svc := NewAssetService(db, hookStore, func() time.Time { return now })
+
+	intent, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+		OrganizationID: 77,
+		ProjectID:      88,
+		OwnerUserID:    99,
+		MimeType:       "image/png",
+	})
+	require.NoError(t, err)
+
+	// First upload attempt: fail Rename and verify DB state during Rename was "transferring" (tx already committed).
+	var stateDuringRename string
+	hookStore.onRename = func(_, _ string) error {
+		var row Asset
+		require.NoError(t, db.First(&row, intent.Asset.ID).Error)
+		stateDuringRename = row.DeliveryState
+		return errors.New("simulated rename I/O failure")
+	}
+	_, err = svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, strings.NewReader("payload-1"), "image/png")
+	require.Error(t, err)
+	assert.Equal(t, DeliveryStateTransferring, stateDuringRename, "Rename must run outside Phase 1 DB tx after pending->transferring commits")
+
+	var reverted Asset
+	require.NoError(t, db.First(&reverted, intent.Asset.ID).Error)
+	assert.Equal(t, DeliveryStatePending, reverted.DeliveryState, "failed storage move must revert asset to pending for retry")
+
+	// Retry upload succeeds once storage recovers.
+	hookStore.onRename = nil
+	uploaded, err := svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, strings.NewReader("payload-ok"), "image/png")
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryStateReady, uploaded.DeliveryState)
+
+	// DeleteAsset with storage.Delete failure leaves asset in retryable "deleting" state and hides it from reads.
+	hookStore.onDelete = func(_ string) error {
+		return errors.New("transient storage delete failure")
+	}
+	require.NoError(t, svc.DeleteAsset(ctx, 77, 88, uploaded.PublicID))
+
+	var deletingRow Asset
+	require.NoError(t, db.First(&deletingRow, uploaded.ID).Error)
+	assert.Equal(t, assetDeliveryStateDeleting, deletingRow.DeliveryState)
+	assert.Greater(t, deletingRow.DeletedAt, int64(0))
+
+	_, err = svc.GetAsset(ctx, 77, 88, uploaded.PublicID)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	// Once storage recovers, GC retries "deleting" asset, deletes physical file, and finalizes DeliveryStateDeleted.
+	hookStore.onDelete = nil
+	reclaimed, err := runExpiredAssetGCTickWithStorage(ctx, db, hookStore, 10)
+	require.NoError(t, err)
+	assert.Equal(t, 1, reclaimed)
+
+	var finalizedRow Asset
+	require.NoError(t, db.First(&finalizedRow, uploaded.ID).Error)
+	assert.Equal(t, DeliveryStateDeleted, finalizedRow.DeliveryState)
+	_, openErr := storage.Open(ctx, finalizedRow.StorageKey)
+	assert.ErrorIs(t, openErr, ErrNotFound)
 }

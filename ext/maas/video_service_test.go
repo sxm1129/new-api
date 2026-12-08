@@ -764,9 +764,9 @@ func TestVideoService_Hardening_ExpiredReleaseNonVideoGuardsRetryAndUTF8(t *test
 	require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("aggregate_id = ? AND event_type = ?", imgOp.ID, OutboxEventTypeVideoJobCancel).Count(&cancelOutboxCount).Error)
 	assert.Equal(t, int64(0), cancelOutboxCount)
 
-	// Non-media operations (e.g. chat) still cannot use confirm_succeeded_settle via media job reconciliation.
+	// Unsupported custom operations still cannot use confirm_succeeded_settle via reconciliation.
 	require.NoError(t, fx.db.Model(&Operation{}).Where("id = ?", imgOp.ID).Updates(map[string]any{
-		"operation_type":  OperationChat,
+		"operation_type":  "custom.unsupported",
 		"execution_state": ExecStateOutcomeUnknown,
 	}).Error)
 	_, err = fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
@@ -798,11 +798,9 @@ func TestVideoService_Hardening_ExpiredReleaseNonVideoGuardsRetryAndUTF8(t *test
 	})
 	require.NoError(t, err)
 
-	var expAttempt OperationAttempt
-	require.NoError(t, fx.db.Where("operation_id = ?", expJob.OperationID).First(&expAttempt).Error)
-	require.NoError(t, fx.jobSvc.MarkJobOutcomeUnknown(ctx, fx.org.ID, expJob.OperationID, expAttempt.ID, "submit timeout during cancel"))
-
-	// Force reservation expiry via ExpireStaleReservations (advancing clock past 30m TTL).
+	// Force reservation expiry while the operation is still cancel_requested (before escalating to
+	// outcome_unknown), then escalate to outcome_unknown so ReconcileOutcomeUnknownJob is exercised
+	// on an already-expired reservation.
 	laterLedger := NewLedgerService(fx.db, func() time.Time { return fx.now.Add(defaultVideoReservationTTL + time.Minute) })
 	expiredCnt, err := laterLedger.ExpireStaleReservations(ctx, 10)
 	require.NoError(t, err)
@@ -811,6 +809,10 @@ func TestVideoService_Hardening_ExpiredReleaseNonVideoGuardsRetryAndUTF8(t *test
 	var resAfterExpire FundReservation
 	require.NoError(t, fx.db.Where("operation_id = ?", expJob.OperationID).First(&resAfterExpire).Error)
 	assert.Equal(t, ReservationStateExpired, resAfterExpire.State)
+
+	var expAttempt OperationAttempt
+	require.NoError(t, fx.db.Where("operation_id = ?", expJob.OperationID).First(&expAttempt).Error)
+	require.NoError(t, fx.jobSvc.MarkJobOutcomeUnknown(ctx, fx.org.ID, expJob.OperationID, expAttempt.ID, "submit timeout during cancel"))
 
 	// Long Chinese EvidenceNote exceeding 256 bytes must truncate on valid UTF-8 rune boundaries.
 	chineseNote := strings.Repeat("上游供应商控制台确认任务失败未扣费，", 20)

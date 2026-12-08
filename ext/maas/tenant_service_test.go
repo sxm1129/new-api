@@ -73,13 +73,16 @@ func TestTenantAddOrganizationMemberHostUserValidation(t *testing.T) {
 		return userID == 200, nil
 	})
 
-	// Non-existent host user is rejected with ErrNotFound and no ghost row is created.
+	// Non-existent host user is rejected with sanitized ErrInvalidInput (no user ID / not-found oracle) and no ghost row is created.
 	_, err = svc.AddOrganizationMember(ctx, 100, org.Organization.PublicID, AddOrganizationMemberInput{
 		UserID: 999999,
 		Role:   OrgRoleMember,
 	})
 	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrNotFound)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+	assert.Contains(t, err.Error(), "unable to add member")
+	assert.NotContains(t, err.Error(), "999999")
+	assert.NotContains(t, err.Error(), "not found")
 	assert.Equal(t, []int{999999}, checkedIDs)
 
 	var count int64
@@ -104,4 +107,33 @@ func TestTenantAddOrganizationMemberHostUserValidation(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrForbidden)
 	assert.Empty(t, checkedIDs)
+
+	// Self-leave: non-owner member can remove themselves (cascading project memberships), cannot remove others,
+	// owner cannot self-leave, and outsiders get ErrNotFound.
+	proj, err := svc.CreateProject(ctx, 100, org.Organization.PublicID, CreateProjectInput{Name: "SelfLeave Proj"})
+	require.NoError(t, err)
+	_, err = svc.AddProjectMember(ctx, 100, proj.Project.PublicID, AddProjectMemberInput{
+		UserID: 200,
+		Role:   ProjectRoleDeveloper,
+	})
+	require.NoError(t, err)
+
+	_, err = svc.RemoveOrganizationMember(ctx, 200, org.Organization.PublicID, 100)
+	require.ErrorIs(t, err, ErrForbidden)
+
+	_, err = svc.RemoveOrganizationMember(ctx, 100, org.Organization.PublicID, 100)
+	require.ErrorIs(t, err, ErrForbidden)
+
+	_, err = svc.RemoveOrganizationMember(ctx, 300, org.Organization.PublicID, 300)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	left, err := svc.RemoveOrganizationMember(ctx, 200, org.Organization.PublicID, 200)
+	require.NoError(t, err)
+	assert.Equal(t, StatusRevoked, left.Status)
+
+	var activeProjMembers int64
+	require.NoError(t, db.Model(&ProjectMember{}).
+		Where("organization_id = ? AND user_id = ? AND status = ?", org.Organization.ID, 200, StatusActive).
+		Count(&activeProjMembers).Error)
+	assert.Zero(t, activeProjMembers)
 }

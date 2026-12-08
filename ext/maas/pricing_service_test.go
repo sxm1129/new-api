@@ -475,6 +475,21 @@ func TestPricingService_EstimateOperation(t *testing.T) {
 	assert.Equal(t, int64(20_000), est.MaxChargeQuota)
 	assert.GreaterOrEqual(t, est.MaxChargeQuota, est.EstimatedQuota)
 
+	// Requesting max_tokens <= 0 (0 or negative) is rejected with ErrInvalidInput so 0-output-token
+	// reservations or cost-exposure bypasses can never be constructed.
+	for _, invalidMax := range []int64{0, -1} {
+		val := invalidMax
+		_, err = svc.EstimateOperation(ctx, EstimateInput{
+			ModelPublicID:         "gpt-4o-maas",
+			Operation:             OperationChat,
+			Scenario:              DefaultScenario,
+			EstimatedPromptTokens: 1000,
+			MaxTokens:             &val,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+		assert.Contains(t, err.Error(), "between 1 and")
+	}
+
 	// Requesting max_tokens above capability_schema max (8192) is rejected with ErrInvalidInput.
 	tooLargeMax := int64(16_384)
 	_, err = svc.EstimateOperation(ctx, EstimateInput{
@@ -1457,6 +1472,28 @@ func TestPricingService_GenerateMarginSummary_CurrencyGroupingTruncationAndVendo
 	report, err := svc.GenerateMarginSummary(ctx, ts-60, ts+60)
 	require.NoError(t, err)
 	assert.False(t, report.Truncated)
+	assert.True(t, report.MixedCurrency)
+	assert.Equal(t, int64(0), report.TotalSaleQuota, "mixed-currency report must not produce undifferentiated top-level totals")
+	assert.Equal(t, int64(0), report.TotalCostQuota)
+	assert.Equal(t, int64(0), report.TotalAdjustmentQuota)
+	assert.Equal(t, int64(0), report.TotalMarginQuota)
+	require.Len(t, report.TotalsByCurrency, 2)
+	assert.Equal(t, MarginSummaryCurrencyTotal{
+		Currency:             "EUR",
+		TotalSaleQuota:       500,
+		TotalCostQuota:       600,
+		TotalAdjustmentQuota: 0,
+		TotalMarginQuota:     -100,
+		RecordCount:          2,
+	}, report.TotalsByCurrency[0])
+	assert.Equal(t, MarginSummaryCurrencyTotal{
+		Currency:             "USD",
+		TotalSaleQuota:       1000,
+		TotalCostQuota:       400,
+		TotalAdjustmentQuota: 0,
+		TotalMarginQuota:     600,
+		RecordCount:          2,
+	}, report.TotalsByCurrency[1])
 	require.Len(t, report.Items, 2)
 
 	// Sorted deterministically by Currency ASC: EUR then USD.
@@ -1480,8 +1517,21 @@ func TestPricingService_GenerateMarginSummary_CurrencyGroupingTruncationAndVendo
 	truncReport, err := svc.GenerateMarginSummary(ctx, ts-60, ts+60)
 	require.NoError(t, err)
 	assert.True(t, truncReport.Truncated)
+	assert.False(t, truncReport.MixedCurrency)
+	require.Len(t, truncReport.TotalsByCurrency, 1)
+	assert.Equal(t, "USD", truncReport.TotalsByCurrency[0].Currency)
+	assert.Equal(t, int64(1000), truncReport.TotalSaleQuota)
+	assert.Equal(t, int64(400), truncReport.TotalCostQuota)
+	assert.Equal(t, int64(600), truncReport.TotalMarginQuota)
 	require.Len(t, truncReport.Items, 1)
 	assert.Equal(t, int64(2), truncReport.Items[0].RecordCount)
+
+	// Empty window returns non-nil empty TotalsByCurrency slice and MixedCurrency=false.
+	emptyReport, err := svc.GenerateMarginSummary(ctx, ts+3600, ts+7200)
+	require.NoError(t, err)
+	assert.False(t, emptyReport.MixedCurrency)
+	assert.NotNil(t, emptyReport.TotalsByCurrency)
+	assert.Empty(t, emptyReport.TotalsByCurrency)
 
 	// Verify VendorReconciliationService summary mode normalizes empty currency -> USD.
 	vrecSvc := NewVendorReconciliationService(db, func() time.Time { return time.Unix(ts, 0).UTC() })

@@ -120,14 +120,16 @@ type RetryJobInput struct {
 // ReconcileOutcomeUnknownInput defines parameters for admin reconciliation of an
 // outcome_unknown operation after verifying upstream evidence.
 type ReconcileOutcomeUnknownInput struct {
-	OperationPublicID     string
-	Decision              string
-	EvidenceNote          string
-	ActualDurationSeconds int
-	ActualImageCount      int
-	ActualCharacters      int64
-	OutputURLs            []string
-	ActorUserID           int64
+	OperationPublicID      string
+	Decision               string
+	EvidenceNote           string
+	ActualDurationSeconds  int
+	ActualImageCount       int
+	ActualCharacters       int64
+	ActualPromptTokens     int64
+	ActualCompletionTokens int64
+	OutputURLs             []string
+	ActorUserID            int64
 }
 
 // AdmitVideoOperation validates principal/policy/key-scope authorization, bounds DurationSeconds
@@ -398,25 +400,25 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 	}
 
 	op, replayed, err := s.opSvc.AdmitOperation(ctx, AdmitOperationInput{
-		OrganizationID:     input.Principal.OrganizationID,
-		ProjectID:          input.Principal.ProjectID,
-		ProjectKeyID:       input.Principal.ProjectKeyID,
-		ActorUserID:        input.Principal.ActorUserID,
-		RootRequestID:      input.RootRequestID,
-		RequestID:          input.RequestID,
+		OrganizationID:           input.Principal.OrganizationID,
+		ProjectID:                input.Principal.ProjectID,
+		ProjectKeyID:             input.Principal.ProjectKeyID,
+		ActorUserID:              input.Principal.ActorUserID,
+		RootRequestID:            input.RootRequestID,
+		RequestID:                input.RequestID,
 		ParentRequestID:          input.ParentRequestID,
 		ParentOperationID:        input.ParentOperationID,
 		EnforceSingleActiveChild: input.ParentOperationID > 0,
 		OperationType:            opName,
-		Scenario:           scenario,
-		RequestedModel:     model.PublicModelID,
-		CatalogModelID:     model.ID,
-		ResolvedRevisionID: rev.ID,
-		SalePriceRevID:     saleRev.ID,
-		PayloadHash:        payloadHash,
-		MaxChargeQuota:     estimate.MaxChargeQuota,
-		AdmissionSnapshot:  string(admissionSnapshotBytes),
-		IdempotencyKey:     idemKey,
+		Scenario:                 scenario,
+		RequestedModel:           model.PublicModelID,
+		CatalogModelID:           model.ID,
+		ResolvedRevisionID:       rev.ID,
+		SalePriceRevID:           saleRev.ID,
+		PayloadHash:              payloadHash,
+		MaxChargeQuota:           estimate.MaxChargeQuota,
+		AdmissionSnapshot:        string(admissionSnapshotBytes),
+		IdempotencyKey:           idemKey,
 	})
 	if err != nil {
 		return nil, err
@@ -1469,6 +1471,64 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				ActualDurationSeconds: int64(input.ActualDurationSeconds),
 				Body:                  origBody,
 			}, true, UsageSourceReconciled, evidenceRef)
+		case isLanguageOperation(op.OperationType):
+			if input.ActualPromptTokens < 0 || input.ActualCompletionTokens < 0 {
+				return nil, fmt.Errorf("%w: token counts must be non-negative", ErrInvalidInput)
+			}
+			settleIn := SettleLanguageInput{
+				OrganizationID:               op.OrganizationID,
+				OperationID:                  op.ID,
+				AttemptID:                    attempt.ID,
+				ExpectedVersion:              op.Version,
+				HTTPStatus:                   200,
+				PromptTokens:                 input.ActualPromptTokens,
+				CompletionTokens:             input.ActualCompletionTokens,
+				UsageSource:                  UsageSourceReconciled,
+				UsageEvidenceRef:             evidenceRef,
+				UsageCompleteness:            UsageCompletenessComplete,
+				Confidence:                   ChargeConfidenceConfirmed,
+				Body:                         origBody,
+				AllowOutcomeUnknownReconcile: true,
+			}
+			// If operator did not override token counts, recover durably saved usage from the settlement_failed outbox event.
+			if settleIn.PromptTokens == 0 && settleIn.CompletionTokens == 0 {
+				var outbox OutboxEvent
+				if qErr := db.Where("aggregate_type = ? AND aggregate_id = ?", "operation", op.ID).
+					Order("id DESC").First(&outbox).Error; qErr == nil && strings.TrimSpace(outbox.Payload) != "" {
+					var env struct {
+						CapturedUsage *struct {
+							PromptTokens        int64 `json:"prompt_tokens"`
+							CompletionTokens    int64 `json:"completion_tokens"`
+							ContextLength       int64 `json:"context_length"`
+							CacheReadTokens     int64 `json:"cache_read_tokens"`
+							CacheCreationTokens int64 `json:"cache_creation_tokens"`
+							CacheCreation1h     int64 `json:"cache_creation_1h"`
+							CacheCreation12h    int64 `json:"cache_creation_12h"`
+							ImageInputTokens    int64 `json:"image_input_tokens"`
+							ImageCacheTokens    int64 `json:"image_cache_tokens"`
+							ImageOutputTokens   int64 `json:"image_output_tokens"`
+							AudioInputTokens    int64 `json:"audio_input_tokens"`
+							AudioOutputTokens   int64 `json:"audio_output_tokens"`
+						} `json:"captured_usage"`
+					}
+					if uErr := common.UnmarshalJsonStr(outbox.Payload, &env); uErr == nil && env.CapturedUsage != nil {
+						u := env.CapturedUsage
+						settleIn.PromptTokens = max(u.PromptTokens, int64(0))
+						settleIn.CompletionTokens = max(u.CompletionTokens, int64(0))
+						settleIn.ContextLength = max(u.ContextLength, int64(0))
+						settleIn.CacheReadTokens = max(u.CacheReadTokens, int64(0))
+						settleIn.CacheCreationTokens = max(u.CacheCreationTokens, int64(0))
+						settleIn.CacheCreation1h = max(u.CacheCreation1h, int64(0))
+						settleIn.CacheCreation12h = max(u.CacheCreation12h, int64(0))
+						settleIn.ImageInputTokens = max(u.ImageInputTokens, int64(0))
+						settleIn.ImageCacheTokens = max(u.ImageCacheTokens, int64(0))
+						settleIn.ImageOutputTokens = max(u.ImageOutputTokens, int64(0))
+						settleIn.AudioInputTokens = max(u.AudioInputTokens, int64(0))
+						settleIn.AudioOutputTokens = max(u.AudioOutputTokens, int64(0))
+					}
+				}
+			}
+			settled, err = NewAdmissionService(s.db, s.now).SettleLanguageOperation(ctx, settleIn)
 		default:
 			return nil, fmt.Errorf("%w: confirm_succeeded_settle is not supported for operation %q", ErrConflict, op.OperationType)
 		}

@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
 
@@ -20,10 +22,12 @@ const (
 	// AssetDownloadAudienceSupplier issues supplier-fetch download tokens (15m default).
 	AssetDownloadAudienceSupplier = "supplier"
 
-	defaultAssetRetentionTTL = 7 * 24 * time.Hour
-	defaultAssetURLBase      = "/maas/v1/assets"
-	maxAssetMimeTypeLen      = 128
-	assetBatchInLimit        = 500
+	defaultAssetRetentionTTL   = 7 * 24 * time.Hour
+	defaultAssetURLBase        = "/maas/v1/assets"
+	maxAssetMimeTypeLen        = 128
+	assetBatchInLimit          = 500
+	assetDeliveryStateExpiring = "expiring"
+	assetDeliveryStateDeleting = "deleting"
 )
 
 // AssetService manages private MaaS media assets, signed upload/download flows,
@@ -330,17 +334,27 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		}
 		return nil, err
 	}
-	if asset.DeliveryState == DeliveryStateDeleted || asset.DeletedAt > 0 {
+	if asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == assetDeliveryStateDeleting || asset.DeletedAt > 0 {
 		return nil, ErrNotFound
 	}
 	if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
 		return nil, fmt.Errorf("%w: asset upload intent expired", ErrConflict)
 	}
-	if asset.DeliveryState != DeliveryStatePending {
+	const staleUploadTransferSeconds = int64(900)
+	if asset.DeliveryState != DeliveryStatePending &&
+		!(asset.DeliveryState == DeliveryStateTransferring && asset.UpdatedAt > 0 && now-asset.UpdatedAt >= staleUploadTransferSeconds) {
 		return nil, fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
 	}
 	if mimeType == "" && !isAllowedAssetMimeType(normalizeMimeType(asset.MimeType)) {
 		return nil, fmt.Errorf("%w: unsupported mime_type %q", ErrInvalidInput, asset.MimeType)
+	}
+
+	detachCleanupCtx := func() (context.Context, context.CancelFunc) {
+		parent := ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		return context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	}
 
 	var randBuf [16]byte
@@ -351,11 +365,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 	cleanupStaging := true
 	defer func() {
 		if cleanupStaging {
-			delParent := ctx
-			if delParent == nil {
-				delParent = context.Background()
-			}
-			delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
+			delCtx, cancel := detachCleanupCtx()
 			defer cancel()
 			_ = s.Storage().Delete(delCtx, stagingKey)
 		}
@@ -369,21 +379,110 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		return nil, fmt.Errorf("%w: uploaded asset must not be empty", ErrInvalidInput)
 	}
 
-	var updated Asset
+	// Phase 1 (short DB tx, zero storage I/O): atomically claim the pending upload slot
+	// (or reclaim a crashed upload stuck in transferring >= 15m) so concurrent racing PUTs
+	// fail fast with ErrConflict without blocking fast retries behind slow readers.
+	var (
+		claimed        Asset
+		claimedVersion int64
+		finalKey       string
+	)
 	err = db.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).Where("id = ?", asset.ID).First(&updated).Error; err != nil {
+		if err := lockForUpdate(tx).Where("id = ?", asset.ID).First(&claimed).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNotFound
 			}
 			return err
 		}
-		if updated.DeliveryState == DeliveryStateDeleted || updated.DeletedAt > 0 {
+		if claimed.DeliveryState == DeliveryStateDeleted || claimed.DeliveryState == assetDeliveryStateDeleting || claimed.DeletedAt > 0 {
+			return ErrNotFound
+		}
+		if claimed.ExpiresAt > 0 && now >= claimed.ExpiresAt {
+			return fmt.Errorf("%w: asset upload intent expired", ErrConflict)
+		}
+		canClaim := claimed.DeliveryState == DeliveryStatePending ||
+			(claimed.DeliveryState == DeliveryStateTransferring && claimed.UpdatedAt > 0 && now-claimed.UpdatedAt >= staleUploadTransferSeconds)
+		if !canClaim {
+			return fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
+		}
+		res := tx.Model(&Asset{}).
+			Where("id = ? AND delivery_state = ? AND version = ?", claimed.ID, claimed.DeliveryState, claimed.Version).
+			Updates(map[string]any{
+				"delivery_state": DeliveryStateTransferring,
+				"version":        claimed.Version + 1,
+				"updated_at":     now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
+		}
+		claimedVersion = claimed.Version + 1
+		finalKey = claimed.StorageKey
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	revertPending := func() {
+		revCtx, cancel := detachCleanupCtx()
+		defer cancel()
+		_ = s.db.WithContext(revCtx).Model(&Asset{}).
+			Where("id = ? AND delivery_state = ? AND version = ?", claimed.ID, DeliveryStateTransferring, claimedVersion).
+			Updates(map[string]any{
+				"delivery_state": DeliveryStatePending,
+				"version":        claimedVersion + 1,
+				"updated_at":     s.nowUnix(),
+			}).Error
+	}
+
+	// Phase 2 (outside any DB transaction or row lock): promote staging object to finalKey.
+	var moveErr error
+	if renamer, ok := s.Storage().(assetStorageRenamer); ok {
+		moveErr = renamer.Rename(ctx, stagingKey, finalKey)
+		if moveErr == nil {
+			cleanupStaging = false
+		}
+	} else {
+		rc, openErr := s.Storage().Open(ctx, stagingKey)
+		if openErr != nil {
+			moveErr = openErr
+		} else {
+			_, _, putErr := s.Storage().Put(ctx, finalKey, rc, DefaultMaxAssetBytes)
+			closeErr := rc.Close()
+			if putErr != nil {
+				moveErr = putErr
+			} else if closeErr != nil {
+				moveErr = closeErr
+			}
+		}
+	}
+	if moveErr != nil {
+		delCtx, cancel := detachCleanupCtx()
+		_ = s.Storage().Delete(delCtx, finalKey)
+		cancel()
+		revertPending()
+		return nil, moveErr
+	}
+
+	// Phase 3 (short DB tx, zero storage I/O): finalize metadata and mark ready.
+	var updated Asset
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Where("id = ?", claimed.ID).First(&updated).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if updated.DeliveryState == DeliveryStateDeleted || updated.DeliveryState == assetDeliveryStateDeleting || updated.DeletedAt > 0 {
 			return ErrNotFound
 		}
 		if updated.ExpiresAt > 0 && now >= updated.ExpiresAt {
 			return fmt.Errorf("%w: asset upload intent expired", ErrConflict)
 		}
-		if updated.DeliveryState != DeliveryStatePending {
+		if updated.DeliveryState != DeliveryStateTransferring || updated.Version != claimedVersion {
 			return fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
 		}
 		updates := map[string]any{
@@ -399,7 +498,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 			updated.MimeType = mimeType
 		}
 		res := tx.Model(&Asset{}).
-			Where("id = ? AND delivery_state = ? AND version = ?", updated.ID, DeliveryStatePending, updated.Version).
+			Where("id = ? AND delivery_state = ? AND version = ?", updated.ID, DeliveryStateTransferring, updated.Version).
 			Updates(updates)
 		if res.Error != nil {
 			return res.Error
@@ -407,27 +506,6 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		if res.RowsAffected == 0 {
 			return fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
 		}
-
-		if renamer, ok := s.Storage().(assetStorageRenamer); ok {
-			if err := renamer.Rename(ctx, stagingKey, updated.StorageKey); err != nil {
-				return err
-			}
-			cleanupStaging = false
-		} else {
-			rc, err := s.Storage().Open(ctx, stagingKey)
-			if err != nil {
-				return err
-			}
-			_, _, putErr := s.Storage().Put(ctx, updated.StorageKey, rc, DefaultMaxAssetBytes)
-			closeErr := rc.Close()
-			if putErr != nil {
-				return putErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-		}
-
 		updated.SizeBytes = size
 		updated.SHA256 = digest
 		updated.ValidationState = AssetValidationValidated
@@ -437,6 +515,12 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		return nil
 	})
 	if err != nil {
+		delCtx, cancel := detachCleanupCtx()
+		_ = s.Storage().Delete(delCtx, finalKey)
+		cancel()
+		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) {
+			revertPending()
+		}
 		return nil, err
 	}
 	view := toAssetView(&updated)
@@ -478,7 +562,7 @@ func (s *AssetService) CompleteUpload(ctx context.Context, in CompleteUploadInpu
 			}
 			return err
 		}
-		if asset.DeliveryState == DeliveryStateDeleted || asset.DeletedAt > 0 {
+		if asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == assetDeliveryStateDeleting || asset.DeletedAt > 0 {
 			return ErrNotFound
 		}
 		if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
@@ -550,7 +634,8 @@ func (s *AssetService) ListAssets(ctx context.Context, in ListAssetsInput) (*Pag
 
 	page, size, offset := NormalizePage(in.Page)
 	q := db.Model(&Asset{}).
-		Where("organization_id = ? AND project_id = ? AND delivery_state <> ?", in.OrganizationID, in.ProjectID, DeliveryStateDeleted)
+		Where("organization_id = ? AND project_id = ? AND delivery_state NOT IN ?",
+			in.OrganizationID, in.ProjectID, []string{DeliveryStateDeleted, assetDeliveryStateDeleting})
 	if in.ProjectKeyID > 0 {
 		q = q.Where("project_key_id = ?", in.ProjectKeyID)
 	}
@@ -594,8 +679,8 @@ func (s *AssetService) GetAsset(ctx context.Context, orgID, projectID int64, pub
 	if orgID <= 0 || projectID <= 0 || strings.TrimSpace(publicID) == "" {
 		return nil, fmt.Errorf("%w: organization_id, project_id, and public_id are required", ErrInvalidInput)
 	}
-	q := db.Where("organization_id = ? AND project_id = ? AND public_id = ? AND delivery_state <> ?",
-		orgID, projectID, publicID, DeliveryStateDeleted)
+	q := db.Where("organization_id = ? AND project_id = ? AND public_id = ? AND delivery_state NOT IN ?",
+		orgID, projectID, publicID, []string{DeliveryStateDeleted, assetDeliveryStateDeleting})
 	if len(projectKeyID) > 0 && projectKeyID[0] > 0 {
 		q = q.Where("project_key_id = ?", projectKeyID[0])
 	}
@@ -649,7 +734,7 @@ func (s *AssetService) CreateDownloadURL(ctx context.Context, in CreateDownloadU
 		return nil, err
 	}
 	now := s.nowUnix()
-	if asset.DeliveryState == DeliveryStateDeleted || asset.DeletedAt > 0 {
+	if asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == assetDeliveryStateDeleting || asset.DeletedAt > 0 {
 		return nil, ErrNotFound
 	}
 	if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
@@ -703,7 +788,7 @@ func (s *AssetService) OpenSignedDownload(ctx context.Context, assetPublicID, to
 		}
 		return nil, nil, err
 	}
-	if asset.DeliveryState == DeliveryStateDeleted || asset.DeletedAt > 0 {
+	if asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == assetDeliveryStateDeleting || asset.DeletedAt > 0 {
 		return nil, nil, ErrNotFound
 	}
 	if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
@@ -739,7 +824,11 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 	}
 
 	now := s.nowUnix()
-	var storageKey string
+	var (
+		assetID        int64
+		claimedVersion int64
+		storageKey     string
+	)
 	err = db.Transaction(func(tx *gorm.DB) error {
 		q := lockForUpdate(tx).
 			Where("organization_id = ? AND project_id = ? AND public_id = ?", orgID, projectID, publicID)
@@ -753,7 +842,7 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 			}
 			return err
 		}
-		if asset.DeliveryState == DeliveryStateDeleted || asset.DeletedAt > 0 {
+		if asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == assetDeliveryStateDeleting || asset.DeletedAt > 0 {
 			return ErrNotFound
 		}
 
@@ -775,28 +864,52 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 			return fmt.Errorf("%w: asset is referenced by an active operation", ErrConflict)
 		}
 
-		if err := tx.Model(&Asset{}).Where("id = ?", asset.ID).Updates(map[string]any{
-			"delivery_state": DeliveryStateDeleted,
-			"deleted_at":     now,
-			"version":        asset.Version + 1,
-			"updated_at":     now,
-		}).Error; err != nil {
+		// Transition to intermediate "deleting" state first so if physical deletion fails or the
+		// process crashes, RunExpiredAssetGCTick automatically retries storage.Delete and never leaks.
+		if err := tx.Model(&Asset{}).
+			Where("id = ? AND version = ?", asset.ID, asset.Version).
+			Updates(map[string]any{
+				"delivery_state": assetDeliveryStateDeleting,
+				"deleted_at":     now,
+				"version":        asset.Version + 1,
+				"updated_at":     now,
+			}).Error; err != nil {
 			return err
 		}
-		storageKey = asset.StorageKey
+		assetID = asset.ID
+		claimedVersion = asset.Version + 1
+		storageKey = strings.TrimSpace(asset.StorageKey)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+
+	delParent := ctx
+	if delParent == nil {
+		delParent = context.Background()
+	}
 	if storageKey != "" {
-		delParent := ctx
-		if delParent == nil {
-			delParent = context.Background()
-		}
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
-		defer cancel()
-		_ = s.Storage().Delete(delCtx, storageKey)
+		delErr := s.Storage().Delete(delCtx, storageKey)
+		stagingDelErr := s.Storage().Delete(delCtx, storageKey+".staging")
+		cancel()
+		if (delErr != nil && !errors.Is(delErr, os.ErrNotExist)) || (stagingDelErr != nil && !errors.Is(stagingDelErr, os.ErrNotExist)) {
+			common.SysError(common.LogText("maas asset %d storage delete failed (will retry via asset_gc): %v / %v", assetID, delErr, stagingDelErr))
+			return nil
+		}
+	}
+
+	finCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
+	defer cancel()
+	if finErr := s.db.WithContext(finCtx).Model(&Asset{}).
+		Where("id = ? AND delivery_state = ? AND version = ?", assetID, assetDeliveryStateDeleting, claimedVersion).
+		Updates(map[string]any{
+			"delivery_state": DeliveryStateDeleted,
+			"version":        claimedVersion + 1,
+			"updated_at":     s.nowUnix(),
+		}).Error; finErr != nil {
+		common.SysError(common.LogText("maas asset %d finalize deleted state failed (will retry via asset_gc): %v", assetID, finErr))
 	}
 	return nil
 }

@@ -2,12 +2,13 @@ package minimax
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -54,14 +55,32 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		OutputFormat: outputFormat,
 	}
 
-	// 同步扩展字段的厂商自定义metadata
-	if len(request.Metadata) > 0 {
-		if err := json.Unmarshal(request.Metadata, &minimaxRequest); err != nil {
+	protectedModel := minimaxRequest.Model
+	protectedText := minimaxRequest.Text
+
+	// 同步扩展字段的厂商自定义metadata（禁止覆盖受保护的计费/路由字段 text 与 model）
+	if trimmedMeta := bytes.TrimSpace(request.Metadata); len(trimmedMeta) > 0 && !bytes.Equal(trimmedMeta, []byte("null")) {
+		var metaMap map[string]common.RawMessage
+		if err := common.Unmarshal(trimmedMeta, &metaMap); err != nil {
 			return nil, fmt.Errorf("error unmarshalling metadata to minimax request: %w", err)
+		}
+		for k := range metaMap {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "text", "model":
+				return nil, fmt.Errorf("metadata must not specify protected field %q", k)
+			}
+		}
+		if err := common.Unmarshal(trimmedMeta, &minimaxRequest); err != nil {
+			return nil, fmt.Errorf("error unmarshalling metadata to minimax request: %w", err)
+		}
+		if minimaxRequest.Model != protectedModel || minimaxRequest.Text != protectedText {
+			minimaxRequest.Model = protectedModel
+			minimaxRequest.Text = protectedText
+			return nil, errors.New("metadata must not overwrite protected minimax fields")
 		}
 	}
 
-	jsonData, err := json.Marshal(minimaxRequest)
+	jsonData, err := common.Marshal(minimaxRequest)
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling minimax request: %w", err)
 	}

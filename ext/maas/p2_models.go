@@ -362,7 +362,7 @@ type Operation struct {
 	ActorUserID        int    `json:"actor_user_id" gorm:"not null"`
 	OperationType      string `json:"operation_type" gorm:"type:varchar(48);not null"`
 	Scenario           string `json:"scenario" gorm:"type:varchar(48);not null"`
-	RequestedModel     string `json:"requested_model" gorm:"type:varchar(191);not null"`
+	RequestedModel     string `json:"requested_model" gorm:"type:varchar(128);not null;index:idx_maas_op_model_created,priority:1"`
 	CatalogModelID     int64  `json:"catalog_model_id" gorm:"not null;index:idx_maas_op_model_time,priority:1"`
 	ResolvedRevisionID int64  `json:"resolved_revision_id" gorm:"not null"`
 	SalePriceRevID     int64  `json:"sale_price_rev_id" gorm:"not null"`
@@ -376,7 +376,7 @@ type Operation struct {
 	TTFTMs             int64  `json:"ttft_ms" gorm:"type:bigint;not null"`
 	ErrorCode          string `json:"error_code" gorm:"type:varchar(64)"`
 	Version            int64  `json:"version" gorm:"not null"`
-	CreatedAt          int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_maas_op_org_proj_time,priority:3;index:idx_maas_op_model_time,priority:2"`
+	CreatedAt          int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_maas_op_org_proj_time,priority:3;index:idx_maas_op_model_time,priority:2;index:idx_maas_op_model_created,priority:2"`
 	UpdatedAt          int64  `json:"updated_at" gorm:"type:bigint;not null"`
 }
 

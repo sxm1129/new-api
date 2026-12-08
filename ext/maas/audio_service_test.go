@@ -773,11 +773,9 @@ func TestAudioService_TokenBilledPriceUnitAudioAdmitAndSettle(t *testing.T) {
 	)
 
 	// EstimateOperation must also use / 1_000_000: 10,000 prompt tokens * $10/1M * 500,000 = 50,000 quota.
-	zeroMax := int64(0)
 	est, err := f.pricingSvc.EstimateOperation(ctx, EstimateInput{
 		ModelPublicID:         f.model.PublicModelID,
 		EstimatedPromptTokens: 10_000,
-		MaxTokens:             &zeroMax,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int64(50_000), est.EstimatedQuota)

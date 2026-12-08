@@ -245,19 +245,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		finishReply()
 
 		if newAPIError == nil {
-			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
-			ttftMs := float64(relayInfo.FirstResponseTime.Sub(relayInfo.StartTime).Milliseconds())
-			if ttftMs <= 0 {
-				ttftMs = float64(time.Since(relayInfo.StartTime).Milliseconds())
-			}
-			var tps float64
-			if relayInfo.PerformanceOutputTokens > 0 {
-				elapsedSec := time.Since(relayInfo.StartTime).Seconds()
-				if elapsedSec > 0 {
-					tps = float64(relayInfo.PerformanceOutputTokens) / elapsedSec
+			if !relayInfo.StreamStatus.ResponseFailed() {
+				service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
+				ttftMs := float64(relayInfo.FirstResponseTime.Sub(relayInfo.StartTime).Milliseconds())
+				if ttftMs <= 0 {
+					ttftMs = float64(time.Since(relayInfo.StartTime).Milliseconds())
 				}
+				var tps float64
+				if relayInfo.PerformanceOutputTokens > 0 {
+					elapsedSec := time.Since(relayInfo.StartTime).Seconds()
+					if elapsedSec > 0 {
+						tps = float64(relayInfo.PerformanceOutputTokens) / elapsedSec
+					}
+				}
+				service.RecordRouteSuccess(channel.Id, relayInfo.OriginModelName, ttftMs, tps)
 			}
-			service.RecordRouteSuccess(channel.Id, relayInfo.OriginModelName, ttftMs, tps)
 			relayInfo.LastError = nil
 			return
 		}

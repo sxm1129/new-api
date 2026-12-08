@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -24,7 +27,86 @@ const (
 	maasRequestBodyContextKey           = "maas_request_body"
 	maasReservedAudioCharsContextKey    = "maas_reserved_audio_chars"
 	maasReservedAudioDurationContextKey = "maas_reserved_audio_duration_seconds"
+
+	// MaaSUpstreamAudioDurationContextKey stores the upstream-reported ASR audio duration
+	// in seconds (float64) on the Gin context so settlement prefers actual duration over
+	// header/size reservation estimates.
+	MaaSUpstreamAudioDurationContextKey = "maas_upstream_audio_duration_seconds"
 )
+
+var maasSettlementRetryDelay = 25 * time.Millisecond
+
+func isTerminalMaaSSettlementError(err error) bool {
+	return errors.Is(err, maas.ErrConflict) ||
+		errors.Is(err, maas.ErrNotFound) ||
+		errors.Is(err, maas.ErrForbidden)
+}
+
+func settleMaaSWithReconciliationFallback(
+	c *gin.Context,
+	admitted *maas.AdmittedLanguageOperation,
+	latencyMs, ttftMs int64,
+	kind string,
+	usageMeta map[string]any,
+	settleFn func(context.Context) error,
+) {
+	ctx, cancel := maasOperationContext(c)
+	err := settleFn(ctx)
+	cancel()
+
+	if err != nil && !isTerminalMaaSSettlementError(err) {
+		if maasSettlementRetryDelay > 0 {
+			time.Sleep(maasSettlementRetryDelay)
+		}
+		retryCtx, retryCancel := maasOperationContext(c)
+		err = settleFn(retryCtx)
+		retryCancel()
+	}
+
+	if err != nil && !isTerminalMaaSSettlementError(err) {
+		deliveryState := strings.TrimSpace(admitted.Operation.DeliveryState)
+		if deliveryState == "" {
+			deliveryState = maas.DeliveryStatePending
+		}
+		payloadMap := map[string]any{
+			"operation_id":    admitted.Operation.ID,
+			"public_id":       admitted.Operation.PublicID,
+			"organization_id": admitted.Operation.OrganizationID,
+			"project_id":      admitted.Operation.ProjectID,
+			"execution_state": maas.ExecStateOutcomeUnknown,
+			"delivery_state":  deliveryState,
+			"funding_state":   maas.FundingStateReconciliationRequired,
+			"error_code":      "settlement_failed",
+			"error_message":   "durable settlement failed; requires reconciliation",
+		}
+		if len(usageMeta) > 0 {
+			payloadMap["captured_usage"] = usageMeta
+		}
+		payloadBytes, _ := common.Marshal(payloadMap)
+		fallbackCtx, fallbackCancel := maasOperationContext(c)
+		_, _, finErr := maas.NewOperationService(model.DB).FinalizeOperationAndEnqueueOutbox(fallbackCtx, maas.FinalizeOperationInput{
+			OperationID:    admitted.Operation.ID,
+			ExecutionState: maas.ExecStateOutcomeUnknown,
+			DeliveryState:  deliveryState,
+			FundingState:   maas.FundingStateReconciliationRequired,
+			LatencyMs:      latencyMs,
+			TTFTMs:         ttftMs,
+			ErrorCode:      "settlement_failed",
+			OutboxPayload:  string(payloadBytes),
+		})
+		fallbackCancel()
+		if finErr != nil {
+			common.SysError(common.LogText("failed to transition MaaS %s operation %d to reconciliation_required after settlement failure: %v", kind, admitted.Operation.ID, finErr))
+		}
+	}
+
+	if c != nil {
+		c.Set(maasOperationFinalizedKey, true)
+	}
+	if err != nil {
+		common.SysError(common.LogText("failed to settle MaaS %s operation %d: %v", kind, admitted.Operation.ID, err))
+	}
+}
 
 func maasAdmittedOperation(c *gin.Context) (*maas.AdmittedLanguageOperation, bool) {
 	if c == nil {
@@ -229,9 +311,6 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		httpStatus = c.Writer.Status()
 	}
 
-	ctx, cancel := maasOperationContext(c)
-	defer cancel()
-
 	if admitted.Operation.OperationType == maas.OperationAudioSynthesize || admitted.Operation.OperationType == maas.OperationAudioTranscribe {
 		var actualCharacters int64
 		var actualDurationSeconds int64
@@ -242,32 +321,48 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 				}
 			}
 			if admitted.Operation.OperationType == maas.OperationAudioTranscribe {
-				if dur := c.GetInt64(maasReservedAudioDurationContextKey); dur > 0 {
-					actualDurationSeconds = min(dur, maas.MaxASRAudioDurationSeconds)
+				if val, exists := c.Get(MaaSUpstreamAudioDurationContextKey); exists {
+					if rawDur, ok := val.(float64); ok && !math.IsNaN(rawDur) && !math.IsInf(rawDur, 0) && rawDur > 0 {
+						if rawDur >= float64(maas.MaxASRAudioDurationSeconds) {
+							actualDurationSeconds = maas.MaxASRAudioDurationSeconds
+						} else {
+							actualDurationSeconds = max(int64(math.Ceil(rawDur)), int64(1))
+						}
+					}
+				}
+				if actualDurationSeconds <= 0 {
+					if dur := c.GetInt64(maasReservedAudioDurationContextKey); dur > 0 {
+						actualDurationSeconds = min(dur, maas.MaxASRAudioDurationSeconds)
+					}
 				}
 			}
 		}
-		_, err := maas.NewJobService(model.DB, nil).SettleAudioOperation(ctx, maas.SettleAudioInput{
-			OrganizationID:        admitted.Operation.OrganizationID,
-			OperationID:           admitted.Operation.ID,
-			AttemptID:             admitted.Attempt.ID,
-			HTTPStatus:            httpStatus,
-			LatencyMs:             latencyMs,
-			ActualCharacters:      actualCharacters,
-			ActualDurationSeconds: actualDurationSeconds,
-			PromptTokens:          promptTokens,
-			CompletionTokens:      completionTokens,
-			AudioInputTokens:      audioInputTokens,
-			AudioOutputTokens:     audioOutputTokens,
-			Headers:               reqHeaders,
-			Body:                  reqBody,
+		audioUsageMeta := map[string]any{
+			"actual_characters":       actualCharacters,
+			"actual_duration_seconds": actualDurationSeconds,
+			"prompt_tokens":           promptTokens,
+			"completion_tokens":       completionTokens,
+			"audio_input_tokens":      audioInputTokens,
+			"audio_output_tokens":     audioOutputTokens,
+		}
+		settleMaaSWithReconciliationFallback(c, admitted, latencyMs, ttftMs, "audio", audioUsageMeta, func(settleCtx context.Context) error {
+			_, err := maas.NewJobService(model.DB, nil).SettleAudioOperation(settleCtx, maas.SettleAudioInput{
+				OrganizationID:        admitted.Operation.OrganizationID,
+				OperationID:           admitted.Operation.ID,
+				AttemptID:             admitted.Attempt.ID,
+				HTTPStatus:            httpStatus,
+				LatencyMs:             latencyMs,
+				ActualCharacters:      actualCharacters,
+				ActualDurationSeconds: actualDurationSeconds,
+				PromptTokens:          promptTokens,
+				CompletionTokens:      completionTokens,
+				AudioInputTokens:      audioInputTokens,
+				AudioOutputTokens:     audioOutputTokens,
+				Headers:               reqHeaders,
+				Body:                  reqBody,
+			})
+			return err
 		})
-		if c != nil {
-			c.Set(maasOperationFinalizedKey, true)
-		}
-		if err != nil {
-			common.SysError(common.LogText("failed to settle MaaS audio operation %d: %v", admitted.Operation.ID, err))
-		}
 		return
 	}
 
@@ -283,6 +378,10 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		audioInputTokens == 0 &&
 		audioOutputTokens == 0)
 	if missingUsage {
+		if relayInfo != nil && relayInfo.StreamStatus.ResponseFailed() {
+			FailAndReleaseMaaSAdmittedOperation(c, relayInfo, nil)
+			return
+		}
 		estimatedPrompt := int64(0)
 		if relayInfo != nil {
 			estimatedPrompt = int64(relayInfo.GetEstimatePromptTokens())
@@ -297,37 +396,51 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		chargeConfidence = maas.ChargeConfidenceEstimated
 	}
 
-	_, err := maas.NewAdmissionService(model.DB, nil).SettleLanguageOperation(ctx, maas.SettleLanguageInput{
-		OrganizationID:      admitted.Operation.OrganizationID,
-		OperationID:         admitted.Operation.ID,
-		AttemptID:           admitted.Attempt.ID,
-		HTTPStatus:          httpStatus,
-		LatencyMs:           latencyMs,
-		TTFTMs:              ttftMs,
-		PromptTokens:        promptTokens,
-		CompletionTokens:    completionTokens,
-		ContextLength:       contextLength,
-		CacheReadTokens:     cacheReadTokens,
-		CacheCreationTokens: cacheCreationTokens,
-		CacheCreation1h:     cacheCreation1h,
-		CacheCreation12h:    cacheCreation12h,
-		ImageInputTokens:    imageInputTokens,
-		ImageCacheTokens:    imageCacheTokens,
-		ImageOutputTokens:   imageOutputTokens,
-		AudioInputTokens:    audioInputTokens,
-		AudioOutputTokens:   audioOutputTokens,
-		UsageSource:         usageSource,
-		UsageCompleteness:   usageCompleteness,
-		Confidence:          chargeConfidence,
-		Headers:             reqHeaders,
-		Body:                reqBody,
+	langUsageMeta := map[string]any{
+		"prompt_tokens":         promptTokens,
+		"completion_tokens":     completionTokens,
+		"context_length":        contextLength,
+		"cache_read_tokens":     cacheReadTokens,
+		"cache_creation_tokens": cacheCreationTokens,
+		"cache_creation_1h":     cacheCreation1h,
+		"cache_creation_12h":    cacheCreation12h,
+		"image_input_tokens":    imageInputTokens,
+		"image_cache_tokens":    imageCacheTokens,
+		"image_output_tokens":   imageOutputTokens,
+		"audio_input_tokens":    audioInputTokens,
+		"audio_output_tokens":   audioOutputTokens,
+		"usage_source":          usageSource,
+		"usage_completeness":    usageCompleteness,
+		"confidence":            chargeConfidence,
+	}
+	settleMaaSWithReconciliationFallback(c, admitted, latencyMs, ttftMs, "language", langUsageMeta, func(settleCtx context.Context) error {
+		_, err := maas.NewAdmissionService(model.DB, nil).SettleLanguageOperation(settleCtx, maas.SettleLanguageInput{
+			OrganizationID:      admitted.Operation.OrganizationID,
+			OperationID:         admitted.Operation.ID,
+			AttemptID:           admitted.Attempt.ID,
+			HTTPStatus:          httpStatus,
+			LatencyMs:           latencyMs,
+			TTFTMs:              ttftMs,
+			PromptTokens:        promptTokens,
+			CompletionTokens:    completionTokens,
+			ContextLength:       contextLength,
+			CacheReadTokens:     cacheReadTokens,
+			CacheCreationTokens: cacheCreationTokens,
+			CacheCreation1h:     cacheCreation1h,
+			CacheCreation12h:    cacheCreation12h,
+			ImageInputTokens:    imageInputTokens,
+			ImageCacheTokens:    imageCacheTokens,
+			ImageOutputTokens:   imageOutputTokens,
+			AudioInputTokens:    audioInputTokens,
+			AudioOutputTokens:   audioOutputTokens,
+			UsageSource:         usageSource,
+			UsageCompleteness:   usageCompleteness,
+			Confidence:          chargeConfidence,
+			Headers:             reqHeaders,
+			Body:                reqBody,
+		})
+		return err
 	})
-	if c != nil {
-		c.Set(maasOperationFinalizedKey, true)
-	}
-	if err != nil {
-		common.SysError(common.LogText("failed to settle MaaS operation %d: %v", admitted.Operation.ID, err))
-	}
 }
 
 // SettleMaaSAdmittedImageOperation settles an admitted P3 MaaS image operation
@@ -335,6 +448,10 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.RelayInfo, actualImageCount int) {
 	admitted, ok := maasAdmittedOperation(c)
 	if !ok {
+		return
+	}
+	if relayInfo != nil && relayInfo.StreamStatus.ResponseFailed() {
+		FailAndReleaseMaaSAdmittedOperation(c, relayInfo, nil)
 		return
 	}
 
@@ -367,36 +484,36 @@ func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.Rel
 		}
 	}
 
-	latencyMs, _ := maasOperationTimings(c, relayInfo)
+	latencyMs, ttftMs := maasOperationTimings(c, relayInfo)
 	httpStatus := http.StatusOK
 	if c != nil && c.Writer != nil && c.Writer.Status() > 0 {
 		httpStatus = c.Writer.Status()
 	}
 
-	ctx, cancel := maasOperationContext(c)
-	defer cancel()
-
-	_, err := maas.NewJobService(model.DB, nil).SettleImageOperation(ctx, maas.SettleImageInput{
-		OrganizationID:   admitted.Operation.OrganizationID,
-		OperationID:      admitted.Operation.ID,
-		AttemptID:        admitted.Attempt.ID,
-		HTTPStatus:       httpStatus,
-		LatencyMs:        latencyMs,
-		ActualImageCount: actualImageCount,
-		Headers:          reqHeaders,
-		Body:             reqBody,
+	imageUsageMeta := map[string]any{
+		"actual_image_count": actualImageCount,
+	}
+	settleMaaSWithReconciliationFallback(c, admitted, latencyMs, ttftMs, "image", imageUsageMeta, func(settleCtx context.Context) error {
+		_, err := maas.NewJobService(model.DB, nil).SettleImageOperation(settleCtx, maas.SettleImageInput{
+			OrganizationID:   admitted.Operation.OrganizationID,
+			OperationID:      admitted.Operation.ID,
+			AttemptID:        admitted.Attempt.ID,
+			HTTPStatus:       httpStatus,
+			LatencyMs:        latencyMs,
+			ActualImageCount: actualImageCount,
+			Headers:          reqHeaders,
+			Body:             reqBody,
+		})
+		return err
 	})
-	if c != nil {
-		c.Set(maasOperationFinalizedKey, true)
-	}
-	if err != nil {
-		common.SysError(common.LogText("failed to settle MaaS image operation %d: %v", admitted.Operation.ID, err))
-	}
 }
 
 // FailAndReleaseMaaSAdmittedOperation records a failed P2 MaaS language operation
 // and releases its fund reservation without touching legacy quota tables.
 func FailAndReleaseMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
+	if c != nil && c.GetBool(maasOperationFinalizedKey) {
+		return
+	}
 	admitted, ok := maasAdmittedOperation(c)
 	if !ok {
 		return
@@ -415,6 +532,17 @@ func FailAndReleaseMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.
 		if msg := apiErr.Error(); msg != "" {
 			errMsg = msg
 		}
+	} else if relayInfo != nil && relayInfo.StreamStatus != nil && relayInfo.StreamStatus.ResponseFailed() {
+		snap := relayInfo.StreamStatus.OutcomeSnapshot()
+		if snap.ErrorStatus > 0 {
+			httpStatus = snap.ErrorStatus
+		}
+		if snap.ErrorCode != "" {
+			errCode = snap.ErrorCode
+		} else {
+			errCode = "response_failed"
+		}
+		errMsg = "upstream stream failed without billable output"
 	} else if c != nil && c.Writer != nil && c.Writer.Status() > 0 {
 		httpStatus = c.Writer.Status()
 	}

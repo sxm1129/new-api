@@ -131,9 +131,9 @@ func (s *MonthlyStatement) BeforeCreate(_ *gorm.DB) error {
 type VendorReconciliationBatch struct {
 	ID                     int64  `json:"id" gorm:"primaryKey"`
 	PublicID               string `json:"public_id" gorm:"type:varchar(40);not null;uniqueIndex:idx_maas_vrb_public_id"`
-	VendorAccount          string `json:"vendor_account" gorm:"type:varchar(128);not null;uniqueIndex:idx_maas_vrb_unique_batch,priority:1"`
+	VendorAccount          string `json:"vendor_account" gorm:"type:varchar(96);not null;uniqueIndex:idx_maas_vrb_unique_batch,priority:1"`
 	PeriodKey              string `json:"period_key" gorm:"type:varchar(16);not null;uniqueIndex:idx_maas_vrb_unique_batch,priority:2"`
-	ImportBatchKey         string `json:"import_batch_key" gorm:"type:varchar(128);not null;uniqueIndex:idx_maas_vrb_unique_batch,priority:3"`
+	ImportBatchKey         string `json:"import_batch_key" gorm:"type:varchar(76);not null;uniqueIndex:idx_maas_vrb_unique_batch,priority:3"`
 	Currency               string `json:"currency" gorm:"type:varchar(12);not null"`
 	SourceCurrency         string `json:"source_currency" gorm:"type:varchar(12);not null"`
 	Status                 string `json:"status" gorm:"type:varchar(24);not null;index:idx_maas_vrb_status"`

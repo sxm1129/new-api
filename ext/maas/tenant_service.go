@@ -633,7 +633,7 @@ func (s *TenantService) AddOrganizationMember(ctx context.Context, actorUserID i
 			return nil, err
 		}
 		if !exists {
-			return nil, fmt.Errorf("%w: user %d not found", ErrNotFound, input.UserID)
+			return nil, fmt.Errorf("%w: unable to add member", ErrInvalidInput)
 		}
 	}
 
@@ -821,7 +821,8 @@ func (s *TenantService) UpdateOrganizationMember(ctx context.Context, actorUserI
 }
 
 // RemoveOrganizationMember (T08) revokes an organization member and atomically revokes all of
-// that user's active project memberships within the same organization. Removing the owner is forbidden.
+// that user's active project memberships within the same organization. Any active non-owner member
+// may self-leave (actorUserID == targetUserID); removing the owner is forbidden.
 func (s *TenantService) RemoveOrganizationMember(ctx context.Context, actorUserID int, orgPublicID string, targetUserID int) (*OrganizationMember, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
@@ -842,7 +843,7 @@ func (s *TenantService) RemoveOrganizationMember(ctx context.Context, actorUserI
 	if err != nil {
 		return nil, err
 	}
-	if !CanManageOrg(orgRole) {
+	if !CanManageOrg(orgRole) && !(actorUserID == targetUserID && orgRole != OrgRoleOwner) {
 		return nil, ErrForbidden
 	}
 
@@ -855,6 +856,10 @@ func (s *TenantService) RemoveOrganizationMember(ctx context.Context, actorUserI
 				return ErrNotFound
 			}
 			return fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
+		}
+		txOrgRole, err := ResolveOrgRole(tx, org.ID, actorUserID)
+		if err != nil {
+			return err
 		}
 		if targetUserID == currentOrg.OwnerUserID {
 			return fmt.Errorf("%w: cannot remove organization owner", ErrForbidden)
@@ -869,6 +874,9 @@ func (s *TenantService) RemoveOrganizationMember(ctx context.Context, actorUserI
 		}
 		if target.Role == OrgRoleOwner {
 			return fmt.Errorf("%w: cannot remove organization owner", ErrForbidden)
+		}
+		if !CanManageOrg(txOrgRole) && !(actorUserID == targetUserID && target.Role != OrgRoleOwner) {
+			return ErrForbidden
 		}
 		if target.Status == StatusRevoked {
 			return ErrConflict

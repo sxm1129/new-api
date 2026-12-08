@@ -1449,3 +1449,44 @@ func TestMaaSDynamicScenarioIntersection(t *testing.T) {
 		Now:             now,
 	}))
 }
+
+func TestMaaSVerifySchemaMissingIndexesAndMySQL578IndexWidths(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+	require.NoError(t, VerifyMaaSSchema(db))
+
+	// Drop critical indexes and confirm VerifyMaaSSchema reports them while remaining strictly read-only.
+	require.NoError(t, db.Migrator().DropIndex(&Operation{}, "idx_maas_op_model_created"))
+	require.NoError(t, db.Migrator().DropIndex(&VendorReconciliationBatch{}, "idx_maas_vrb_unique_batch"))
+
+	err := VerifyMaaSSchema(db)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "maas_operations.idx_maas_op_model_created")
+	assert.Contains(t, err.Error(), "maas_vendor_reconciliation_batches.idx_maas_vrb_unique_batch")
+	assert.False(t, db.Migrator().HasIndex(&Operation{}, "idx_maas_op_model_created"), "VerifyMaaSSchema must remain read-only")
+	assert.False(t, db.Migrator().HasIndex(&VendorReconciliationBatch{}, "idx_maas_vrb_unique_batch"), "VerifyMaaSSchema must remain read-only")
+
+	// Running MigrateMaaS twice recreates missing indexes idempotently and VerifyMaaSSchema passes.
+	require.NoError(t, MigrateMaaS(db))
+	require.NoError(t, MigrateMaaS(db))
+	require.NoError(t, VerifyMaaSSchema(db))
+
+	// Verify MySQL 5.7.8 COMPACT utf8mb4 767-byte composite index budget via parsed GORM schema.
+	stmt := &gorm.Statement{DB: db}
+	require.NoError(t, stmt.Parse(&VendorReconciliationBatch{}))
+	vrbIdx := stmt.Schema.LookIndex("idx_maas_vrb_unique_batch")
+	require.NotNil(t, vrbIdx)
+	vrbBytes := 0
+	for _, f := range vrbIdx.Fields {
+		vrbBytes += f.Size * 4
+	}
+	assert.LessOrEqual(t, vrbBytes, 767, "idx_maas_vrb_unique_batch must fit within MySQL 5.7.8 COMPACT 767-byte utf8mb4 limit")
+
+	opStmt := &gorm.Statement{DB: db}
+	require.NoError(t, opStmt.Parse(&Operation{}))
+	opIdx := opStmt.Schema.LookIndex("idx_maas_op_model_created")
+	require.NotNil(t, opIdx)
+	reqModelField := opStmt.Schema.LookUpField("RequestedModel")
+	require.NotNil(t, reqModelField)
+	assert.LessOrEqual(t, reqModelField.Size*4+8, 767, "idx_maas_op_model_created must fit within MySQL 5.7.8 COMPACT 767-byte utf8mb4 limit")
+}

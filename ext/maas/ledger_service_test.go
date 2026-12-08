@@ -1099,3 +1099,204 @@ func TestLedgerRunReconciliationWatchdog_PaginatedChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestLedgerExpireStaleReservations_TwoTickOrphanConvergenceOutcomeUnknownGuardAndCaps(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "Two-Tick Expiry Org", 215)
+	_, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:twotick:init",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+	})
+	require.NoError(t, err)
+
+	baseUnix := clock.Unix()
+	expiresAt := baseUnix + 120
+
+	createOp := func(pubID, execState, fundingState string) Operation {
+		op := Operation{
+			PublicID:       pubID,
+			RootRequestID:  "req_" + pubID,
+			RequestID:      "req_" + pubID,
+			OrganizationID: org.ID,
+			ProjectID:      1,
+			OperationType:  OperationChat,
+			RequestedModel: "gpt-test",
+			PayloadHash:    SHA256Hex(pubID),
+			ExecutionState: execState,
+			DeliveryState:  DeliveryStatePending,
+			FundingState:   fundingState,
+			Version:        1,
+			CreatedAt:      baseUnix,
+			UpdatedAt:      baseUnix,
+		}
+		require.NoError(t, db.Create(&op).Error)
+		return op
+	}
+
+	admittedOp := createOp("op_twotick_admitted", ExecStateAdmitted, FundingStateReserved)
+	unknownOp := createOp("op_twotick_unknown", ExecStateOutcomeUnknown, FundingStateReserved)
+	reconcileOp := createOp("op_twotick_reconcile", ExecStateRunning, FundingStateReconciliationRequired)
+
+	resAdmitted, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:twotick:admitted",
+		OrganizationID: org.ID,
+		OperationID:    admittedOp.ID,
+		AmountQuota:    200,
+		ExpiresAt:      expiresAt,
+	})
+	require.NoError(t, err)
+	resUnknown, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:twotick:unknown",
+		OrganizationID: org.ID,
+		OperationID:    unknownOp.ID,
+		AmountQuota:    300,
+		ExpiresAt:      expiresAt,
+	})
+	require.NoError(t, err)
+	resReconcile, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:twotick:reconcile",
+		OrganizationID: org.ID,
+		OperationID:    reconcileOp.ID,
+		AmountQuota:    150,
+		ExpiresAt:      expiresAt,
+	})
+	require.NoError(t, err)
+
+	// Tick 1 at ExpiresAt + 60s: expires admittedOp's reservation while leaving op admitted during 1h grace window,
+	// and preserves reserved funds for outcome_unknown and reconciliation_required ops.
+	*clock = time.Unix(expiresAt+60, 0).UTC()
+	expired1, err := svc.ExpireStaleReservations(ctx, 20)
+	require.NoError(t, err)
+	assert.Equal(t, 1, expired1)
+
+	var rAdm, rUnk, rRec FundReservation
+	require.NoError(t, db.First(&rAdm, resAdmitted.ID).Error)
+	require.NoError(t, db.First(&rUnk, resUnknown.ID).Error)
+	require.NoError(t, db.First(&rRec, resReconcile.ID).Error)
+	assert.Equal(t, ReservationStateExpired, rAdm.State)
+	assert.Equal(t, ReservationStateReserved, rUnk.State, "outcome_unknown reservation must remain reserved")
+	assert.Equal(t, ReservationStateReserved, rRec.State, "reconciliation_required reservation must remain reserved")
+
+	var opAdmAfterTick1 Operation
+	require.NoError(t, db.First(&opAdmAfterTick1, admittedOp.ID).Error)
+	assert.Equal(t, ExecStateAdmitted, opAdmAfterTick1.ExecutionState, "admitted op must stay admitted during 1h grace window")
+
+	summary1, err := svc.GetAccountSummary(ctx, org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(550), summary1.Account.AvailableQuota)
+	assert.Equal(t, int64(450), summary1.Account.ReservedQuota)
+
+	// Tick 2 at ExpiresAt + 3700s (>1h past expiry): second sweep converges orphan admitted op to failed/released,
+	// while still preserving outcome_unknown and reconciliation_required reservations.
+	*clock = time.Unix(expiresAt+3700, 0).UTC()
+	expired2, err := svc.ExpireStaleReservations(ctx, 20)
+	require.NoError(t, err)
+	assert.Equal(t, 0, expired2)
+
+	var opAdmAfterTick2 Operation
+	require.NoError(t, db.First(&opAdmAfterTick2, admittedOp.ID).Error)
+	assert.Equal(t, ExecStateFailed, opAdmAfterTick2.ExecutionState)
+	assert.Equal(t, FundingStateReleased, opAdmAfterTick2.FundingState)
+	assert.Equal(t, "reservation_expired", opAdmAfterTick2.ErrorCode)
+
+	require.NoError(t, db.First(&rUnk, resUnknown.ID).Error)
+	require.NoError(t, db.First(&rRec, resReconcile.ID).Error)
+	assert.Equal(t, ReservationStateReserved, rUnk.State)
+	assert.Equal(t, ReservationStateReserved, rRec.State)
+
+	// Bounded error cap: 25 poison-pill rows before a healthy expired reservation stop at maxErrors (20 for limit=2).
+	for i := range 25 {
+		require.NoError(t, db.Create(&FundReservation{
+			OperationID:   int64(98000 + i),
+			AccountID:     888888,
+			ReservedQuota: 10,
+			State:         ReservationStateReserved,
+			ExpiresAt:     expiresAt,
+			Version:       1,
+			CreatedAt:     baseUnix,
+			UpdatedAt:     baseUnix,
+		}).Error)
+	}
+	resAfterPoison, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:twotick:after-poison",
+		OrganizationID: org.ID,
+		OperationID:    99999,
+		AmountQuota:    50,
+		ExpiresAt:      expiresAt,
+	})
+	require.NoError(t, err)
+
+	cappedCount, capErr := svc.ExpireStaleReservations(ctx, 2)
+	require.Error(t, capErr)
+	assert.Equal(t, 0, cappedCount, "error cap must bound per-tick poison-pill work before reaching row 26")
+	var reloadedAfterPoison FundReservation
+	require.NoError(t, db.First(&reloadedAfterPoison, resAfterPoison.ID).Error)
+	assert.Equal(t, ReservationStateReserved, reloadedAfterPoison.State)
+}
+
+func TestLedgerDeposit_NonUSDCurrencyResolutionAndReconcileRepeatableRead(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "Euro Tenant Org", 216)
+	now := clock.Unix()
+	acctPubID, err := NewPublicID(ledgerPrefixAccount)
+	require.NoError(t, err)
+	acct := BillingAccount{
+		PublicID:       acctPubID,
+		OrganizationID: org.ID,
+		Currency:       "EUR",
+		Status:         BillingAccountStatusActive,
+		NextEntrySeq:   1,
+		Version:        1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	require.NoError(t, db.Create(&acct).Error)
+	require.NoError(t, db.Model(&Organization{}).Where("id = ?", org.ID).Update("billing_account_id", acct.ID).Error)
+
+	// Omitted currency must resolve to account currency (EUR), never default to USD.
+	bop, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:eur:omitted",
+		OrganizationID: org.ID,
+		AmountQuota:    2500,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "EUR", bop.Currency)
+
+	// Replaying with either omitted currency or explicit EUR succeeds idempotently.
+	replayOmitted, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:eur:omitted",
+		OrganizationID: org.ID,
+		AmountQuota:    2500,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, bop.ID, replayOmitted.ID)
+
+	replayEUR, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:eur:omitted",
+		OrganizationID: org.ID,
+		AmountQuota:    2500,
+		Currency:       "eur",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, bop.ID, replayEUR.ID)
+
+	// Explicit mismatched currency (USD on EUR account) must be rejected with ErrInvalidInput.
+	_, err = svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:eur:mismatch",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+		Currency:       "USD",
+	})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	// ReconcileAccount Phase 1 (REPEATABLE READ read-only) succeeds cleanly on EUR account.
+	recon, err := svc.ReconcileAccount(ctx, acct.ID)
+	require.NoError(t, err)
+	assert.False(t, recon.Drifted)
+	assert.Equal(t, int64(2500), recon.ActualAvailable)
+}

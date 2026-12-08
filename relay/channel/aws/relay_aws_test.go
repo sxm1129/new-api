@@ -19,6 +19,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/ext/maas"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
@@ -1055,4 +1056,91 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 			assert.Equal(t, "Bearer test-api-key", seen.Header.Get("Authorization"))
 		})
 	}
+}
+
+func TestBuildAwsRequestBodyIgnoresPassThroughOnMaaS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	settings := model_setting.GetGlobalSettings()
+	originalGlobal := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = true
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = originalGlobal })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-alias","messages":[{"role":"user","content":"raw openai"}]}`))
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
+
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	info.ChannelSetting.PassThroughBodyEnabled = true
+
+	converted := map[string]any{
+		"anthropic_version": "bedrock-2023-05-31",
+		"max_tokens":        64,
+		"messages":          []map[string]any{{"role": "user", "content": "converted claude"}},
+	}
+	body, err := buildAwsRequestBody(c, info, converted)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"anthropic_version":"bedrock-2023-05-31"`)
+	assert.Contains(t, string(body), `"converted claude"`)
+	assert.NotContains(t, string(body), `"raw openai"`)
+}
+
+func TestAwsStreamHandlerMidStreamErrorHandling(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	t.Cleanup(func() { common.RelayTimeout = originalRelayTimeout })
+
+	const (
+		msgStart  = `{"type":"message_start","message":{"id":"msg_aws","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`
+		blkStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bedrock partial response before stream error"}}`
+		errChunk  = `{"type":"error","error":{"type":"overloaded_error","message":"Bedrock overloaded"}}`
+	)
+
+	t.Run("error before real output returns error and nil usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newAwsTestRelayInfo()
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("error after real output marks stream failed, writes error frame without DONE, and returns partial usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, textDelta, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newAwsTestRelayInfo()
+		info.SetEstimatePromptTokens(80)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 80, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 1)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
+		assert.Contains(t, recorder.Body.String(), "Bedrock overloaded")
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
 }

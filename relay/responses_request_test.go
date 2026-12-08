@@ -9,19 +9,25 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"gorm.io/gorm"
 )
 
 func TestPrepareResponsesRequestDeepSeekEffectiveReasoning(t *testing.T) {
@@ -142,4 +148,120 @@ func TestPrepareResponsesRequestEgressReadsTheFinalizedBody(t *testing.T) {
 	}
 	require.NotNil(t, apiErr, "egress must read the reasoning item the finalizer added")
 	assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+}
+
+func TestPrepareResponsesRequestFiltersDisabledFieldsOnMaaSEvenWhenPassThroughConfigured(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = true
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+
+	raw := `{"model":"gpt-4o","service_tier":"flex","safety_identifier":"user-123","input":"hello"}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://api.openai.com")
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal([]byte(raw), &req))
+	info := relaycommon.GenRelayInfoResponses(c, &req)
+	_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, closer.Close()) })
+
+	wire, err := io.ReadAll(body)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(wire, "service_tier").Exists())
+	assert.False(t, gjson.GetBytes(wire, "safety_identifier").Exists())
+}
+
+func TestResponsesHelperHandlesNilUsageWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+	service.InitHttpClient()
+	fetchSettings := system_setting.GetFetchSetting()
+	previousFetchSettings := *fetchSettings
+	fetchSettings.AllowPrivateIp = true
+	fetchSettings.AllowedPorts = []string{"1-65535"}
+	t.Cleanup(func() { *fetchSettings = previousFetchSettings })
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousRedisEnabled := common.RedisEnabled
+	previousMainDB := common.MainDatabaseType()
+	previousLogDBType := common.LogDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Token{}, &model.Log{}))
+	model.DB, model.LOG_DB = database, database
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.RedisEnabled = previousRedisEnabled
+		common.SetDatabaseTypes(previousMainDB, previousLogDBType)
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, database.Create(&model.User{Id: 1, Username: "resp-nil-usage", Group: "default", Quota: 100000}).Error)
+
+	const pluginSrc = `export const meta = {
+		apiVersion: 1,
+		key: "responses-nil-usage-test",
+		name: "Responses Nil Usage",
+		version: "1.0.0",
+		author: {name: "Test"},
+		relay: [{incoming_path: "/v1/responses", upstream_path: "/responses", converter: "plugin"}]
+	};
+	export function convertRequest(ctx, req) { return {body: req.body}; }
+	export function convertResponse(ctx, resp) { return {body: resp.body}; }
+	export function convertStreamEvent(ctx, ev) { return {body: {id: "resp_1", object: "response", status: "completed"}}; }`
+
+	plugin, err := jsplugin.DefaultRegistry.Register(pluginSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"ok\":true}\n\n"))
+	}))
+	defer upstream.Close()
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	raw := `{"model":"gpt-4o","input":"hi"}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	common.SetContextKey(c, constant.ContextKeyUserId, 1)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4o")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeTaskPlugin)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyChannelKey, "secret")
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
+		AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil),
+	})
+	common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{
+		Generation: jsplugin.DefaultRegistry.Generation(),
+		Plugin:     plugin,
+	})
+
+	var req dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal([]byte(raw), &req))
+	info := relaycommon.GenRelayInfoResponses(c, &req)
+
+	require.NotPanics(t, func() {
+		apiErr := ResponsesHelper(c, info)
+		require.Nil(t, apiErr)
+	})
 }

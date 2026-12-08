@@ -2,17 +2,21 @@ package minimax
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetRequestURLForImageGeneration(t *testing.T) {
@@ -134,4 +138,54 @@ func ioNopCloser(body string) nopReadCloser {
 
 func uintPtr(v uint) *uint {
 	return &v
+}
+
+func TestConvertAudioRequestProtectsTextAndModelFromMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+	info := &relaycommon.RelayInfo{
+		RelayMode:       relayconstant.RelayModeAudioSpeech,
+		OriginModelName: "speech-01-turbo",
+	}
+
+	t.Run("allows benign metadata fields while keeping protected model and text", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		reader, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+			Model:          "speech-01-turbo",
+			Input:          "hello",
+			Voice:          "male-qn-qingse",
+			ResponseFormat: "mp3",
+			Metadata:       json.RawMessage(`{"language_boost":"English","subtitle_enable":true}`),
+		})
+		require.NoError(t, err)
+		raw, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var out MiniMaxTTSRequest
+		require.NoError(t, common.Unmarshal(raw, &out))
+		assert.Equal(t, "speech-01-turbo", out.Model)
+		assert.Equal(t, "hello", out.Text)
+		assert.Equal(t, "English", out.LanguageBoost)
+		assert.True(t, out.SubtitleEnable)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		metadata string
+	}{
+		{name: "text overwrite", metadata: `{"text":"spoofed 500k payload"}`},
+		{name: "TEXT case-folded overwrite", metadata: `{"TEXT":"spoofed"}`},
+		{name: "model overwrite", metadata: `{"model":"speech-02-hd"}`},
+		{name: "Model case-folded overwrite", metadata: `{"Model":"speech-02-hd"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			_, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+				Model:    "speech-01-turbo",
+				Input:    "a",
+				Metadata: json.RawMessage(tc.metadata),
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "protected")
+		})
+	}
 }

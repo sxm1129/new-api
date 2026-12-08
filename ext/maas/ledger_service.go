@@ -490,11 +490,8 @@ func (s *LedgerService) depositWithPreApplyHook(
 	}
 
 	rawCurrency := strings.TrimSpace(input.Currency)
-	currency := strings.ToUpper(rawCurrency)
-	if currency == "" {
-		currency = "USD"
-	}
-	if len(currency) > ledgerMaxCurrencyLen {
+	requestedCurrency := strings.ToUpper(rawCurrency)
+	if len(requestedCurrency) > ledgerMaxCurrencyLen {
 		return nil, false, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, ledgerMaxCurrencyLen)
 	}
 	sourceAmount := strings.TrimSpace(input.SourceAmount)
@@ -513,27 +510,46 @@ func (s *LedgerService) depositWithPreApplyHook(
 		return nil, false, fmt.Errorf("%w: event_type exceeds %d characters", ErrInvalidInput, ledgerMaxEventTypeLen)
 	}
 
-	intentHash, err := ledgerComputeIntentHash(struct {
-		OpType          string `json:"op_type"`
-		OrganizationID  int64  `json:"organization_id"`
-		AmountQuota     int64  `json:"amount_quota"`
-		Currency        string `json:"currency"`
-		SourceAmount    string `json:"source_amount"`
-		ChargeRef       string `json:"charge_ref"`
-		Provider        string `json:"provider"`
-		ProviderOrderID string `json:"provider_order_id"`
-	}{
-		OpType:          BillingOpTypeDeposit,
-		OrganizationID:  input.OrganizationID,
-		AmountQuota:     input.AmountQuota,
-		Currency:        currency,
-		SourceAmount:    sourceAmount,
-		ChargeRef:       chargeRef,
-		Provider:        provider,
-		ProviderOrderID: providerOrderID,
-	})
-	if err != nil {
-		return nil, false, err
+	computeIntentHash := func(effectiveCurrency string) (string, error) {
+		return ledgerComputeIntentHash(struct {
+			OpType          string `json:"op_type"`
+			OrganizationID  int64  `json:"organization_id"`
+			AmountQuota     int64  `json:"amount_quota"`
+			Currency        string `json:"currency"`
+			SourceAmount    string `json:"source_amount"`
+			ChargeRef       string `json:"charge_ref"`
+			Provider        string `json:"provider"`
+			ProviderOrderID string `json:"provider_order_id"`
+		}{
+			OpType:          BillingOpTypeDeposit,
+			OrganizationID:  input.OrganizationID,
+			AmountQuota:     input.AmountQuota,
+			Currency:        effectiveCurrency,
+			SourceAmount:    sourceAmount,
+			ChargeRef:       chargeRef,
+			Provider:        provider,
+			ProviderOrderID: providerOrderID,
+		})
+	}
+	resolveCheckCurrency := func(q *gorm.DB) (string, error) {
+		if requestedCurrency != "" {
+			return requestedCurrency, nil
+		}
+		var acctCurrRow struct {
+			Currency string `gorm:"column:currency"`
+		}
+		lookupErr := q.Table(BillingAccount{}.TableName()).
+			Select("currency").
+			Where("organization_id = ?", input.OrganizationID).
+			Take(&acctCurrRow).Error
+		if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			return "", fmt.Errorf("%w: load billing account currency: %v", ErrMaaSUnavailable, lookupErr)
+		}
+		curr := strings.ToUpper(strings.TrimSpace(acctCurrRow.Currency))
+		if curr == "" {
+			curr = "USD"
+		}
+		return curr, nil
 	}
 
 	const maxDepositAttempts = 3
@@ -549,6 +565,14 @@ func (s *LedgerService) depositWithPreApplyHook(
 				return err
 			}
 			if found {
+				checkCurrency, currErr := resolveCheckCurrency(tx)
+				if currErr != nil {
+					return currErr
+				}
+				intentHash, hashErr := computeIntentHash(checkCurrency)
+				if hashErr != nil {
+					return hashErr
+				}
 				if existing.IntentHash != intentHash {
 					return ErrBillingIntentMismatch
 				}
@@ -600,8 +624,13 @@ func (s *LedgerService) depositWithPreApplyHook(
 			if acctCurrency == "" {
 				acctCurrency = "USD"
 			}
-			if rawCurrency != "" && currency != acctCurrency {
-				return fmt.Errorf("%w: deposit currency %s does not match billing account currency %s", ErrInvalidInput, currency, acctCurrency)
+			if requestedCurrency != "" && requestedCurrency != acctCurrency {
+				return fmt.Errorf("%w: deposit currency %s does not match billing account currency %s", ErrInvalidInput, requestedCurrency, acctCurrency)
+			}
+			effectiveCurrency := acctCurrency
+			intentHash, hashErr := computeIntentHash(effectiveCurrency)
+			if hashErr != nil {
+				return hashErr
 			}
 
 			newAvail, err := ledgerSafeAddQuota(acct.AvailableQuota, input.AmountQuota)
@@ -646,7 +675,7 @@ func (s *LedgerService) depositWithPreApplyHook(
 				RequestedQuota: input.AmountQuota,
 				AppliedQuota:   input.AmountQuota,
 				UncoveredQuota: 0,
-				Currency:       currency,
+				Currency:       effectiveCurrency,
 				SourceAmount:   sourceAmount,
 				Metadata:       input.Metadata,
 				State:          BillingOpStateApplied,
@@ -692,7 +721,7 @@ func (s *LedgerService) depositWithPreApplyHook(
 						OrganizationID:     acct.OrganizationID,
 						EventType:          eventType,
 						AmountQuota:        input.AmountQuota,
-						Currency:           currency,
+						Currency:           effectiveCurrency,
 						SourceAmount:       sourceAmount,
 						Payload:            input.Payload,
 						State:              PaymentEventStateApplied,
@@ -725,6 +754,14 @@ func (s *LedgerService) depositWithPreApplyHook(
 		// Transaction rolled back cleanly; recover concurrent duplicate race outside tx (PG 25P02-safe).
 		var existing BillingOperation
 		if reloadErr := db.Where("business_key = ?", businessKey).First(&existing).Error; reloadErr == nil {
+			checkCurrency, currErr := resolveCheckCurrency(db)
+			if currErr != nil {
+				return nil, false, currErr
+			}
+			intentHash, hashErr := computeIntentHash(checkCurrency)
+			if hashErr != nil {
+				return nil, false, hashErr
+			}
 			if existing.IntentHash != intentHash {
 				return nil, false, ErrBillingIntentMismatch
 			}
@@ -1985,16 +2022,23 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 		limit = 100
 	}
 
-	const maxExpireBatchSize = 200
+	const (
+		maxExpireBatchSize         = 200
+		orphanAdmittedGraceSeconds = int64(3600)
+	)
 	batchSize := min(limit, maxExpireBatchSize)
+	maxScanned := max(limit*5, 50)
+	maxErrors := max(limit*2, 20)
 	now := s.currentUnix()
 	expiredCount := 0
+	scannedCount := 0
+	errorCount := 0
 	var (
 		lastID int64
 		errs   []error
 	)
 
-	for expiredCount < limit {
+	for expiredCount < limit && scannedCount < maxScanned && errorCount < maxErrors {
 		if ctx != nil && ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
@@ -2014,12 +2058,30 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 
 		for _, candidate := range stale {
 			lastID = candidate.ID
-			if expiredCount >= limit {
+			if expiredCount >= limit || scannedCount >= maxScanned || errorCount >= maxErrors {
 				break
 			}
 			if ctx != nil && ctx.Err() != nil {
 				errs = append(errs, ctx.Err())
 				break
+			}
+			scannedCount++
+
+			// Fast read pre-check: preserve held funds for outcome_unknown / reconciliation_required ops
+			// without contending on BillingAccount row locks. Re-verified inside the transaction below.
+			if candidate.OperationID > 0 {
+				var opState Operation
+				opCheckErr := db.Select("id", "execution_state", "funding_state").
+					Where("id = ?", candidate.OperationID).
+					First(&opState).Error
+				if opCheckErr == nil && (opState.ExecutionState == ExecStateOutcomeUnknown || opState.FundingState == FundingStateReconciliationRequired) {
+					continue
+				}
+				if opCheckErr != nil && !errors.Is(opCheckErr, gorm.ErrRecordNotFound) {
+					errs = append(errs, fmt.Errorf("check operation %d state for expired reservation: %w", candidate.OperationID, opCheckErr))
+					errorCount++
+					continue
+				}
 			}
 
 			var acctRef struct {
@@ -2030,10 +2092,12 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				Where("id = ?", candidate.AccountID).
 				Scan(&acctRef).Error; err != nil {
 				errs = append(errs, fmt.Errorf("load account %d for expired reservation %d: %w", candidate.AccountID, candidate.OperationID, err))
+				errorCount++
 				continue
 			}
 			if acctRef.OrganizationID <= 0 {
 				errs = append(errs, fmt.Errorf("missing account %d for expired reservation %d: %w", candidate.AccountID, candidate.OperationID, ErrReconciliationRequired))
+				errorCount++
 				continue
 			}
 
@@ -2051,12 +2115,13 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 			})
 			if hashErr != nil {
 				errs = append(errs, hashErr)
+				errorCount++
 				continue
 			}
 
 			expired := false
 			txErr := db.Transaction(func(tx *gorm.DB) error {
-				// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod (canonical scope order).
+				// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod -> Operation.
 				var acct BillingAccount
 				if err := lockForUpdate(tx).Where("organization_id = ?", acctRef.OrganizationID).First(&acct).Error; err != nil {
 					if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -2096,6 +2161,29 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				if err != nil {
 					return err
 				}
+
+				var (
+					lockedOp Operation
+					hasOp    bool
+				)
+				if res.OperationID > 0 {
+					opErr := lockForUpdate(tx).
+						Select("id", "execution_state", "funding_state", "version").
+						Where("id = ?", res.OperationID).
+						First(&lockedOp).Error
+					if opErr != nil && !errors.Is(opErr, gorm.ErrRecordNotFound) {
+						return fmt.Errorf("%w: lock operation %d for reservation expiry: %v", ErrMaaSUnavailable, res.OperationID, opErr)
+					}
+					if opErr == nil {
+						hasOp = true
+						// Never silently release funds while an operation is in outcome_unknown
+						// or reconciliation_required; operator reconciliation owns these funds.
+						if lockedOp.ExecutionState == ExecStateOutcomeUnknown || lockedOp.FundingState == FundingStateReconciliationRequired {
+							return nil
+						}
+					}
+				}
+
 				for _, hp := range heldPeriods {
 					hold := hp.hold
 					period := hp.period
@@ -2150,14 +2238,14 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				// Only auto-fail truly orphaned admitted operations (>1h past reservation expiry)
 				// so slow in-flight requests whose reservation recently expired can still late-settle
 				// via SettleLanguageOperation + settleReservationTx(ReservationStateExpired).
-				if res.OperationID > 0 && res.ExpiresAt > 0 && res.ExpiresAt <= now-3600 {
+				if hasOp && lockedOp.ExecutionState == ExecStateAdmitted && res.ExpiresAt > 0 && res.ExpiresAt <= now-orphanAdmittedGraceSeconds {
 					if err := tx.Model(&Operation{}).
-						Where("id = ? AND execution_state = ?", res.OperationID, ExecStateAdmitted).
+						Where("id = ? AND execution_state = ? AND version = ?", lockedOp.ID, ExecStateAdmitted, lockedOp.Version).
 						Updates(map[string]any{
 							"execution_state": ExecStateFailed,
 							"funding_state":   FundingStateReleased,
 							"error_code":      "reservation_expired",
-							"version":         gorm.Expr("version + 1"),
+							"version":         lockedOp.Version + 1,
 							"updated_at":      now,
 						}).Error; err != nil {
 						return fmt.Errorf("%w: converge expired operation %d: %v", ErrMaaSUnavailable, res.OperationID, err)
@@ -2209,6 +2297,7 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 			})
 			if txErr != nil {
 				errs = append(errs, fmt.Errorf("expire reservation op %d: %w", candidate.OperationID, txErr))
+				errorCount++
 				continue
 			}
 			if expired {
@@ -2218,6 +2307,127 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 
 		if len(stale) < batchSize {
 			break
+		}
+	}
+
+	// Second bounded sweep: converge orphaned admitted operations whose reservations already
+	// transitioned to expired in an earlier tick and are now past the 1h late-settle grace window.
+	orphanCutoff := now - orphanAdmittedGraceSeconds
+	if orphanCutoff > 0 && (ctx == nil || ctx.Err() == nil) {
+		resTable := FundReservation{}.TableName()
+		opTable := Operation{}.TableName()
+		var (
+			orphanLastID    int64
+			orphanConverged int
+			orphanScanned   int
+			orphanErrors    int
+		)
+		for orphanConverged < limit && orphanScanned < maxScanned && orphanErrors < maxErrors {
+			if ctx != nil && ctx.Err() != nil {
+				errs = append(errs, ctx.Err())
+				break
+			}
+			var candidates []struct {
+				ReservationID int64 `gorm:"column:reservation_id"`
+				OperationID   int64 `gorm:"column:operation_id"`
+			}
+			if qErr := db.Table(resTable).
+				Select(resTable+".id AS reservation_id, "+resTable+".operation_id AS operation_id").
+				Joins("JOIN "+opTable+" ON "+opTable+".id = "+resTable+".operation_id").
+				Where(
+					resTable+".state = ? AND "+resTable+".expires_at > 0 AND "+resTable+".expires_at <= ? AND "+resTable+".id > ? AND "+opTable+".execution_state = ? AND "+opTable+".funding_state <> ?",
+					ReservationStateExpired, orphanCutoff, orphanLastID, ExecStateAdmitted, FundingStateReconciliationRequired,
+				).
+				Order(resTable + ".id ASC").
+				Limit(batchSize).
+				Scan(&candidates).Error; qErr != nil {
+				errs = append(errs, fmt.Errorf("%w: list orphan expired operations: %v", ErrMaaSUnavailable, qErr))
+				break
+			}
+			if len(candidates) == 0 {
+				break
+			}
+
+			for _, cand := range candidates {
+				orphanLastID = cand.ReservationID
+				if orphanConverged >= limit || orphanScanned >= maxScanned || orphanErrors >= maxErrors {
+					break
+				}
+				if ctx != nil && ctx.Err() != nil {
+					errs = append(errs, ctx.Err())
+					break
+				}
+				orphanScanned++
+
+				var (
+					converged  bool
+					opOrgID    int64
+					opProjID   int64
+					opPublicID string
+				)
+				convErr := db.Transaction(func(tx *gorm.DB) error {
+					// Global lock order: FundReservation -> Operation.
+					var res FundReservation
+					if err := lockForUpdate(tx).Where("id = ?", cand.ReservationID).First(&res).Error; err != nil {
+						if errors.Is(err, gorm.ErrRecordNotFound) {
+							return nil
+						}
+						return fmt.Errorf("%w: lock expired reservation %d: %v", ErrMaaSUnavailable, cand.ReservationID, err)
+					}
+					if res.State != ReservationStateExpired || res.OperationID <= 0 || res.ExpiresAt <= 0 || res.ExpiresAt > now-orphanAdmittedGraceSeconds {
+						return nil
+					}
+
+					var op Operation
+					if err := lockForUpdate(tx).
+						Select("id", "public_id", "organization_id", "project_id", "execution_state", "funding_state", "version").
+						Where("id = ?", res.OperationID).
+						First(&op).Error; err != nil {
+						if errors.Is(err, gorm.ErrRecordNotFound) {
+							return nil
+						}
+						return fmt.Errorf("%w: lock orphan operation %d: %v", ErrMaaSUnavailable, res.OperationID, err)
+					}
+					if op.ExecutionState != ExecStateAdmitted || op.FundingState == FundingStateReconciliationRequired {
+						return nil
+					}
+
+					upd := tx.Model(&Operation{}).
+						Where("id = ? AND execution_state = ? AND version = ?", op.ID, ExecStateAdmitted, op.Version).
+						Updates(map[string]any{
+							"execution_state": ExecStateFailed,
+							"funding_state":   FundingStateReleased,
+							"error_code":      "reservation_expired",
+							"version":         op.Version + 1,
+							"updated_at":      now,
+						})
+					if upd.Error != nil {
+						return fmt.Errorf("%w: converge orphan operation %d: %v", ErrMaaSUnavailable, op.ID, upd.Error)
+					}
+					if upd.RowsAffected > 0 {
+						converged = true
+						opOrgID = op.OrganizationID
+						opProjID = op.ProjectID
+						opPublicID = op.PublicID
+					}
+					return nil
+				})
+				if convErr != nil {
+					errs = append(errs, fmt.Errorf("converge orphan op %d: %w", cand.OperationID, convErr))
+					orphanErrors++
+					continue
+				}
+				if converged {
+					orphanConverged++
+					if opPublicID != "" {
+						InvalidateJobStatusCache(ctx, opOrgID, opProjID, opPublicID)
+					}
+				}
+			}
+
+			if len(candidates) < batchSize {
+				break
+			}
 		}
 	}
 
@@ -2831,8 +3041,9 @@ func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (
 		return nil, fmt.Errorf("%w: account_id must be positive", ErrInvalidInput)
 	}
 
-	// Phase 1: lock-free snapshot read inside a single read-only transaction (no FOR UPDATE on
-	// BillingAccount) so account, ledger, and reservation queries observe a consistent snapshot.
+	// Phase 1: lock-free snapshot read inside a REPEATABLE READ read-only transaction (no FOR UPDATE on
+	// BillingAccount) so account, ledger, and reservation queries observe a single consistent MVCC snapshot
+	// on PostgreSQL, MySQL, and SQLite.
 	var snapshot ReconciliationResult
 	err = db.Transaction(func(tx *gorm.DB) error {
 		var snapshotAcct BillingAccount
@@ -2845,7 +3056,7 @@ func (s *LedgerService) ReconcileAccount(ctx context.Context, accountID int64) (
 		var snapErr error
 		snapshot, snapErr = computeAccountReconciliation(tx, &snapshotAcct)
 		return snapErr
-	}, &sql.TxOptions{ReadOnly: true})
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

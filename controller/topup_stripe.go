@@ -460,6 +460,20 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		return recordRejected(org.ID, 0, sourceAmountStr, reason)
 	}
 
+	var acct maas.BillingAccount
+	if acctErr := model.DB.WithContext(ctx).
+		Where("organization_id = ?", org.ID).
+		First(&acct).Error; acctErr != nil {
+		if !errors.Is(acctErr, gorm.ErrRecordNotFound) {
+			logger.LogError(ctx, common.LogText("Stripe MaaS org billing account lookup failed org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, acctErr.Error()))
+			return acctErr
+		}
+	} else if acctCurrency := strings.ToUpper(strings.TrimSpace(acct.Currency)); acctCurrency != "" && acctCurrency != currency {
+		reason := fmt.Sprintf("currency mismatch: stripe event currency %q does not match organization billing account currency %q", currency, acctCurrency)
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: billing account currency mismatch org_public_id=%s org_id=%d event_currency=%s account_currency=%s event_id=%s client_ip=%s", maasOrgPublicID, org.ID, currency, acctCurrency, eventID, callerIp))
+		return recordRejected(org.ID, int64(quota), sourceAmountStr, reason)
+	}
+
 	_, err = ledgerSvc.Deposit(ctx, maas.DepositInput{
 		OrganizationID:  org.ID,
 		BusinessKey:     businessKey,
@@ -846,6 +860,24 @@ func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgNam
 	}
 	if !isAbsoluteHTTPURL(successURL) || !isAbsoluteHTTPURL(cancelURL) {
 		return "", "", fmt.Errorf("%w: server address must be a valid http(s) URL for stripe checkout redirects", maas.ErrMaaSUnavailable)
+	}
+
+	if model.DB != nil {
+		var org maas.Organization
+		if err := model.DB.WithContext(ctx).Where("public_id = ?", orgPublicID).First(&org).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", "", fmt.Errorf("%w: load organization: %v", maas.ErrMaaSUnavailable, err)
+			}
+		} else {
+			var acct maas.BillingAccount
+			if acctErr := model.DB.WithContext(ctx).Where("organization_id = ?", org.ID).First(&acct).Error; acctErr != nil {
+				if !errors.Is(acctErr, gorm.ErrRecordNotFound) {
+					return "", "", fmt.Errorf("%w: load billing account: %v", maas.ErrMaaSUnavailable, acctErr)
+				}
+			} else if acctCurrency := strings.ToUpper(strings.TrimSpace(acct.Currency)); acctCurrency != "" && acctCurrency != "USD" {
+				return "", "", fmt.Errorf("%w: Stripe checkout currently supports USD billing accounts only", maas.ErrInvalidInput)
+			}
+		}
 	}
 
 	stripeSecret := setting.StripeApiSecret

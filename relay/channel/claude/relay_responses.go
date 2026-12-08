@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -39,10 +40,18 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 	var streamErr *types.NewAPIError
 	// streamFailed means a Responses-native terminal error was sent successfully.
-	// In that case the scanner stops without a transport error and the partial
-	// upstream usage remains billable.
+	// In that case the scanner stops without a transport error and any genuinely
+	// delivered partial upstream output remains billable.
 	streamFailed := false
+	hasDeliveredOutput := false
 
+	stopResponsesStream := func(sr *helper.StreamResult, apiErr *types.NewAPIError) {
+		if apiErr == nil {
+			sr.Stop(nil)
+			return
+		}
+		sr.Stop(apiErr)
+	}
 	sendResponsesEvent := func(eventType string, payload dto.ResponsesStreamResponse) bool {
 		payload.Type = eventType
 		data, err := common.Marshal(payload)
@@ -68,7 +77,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 		return sendResponsesEvent(event.Type, event.Payload)
 	}
-	failResponsesStream := func(err error) bool {
+	failResponsesStream := func(err error, apiErr *types.NewAPIError) bool {
 		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
 		if !handled {
 			return false
@@ -79,6 +88,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			}
 		}
 		streamFailed = true
+		markStreamFailed(c, info, apiErr)
 		return true
 	}
 
@@ -86,23 +96,25 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		var claudeResponse dto.ClaudeResponse
 		if err := common.UnmarshalJsonStr(data, &claudeResponse); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal Claude stream event: %s", err.Error()))
-			if failResponsesStream(err) {
+			unmarshalErr := types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			if failResponsesStream(err, unmarshalErr) {
 				// A nil streamErr here is intentional: the protocol-level failure
 				// event was delivered, so only the scanner needs to stop.
-				sr.Stop(streamErr)
+				stopResponsesStream(sr, streamErr)
 				return
 			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-			sr.Stop(streamErr)
+			streamErr = unmarshalErr
+			stopResponsesStream(sr, streamErr)
 			return
 		}
 		if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-			if failResponsesStream(fmt.Errorf("%s", claudeError.Message)) {
-				sr.Stop(streamErr)
+			claudeAPIErr := types.WithClaudeError(*claudeError, http.StatusInternalServerError)
+			if failResponsesStream(fmt.Errorf("%s", claudeError.Message), claudeAPIErr) {
+				stopResponsesStream(sr, streamErr)
 				return
 			}
-			streamErr = types.WithClaudeError(*claudeError, http.StatusInternalServerError)
-			sr.Stop(streamErr)
+			streamErr = claudeAPIErr
+			stopResponsesStream(sr, streamErr)
 			return
 		}
 
@@ -120,22 +132,27 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			info.UpstreamModelName = claudeResponse.Message.Model
 		}
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
+		chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
 		countClaudeStreamBillableTools(info, &claudeResponse)
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
 		if err != nil {
-			if failResponsesStream(err) {
-				sr.Stop(streamErr)
+			convertAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			if failResponsesStream(err, convertAPIErr) {
+				stopResponsesStream(sr, streamErr)
 				return
 			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			sr.Stop(streamErr)
+			streamErr = convertAPIErr
+			stopResponsesStream(sr, streamErr)
 			return
 		}
 		for _, event := range hostedEvents {
 			if !sendResponsesEvent(event.Type, event.Payload) {
-				sr.Stop(streamErr)
+				stopResponsesStream(sr, streamErr)
 				return
 			}
+		}
+		if chunkDeliversOutput && len(hostedEvents) > 0 {
+			hasDeliveredOutput = true
 		}
 		if consumed {
 			return
@@ -143,25 +160,38 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &claudeResponse)
 		if err != nil {
-			if failResponsesStream(err) {
-				sr.Stop(streamErr)
+			convertAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			if failResponsesStream(err, convertAPIErr) {
+				stopResponsesStream(sr, streamErr)
 				return
 			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			sr.Stop(streamErr)
+			streamErr = convertAPIErr
+			stopResponsesStream(sr, streamErr)
 			return
 		}
 		for _, result := range results {
 			if !sendResult(result) {
-				sr.Stop(streamErr)
+				stopResponsesStream(sr, streamErr)
 				return
 			}
 		}
+		if chunkDeliversOutput && len(results) > 0 {
+			hasDeliveredOutput = true
+		}
 	})
+	info.StreamStatus.RequireTerminal()
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
 	if streamErr != nil {
+		markStreamFailed(c, info, streamErr)
 		return nil, streamErr
 	}
 	if streamFailed {
+		if !hasDeliveredOutput {
+			return &dto.Usage{}, nil
+		}
+		FinalizeStreamUsage(c, info, claudeInfo)
 		return claudeInfo.Usage, nil
 	}
 
@@ -170,10 +200,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	state.SetUsage(&openAIUsage)
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
-		if failResponsesStream(err) {
+		finalAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		if failResponsesStream(err, finalAPIErr) {
+			if !hasDeliveredOutput {
+				return &dto.Usage{}, streamErr
+			}
 			return claudeInfo.Usage, streamErr
 		}
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		return nil, finalAPIErr
 	}
 	for _, result := range finalResults {
 		if !sendResult(result) {

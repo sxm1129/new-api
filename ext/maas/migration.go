@@ -145,5 +145,26 @@ func VerifyMaaSSchema(db *gorm.DB) error {
 	if len(missingCols) > 0 {
 		return fmt.Errorf("maas schema not ready: missing columns: %s", strings.Join(missingCols, ", "))
 	}
+
+	requiredIndexes := []struct {
+		model any
+		table string
+		index string
+	}{
+		{&OperationAttempt{}, OperationAttempt{}.TableName(), "idx_maas_attempt_prov_req_id"},
+		{&OperationAttempt{}, OperationAttempt{}.TableName(), "idx_maas_attempt_prov_task_id"},
+		{&ChargeRecord{}, ChargeRecord{}.TableName(), "idx_maas_charge_created_at"},
+		{&Operation{}, Operation{}.TableName(), "idx_maas_op_model_created"},
+		{&VendorReconciliationBatch{}, VendorReconciliationBatch{}.TableName(), "idx_maas_vrb_unique_batch"},
+	}
+	var missingIndexes []string
+	for _, req := range requiredIndexes {
+		if !migrator.HasIndex(req.model, req.index) {
+			missingIndexes = append(missingIndexes, req.table+"."+req.index)
+		}
+	}
+	if len(missingIndexes) > 0 {
+		return fmt.Errorf("maas schema not ready: missing indexes: %s", strings.Join(missingIndexes, ", "))
+	}
 	return nil
 }

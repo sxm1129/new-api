@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -374,14 +375,13 @@ func TestMaaSControlPlaneAndCatalogEndToEnd(t *testing.T) {
 	require.NoError(t, common.Unmarshal(envResp.Data, &org))
 	assert.Equal(t, int64(2), org.Version)
 
-	// T06: Add org member, T05: List org members, T07: Update org member
-	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": memberUser.Id,
-		"role":    maas.OrgRoleMember,
+	// T06: Seed org member via TenantService (direct HTTP POST requires platform admin), T05: List org members, T07: Update org member
+	orgMemberPtr, err := maas.NewTenantService(env.db).AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: memberUser.Id,
+		Role:   maas.OrgRoleMember,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
-	var orgMember maas.OrganizationMember
-	require.NoError(t, common.Unmarshal(envResp.Data, &orgMember))
+	require.NoError(t, err)
+	orgMember := *orgMemberPtr
 
 	rec, envResp = env.doJSON(t, http.MethodGet, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -756,7 +756,7 @@ func TestWriteErrorRedactsServerErrors(t *testing.T) {
 func TestStepUpChecksAuthorizationBeforeProof(t *testing.T) {
 	env := setupHTTPAPITest(t)
 
-	_, ownerToken, ownerIdentity := env.createUserAndSession(t, "stepup-owner", common.RoleCommonUser)
+	ownerUser, ownerToken, ownerIdentity := env.createUserAndSession(t, "stepup-owner", common.RoleCommonUser)
 	adminUser, adminToken, _ := env.createUserAndSession(t, "stepup-admin", common.RoleCommonUser)
 	viewerUser, viewerToken, _ := env.createUserAndSession(t, "stepup-viewer", common.RoleCommonUser)
 	_, outsiderToken, _ := env.createUserAndSession(t, "stepup-outsider", common.RoleCommonUser)
@@ -769,17 +769,18 @@ func TestStepUpChecksAuthorizationBeforeProof(t *testing.T) {
 	var org orgSummary
 	require.NoError(t, common.Unmarshal(envResp.Data, &org))
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": adminUser.Id,
-		"role":    maas.OrgRoleAdmin,
+	tenantSvc := maas.NewTenantService(env.db)
+	_, err := tenantSvc.AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: adminUser.Id,
+		Role:   maas.OrgRoleAdmin,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": viewerUser.Id,
-		"role":    maas.OrgRoleMember,
+	_, err = tenantSvc.AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: viewerUser.Id,
+		Role:   maas.OrgRoleMember,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/projects", ownerToken, nil, map[string]any{
 		"name": "StepUp Project",
@@ -921,7 +922,7 @@ func TestMaaSP2BillingAdminEstimateAndQoS(t *testing.T) {
 	env := setupHTTPAPITest(t)
 
 	_, rootToken, rootIdentity := env.createUserAndSession(t, "p2-root", common.RoleRootUser)
-	_, ownerToken, ownerIdentity := env.createUserAndSession(t, "p2-owner", common.RoleCommonUser)
+	ownerUser, ownerToken, ownerIdentity := env.createUserAndSession(t, "p2-owner", common.RoleCommonUser)
 	billingUser, billingToken, _ := env.createUserAndSession(t, "p2-billing", common.RoleCommonUser)
 	memberUser, memberToken, _ := env.createUserAndSession(t, "p2-member", common.RoleCommonUser)
 	_, outsiderToken, _ := env.createUserAndSession(t, "p2-outsider", common.RoleCommonUser)
@@ -1099,17 +1100,18 @@ func TestMaaSP2BillingAdminEstimateAndQoS(t *testing.T) {
 	var org orgSummary
 	require.NoError(t, common.Unmarshal(envResp.Data, &org))
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": billingUser.Id,
-		"role":    maas.OrgRoleBilling,
+	tenantSvc := maas.NewTenantService(env.db)
+	_, err := tenantSvc.AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: billingUser.Id,
+		Role:   maas.OrgRoleBilling,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": memberUser.Id,
-		"role":    maas.OrgRoleMember,
+	_, err = tenantSvc.AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: memberUser.Id,
+		Role:   maas.OrgRoleMember,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/projects", ownerToken, nil, map[string]any{
 		"name": "P2 Project",
@@ -1392,7 +1394,13 @@ func TestPublishRevisionStepUpPreAuthAndProof(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code)
 	var rev maas.ModelRevision
 	require.NoError(t, common.Unmarshal(envResp.Data, &rev))
-	require.NoError(t, env.db.Model(&maas.ModelRevision{}).Where("id = ?", rev.ID).Update("lifecycle", maas.RevisionLifecycleValidated).Error)
+	catSvc := maas.NewCatalogService(env.db)
+	validatedRev, err := catSvc.UpdateOrValidateRevision(t.Context(), rev.PublicID, maas.UpdateRevisionInput{
+		Validate:        true,
+		ExpectedVersion: rev.Version,
+	})
+	require.NoError(t, err)
+	rev = *validatedRev
 
 	// 1. Non-admin gets 403 forbidden before Step-Up.
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/publish", commonToken, nil, map[string]any{
@@ -1425,14 +1433,7 @@ func TestPublishRevisionStepUpPreAuthAndProof(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, rec.Code)
 	assert.Equal(t, "version_conflict", envResp.Code)
 
-	// 5. Missing proof on valid revision & version -> 403 SECURITY_PROOF_REQUIRED.
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/publish", rootToken, nil, map[string]any{
-		"expected_version": rev.Version,
-	})
-	assert.Equal(t, http.StatusForbidden, rec.Code)
-	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
-
-	// 6. Previously unburned proof still succeeds through Step-Up and reaches PublishRevision.
+	// 5. Unready revision (missing binding/evidence/pricing) returns 409 pricing_not_ready WITHOUT burning single-use proof.
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/publish", rootToken, map[string]string{
 		"X-Security-Proof": proof,
 	}, map[string]any{
@@ -1440,6 +1441,77 @@ func TestPublishRevisionStepUpPreAuthAndProof(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusConflict, rec.Code)
 	assert.Equal(t, "pricing_not_ready", envResp.Code)
+
+	// Make revision fully ready (binding + contract_test evidence + published sale & cost pricing).
+	pricingSvc := maas.NewPricingService(env.db, nil)
+	salePrice, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{
+		Kind:       maas.PriceKindSale,
+		TargetType: maas.PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "sale-stepup",
+		Expression: `tier("base", p * 4 + c * 12)`,
+	})
+	require.NoError(t, err)
+	salePrice, err = pricingSvc.PublishPriceRevision(t.Context(), salePrice.PublicID, salePrice.Version)
+	require.NoError(t, err)
+	costPrice, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{
+		Kind:       maas.PriceKindCost,
+		TargetType: maas.PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "cost-stepup",
+		Expression: `tier("base", p * 1 + c * 3)`,
+	})
+	require.NoError(t, err)
+	costPrice, err = pricingSvc.PublishPriceRevision(t.Context(), costPrice.PublicID, costPrice.Version)
+	require.NoError(t, err)
+
+	updatedRev, err := catSvc.UpdateOrValidateRevision(t.Context(), rev.PublicID, maas.UpdateRevisionInput{
+		SalePriceRevisionID: &salePrice.ID,
+		ExpectedVersion:     rev.Version,
+	})
+	require.NoError(t, err)
+	rev = *updatedRev
+
+	binding, err := catSvc.CreateBinding(t.Context(), rev.PublicID, maas.CreateBindingInput{
+		ChannelID:           10,
+		UpstreamModel:       "stepup-upstream",
+		Protocol:            "openai",
+		CostPriceRevisionID: costPrice.ID,
+		OperationScenarios: []maas.OperationScenario{
+			{Operation: maas.OperationChat, Scenario: "text_generation"},
+		},
+	})
+	require.NoError(t, err)
+	prevRunner := maas.DefaultContractTestRunner()
+	t.Cleanup(func() {
+		maas.SetDefaultContractTestRunner(prevRunner)
+	})
+	maas.SetDefaultContractTestRunner(func(_ context.Context, _ maas.ContractTestProbeInput) (*maas.ContractTestProbeResult, error) {
+		return &maas.ContractTestProbeResult{Passed: true, Summary: "ok", LatencyMs: 5}, nil
+	})
+	_, err = catSvc.RunBindingContractTest(t.Context(), maas.RunBindingContractTestInput{
+		BindingPublicID: binding.PublicID,
+		ActorUserID:     rootIdentity.UserID,
+	})
+	require.NoError(t, err)
+
+	// 6. Missing proof on fully ready revision & matching version -> 403 SECURITY_PROOF_REQUIRED.
+	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/publish", rootToken, nil, map[string]any{
+		"expected_version": rev.Version,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+	// 7. Previously unburned proof now succeeds through Step-Up and publishes the revision.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/model-revisions/"+rev.PublicID+"/publish", rootToken, map[string]string{
+		"X-Security-Proof": proof,
+	}, map[string]any{
+		"expected_version": rev.Version,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
+	var published maas.ModelRevision
+	require.NoError(t, common.Unmarshal(envResp.Data, &published))
+	assert.Equal(t, maas.RevisionLifecyclePublished, published.Lifecycle)
 }
 
 func TestMaaSControlRoutesHaveAccessTokenSessionRules(t *testing.T) {
@@ -1589,7 +1661,7 @@ func TestMaaSBatch2P1Guardrails(t *testing.T) {
 
 	_, rootToken, rootIdentity := env.createUserAndSession(t, "b2-root", common.RoleRootUser)
 	writeAdmin, writeAdminToken, _ := env.createUserAndSession(t, "b2-write-admin", common.RoleAdminUser)
-	_, ownerToken, ownerIdentity := env.createUserAndSession(t, "b2-owner", common.RoleCommonUser)
+	ownerUser, ownerToken, ownerIdentity := env.createUserAndSession(t, "b2-owner", common.RoleCommonUser)
 	adminMember, adminMemberToken, _ := env.createUserAndSession(t, "b2-org-admin", common.RoleCommonUser)
 	outsider, _, _ := env.createUserAndSession(t, "b2-outsider", common.RoleCommonUser)
 
@@ -1765,11 +1837,11 @@ func TestMaaSBatch2P1Guardrails(t *testing.T) {
 	var org orgSummary
 	require.NoError(t, common.Unmarshal(envResp.Data, &org))
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": adminMember.Id,
-		"role":    maas.OrgRoleAdmin,
+	_, err = maas.NewTenantService(env.db).AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: adminMember.Id,
+		Role:   maas.OrgRoleAdmin,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 
 	// OrgRoleAdmin cannot change org status (403).
 	rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/organizations/"+org.PublicID, adminMemberToken, nil, map[string]any{
@@ -2337,7 +2409,7 @@ func TestMaaSP4VideoJobsCancelRetryCacheAndAdminReconcile(t *testing.T) {
 	env := setupHTTPAPITest(t)
 
 	_, rootToken, rootIdentity := env.createUserAndSession(t, "p4-root", common.RoleRootUser)
-	_, ownerToken, ownerIdentity := env.createUserAndSession(t, "p4-owner", common.RoleCommonUser)
+	ownerUser, ownerToken, ownerIdentity := env.createUserAndSession(t, "p4-owner", common.RoleCommonUser)
 	viewerUser, viewerToken, _ := env.createUserAndSession(t, "p4-viewer", common.RoleCommonUser)
 
 	// Create org, project, add viewer member, and fund org account.
@@ -2355,11 +2427,11 @@ func TestMaaSP4VideoJobsCancelRetryCacheAndAdminReconcile(t *testing.T) {
 	var proj projectSummary
 	require.NoError(t, common.Unmarshal(envResp.Data, &proj))
 
-	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
-		"user_id": viewerUser.Id,
-		"role":    maas.OrgRoleMember,
+	_, err := maas.NewTenantService(env.db).AddOrganizationMember(t.Context(), ownerUser.Id, org.PublicID, maas.AddOrganizationMemberInput{
+		UserID: viewerUser.Id,
+		Role:   maas.OrgRoleMember,
 	})
-	require.Equal(t, http.StatusCreated, rec.Code)
+	require.NoError(t, err)
 	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/projects/"+proj.PublicID+"/members", ownerToken, nil, map[string]any{
 		"user_id": viewerUser.Id,
 		"role":    maas.ProjectRoleViewer,
@@ -2367,7 +2439,7 @@ func TestMaaSP4VideoJobsCancelRetryCacheAndAdminReconcile(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code)
 
 	ledgerSvc := maas.NewLedgerService(env.db, nil)
-	_, err := ledgerSvc.Deposit(t.Context(), maas.DepositInput{
+	_, err = ledgerSvc.Deposit(t.Context(), maas.DepositInput{
 		BusinessKey:    "p4-httpapi-deposit-1",
 		OrganizationID: org.ID,
 		AmountQuota:    20_000_000,
@@ -2933,6 +3005,19 @@ func TestMaaSP6StatementsVendorReconcileAndLegacyMigration(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 
 	// 1. Legacy Balance Migration (Step-Up MFA pre-checks + create + idempotent replay).
+	legacyUser := &model.User{
+		Id:          1001,
+		Username:    "p6-legacy-1001",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		Quota:       10_000_000,
+		AuthVersion: 1,
+		AffCode:     "aff-p6-legacy-1001",
+	}
+	require.NoError(t, env.db.Create(legacyUser).Error)
+
 	//    - Missing org returns 404 BEFORE consuming Step-Up proof.
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/org_does_not_exist/billing/migrate-legacy-balance", rootToken, nil, map[string]any{
 		"legacy_user_id":    1001,
@@ -2969,6 +3054,8 @@ func TestMaaSP6StatementsVendorReconcileAndLegacyMigration(t *testing.T) {
 	migrateProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingMigrate, service.MaaSBillingMigrateContext{
 		OrganizationID: org.PublicID,
 		AmountQuota:    5_000_000,
+		LegacyUserID:   1001,
+		FundingSource:  maas.LegacyFundingSourcePaid,
 	})
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
 		"X-Security-Proof": migrateProof,
@@ -3029,6 +3116,8 @@ func TestMaaSP6StatementsVendorReconcileAndLegacyMigration(t *testing.T) {
 	migrateProof2 := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingMigrate, service.MaaSBillingMigrateContext{
 		OrganizationID: org.PublicID,
 		AmountQuota:    5_000_000,
+		LegacyUserID:   1001,
+		FundingSource:  maas.LegacyFundingSourcePaid,
 	})
 	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
 		"X-Security-Proof": migrateProof2,
@@ -4133,8 +4222,24 @@ func TestGA2Sprint3SanitizedErrorsAndReconcilePreChecks(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
 
-	// Unsupported op (chat) confirm_succeeded_settle -> 409 conflict BEFORE MFA.
-	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_chat/reconcile-unknown", rootToken, nil, map[string]any{
+	// Language op (chat) confirm_succeeded_settle is now supported -> passes pre-checks and hits Step-Up MFA (403).
+	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_chat/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision": maas.ReconcileDecisionConfirmSucceededSettle,
+	})
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+	// Invalid output_urls scheme -> 400 invalid_input BEFORE MFA.
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_img/reconcile-unknown", rootToken, nil, map[string]any{
+		"decision":    maas.ReconcileDecisionConfirmSucceededSettle,
+		"output_urls": []string{"javascript:alert(1)"},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
+	// Unsupported custom operation type confirm_succeeded_settle -> 409 conflict BEFORE MFA.
+	seedUnknownOp("op_ga3_unk_custom", "custom.unsupported")
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/operations/op_ga3_unk_custom/reconcile-unknown", rootToken, nil, map[string]any{
 		"decision": maas.ReconcileDecisionConfirmSucceededSettle,
 	})
 	assert.Equal(t, http.StatusConflict, rec.Code)
@@ -4364,4 +4469,494 @@ func TestGA5ContractTestProbeAndAdminSoDRelief(t *testing.T) {
 	require.Len(t, ctResp.Verifications, 1)
 	assert.Equal(t, maas.OperationChat, ctResp.Verifications[0].Operation)
 	assert.Equal(t, maas.VerificationResultFailed, ctResp.Verifications[0].Result)
+}
+
+func TestGA9APISecurityAndContractRegressions(t *testing.T) {
+	stripeCreatorCalled := false
+	env := setupHTTPAPITest(t, ControlRouteOptions{
+		ChannelLister: func(_ context.Context, _ string, _ int) ([]ChannelPickerItem, error) {
+			return []ChannelPickerItem{{ID: 1, Name: "ga9-ch", Type: 1, Status: 1, Models: []string{"gpt-4o"}}}, nil
+		},
+		StripeCheckoutCreator: func(_ context.Context, _ StripeCheckoutInput) (*StripeCheckoutResult, error) {
+			stripeCreatorCalled = true
+			return &StripeCheckoutResult{
+				CheckoutURL: "https://checkout.stripe.test/c/pay/cs_ga9",
+				SessionID:   "cs_ga9",
+			}, nil
+		},
+	})
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() {
+		common.IsMasterNode = wasMaster
+	})
+	require.NoError(t, env.db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(env.db))
+
+	_, rootToken, rootIdentity := env.createUserAndSession(t, "ga9-root", common.RoleRootUser)
+	adminOwner, adminOwnerToken, _ := env.createUserAndSession(t, "ga9-admin-owner", common.RoleAdminUser)
+	_, commonOwnerToken, _ := env.createUserAndSession(t, "ga9-common-owner", common.RoleCommonUser)
+	targetUser, targetToken, _ := env.createUserAndSession(t, "ga9-target", common.RoleCommonUser)
+	billingAdmin, billingAdminToken, _ := env.createUserAndSession(t, "ga9-billing-only", common.RoleAdminUser)
+	noPermAdmin, noPermAdminToken, _ := env.createUserAndSession(t, "ga9-noperm-admin", common.RoleAdminUser)
+
+	require.NoError(t, authz.SetUserPermissions(billingAdmin.Id, authz.PermissionsMap{
+		authz.ResourceMaaSBilling: {
+			authz.ActionRead:  true,
+			authz.ActionWrite: true,
+		},
+	}))
+	require.NoError(t, authz.SetUserPermissions(noPermAdmin.Id, authz.PermissionsMap{}))
+
+	t.Run("P1 #15 non-USD Stripe checkout blocked and non-USD legacy migration defaults currency from BillingAccount", func(t *testing.T) {
+		rec, envResp := env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", commonOwnerToken, nil, map[string]any{
+			"name": "GA9 EUR Org",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var eurOrg orgSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &eurOrg))
+
+		now := time.Now().Unix()
+		require.NoError(t, env.db.Create(&maas.BillingAccount{
+			PublicID:       "acct_ga9_eur_1",
+			OrganizationID: eurOrg.ID,
+			Currency:       "EUR",
+			AvailableQuota: 0,
+			NextEntrySeq:   1,
+			Status:         maas.BillingAccountStatusActive,
+			Version:        1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}).Error)
+
+		// Non-USD org cannot create Stripe Checkout session (400, creator never called).
+		stripeCreatorCalled = false
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+eurOrg.PublicID+"/billing/stripe-checkout", commonOwnerToken, nil, map[string]any{
+			"amount_usd": 20.0,
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "invalid_input", envResp.Code)
+		assert.Contains(t, envResp.Message, "USD billing accounts only")
+		assert.False(t, stripeCreatorCalled)
+
+		// Legacy migration with empty currency resolves to EUR (not hardcoded USD) and succeeds.
+		legacyEUR := &model.User{
+			Id:          2001,
+			Username:    "ga9-legacy-eur",
+			Password:    "hashed-password-placeholder",
+			Role:        common.RoleCommonUser,
+			Status:      common.UserStatusEnabled,
+			Group:       "default",
+			Quota:       5_000_000,
+			AuthVersion: 1,
+			AffCode:     "aff-ga9-legacy-eur",
+		}
+		require.NoError(t, env.db.Create(legacyEUR).Error)
+
+		eurProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingMigrate, service.MaaSBillingMigrateContext{
+			OrganizationID: eurOrg.PublicID,
+			AmountQuota:    2_000_000,
+			LegacyUserID:   2001,
+			FundingSource:  maas.LegacyFundingSourcePaid,
+		})
+
+		// Explicit mismatched USD on EUR org fails 400 WITHOUT burning proof.
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+eurOrg.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": eurProof,
+		}, map[string]any{
+			"legacy_user_id":    2001,
+			"amount_quota":      2_000_000,
+			"currency":          "USD",
+			"funding_source":    maas.LegacyFundingSourcePaid,
+			"responsible_party": "finance-eu",
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "invalid_input", envResp.Code)
+
+		// Omitted currency resolves to EUR and succeeds with the same unburned proof.
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+eurOrg.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": eurProof,
+		}, map[string]any{
+			"legacy_user_id":    2001,
+			"amount_quota":      2_000_000,
+			"funding_source":    maas.LegacyFundingSourcePaid,
+			"responsible_party": "finance-eu",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var migRes maas.LegacyBalanceMigrationResult
+		require.NoError(t, common.Unmarshal(envResp.Data, &migRes))
+		assert.Equal(t, "EUR", migRes.Currency)
+		assert.Equal(t, int64(2_000_000), migRes.AmountQuota)
+	})
+
+	t.Run("P1 #16 pure billing admin SoD catalog read access without catalog write privileges", func(t *testing.T) {
+		catSvc := maas.NewCatalogService(env.db)
+		prod, err := catSvc.CreateProduct(t.Context(), maas.CreateProductInput{
+			ProductKey:   "ga9-sod-prod",
+			Name:         "GA9 SoD Product",
+			DeveloperKey: "acme",
+		})
+		require.NoError(t, err)
+		mdl, err := catSvc.CreateCatalogModel(t.Context(), maas.CreateCatalogModelInput{
+			PublicModelID: "acme/ga9-sod-model",
+			ProductID:     prod.ID,
+			Visibility:    maas.VisibilityPublic,
+		})
+		require.NoError(t, err)
+		rev, err := catSvc.CreateRevision(t.Context(), mdl.PublicID, maas.CreateRevisionInput{
+			Revision:         "v1",
+			CapabilitySchema: `{"modalities":["text"],"operations":[{"operation":"chat","scenario":"text_generation","input_modalities":["text"],"output_modalities":["text"]}]}`,
+			SchemaVersion:    1,
+		})
+		require.NoError(t, err)
+		rev, err = catSvc.UpdateOrValidateRevision(t.Context(), rev.PublicID, maas.UpdateRevisionInput{
+			Validate:        true,
+			ExpectedVersion: rev.Version,
+		})
+		require.NoError(t, err)
+		binding, err := catSvc.CreateBinding(t.Context(), rev.PublicID, maas.CreateBindingInput{
+			ChannelID:     1,
+			UpstreamModel: "gpt-4o",
+			Protocol:      "openai",
+			OperationScenarios: []maas.OperationScenario{
+				{Operation: maas.OperationChat, Scenario: "text_generation"},
+			},
+		})
+		require.NoError(t, err)
+
+		// All 9 read-only catalog GET routes succeed for pure maas.billing:read admin and fail 403 for admin lacking both permissions.
+		readPaths := []string{
+			"/api/maas/v1/admin/model-products",
+			"/api/maas/v1/admin/catalog-models",
+			"/api/maas/v1/admin/catalog-models/" + mdl.PublicID,
+			"/api/maas/v1/admin/catalog-models/" + mdl.PublicID + "/revisions",
+			"/api/maas/v1/admin/model-revisions/" + rev.PublicID,
+			"/api/maas/v1/admin/model-revisions/" + rev.PublicID + "/bindings",
+			"/api/maas/v1/admin/endpoint-bindings/" + binding.PublicID + "/verifications",
+			"/api/maas/v1/admin/model-revisions/" + rev.PublicID + "/readiness",
+			"/api/maas/v1/admin/channels",
+		}
+		for _, p := range readPaths {
+			rec, _ := env.doJSON(t, http.MethodGet, p, billingAdminToken, nil, nil)
+			assert.Equal(t, http.StatusOK, rec.Code, "billing-only admin should GET %s", p)
+
+			rec, _ = env.doJSON(t, http.MethodGet, p, noPermAdminToken, nil, nil)
+			assert.Equal(t, http.StatusForbidden, rec.Code, "no-perm admin must get 403 on GET %s", p)
+		}
+
+		// Billing-only admin can PATCH pricing fields, but still gets 403 on catalog mutations.
+		pricingSvc := maas.NewPricingService(env.db, nil)
+		salePrice, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{
+			Kind:       maas.PriceKindSale,
+			TargetType: maas.PriceTargetModelRevision,
+			TargetID:   rev.ID,
+			Revision:   "ga9-sale-v1",
+			Expression: `tier("base", p * 2 + c * 6)`,
+		})
+		require.NoError(t, err)
+		salePrice, err = pricingSvc.PublishPriceRevision(t.Context(), salePrice.PublicID, salePrice.Version)
+		require.NoError(t, err)
+
+		rec, envResp := env.doJSON(t, http.MethodPatch, "/api/maas/v1/admin/model-revisions/"+rev.PublicID, billingAdminToken, nil, map[string]any{
+			"sale_price_revision_id": salePrice.ID,
+			"expected_version":       rev.Version,
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NoError(t, common.Unmarshal(envResp.Data, &rev))
+		assert.Equal(t, salePrice.ID, rev.SalePriceRevisionID)
+
+		catalogMutations := []struct {
+			method string
+			path   string
+			body   map[string]any
+		}{
+			{http.MethodPost, "/api/maas/v1/admin/model-products", map[string]any{"product_key": "blocked", "name": "Blocked", "developer_key": "acme"}},
+			{http.MethodPatch, "/api/maas/v1/admin/model-products/" + prod.PublicID, map[string]any{"name": "Blocked", "expected_version": prod.Version}},
+			{http.MethodPost, "/api/maas/v1/admin/catalog-models", map[string]any{"product_id": prod.ID, "public_model_id": "acme/blocked"}},
+			{http.MethodPatch, "/api/maas/v1/admin/catalog-models/" + mdl.PublicID, map[string]any{"visibility": maas.VisibilityPrivate, "expected_version": mdl.Version}},
+			{http.MethodPost, "/api/maas/v1/admin/catalog-models/" + mdl.PublicID + "/revisions", map[string]any{"revision": "v2", "capability_schema": "{}", "schema_version": 1}},
+			{http.MethodPatch, "/api/maas/v1/admin/model-revisions/" + rev.PublicID, map[string]any{"schema_version": 2, "expected_version": rev.Version}},
+			{http.MethodPost, "/api/maas/v1/admin/model-revisions/" + rev.PublicID + "/bindings", map[string]any{"channel_id": 1, "upstream_model": "gpt-4o", "protocol": "openai"}},
+			{http.MethodPatch, "/api/maas/v1/admin/endpoint-bindings/" + binding.PublicID, map[string]any{"upstream_model": "hijacked", "expected_version": binding.Version}},
+			{http.MethodPost, "/api/maas/v1/admin/endpoint-bindings/" + binding.PublicID + "/verifications", map[string]any{"operation": "chat", "scenario": "text_generation", "evidence_kind": "manual_attestation", "result": "passed"}},
+			{http.MethodPost, "/api/maas/v1/admin/bindings/" + binding.PublicID + "/contract-test", map[string]any{}},
+			{http.MethodPost, "/api/maas/v1/admin/model-revisions/" + rev.PublicID + "/publish", map[string]any{"expected_version": rev.Version}},
+		}
+		for _, tc := range catalogMutations {
+			rec, _ := env.doJSON(t, tc.method, tc.path, billingAdminToken, nil, tc.body)
+			assert.Equal(t, http.StatusForbidden, rec.Code, "billing-only admin must get 403 on %s %s", tc.method, tc.path)
+		}
+	})
+
+	t.Run("P1 #17 OWASP anti-enumeration, admin-gated direct member add, and member self-leave", func(t *testing.T) {
+		prevChecker := maas.DefaultHostUserExistsChecker()
+		t.Cleanup(func() {
+			maas.SetDefaultHostUserExistsChecker(prevChecker)
+		})
+		checkerCalls := 0
+		maas.SetDefaultHostUserExistsChecker(func(_ context.Context, userID int) (bool, error) {
+			checkerCalls++
+			return userID == targetUser.Id, nil
+		})
+
+		// Non-admin org owner calling POST /organizations/:org/members gets 403 for BOTH existing and non-existent user IDs without invoking HostUserExistsChecker.
+		rec, envResp := env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", commonOwnerToken, nil, map[string]any{
+			"name": "GA9 Common Owner Org",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var commonOrg orgSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &commonOrg))
+
+		for _, probeID := range []int{targetUser.Id, 999999} {
+			rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+commonOrg.PublicID+"/members", commonOwnerToken, nil, map[string]any{
+				"user_id": probeID,
+				"role":    maas.OrgRoleMember,
+			})
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Equal(t, "forbidden", envResp.Code)
+			assert.Contains(t, envResp.Message, "platform administrator")
+		}
+		assert.Zero(t, checkerCalls, "non-admin must never trigger HostUserExistsChecker")
+
+		// Platform admin org owner adding non-existent user_id gets sanitized 400 (no user ID / not-found oracle).
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", adminOwnerToken, nil, map[string]any{
+			"name": "GA9 Admin Owner Org",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var adminOrg orgSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &adminOrg))
+
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+adminOrg.PublicID+"/members", adminOwnerToken, nil, map[string]any{
+			"user_id": 888777,
+			"role":    maas.OrgRoleMember,
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, "invalid_input", envResp.Code)
+		assert.Contains(t, envResp.Message, "unable to add member")
+		assert.NotContains(t, envResp.Message, "888777")
+		assert.NotContains(t, strings.ToLower(envResp.Message), "not found")
+
+		// Platform admin org owner adding existing user_id succeeds (201).
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+adminOrg.PublicID+"/members", adminOwnerToken, nil, map[string]any{
+			"user_id": targetUser.Id,
+			"role":    maas.OrgRoleMember,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Non-owner member can self-leave via DELETE /organizations/:org/members/:self, while owner cannot self-leave.
+		rec, envResp = env.doJSON(t, http.MethodDelete, fmt.Sprintf("/api/maas/v1/organizations/%s/members/%d", adminOrg.PublicID, adminOwner.Id), adminOwnerToken, nil, nil)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+
+		rec, envResp = env.doJSON(t, http.MethodDelete, fmt.Sprintf("/api/maas/v1/organizations/%s/members/%d", adminOrg.PublicID, targetUser.Id), targetToken, nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var leftMember maas.OrganizationMember
+		require.NoError(t, common.Unmarshal(envResp.Data, &leftMember))
+		assert.Equal(t, maas.StatusRevoked, leftMember.Status)
+		assert.Equal(t, targetUser.Id, leftMember.UserID)
+	})
+
+	t.Run("P2 #24 Step-Up MFA pre-consumption guards and migrate context binding", func(t *testing.T) {
+		rec, envResp := env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", commonOwnerToken, nil, map[string]any{
+			"name": "GA9 StepUp Precheck Org",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var org orgSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &org))
+
+		// Seed one existing deposit so we can test business_key intent mismatch pre-check.
+		seedProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingDeposit, service.MaaSBillingDepositContext{
+			OrganizationID: org.PublicID,
+			AmountQuota:    100_000,
+		})
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, map[string]string{
+			"X-Security-Proof": seedProof,
+		}, map[string]any{
+			"business_key": "ga9-dep-seed",
+			"amount_quota": 100_000,
+			"currency":     "USD",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Single-use deposit proof must NOT be burned by oversized metadata/payload, incomplete inbox, or business_key mismatch.
+		depProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingDeposit, service.MaaSBillingDepositContext{
+			OrganizationID: org.PublicID,
+			AmountQuota:    250_000,
+		})
+		invalidDeposits := []struct {
+			name   string
+			status int
+			code   string
+			body   map[string]any
+		}{
+			{
+				name:   "oversized metadata",
+				status: http.StatusBadRequest,
+				code:   "invalid_input",
+				body:   map[string]any{"business_key": "ga9-dep-new", "amount_quota": 250_000, "metadata": strings.Repeat("m", maas.MaxP6TextBytes+1)},
+			},
+			{
+				name:   "oversized payload",
+				status: http.StatusBadRequest,
+				code:   "invalid_input",
+				body:   map[string]any{"business_key": "ga9-dep-new", "amount_quota": 250_000, "payload": strings.Repeat("p", maas.MaxP6TextBytes+1)},
+			},
+			{
+				name:   "incomplete payment inbox",
+				status: http.StatusBadRequest,
+				code:   "invalid_input",
+				body:   map[string]any{"business_key": "ga9-dep-new", "amount_quota": 250_000, "provider": "stripe"},
+			},
+			{
+				name:   "business_key intent mismatch",
+				status: http.StatusConflict,
+				code:   "billing_intent_mismatch",
+				body:   map[string]any{"business_key": "ga9-dep-seed", "amount_quota": 250_000, "currency": "USD"},
+			},
+		}
+		for _, tc := range invalidDeposits {
+			rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, map[string]string{
+				"X-Security-Proof": depProof,
+			}, tc.body)
+			assert.Equal(t, tc.status, rec.Code, tc.name)
+			assert.Equal(t, tc.code, envResp.Code, tc.name)
+		}
+
+		// Same unburned deposit proof still succeeds on a valid request!
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, map[string]string{
+			"X-Security-Proof": depProof,
+		}, map[string]any{
+			"business_key": "ga9-dep-new",
+			"amount_quota": 250_000,
+			"currency":     "USD",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Migrate legacy balance: missing legacy user (404) & insufficient legacy balance (402) must NOT burn proof;
+		// retargeting proof to a different legacy_user_id or funding_source must be rejected with 403.
+		lowUser := &model.User{
+			Id:          3001,
+			Username:    "ga9-low-quota",
+			Password:    "hashed-password-placeholder",
+			Role:        common.RoleCommonUser,
+			Status:      common.UserStatusEnabled,
+			Group:       "default",
+			Quota:       100,
+			AuthVersion: 1,
+			AffCode:     "aff-ga9-low-quota",
+		}
+		richUser := &model.User{
+			Id:          3002,
+			Username:    "ga9-rich-quota",
+			Password:    "hashed-password-placeholder",
+			Role:        common.RoleCommonUser,
+			Status:      common.UserStatusEnabled,
+			Group:       "default",
+			Quota:       5_000_000,
+			AuthVersion: 1,
+			AffCode:     "aff-ga9-rich-quota",
+		}
+		require.NoError(t, env.db.Create(lowUser).Error)
+		require.NoError(t, env.db.Create(richUser).Error)
+
+		migProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingMigrate, service.MaaSBillingMigrateContext{
+			OrganizationID: org.PublicID,
+			AmountQuota:    1_000_000,
+			LegacyUserID:   3002,
+			FundingSource:  maas.LegacyFundingSourcePaid,
+		})
+
+		// Non-existent legacy user -> 404 BEFORE proof consumption.
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": migProof,
+		}, map[string]any{
+			"legacy_user_id":    999991,
+			"amount_quota":      1_000_000,
+			"funding_source":    maas.LegacyFundingSourcePaid,
+			"responsible_party": "ops",
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, "not_found", envResp.Code)
+
+		// Insufficient legacy balance -> 402 BEFORE proof consumption.
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": migProof,
+		}, map[string]any{
+			"legacy_user_id":    3001,
+			"amount_quota":      1_000_000,
+			"funding_source":    maas.LegacyFundingSourcePaid,
+			"responsible_party": "ops",
+		})
+		assert.Equal(t, http.StatusPaymentRequired, rec.Code)
+		assert.Equal(t, "insufficient_funds", envResp.Code)
+
+		// Retargeting proof bound to legacy_paid to legacy_grant fails context binding (403) without migrating!
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": migProof,
+		}, map[string]any{
+			"legacy_user_id":    3002,
+			"amount_quota":      1_000_000,
+			"funding_source":    maas.LegacyFundingSourceGrant,
+			"responsible_party": "ops",
+		})
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+
+		// Same unburned proof still succeeds for the exact bound (org, amount, legacy_user_id=3002, funding_source=legacy_paid)!
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/migrate-legacy-balance", rootToken, map[string]string{
+			"X-Security-Proof": migProof,
+		}, map[string]any{
+			"legacy_user_id":    3002,
+			"amount_quota":      1_000_000,
+			"funding_source":    maas.LegacyFundingSourcePaid,
+			"responsible_party": "ops",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+	})
+
+	t.Run("P1 #20 OpenAPI maas.json parity for updated schemas and routes", func(t *testing.T) {
+		raw, err := os.ReadFile("../../../docs/openapi/maas.json")
+		require.NoError(t, err)
+		var doc map[string]any
+		require.NoError(t, common.Unmarshal(raw, &doc))
+
+		components := doc["components"].(map[string]any)
+		schemas := components["schemas"].(map[string]any)
+		paths := doc["paths"].(map[string]any)
+
+		msiProps := schemas["MarginSummaryItem"].(map[string]any)["properties"].(map[string]any)
+		assert.Contains(t, msiProps, "currency")
+
+		msrProps := schemas["MarginSummaryReport"].(map[string]any)["properties"].(map[string]any)
+		assert.Contains(t, msrProps, "truncated")
+		assert.Contains(t, msrProps, "mixed_currency")
+		assert.Contains(t, msrProps, "totals_by_currency")
+		assert.Contains(t, schemas, "MarginSummaryCurrencyTotal")
+
+		cssProps := schemas["CanonicalStatementSummary"].(map[string]any)["properties"].(map[string]any)
+		assert.Contains(t, cssProps, "uncovered_quota")
+
+		approveNote := schemas["ApproveVendorItemInput"].(map[string]any)["properties"].(map[string]any)["evidence_note"].(map[string]any)
+		assert.EqualValues(t, 4096, approveNote["maxLength"])
+
+		reconcileProps := schemas["ReconcileOutcomeUnknownInput"].(map[string]any)["properties"].(map[string]any)
+		assert.EqualValues(t, 0, reconcileProps["actual_image_count"].(map[string]any)["minimum"])
+		assert.EqualValues(t, 0, reconcileProps["actual_characters"].(map[string]any)["minimum"])
+
+		bindingProps := schemas["AdminEndpointBinding"].(map[string]any)["properties"].(map[string]any)
+		assert.Contains(t, bindingProps, "execution_config")
+
+		revPatchSummary := paths["/api/maas/v1/admin/model-revisions/{revision}"].(map[string]any)["patch"].(map[string]any)["summary"].(string)
+		assert.Contains(t, revPatchSummary, "maas.billing:write")
+
+		bindPatchSummary := paths["/api/maas/v1/admin/endpoint-bindings/{binding}"].(map[string]any)["patch"].(map[string]any)["summary"].(string)
+		assert.Contains(t, bindPatchSummary, "maas.billing:publish")
+
+		catalogGetSummary := paths["/api/maas/v1/admin/catalog-models"].(map[string]any)["get"].(map[string]any)["summary"].(string)
+		assert.Contains(t, catalogGetSummary, "maas.billing:read")
+
+		membersPostDesc := paths["/api/maas/v1/organizations/{org}/members"].(map[string]any)["post"].(map[string]any)["description"].(string)
+		assert.Contains(t, membersPostDesc, "platform administrator")
+
+		membersDelDesc := paths["/api/maas/v1/organizations/{org}/members/{user}"].(map[string]any)["delete"].(map[string]any)["description"].(string)
+		assert.Contains(t, membersDelDesc, "self-leave")
+	})
 }

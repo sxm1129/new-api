@@ -630,4 +630,24 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+	require.True(t, info.StreamStatus.ResponseFailed(), "0-image error stream must mark StreamStatus.ResponseFailed()")
+
+	t.Run("partial completed image before error keeps ResponseFailed false so delivered image bills", func(t *testing.T) {
+		partialBody := strings.Join([]string{
+			`data: {"type":"image_generation.completed","b64_json":"first"}`,
+			``,
+			`data: {"type":"upstream_error","error":{"message":"failed on second image"}}`,
+			``,
+		}, "\n")
+		c2, _, resp2, info2 := newImageTestContext(t, partialBody, "text/event-stream", true)
+		info2.PriceData.UsePrice = true
+		info2.PriceData.AddOtherRatio("n", 3)
+
+		_, err2 := OpenaiImageStreamHandler(c2, info2, resp2)
+		require.Nil(t, err2)
+		require.NotNil(t, info2.StreamStatus)
+		require.True(t, info2.StreamStatus.HasErrors())
+		require.False(t, info2.StreamStatus.ResponseFailed())
+		require.Equal(t, 1.0, info2.PriceData.OtherRatios()["n"])
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/ext/maas"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -66,6 +67,28 @@ func TestMaxTokensBounds(t *testing.T) {
 	t.Run("responses max_output_tokens overflow rejected", func(t *testing.T) {
 		c := newJSONContext(t, `{"model":"gpt-4o","input":"hi","max_output_tokens":`+hugeN+`}`)
 		_, err := GetAndValidateResponsesRequest(c)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_output_tokens is invalid")
+	})
+
+	t.Run("maas admitted operations reject explicit zero max tokens across formats", func(t *testing.T) {
+		admitted := &maas.AdmittedLanguageOperation{Operation: maas.Operation{ID: 1}}
+
+		cChat := newJSONContext(t, `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0,"max_tokens":64000}`)
+		cChat.Set("maas_admitted_operation", admitted)
+		_, err := GetAndValidateTextRequest(cChat, relayconstant.RelayModeChatCompletions)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_tokens is invalid")
+
+		cClaude := newJSONContext(t, `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}],"max_tokens":0}`)
+		cClaude.Set("maas_admitted_operation", admitted)
+		_, err = GetAndValidateClaudeRequest(cClaude)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_tokens is invalid")
+
+		cResp := newJSONContext(t, `{"model":"gpt-5","input":"hi","max_output_tokens":0}`)
+		cResp.Set("maas_admitted_operation", admitted)
+		_, err = GetAndValidateResponsesRequest(cResp)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "max_output_tokens is invalid")
 	})

@@ -143,6 +143,10 @@ func (h *tenantHandler) listOrganizationMembers(c *gin.Context) {
 
 // T06: POST /api/maas/v1/organizations/:org/members
 func (h *tenantHandler) addOrganizationMember(c *gin.Context) {
+	if c.GetInt("role") < common.RoleAdminUser {
+		writeError(c, fmt.Errorf("%w: direct member addition by user ID requires platform administrator privileges", maas.ErrForbidden))
+		return
+	}
 	var input maas.AddOrganizationMemberInput
 	if err := decodeJSONBody(c, &input); err != nil {
 		writeError(c, err)

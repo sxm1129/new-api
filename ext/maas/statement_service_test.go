@@ -3,6 +3,7 @@ package maas
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -716,4 +717,113 @@ func TestStatementService_ParsePeriodKeyBoundsStrictDigits(t *testing.T) {
 	assert.Equal(t, "UTC", tz)
 	assert.Equal(t, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), start)
 	assert.Equal(t, time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC).Unix(), end)
+}
+
+func TestStatementService_NonUSDResolutionAndConcurrentSealIdempotency(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	periodStart := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	now := periodStart.Add(2 * 24 * time.Hour)
+	clock := func() time.Time { return now }
+
+	orgPubID, err := NewPublicID(PrefixOrganization)
+	require.NoError(t, err)
+	org := Organization{
+		PublicID:    orgPubID,
+		Name:        "Euro Billing Org",
+		OwnerUserID: 810,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	acctPubID, err := NewPublicID(ledgerPrefixAccount)
+	require.NoError(t, err)
+	acct := BillingAccount{
+		PublicID:       acctPubID,
+		OrganizationID: org.ID,
+		Currency:       "EUR",
+		Status:         BillingAccountStatusActive,
+		NextEntrySeq:   1,
+		Version:        1,
+		CreatedAt:      now.Unix(),
+		UpdatedAt:      now.Unix(),
+	}
+	require.NoError(t, db.Create(&acct).Error)
+	require.NoError(t, db.Model(&Organization{}).Where("id = ?", org.ID).Update("billing_account_id", acct.ID).Error)
+
+	ledgerSvc := NewLedgerService(db, clock)
+	// Deposit with omitted currency must inherit EUR from the billing account.
+	depOp, err := ledgerSvc.Deposit(ctx, DepositInput{
+		BusinessKey:    "eur:stmt:dep:1",
+		OrganizationID: org.ID,
+		AmountQuota:    8000,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "EUR", depOp.Currency)
+
+	now = periodStart.Add(5 * 24 * time.Hour)
+	_, _, err = ledgerSvc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "eur:stmt:res:1",
+		OrganizationID: org.ID,
+		OperationID:    811,
+		AmountQuota:    2500,
+	})
+	require.NoError(t, err)
+	_, _, _, err = ledgerSvc.SettleReservation(ctx, SettleReservationInput{
+		BusinessKey:    "eur:stmt:settle:1",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationID:    811,
+		CaptureQuota:   2500,
+	})
+	require.NoError(t, err)
+
+	// Seal historical closed period with omitted Currency -> resolves EUR automatically and preserves conservation.
+	now = time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	watermark := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).Unix()
+	stmtSvc := NewStatementService(db, clock)
+
+	const workers = 4
+	results := make([]*MonthlyStatementView, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			results[i], errs[i] = stmtSvc.SealMonthlyStatement(ctx, SealMonthlyStatementInput{
+				OrganizationID:    org.ID,
+				PeriodKey:         "2026-10",
+				BusinessTimezone:  "UTC",
+				CutoffWatermarkAt: watermark,
+				ActorUserID:       810,
+			})
+		})
+	}
+	wg.Wait()
+
+	var firstPubID, firstSHA string
+	for i := range workers {
+		require.NoError(t, errs[i])
+		require.NotNil(t, results[i])
+		assert.Equal(t, "EUR", results[i].Currency)
+		assert.Equal(t, int64(8000), results[i].DepositsQuota)
+		assert.Equal(t, int64(2500), results[i].GrossSalesQuota)
+		assert.Equal(t, int64(2500), results[i].NetSalesQuota)
+		assert.Equal(t, int64(0), results[i].OpeningBalanceQuota)
+		assert.Equal(t, int64(5500), results[i].ClosingBalanceQuota)
+		assert.Equal(t, results[i].ClosingBalanceQuota, results[i].OpeningBalanceQuota+results[i].DepositsQuota-results[i].NetSalesQuota)
+		if i == 0 {
+			firstPubID = results[i].PublicID
+			firstSHA = results[i].ContentSHA256
+		} else {
+			assert.Equal(t, firstPubID, results[i].PublicID)
+			assert.Equal(t, firstSHA, results[i].ContentSHA256)
+		}
+	}
+
+	var stmtCount int64
+	require.NoError(t, db.Model(&MonthlyStatement{}).Where("organization_id = ? AND period_key = ?", org.ID, "2026-10").Count(&stmtCount).Error)
+	assert.Equal(t, int64(1), stmtCount)
 }

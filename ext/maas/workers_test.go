@@ -3,6 +3,7 @@ package maas
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -1567,6 +1568,7 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 
 	t.Run("conflict_settle_preserves_output_assets_for_image_and_audio", func(t *testing.T) {
 		ctx := context.Background()
+		t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
 		store := DefaultAssetStorage()
 		require.NotNil(t, store)
 
@@ -1674,6 +1676,7 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 	t.Run("orphan_output_assets_deleted_on_non_conflict_settle_error", func(t *testing.T) {
 		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
 		ctx := context.Background()
+		t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
 
 		store := DefaultAssetStorage()
 		require.NotNil(t, store)
@@ -2070,4 +2073,174 @@ func TestRunExpiredAssetGCTick_AndDetachedCleanup(t *testing.T) {
 
 	// Verify default worker config includes 15-minute AssetGCInterval.
 	assert.Equal(t, 15*time.Minute, DefaultBackgroundWorkerConfig().AssetGCInterval)
+}
+
+type flakyDeleteAssetStorage struct {
+	AssetStorage
+	failDelete bool
+}
+
+func (s *flakyDeleteAssetStorage) Delete(ctx context.Context, key string) error {
+	if s.failDelete {
+		return errors.New("simulated object store delete outage")
+	}
+	return s.AssetStorage.Delete(ctx, key)
+}
+
+func TestRunExpiredAssetGCTick_RetryableDeleteAndScanCap(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	baseStore, err := NewLocalPrivateAssetStorage(t.TempDir())
+	require.NoError(t, err)
+	flakyStore := &flakyDeleteAssetStorage{AssetStorage: baseStore, failDelete: true}
+
+	ctx := context.Background()
+	now := time.Now().UTC().Unix()
+
+	// 1. Expired asset whose storage.Delete fails on Tick 1 stays in "expiring" and is retried to "expired" on Tick 2.
+	expKey := "org_1/proj_1/ast_gc_retry_exp"
+	_, _, err = baseStore.Put(ctx, expKey, bytes.NewReader([]byte("retry-exp-bytes")), DefaultMaxAssetBytes)
+	require.NoError(t, err)
+	expAsset := Asset{
+		PublicID:        "ast_gc_retry_exp",
+		OrganizationID:  1,
+		ProjectID:       1,
+		Kind:            AssetKindOutput,
+		Source:          AssetSourceUpload,
+		StorageBackend:  AssetStorageBackendLocal,
+		StorageKey:      expKey,
+		MimeType:        "image/png",
+		SizeBytes:       15,
+		ValidationState: AssetValidationValidated,
+		DeliveryState:   DeliveryStateReady,
+		ExpiresAt:       now - 60,
+		Version:         1,
+		CreatedAt:       now - 3600,
+		UpdatedAt:       now - 3600,
+	}
+	require.NoError(t, db.Create(&expAsset).Error)
+
+	// 2. Non-expired asset stuck in "deleting" (e.g. DeleteAsset failed storage.Delete) must also be retried by GC.
+	delKey := "org_1/proj_1/ast_gc_retry_del"
+	_, _, err = baseStore.Put(ctx, delKey, bytes.NewReader([]byte("retry-del-bytes")), DefaultMaxAssetBytes)
+	require.NoError(t, err)
+	delAsset := Asset{
+		PublicID:        "ast_gc_retry_del",
+		OrganizationID:  1,
+		ProjectID:       1,
+		Kind:            AssetKindOutput,
+		Source:          AssetSourceUpload,
+		StorageBackend:  AssetStorageBackendLocal,
+		StorageKey:      delKey,
+		MimeType:        "image/png",
+		SizeBytes:       15,
+		ValidationState: AssetValidationValidated,
+		DeliveryState:   assetDeliveryStateDeleting,
+		ExpiresAt:       now + 86400,
+		DeletedAt:       now - 10,
+		Version:         2,
+		CreatedAt:       now - 3600,
+		UpdatedAt:       now - 10,
+	}
+	require.NoError(t, db.Create(&delAsset).Error)
+
+	// Tick 1 with storage outage: neither asset transitions to final expired/deleted; files remain on disk.
+	reclaimed1, err1 := runExpiredAssetGCTickWithStorage(ctx, db, flakyStore, 10)
+	require.Error(t, err1)
+	assert.Equal(t, 0, reclaimed1)
+
+	var reloadedExp, reloadedDel Asset
+	require.NoError(t, db.First(&reloadedExp, expAsset.ID).Error)
+	require.NoError(t, db.First(&reloadedDel, delAsset.ID).Error)
+	assert.Equal(t, assetDeliveryStateExpiring, reloadedExp.DeliveryState)
+	assert.Equal(t, assetDeliveryStateDeleting, reloadedDel.DeliveryState)
+
+	// Tick 2 after storage recovers: both assets are physically deleted and finalized to expired/deleted.
+	flakyStore.failDelete = false
+	reclaimed2, err2 := runExpiredAssetGCTickWithStorage(ctx, db, flakyStore, 10)
+	require.NoError(t, err2)
+	assert.Equal(t, 2, reclaimed2)
+
+	require.NoError(t, db.First(&reloadedExp, expAsset.ID).Error)
+	require.NoError(t, db.First(&reloadedDel, delAsset.ID).Error)
+	assert.Equal(t, DeliveryStateExpired, reloadedExp.DeliveryState)
+	assert.Equal(t, DeliveryStateDeleted, reloadedDel.DeliveryState)
+	_, openErr := baseStore.Open(ctx, expKey)
+	assert.ErrorIs(t, openErr, ErrNotFound)
+	_, openErr = baseStore.Open(ctx, delKey)
+	assert.ErrorIs(t, openErr, ErrNotFound)
+
+	// 3. Scan cap: 105 pinned expired assets ahead of 1 reclaimable expired asset stop at maxScanned=100 for limit=2.
+	pinOp := Operation{
+		PublicID:       "op_gc_pin_cap",
+		RootRequestID:  "req_gc_pin_cap",
+		RequestID:      "req_gc_pin_cap",
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationType:  OperationImageGenerate,
+		RequestedModel: "img-model",
+		PayloadHash:    SHA256Hex("gc-pin-cap"),
+		ExecutionState: ExecStateOutcomeUnknown,
+		DeliveryState:  DeliveryStatePending,
+		FundingState:   FundingStateReconciliationRequired,
+		Version:        1,
+		CreatedAt:      now - 3600,
+		UpdatedAt:      now - 3600,
+	}
+	require.NoError(t, db.Create(&pinOp).Error)
+
+	for i := range 105 {
+		pub := fmt.Sprintf("ast_gc_pinned_%03d", i)
+		a := Asset{
+			PublicID:        pub,
+			OrganizationID:  1,
+			ProjectID:       1,
+			Kind:            AssetKindOutput,
+			Source:          AssetSourceUpload,
+			StorageBackend:  AssetStorageBackendLocal,
+			StorageKey:      "org_1/proj_1/" + pub,
+			MimeType:        "image/png",
+			SizeBytes:       8,
+			ValidationState: AssetValidationValidated,
+			DeliveryState:   DeliveryStateReady,
+			ExpiresAt:       now - 60,
+			Version:         1,
+			CreatedAt:       now - 3600,
+			UpdatedAt:       now - 3600,
+		}
+		require.NoError(t, db.Create(&a).Error)
+		require.NoError(t, db.Create(&OperationAsset{
+			OperationID: pinOp.ID,
+			AssetID:     a.ID,
+			Role:        OperationAssetRoleOutput,
+			Position:    i,
+			CreatedAt:   now - 3600,
+		}).Error)
+	}
+	tailAsset := Asset{
+		PublicID:        "ast_gc_after_cap",
+		OrganizationID:  1,
+		ProjectID:       1,
+		Kind:            AssetKindOutput,
+		Source:          AssetSourceUpload,
+		StorageBackend:  AssetStorageBackendLocal,
+		StorageKey:      "org_1/proj_1/ast_gc_after_cap",
+		MimeType:        "image/png",
+		SizeBytes:       8,
+		ValidationState: AssetValidationValidated,
+		DeliveryState:   DeliveryStateReady,
+		ExpiresAt:       now - 60,
+		Version:         1,
+		CreatedAt:       now - 3600,
+		UpdatedAt:       now - 3600,
+	}
+	require.NoError(t, db.Create(&tailAsset).Error)
+
+	reclaimedCap, errCap := runExpiredAssetGCTickWithStorage(ctx, db, baseStore, 2)
+	require.NoError(t, errCap)
+	assert.Equal(t, 0, reclaimedCap, "GC tick must stop at maxScanned=100 rather than scanning all pinned rows")
+	var reloadedTail Asset
+	require.NoError(t, db.First(&reloadedTail, tailAsset.ID).Error)
+	assert.Equal(t, DeliveryStateReady, reloadedTail.DeliveryState)
 }

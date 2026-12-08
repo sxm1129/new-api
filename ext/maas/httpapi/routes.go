@@ -161,7 +161,7 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 			orgs.GET("/:org", tenantH.getOrganization)
 			orgs.PATCH("/:org", tenantH.updateOrganization)
 			orgs.GET("/:org/members", tenantH.listOrganizationMembers)
-			orgs.POST("/:org/members", tenantH.addOrganizationMember)
+			orgs.POST("/:org/members", middleware.CriticalRateLimit(), tenantH.addOrganizationMember)
 			orgs.PATCH("/:org/members/:user", tenantH.updateOrganizationMember)
 			orgs.DELETE("/:org/members/:user", tenantH.removeOrganizationMember)
 			orgs.POST("/:org/transfer-ownership", tenantH.transferOwnership)
@@ -206,41 +206,41 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 		// A01–A07: Platform Admin Catalog & Capability Governance
 		admin := v1.Group("/admin")
 		{
-			canRead := RequirePlatformPermission(authz.MaaSCatalogRead)
+			canCatalogOrBillingRead := requireAnyPlatformPermission(authz.MaaSCatalogRead, authz.MaaSBillingRead)
 			canWrite := RequirePlatformPermission(authz.MaaSCatalogWrite)
 			canPublish := RequirePlatformPermission(authz.MaaSCatalogPublish)
 			canRevisionPatch := requireAnyPlatformPermission(authz.MaaSCatalogWrite, authz.MaaSBillingWrite)
 			canBindingPatch := requireAnyPlatformPermission(authz.MaaSCatalogWrite, authz.MaaSBillingWrite, authz.MaaSBillingPublish)
 
 			// A01: Model Products
-			admin.GET("/model-products", canRead, adminH.listProducts)
+			admin.GET("/model-products", canCatalogOrBillingRead, adminH.listProducts)
 			admin.POST("/model-products", canWrite, adminH.createProduct)
 			admin.PATCH("/model-products/:id", canWrite, adminH.updateProduct)
 
 			// A02: Catalog Models
-			admin.GET("/catalog-models", canRead, adminH.listCatalogModels)
+			admin.GET("/catalog-models", canCatalogOrBillingRead, adminH.listCatalogModels)
 			admin.POST("/catalog-models", canWrite, adminH.createCatalogModel)
-			admin.GET("/catalog-models/:id", canRead, adminH.getCatalogModel)
+			admin.GET("/catalog-models/:id", canCatalogOrBillingRead, adminH.getCatalogModel)
 			admin.PATCH("/catalog-models/:id", canWrite, adminH.updateCatalogModel)
 
 			// A03: Model Revisions
-			admin.GET("/catalog-models/:id/revisions", canRead, adminH.listRevisions)
+			admin.GET("/catalog-models/:id/revisions", canCatalogOrBillingRead, adminH.listRevisions)
 			admin.POST("/catalog-models/:id/revisions", canWrite, adminH.createRevision)
-			admin.GET("/model-revisions/:revision", canRead, adminH.getRevision)
+			admin.GET("/model-revisions/:revision", canCatalogOrBillingRead, adminH.getRevision)
 			admin.PATCH("/model-revisions/:revision", canRevisionPatch, adminH.updateRevision)
 
 			// A04: Endpoint Bindings
-			admin.GET("/model-revisions/:revision/bindings", canRead, adminH.listBindings)
+			admin.GET("/model-revisions/:revision/bindings", canCatalogOrBillingRead, adminH.listBindings)
 			admin.POST("/model-revisions/:revision/bindings", canWrite, adminH.createBinding)
 			admin.PATCH("/endpoint-bindings/:binding", canBindingPatch, adminH.updateBinding)
 			admin.POST("/bindings/:binding/contract-test", canPublish, adminH.runBindingContractTest)
 
 			// A05: Capability Verifications (Manual Attestation)
-			admin.GET("/endpoint-bindings/:binding/verifications", canRead, adminH.listVerifications)
+			admin.GET("/endpoint-bindings/:binding/verifications", canCatalogOrBillingRead, adminH.listVerifications)
 			admin.POST("/endpoint-bindings/:binding/verifications", canWrite, adminH.createManualAttestation)
 
 			// A06: Revision Readiness
-			admin.GET("/model-revisions/:revision/readiness", canRead, adminH.getRevisionReadiness)
+			admin.GET("/model-revisions/:revision/readiness", canCatalogOrBillingRead, adminH.getRevisionReadiness)
 
 			// A07: Publish Revision (Step-Up MFA + Publish Gate)
 			admin.POST("/model-revisions/:revision/publish", canPublish, adminH.publishRevision)
@@ -252,7 +252,7 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 
 			admin.POST("/organizations/:org/billing/deposits", canBillingWrite, billingH.createOrgDeposit)
 			admin.GET("/organizations", canBillingRead, billingH.listAdminOrganizations)
-			admin.GET("/channels", canRead, adminH.listChannels)
+			admin.GET("/channels", canCatalogOrBillingRead, adminH.listChannels)
 			admin.GET("/price-revisions", canBillingRead, billingH.listPriceRevisions)
 			admin.POST("/price-revisions", canBillingWrite, billingH.createPriceRevision)
 			admin.POST("/price-revisions/:price_rev/publish", canBillingPublish, billingH.publishPriceRevision)

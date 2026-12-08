@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	channelconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -85,9 +86,48 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		},
 	}
 
-	if len(request.Metadata) > 0 {
-		if err = json.Unmarshal(request.Metadata, &volcRequest); err != nil {
+	protectedApp := volcRequest.App
+	protectedText := volcRequest.Request.Text
+	protectedModel := volcRequest.Request.Model
+	protectedOperation := volcRequest.Request.Operation
+
+	if trimmedMeta := bytes.TrimSpace(request.Metadata); len(trimmedMeta) > 0 && !bytes.Equal(trimmedMeta, []byte("null")) {
+		var metaMap map[string]common.RawMessage
+		if err = common.Unmarshal(trimmedMeta, &metaMap); err != nil {
 			return nil, fmt.Errorf("error unmarshalling metadata to volcengine request: %w", err)
+		}
+		for k, rawVal := range metaMap {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "app", "text", "model", "operation":
+				return nil, fmt.Errorf("metadata must not specify protected field %q", k)
+			case "request":
+				trimmedReq := bytes.TrimSpace(rawVal)
+				if len(trimmedReq) > 0 && !bytes.Equal(trimmedReq, []byte("null")) {
+					var reqMap map[string]common.RawMessage
+					if err = common.Unmarshal(trimmedReq, &reqMap); err != nil {
+						return nil, fmt.Errorf("error unmarshalling metadata.request: %w", err)
+					}
+					for rk := range reqMap {
+						switch strings.ToLower(strings.TrimSpace(rk)) {
+						case "text", "model", "operation":
+							return nil, fmt.Errorf("metadata.request must not specify protected field %q", rk)
+						}
+					}
+				}
+			}
+		}
+		if err = common.Unmarshal(trimmedMeta, &volcRequest); err != nil {
+			return nil, fmt.Errorf("error unmarshalling metadata to volcengine request: %w", err)
+		}
+		if volcRequest.App != protectedApp ||
+			volcRequest.Request.Text != protectedText ||
+			volcRequest.Request.Model != protectedModel ||
+			volcRequest.Request.Operation != protectedOperation {
+			volcRequest.App = protectedApp
+			volcRequest.Request.Text = protectedText
+			volcRequest.Request.Model = protectedModel
+			volcRequest.Request.Operation = protectedOperation
+			return nil, errors.New("metadata must not overwrite protected volcengine fields")
 		}
 	}
 
@@ -97,7 +137,7 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		info.IsStream = true
 	}
 
-	jsonData, err := json.Marshal(volcRequest)
+	jsonData, err := common.Marshal(volcRequest)
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling volcengine request: %w", err)
 	}

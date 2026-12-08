@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,10 +10,14 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,6 +183,209 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Setenv("SQL_DSN", originalSQLDSN))
 		} else {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
+		}
+	})
+}
+
+func TestRunHostBindingContractTestLoadsChannelColumnsAndChecksKeysAndMappings(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+
+	const loginPluginSrc = `export const meta = {
+		apiVersion: 1,
+		key: "contract-login-plugin",
+		name: "Contract Login Plugin",
+		version: "1.0.0",
+		author: {name: "Test"},
+		relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat"}]
+	};
+	export function login() { return {type: "complete", credential: {token: "ok"}}; }`
+	loginPlugin, err := jsplugin.DefaultRegistry.Register(loginPluginSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(loginPlugin.Meta.Key) })
+
+	// (a) Keyless plugin-login channel passes because ch.Setting is loaded.
+	pluginSetting := `{"task_plugin_key":"contract-login-plugin"}`
+	pluginChannel := model.Channel{
+		Name:    "keyless-plugin-login",
+		Type:    constant.ChannelTypeTaskPlugin,
+		Status:  common.ChannelStatusEnabled,
+		Key:     "",
+		Models:  "plugin-chat-v1",
+		Setting: &pluginSetting,
+	}
+	require.NoError(t, model.DB.Create(&pluginChannel).Error)
+
+	resPlugin, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: pluginChannel.Id, UpstreamModel: "plugin-chat-v1"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resPlugin)
+	assert.True(t, resPlugin.Passed, resPlugin.Summary)
+
+	// (b) Model-mapping target value passes even when ch.Models only lists the alias.
+	mappingJSON := `{"public-alias":"upstream-real-model-2026"}`
+	mappedChannel := model.Channel{
+		Name:         "mapped-target-channel",
+		Type:         constant.ChannelTypeOpenAI,
+		Status:       common.ChannelStatusEnabled,
+		Key:          "sk-valid",
+		Models:       "public-alias",
+		ModelMapping: &mappingJSON,
+	}
+	require.NoError(t, model.DB.Create(&mappedChannel).Error)
+
+	resMapped, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: mappedChannel.Id, UpstreamModel: "upstream-real-model-2026"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resMapped)
+	assert.True(t, resMapped.Passed, resMapped.Summary)
+
+	// (c) Multi-key channel with all keys disabled fails because ch.ChannelInfo is loaded.
+	disabledMultiKey := model.Channel{
+		Name:   "all-disabled-multikey",
+		Type:   constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled,
+		Key:    "sk-key-0\nsk-key-1",
+		Models: "gpt-4o",
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 2,
+			MultiKeyStatusList: map[int]int{
+				0: common.ChannelStatusAutoDisabled,
+				1: common.ChannelStatusManuallyDisabled,
+			},
+		},
+	}
+	require.NoError(t, model.DB.Create(&disabledMultiKey).Error)
+
+	resDisabledKeys, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: disabledMultiKey.Id, UpstreamModel: "gpt-4o"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resDisabledKeys)
+	assert.False(t, resDisabledKeys.Passed)
+	assert.Contains(t, resDisabledKeys.Summary, "no enabled keys")
+}
+
+func TestMaaSModelsAndVideoRoutesEnforceRateLimitsBeforeAdmission(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}))
+	require.NoError(t, maas.MigrateMaaS(model.DB))
+	middleware.SetMaaSSchemaReady(true)
+	t.Cleanup(func() { middleware.SetMaaSSchemaReady(false) })
+
+	prevGlobalEnable := common.GlobalApiRateLimitEnable
+	prevGlobalNum := common.GlobalApiRateLimitNum
+	prevGlobalDur := common.GlobalApiRateLimitDuration
+	prevModelEnable := setting.ModelRequestRateLimitEnabled
+	prevModelCount := setting.ModelRequestRateLimitCount
+	prevModelSuccess := setting.ModelRequestRateLimitSuccessCount
+	prevModelDur := setting.ModelRequestRateLimitDurationMinutes
+	t.Cleanup(func() {
+		common.GlobalApiRateLimitEnable = prevGlobalEnable
+		common.GlobalApiRateLimitNum = prevGlobalNum
+		common.GlobalApiRateLimitDuration = prevGlobalDur
+		setting.ModelRequestRateLimitEnabled = prevModelEnable
+		setting.ModelRequestRateLimitCount = prevModelCount
+		setting.ModelRequestRateLimitSuccessCount = prevModelSuccess
+		setting.ModelRequestRateLimitDurationMinutes = prevModelDur
+	})
+
+	owner := model.User{Username: "maas-rate-owner", Status: common.UserStatusEnabled, Group: "default", Quota: 1000}
+	require.NoError(t, model.DB.Create(&owner).Error)
+	require.NoError(t, model.DB.Create(&model.Token{
+		UserId: owner.Id, Key: "legacyratetoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true,
+	}).Error)
+
+	ctx := context.Background()
+	tenantSvc := maas.NewTenantService(model.DB)
+	keySvc := maas.NewKeyService(model.DB)
+	org, err := tenantSvc.CreateOrganization(ctx, owner.Id, maas.CreateOrganizationInput{Name: "Rate Limit Org"})
+	require.NoError(t, err)
+	proj, err := tenantSvc.CreateProject(ctx, owner.Id, org.Organization.PublicID, maas.CreateProjectInput{Name: "Rate Limit Proj"})
+	require.NoError(t, err)
+	projectKey, err := keySvc.CreateProjectKey(ctx, owner.Id, proj.Project.PublicID, maas.CreateProjectKeyInput{Name: "rate-key"})
+	require.NoError(t, err)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+
+	t.Run("POST /v1/videos hits ModelRequestRateLimit before MaaSVideoAdmission", func(t *testing.T) {
+		common.GlobalApiRateLimitEnable = false
+		setting.ModelRequestRateLimitEnabled = true
+		setting.ModelRequestRateLimitCount = 1
+		setting.ModelRequestRateLimitSuccessCount = 0
+		setting.ModelRequestRateLimitDurationMinutes = 1
+
+		// 1st request passes ModelRequestRateLimit and reaches MaaSVideoAdmission (rejected with 400/403/404 because model is unpublished).
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"unpublished-video","prompt":"hi"}`))
+		req1.Header.Set("Authorization", "Bearer "+projectKey.RawKey)
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		engine.ServeHTTP(rec1, req1)
+		require.NotEqual(t, http.StatusTooManyRequests, rec1.Code)
+
+		// 2nd request is throttled with 429 by ModelRequestRateLimit BEFORE MaaSVideoAdmission runs.
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"unpublished-video","prompt":"hi"}`))
+		req2.Header.Set("Authorization", "Bearer "+projectKey.RawKey)
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		engine.ServeHTTP(rec2, req2)
+		assert.Equal(t, http.StatusTooManyRequests, rec2.Code, rec2.Body.String())
+	})
+
+	t.Run("GET /v1/models and GET /v1/videos/:task_id throttle bursts while legacy routes work cleanly", func(t *testing.T) {
+		setting.ModelRequestRateLimitEnabled = false
+		common.GlobalApiRateLimitEnable = true
+		common.GlobalApiRateLimitNum = 2
+		common.GlobalApiRateLimitDuration = 60
+
+		// Non-MaaS legacy /v1/models works cleanly within limit from IP 10.1.1.1.
+		legacyReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		legacyReq.RemoteAddr = "10.1.1.1:12345"
+		legacyReq.Header.Set("Authorization", "Bearer sk-legacyratetoken")
+		legacyRec := httptest.NewRecorder()
+		engine.ServeHTTP(legacyRec, legacyReq)
+		require.Equal(t, http.StatusOK, legacyRec.Code, legacyRec.Body.String())
+
+		// MaaS /v1/models from IP 10.1.1.2 allows 2 requests then throttles with 429 on 3rd.
+		for i := range 3 {
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			req.RemoteAddr = "10.1.1.2:12345"
+			req.Header.Set("Authorization", "Bearer "+projectKey.RawKey)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if i < 2 {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			} else {
+				assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+				assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+			}
+		}
+
+		// MaaS GET /v1/videos/:task_id from IP 10.1.1.3 allows 2 requests then throttles with 429 on 3rd.
+		for i := range 3 {
+			req := httptest.NewRequest(http.MethodGet, "/v1/videos/job_missing", nil)
+			req.RemoteAddr = "10.1.1.3:12345"
+			req.Header.Set("Authorization", "Bearer "+projectKey.RawKey)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if i < 2 {
+				require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			} else {
+				assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+				assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+			}
 		}
 	})
 }

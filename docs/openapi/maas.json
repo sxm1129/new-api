@@ -376,7 +376,7 @@
           "P1-Tenant"
         ],
         "operationId": "T06_addOrganizationMember",
-        "summary": "Add an existing registered user to the organization (owner/admin; cannot assign owner).",
+        "summary": "Add an existing registered user to the organization by user ID (platform administrator + org owner/admin; cannot assign owner).",
         "security": [
           {
             "SessionBearer": []
@@ -435,7 +435,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Direct member addition by numeric `user_id` requires platform administrator privileges (`role >= 10`) in addition to organization `owner`/`admin` authority, is protected by critical rate limiting, and returns a sanitized `400 invalid_input` (`unable to add member`) when the target user cannot be added to prevent account enumeration."
       }
     },
     "/api/maas/v1/organizations/{org}/members/{user}": {
@@ -513,7 +514,7 @@
           "P1-Tenant"
         ],
         "operationId": "T08_removeOrganizationMember",
-        "summary": "Revoke an organization member and cascade-revoke their project memberships (owner/admin; cannot remove owner).",
+        "summary": "Revoke an organization member or self-leave the organization and cascade-revoke project memberships (owner/admin, or self-leave for any non-owner member; cannot remove owner).",
         "security": [
           {
             "SessionBearer": []
@@ -565,7 +566,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Organization `owner`/`admin` managers may remove any non-owner member, and any active non-owner member (`admin`, `billing`, or `member`) may self-leave by targeting their own user ID (`actor_user_id == target_user_id`). Removing the organization owner is forbidden."
       }
     },
     "/api/maas/v1/organizations/{org}/transfer-ownership": {
@@ -1998,7 +2000,7 @@
           "P1-Admin"
         ],
         "operationId": "A01_listModelProducts",
-        "summary": "List model products (platform permission: maas.catalog:read).",
+        "summary": "List model products (platform permission: maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2066,7 +2068,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "post": {
         "tags": [
@@ -2204,7 +2207,7 @@
           "P1-Admin"
         ],
         "operationId": "A02_listCatalogModels",
-        "summary": "List catalog models for platform administration (maas.catalog:read).",
+        "summary": "List catalog models for platform administration (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2281,7 +2284,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "post": {
         "tags": [
@@ -2351,7 +2355,7 @@
           "P1-Admin"
         ],
         "operationId": "A02_getCatalogModel",
-        "summary": "Get a single catalog model by opaque public_id (maas.catalog:read).",
+        "summary": "Get a single catalog model by opaque public_id (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2400,7 +2404,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "patch": {
         "tags": [
@@ -2475,7 +2480,7 @@
           "P1-Admin"
         ],
         "operationId": "A03_listModelRevisions",
-        "summary": "List revisions belonging to a catalog model (maas.catalog:read).",
+        "summary": "List revisions belonging to a catalog model (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2530,7 +2535,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "post": {
         "tags": [
@@ -2605,7 +2611,7 @@
           "P1-Admin"
         ],
         "operationId": "A03_getModelRevision",
-        "summary": "Get a model revision by opaque public_id (maas.catalog:read).",
+        "summary": "Get a model revision by opaque public_id (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2654,14 +2660,15 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "patch": {
         "tags": [
           "P1-Admin"
         ],
         "operationId": "A03_updateModelRevision",
-        "summary": "Edit a draft revision and/or statically validate it to immutable 'validated' lifecycle via expected_version CAS (maas.catalog:write).",
+        "summary": "Update a revision's catalog fields, static validation, or sale pricing via expected_version CAS (maas.catalog:write or maas.billing:write).",
         "security": [
           {
             "SessionBearer": []
@@ -2720,7 +2727,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Enforces catalog/billing Separation of Duties: requires `maas.catalog:write` to edit `capability_schema`, `schema_version`, or trigger `validate`, and `maas.billing:write` to attach or update `sale_price_revision_id`."
       }
     },
     "/api/maas/v1/admin/model-revisions/{revision}/bindings": {
@@ -2729,7 +2737,7 @@
           "P1-Admin"
         ],
         "operationId": "A04_listEndpointBindings",
-        "summary": "List endpoint bindings attached to a model revision (maas.catalog:read).",
+        "summary": "List endpoint bindings attached to a model revision (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -2784,7 +2792,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "post": {
         "tags": [
@@ -2859,7 +2868,7 @@
           "P1-Admin"
         ],
         "operationId": "A04_updateEndpointBinding",
-        "summary": "Update an endpoint binding's scenarios, route, or status via expected_version CAS (maas.catalog:write).",
+        "summary": "Update an endpoint binding's catalog route/status or billing pricing/subsidy fields via expected_version CAS (maas.catalog:write, maas.billing:write, or maas.billing:publish).",
         "security": [
           {
             "SessionBearer": []
@@ -2918,7 +2927,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Enforces catalog/billing Separation of Duties: requires `maas.catalog:write` for catalog fields (`operation_scenarios`, `channel_id`, `upstream_model`, `protocol`, `plugin_version_id`, `provider_namespace_hash`, `execution_config`, `status`), `maas.billing:write` for `cost_price_revision_id` and `max_cost_per_operation`, and `maas.billing:publish` for `subsidy_approved`."
       }
     },
     "/api/maas/v1/admin/bindings/{binding}/contract-test": {
@@ -2995,7 +3005,7 @@
           "P1-Admin"
         ],
         "operationId": "A05_listCapabilityVerifications",
-        "summary": "List append-only capability verification evidence records for an endpoint binding (maas.catalog:read).",
+        "summary": "List append-only capability verification evidence records for an endpoint binding (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -3050,7 +3060,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       },
       "post": {
         "tags": [
@@ -3125,7 +3136,7 @@
           "P1-Admin"
         ],
         "operationId": "A06_getRevisionReadiness",
-        "summary": "Evaluate schema, route, evidence, pricing, funding, and delivery readiness for a model revision (maas.catalog:read).",
+        "summary": "Evaluate schema, route, evidence, pricing, funding, and delivery readiness for a model revision (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -3174,7 +3185,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       }
     },
     "/api/maas/v1/admin/model-revisions/{revision}/publish": {
@@ -4655,7 +4667,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Creates a USD Stripe Checkout Session for an active organization whose billing account uses `USD`. Organizations with non-USD billing accounts are rejected with `400 invalid_input`."
       }
     },
     "/api/maas/v1/admin/organizations": {
@@ -4737,7 +4750,7 @@
           "P1-Admin"
         ],
         "operationId": "A17_listAdminChannels",
-        "summary": "List lightweight host channels for admin endpoint-binding pickers (maas.catalog:read).",
+        "summary": "List lightweight host channels for admin endpoint-binding pickers (maas.catalog:read or maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -4798,7 +4811,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Accessible to admins holding either `maas.catalog:read` or `maas.billing:read`."
       }
     },
     "/maas/v1/assets/upload-intents": {
@@ -6276,7 +6290,7 @@
             "description": "Filter by vendor account identifier.",
             "schema": {
               "type": "string",
-              "maxLength": 128
+              "maxLength": 96
             }
           },
           {
@@ -6592,7 +6606,8 @@
           "503": {
             "$ref": "#/components/responses/MaaSUnavailable"
           }
-        }
+        },
+        "description": "Resolves omitted `currency` from the target organization's `BillingAccount` (falling back to `USD` if none exists), pre-validates org status, currency, business_key intent, and legacy user balance before consuming the single-use `X-Security-Proof` (`maas.billing.migrate`) bound to `{ organization_id, amount_quota, legacy_user_id, funding_source }`."
       }
     }
   },
@@ -6614,7 +6629,7 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-Security-Proof",
-        "description": "Single-use step-up security verification proof issued strictly to verified browser sessions (PATs are explicitly denied in service/access_token_scope.go). Required for:\n- T09 (`maas.org.transfer_ownership`): exact context `{\"organization_id\": \"<org_public_id>\", \"target_user_id\": <int>}`\n- K02 (`maas.key.create`): exact context `{\"project_id\": \"<prj_public_id>\", \"name\": \"<trimmed_name>\"}`\n- P2+ A07 (`maas.catalog.publish`): exact context `{\"revision_id\": \"<rev_public_id>\"}` (not required in P1 because A07 unconditionally returns 409 pricing_not_ready)\n- P6 (`maas.billing.vendor.approve`): exact context `{\"item_id\": \"<vri_public_id>\", \"decision\": \"<approve|reject>\"}`\n- P6 (`maas.billing.migrate`): exact context `{\"organization_id\": \"<org_public_id>\", \"amount_quota\": <int>}`"
+        "description": "Single-use step-up security verification proof issued strictly to verified browser sessions (PATs are explicitly denied in service/access_token_scope.go). Required for:\n- T09 (`maas.org.transfer_ownership`): exact context `{\"organization_id\": \"<org_public_id>\", \"target_user_id\": <int>}`\n- K02 (`maas.key.create`): exact context `{\"project_id\": \"<prj_public_id>\", \"name\": \"<trimmed_name>\"}`\n- P2+ A07 (`maas.catalog.publish`): exact context `{\"revision_id\": \"<rev_public_id>\"}` (not required in P1 because A07 unconditionally returns 409 pricing_not_ready)\n- P6 (`maas.billing.vendor.approve`): exact context `{\"item_id\": \"<vri_public_id>\", \"decision\": \"<approve|reject>\"}`\n- P6 (`maas.billing.migrate`): exact context `{\"organization_id\": \"<org_public_id>\", \"amount_quota\": <int>, \"legacy_user_id\": <int>, \"funding_source\": \"<legacy_paid|legacy_grant>\"}`"
       }
     },
     "parameters": {
@@ -8573,6 +8588,7 @@
           "protocol",
           "plugin_version_id",
           "provider_namespace_hash",
+          "execution_config",
           "config_fingerprint",
           "status",
           "version",
@@ -8616,6 +8632,10 @@
           "provider_namespace_hash": {
             "type": "string",
             "maxLength": 64
+          },
+          "execution_config": {
+            "type": "string",
+            "description": "Canonical JSON object string of binding execution configuration."
           },
           "config_fingerprint": {
             "type": "string",
@@ -11724,6 +11744,7 @@
         "required": [
           "organization_id",
           "catalog_model_id",
+          "currency",
           "sale_quota",
           "cost_quota",
           "adjustment_quota",
@@ -11743,6 +11764,10 @@
           },
           "requested_model": {
             "type": "string"
+          },
+          "currency": {
+            "type": "string",
+            "example": "USD"
           },
           "binding_ids": {
             "type": "array",
@@ -11780,6 +11805,43 @@
           }
         }
       },
+      "MarginSummaryCurrencyTotal": {
+        "type": "object",
+        "required": [
+          "currency",
+          "total_sale_quota",
+          "total_cost_quota",
+          "total_adjustment_quota",
+          "total_margin_quota",
+          "record_count"
+        ],
+        "properties": {
+          "currency": {
+            "type": "string",
+            "example": "USD"
+          },
+          "total_sale_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_cost_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_adjustment_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_margin_quota": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "record_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "MarginSummaryReport": {
         "type": "object",
         "required": [
@@ -11790,7 +11852,10 @@
           "total_adjustment_quota",
           "total_margin_quota",
           "items",
-          "negative_margin_items"
+          "negative_margin_items",
+          "truncated",
+          "mixed_currency",
+          "totals_by_currency"
         ],
         "properties": {
           "from_unix": {
@@ -11800,6 +11865,21 @@
           "to_unix": {
             "type": "integer",
             "format": "int64"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the query reached the row scan limit and aggregates may be incomplete."
+          },
+          "mixed_currency": {
+            "type": "boolean",
+            "description": "True when results span multiple currencies; top-level scalar totals are zeroed and callers must read totals_by_currency."
+          },
+          "totals_by_currency": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MarginSummaryCurrencyTotal"
+            },
+            "description": "Per-currency gross margin totals sorted by currency code."
           },
           "total_sale_quota": {
             "type": "integer",
@@ -13838,16 +13918,28 @@
           "actual_image_count": {
             "type": "integer",
             "format": "int32",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 10,
-            "description": "Optional actual delivered image count used for settlement of image.* operations when decision is confirm_succeeded_settle (1-10)."
+            "description": "Optional actual delivered image count used for settlement of image.* operations when decision is confirm_succeeded_settle (1-10; 0 defaults to reserved image count)."
           },
           "actual_characters": {
             "type": "integer",
             "format": "int64",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 100000,
-            "description": "Optional actual delivered character count used for settlement of audio.speech / audio.synthesize operations when decision is confirm_succeeded_settle (1-100000)."
+            "description": "Optional actual delivered character count used for settlement of audio.speech / audio.synthesize operations when decision is confirm_succeeded_settle (1-100000; 0 defaults to reserved character count)."
+          },
+          "actual_prompt_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Optional actual prompt token count used when settling outcome_unknown language operations (chat.completions / responses.create); when omitted/0, recovers captured usage from the settlement_failed outbox payload."
+          },
+          "actual_completion_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Optional actual completion token count used when settling outcome_unknown language operations (chat.completions / responses.create); when omitted/0, recovers captured usage from the settlement_failed outbox payload."
           },
           "output_urls": {
             "type": "array",
@@ -13904,6 +13996,7 @@
           "total_operations",
           "gross_sales_quota",
           "refunds_and_adjustments_quota",
+          "uncovered_quota",
           "net_sales_quota",
           "deposits_quota",
           "opening_balance_quota",
@@ -14117,6 +14210,7 @@
           "total_operations",
           "gross_sales_quota",
           "refunds_and_adjustments_quota",
+          "uncovered_quota",
           "net_sales_quota",
           "deposits_quota",
           "opening_balance_quota",
@@ -14134,6 +14228,12 @@
           "refunds_and_adjustments_quota": {
             "type": "integer",
             "format": "int64"
+          },
+          "uncovered_quota": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "Total uncovered quota accumulated during the billing period."
           },
           "net_sales_quota": {
             "type": "integer",
@@ -14349,7 +14449,7 @@
         "properties": {
           "vendor_account": {
             "type": "string",
-            "maxLength": 128
+            "maxLength": 96
           },
           "period_key": {
             "type": "string",
@@ -14357,7 +14457,7 @@
           },
           "import_batch_key": {
             "type": "string",
-            "maxLength": 128
+            "maxLength": 76
           },
           "currency": {
             "type": "string",
@@ -14781,7 +14881,7 @@
           },
           "evidence_note": {
             "type": "string",
-            "maxLength": 65535
+            "maxLength": 4096
           },
           "expected_version": {
             "type": "integer",
@@ -14850,11 +14950,12 @@
           },
           "responsible_party": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 4096
           },
           "reference_note": {
             "type": "string",
-            "maxLength": 65535
+            "maxLength": 4096
           }
         }
       },

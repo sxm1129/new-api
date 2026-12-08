@@ -3,6 +3,7 @@ package maas
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -13,6 +14,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+var errStatementVersionRace = errors.New("monthly statement version changed concurrently")
 
 const (
 	maxStatementTimezoneLen = 64
@@ -241,11 +244,8 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 		return nil, err
 	}
 
-	currency := strings.ToUpper(strings.TrimSpace(input.Currency))
-	if currency == "" {
-		currency = "USD"
-	}
-	if len(currency) > maxStatementCurrencyLen {
+	rawCurrency := strings.ToUpper(strings.TrimSpace(input.Currency))
+	if len(rawCurrency) > maxStatementCurrencyLen {
 		return nil, fmt.Errorf("%w: currency exceeds %d characters", ErrInvalidInput, maxStatementCurrencyLen)
 	}
 
@@ -258,105 +258,86 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 		return nil, fmt.Errorf("%w: cutoff_watermark_at must be >= period_start_at", ErrInvalidInput)
 	}
 
+	const maxSealAttempts = 3
 	var result MonthlyStatementView
-	for attempt := range 2 {
+	for attempt := range maxSealAttempts {
+		var (
+			org                 Organization
+			currency            string
+			expectedVersion     int
+			earlyReplay         bool
+			saleCharges         []ChargeRecord
+			billingOps          []BillingOperation
+			uncoveredQuota      int64
+			openingBalanceQuota int64
+			closingBalanceQuota int64
+		)
+
+		// Phase 1: Lock-free REPEATABLE READ read-only snapshot transaction so concurrent ledger
+		// commits cannot cause read-skew while Organization and BillingAccount remain completely
+		// unlocked for inference and billing traffic.
 		err = db.Transaction(func(tx *gorm.DB) error {
-			var org Organization
-			if err := lockForUpdate(tx).Where("id = ?", input.OrganizationID).First(&org).Error; err != nil {
+			if err := tx.Select("id", "name").Where("id = ?", input.OrganizationID).First(&org).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					return ErrNotFound
 				}
 				return fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
 			}
 
-			// Lock BillingAccount (if it exists) before reading charge records, billing operations,
-			// and ledger entries so PostgreSQL READ COMMITTED cannot observe read-skew across
-			// concurrent ledger commits. Follows global lock order: Organization -> BillingAccount.
 			var acct BillingAccount
-			acctErr := lockForUpdate(tx).Where("organization_id = ?", org.ID).First(&acct).Error
+			acctErr := tx.Select("id", "currency").Where("organization_id = ?", org.ID).First(&acct).Error
 			if acctErr != nil && !errors.Is(acctErr, gorm.ErrRecordNotFound) {
 				return fmt.Errorf("%w: load billing account: %v", ErrMaaSUnavailable, acctErr)
 			}
 
+			acctCurr := ""
+			if acctErr == nil {
+				acctCurr = strings.ToUpper(strings.TrimSpace(acct.Currency))
+				if acctCurr == "" {
+					acctCurr = "USD"
+				}
+			}
+			currency = rawCurrency
+			if currency == "" {
+				if acctCurr != "" {
+					currency = acctCurr
+				} else {
+					currency = "USD"
+				}
+			}
+
 			var existingStatements []MonthlyStatement
-			if err := lockForUpdate(tx).
-				Where("organization_id = ? AND period_key = ? AND currency = ?", org.ID, periodKey, currency).
+			if err := tx.Where("organization_id = ? AND period_key = ? AND currency = ?", org.ID, periodKey, currency).
 				Order("statement_version DESC").
 				Find(&existingStatements).Error; err != nil {
 				return fmt.Errorf("%w: load existing monthly statements: %v", ErrMaaSUnavailable, err)
 			}
 
-			nextVersion := 1
+			expectedVersion = 1
 			for i := range existingStatements {
 				st := &existingStatements[i]
-				if st.StatementVersion >= nextVersion {
-					nextVersion = st.StatementVersion + 1
+				if st.StatementVersion >= expectedVersion {
+					expectedVersion = st.StatementVersion + 1
 				}
 				if st.Status == StatementStatusSealed && st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
 					result = toMonthlyStatementView(st, true)
+					earlyReplay = true
 					return nil
-				}
-			}
-
-			// Supersede any prior sealed version for this (org, period, currency) when sealing at a new watermark.
-			if len(existingStatements) > 0 {
-				if err := tx.Model(&MonthlyStatement{}).
-					Where("organization_id = ? AND period_key = ? AND currency = ? AND status = ?", org.ID, periodKey, currency, StatementStatusSealed).
-					Update("status", StatementStatusSuperseded).Error; err != nil {
-					return fmt.Errorf("%w: supersede prior monthly statement: %v", ErrMaaSUnavailable, err)
 				}
 			}
 
 			// Aggregate primary customer sale ChargeRecords within [periodStartAt, periodEndAt) and <= cutoffWatermark.
 			// Procurement cost/adjustment ChargeRecords are strictly excluded from customer statements.
-			// Project only lightweight columns (omitting usage_snapshot/price_snapshot TEXT blobs) while holding locks.
-			var saleCharges []ChargeRecord
 			if err := tx.Select("id", "public_id", "operation_id", "project_id", "amount_quota", "created_at").
 				Where(
-					"organization_id = ? AND currency = ? AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
-					org.ID, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
+					"organization_id = ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD')) AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
+					org.ID, currency, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
 				).Order("created_at ASC, id ASC").Find(&saleCharges).Error; err != nil {
 				return fmt.Errorf("%w: load sale charge records: %v", ErrMaaSUnavailable, err)
 			}
 
-			var (
-				grossSalesQuota int64
-				totalOperations int64
-			)
-			seenOps := make(map[int64]struct{}, len(saleCharges))
-			projectOps := make(map[int64]map[int64]struct{})
-			projectGross := make(map[int64]int64)
-			lineItems := make([]canonicalStatementLineItem, 0, len(saleCharges))
-
-			for _, ch := range saleCharges {
-				grossSalesQuota += ch.AmountQuota
-				if ch.OperationID > 0 {
-					if _, exists := seenOps[ch.OperationID]; !exists {
-						seenOps[ch.OperationID] = struct{}{}
-						totalOperations++
-					}
-					if projectOps[ch.ProjectID] == nil {
-						projectOps[ch.ProjectID] = make(map[int64]struct{})
-					}
-					projectOps[ch.ProjectID][ch.OperationID] = struct{}{}
-				} else {
-					totalOperations++
-				}
-				projectGross[ch.ProjectID] += ch.AmountQuota
-				lineItems = append(lineItems, canonicalStatementLineItem{
-					Kind:        "sale",
-					RecordID:    ch.PublicID,
-					OperationID: ch.OperationID,
-					ProjectID:   ch.ProjectID,
-					AmountQuota: ch.AmountQuota,
-					CreatedAt:   ch.CreatedAt,
-				})
-			}
-
 			// Aggregate applied and partially applied (reconciliation_required) customer BillingOperations
 			// (deposits, service refunds, and payment reversals) in the period up to watermark.
-			// Project only lightweight columns (omitting metadata TEXT blobs) while holding locks.
-			var billingOps []BillingOperation
 			if err := tx.Select("id", "public_id", "operation_id", "type", "applied_quota", "currency", "created_at").
 				Where(
 					"organization_id = ? AND state IN ? AND type IN ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
@@ -368,50 +349,6 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 					cutoffWatermark,
 				).Order("created_at ASC, id ASC").Find(&billingOps).Error; err != nil {
 				return fmt.Errorf("%w: load billing operations: %v", ErrMaaSUnavailable, err)
-			}
-
-			var (
-				depositsQuota              int64
-				refundsAndAdjustmentsQuota int64
-			)
-			for _, bop := range billingOps {
-				opCurr := strings.ToUpper(strings.TrimSpace(bop.Currency))
-				if opCurr == "" {
-					opCurr = "USD"
-				}
-				if opCurr != currency {
-					continue
-				}
-				switch bop.Type {
-				case BillingOpTypeDeposit:
-					depositsQuota += bop.AppliedQuota
-					lineItems = append(lineItems, canonicalStatementLineItem{
-						Kind:        "deposit",
-						RecordID:    bop.PublicID,
-						AmountQuota: bop.AppliedQuota,
-						CreatedAt:   bop.CreatedAt,
-					})
-				case BillingOpTypeAdjustment, BillingOpTypeChargeback:
-					// Payment reversals debit the wallet (AvailableDelta = -AppliedQuota),
-					// reducing net deposits rather than net sales.
-					depositsQuota -= bop.AppliedQuota
-					lineItems = append(lineItems, canonicalStatementLineItem{
-						Kind:        bop.Type,
-						RecordID:    bop.PublicID,
-						OperationID: bop.OperationID,
-						AmountQuota: -bop.AppliedQuota,
-						CreatedAt:   bop.CreatedAt,
-					})
-				case BillingOpTypeRefund:
-					refundsAndAdjustmentsQuota += bop.AppliedQuota
-					lineItems = append(lineItems, canonicalStatementLineItem{
-						Kind:        bop.Type,
-						RecordID:    bop.PublicID,
-						OperationID: bop.OperationID,
-						AmountQuota: -bop.AppliedQuota,
-						CreatedAt:   bop.CreatedAt,
-					})
-				}
 			}
 
 			// Query uncovered shortfall quota from settled capture BillingOperations in the period
@@ -436,106 +373,219 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 				Scan(&uncoveredAgg).Error; err != nil {
 				return fmt.Errorf("%w: aggregate uncovered capture quota: %v", ErrMaaSUnavailable, err)
 			}
-			uncoveredQuota := uncoveredAgg.UncoveredQuota
-
-			netSalesQuota := grossSalesQuota - refundsAndAdjustmentsQuota - uncoveredQuota
+			uncoveredQuota = uncoveredAgg.UncoveredQuota
 
 			// Derive OpeningBalanceQuota and ClosingBalanceQuota from append-only LedgerEntry snapshots.
-			var (
-				openingBalanceQuota int64
-				closingBalanceQuota int64
-			)
-			if acctErr == nil {
-				acctCurr := strings.ToUpper(strings.TrimSpace(acct.Currency))
-				if acctCurr == "" {
-					acctCurr = "USD"
+			if acctErr == nil && acctCurr == currency {
+				var openingEntry LedgerEntry
+				openErr := tx.Select("available_after", "reserved_after").
+					Where("account_id = ? AND created_at < ?", acct.ID, periodStartAt).
+					Order("entry_seq DESC").
+					First(&openingEntry).Error
+				if openErr != nil && !errors.Is(openErr, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: load opening ledger entry: %v", ErrMaaSUnavailable, openErr)
 				}
-				if acctCurr == currency {
-					var openingEntry LedgerEntry
-					openErr := tx.Where("account_id = ? AND created_at < ?", acct.ID, periodStartAt).
-						Order("entry_seq DESC").
-						First(&openingEntry).Error
-					if openErr != nil && !errors.Is(openErr, gorm.ErrRecordNotFound) {
-						return fmt.Errorf("%w: load opening ledger entry: %v", ErrMaaSUnavailable, openErr)
-					}
-					if openErr == nil {
-						openingBalanceQuota = openingEntry.AvailableAfter + openingEntry.ReservedAfter
-					}
+				if openErr == nil {
+					openingBalanceQuota = openingEntry.AvailableAfter + openingEntry.ReservedAfter
+				}
 
-					var closingEntry LedgerEntry
-					closeErr := tx.Where("account_id = ? AND created_at < ? AND created_at <= ?", acct.ID, periodEndAt, cutoffWatermark).
-						Order("entry_seq DESC").
-						First(&closingEntry).Error
-					if closeErr != nil && !errors.Is(closeErr, gorm.ErrRecordNotFound) {
-						return fmt.Errorf("%w: load closing ledger entry: %v", ErrMaaSUnavailable, closeErr)
-					}
-					if closeErr == nil {
-						closingBalanceQuota = closingEntry.AvailableAfter + closingEntry.ReservedAfter
-					} else {
-						closingBalanceQuota = openingBalanceQuota
-					}
+				var closingEntry LedgerEntry
+				closeErr := tx.Select("available_after", "reserved_after").
+					Where("account_id = ? AND created_at < ? AND created_at <= ?", acct.ID, periodEndAt, cutoffWatermark).
+					Order("entry_seq DESC").
+					First(&closingEntry).Error
+				if closeErr != nil && !errors.Is(closeErr, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: load closing ledger entry: %v", ErrMaaSUnavailable, closeErr)
+				}
+				if closeErr == nil {
+					closingBalanceQuota = closingEntry.AvailableAfter + closingEntry.ReservedAfter
+				} else {
+					closingBalanceQuota = openingBalanceQuota
 				}
 			}
+			return nil
+		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		if earlyReplay {
+			return &result, nil
+		}
 
-			// Build deterministic project breakdown sorted by ProjectID ASC.
-			projectBreakdown := make([]canonicalStatementProjectBreakdown, 0, len(projectGross))
-			for pid, gross := range projectGross {
-				projectBreakdown = append(projectBreakdown, canonicalStatementProjectBreakdown{
-					ProjectID:       pid,
-					OperationCount:  int64(len(projectOps[pid])),
-					GrossSalesQuota: gross,
+		// Phase 2: Pure in-memory aggregation and bounded canonical JSON marshaling outside any DB transaction.
+		var (
+			grossSalesQuota int64
+			totalOperations int64
+		)
+		seenOps := make(map[int64]struct{}, len(saleCharges))
+		projectOps := make(map[int64]map[int64]struct{})
+		projectGross := make(map[int64]int64)
+		lineItems := make([]canonicalStatementLineItem, 0, len(saleCharges)+len(billingOps))
+
+		for _, ch := range saleCharges {
+			grossSalesQuota += ch.AmountQuota
+			if ch.OperationID > 0 {
+				if _, exists := seenOps[ch.OperationID]; !exists {
+					seenOps[ch.OperationID] = struct{}{}
+					totalOperations++
+				}
+				if projectOps[ch.ProjectID] == nil {
+					projectOps[ch.ProjectID] = make(map[int64]struct{})
+				}
+				projectOps[ch.ProjectID][ch.OperationID] = struct{}{}
+			} else {
+				totalOperations++
+			}
+			projectGross[ch.ProjectID] += ch.AmountQuota
+			lineItems = append(lineItems, canonicalStatementLineItem{
+				Kind:        "sale",
+				RecordID:    ch.PublicID,
+				OperationID: ch.OperationID,
+				ProjectID:   ch.ProjectID,
+				AmountQuota: ch.AmountQuota,
+				CreatedAt:   ch.CreatedAt,
+			})
+		}
+
+		var (
+			depositsQuota              int64
+			refundsAndAdjustmentsQuota int64
+		)
+		for _, bop := range billingOps {
+			opCurr := strings.ToUpper(strings.TrimSpace(bop.Currency))
+			if opCurr == "" {
+				opCurr = "USD"
+			}
+			if opCurr != currency {
+				continue
+			}
+			switch bop.Type {
+			case BillingOpTypeDeposit:
+				depositsQuota += bop.AppliedQuota
+				lineItems = append(lineItems, canonicalStatementLineItem{
+					Kind:        "deposit",
+					RecordID:    bop.PublicID,
+					AmountQuota: bop.AppliedQuota,
+					CreatedAt:   bop.CreatedAt,
+				})
+			case BillingOpTypeAdjustment, BillingOpTypeChargeback:
+				// Payment reversals debit the wallet (AvailableDelta = -AppliedQuota),
+				// reducing net deposits rather than net sales.
+				depositsQuota -= bop.AppliedQuota
+				lineItems = append(lineItems, canonicalStatementLineItem{
+					Kind:        bop.Type,
+					RecordID:    bop.PublicID,
+					OperationID: bop.OperationID,
+					AmountQuota: -bop.AppliedQuota,
+					CreatedAt:   bop.CreatedAt,
+				})
+			case BillingOpTypeRefund:
+				refundsAndAdjustmentsQuota += bop.AppliedQuota
+				lineItems = append(lineItems, canonicalStatementLineItem{
+					Kind:        bop.Type,
+					RecordID:    bop.PublicID,
+					OperationID: bop.OperationID,
+					AmountQuota: -bop.AppliedQuota,
+					CreatedAt:   bop.CreatedAt,
 				})
 			}
-			slices.SortFunc(projectBreakdown, func(a, b canonicalStatementProjectBreakdown) int {
-				return cmp.Compare(a.ProjectID, b.ProjectID)
-			})
+		}
 
-			// Sort line items deterministically by CreatedAt ASC, Kind ASC, RecordID ASC.
-			slices.SortFunc(lineItems, func(a, b canonicalStatementLineItem) int {
-				if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
-					return c
-				}
-				if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.RecordID, b.RecordID)
-			})
+		netSalesQuota := grossSalesQuota - refundsAndAdjustmentsQuota - uncoveredQuota
 
-			doc := canonicalStatementDocument{
-				SchemaVersion:     "v1",
-				OrganizationID:    org.ID,
-				OrganizationName:  org.Name,
-				PeriodKey:         periodKey,
-				Currency:          currency,
-				StatementVersion:  nextVersion,
-				BusinessTimezone:  tzName,
-				PeriodStartAt:     periodStartAt,
-				PeriodEndAt:       periodEndAt,
-				CutoffWatermarkAt: cutoffWatermark,
-				Summary: canonicalStatementSummary{
-					TotalOperations:            totalOperations,
-					GrossSalesQuota:            grossSalesQuota,
-					RefundsAndAdjustmentsQuota: refundsAndAdjustmentsQuota,
-					UncoveredQuota:             uncoveredQuota,
-					NetSalesQuota:              netSalesQuota,
-					DepositsQuota:              depositsQuota,
-					OpeningBalanceQuota:        openingBalanceQuota,
-					ClosingBalanceQuota:        closingBalanceQuota,
-				},
-				ProjectBreakdown: projectBreakdown,
-				LineItems:        lineItems,
-				TotalLineItems:   len(lineItems),
+		// Build deterministic project breakdown sorted by ProjectID ASC.
+		projectBreakdown := make([]canonicalStatementProjectBreakdown, 0, len(projectGross))
+		for pid, gross := range projectGross {
+			projectBreakdown = append(projectBreakdown, canonicalStatementProjectBreakdown{
+				ProjectID:       pid,
+				OperationCount:  int64(len(projectOps[pid])),
+				GrossSalesQuota: gross,
+			})
+		}
+		slices.SortFunc(projectBreakdown, func(a, b canonicalStatementProjectBreakdown) int {
+			return cmp.Compare(a.ProjectID, b.ProjectID)
+		})
+
+		// Sort line items deterministically by CreatedAt ASC, Kind ASC, RecordID ASC.
+		slices.SortFunc(lineItems, func(a, b canonicalStatementLineItem) int {
+			if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.RecordID, b.RecordID)
+		})
+
+		doc := canonicalStatementDocument{
+			SchemaVersion:     "v1",
+			OrganizationID:    org.ID,
+			OrganizationName:  org.Name,
+			PeriodKey:         periodKey,
+			Currency:          currency,
+			StatementVersion:  expectedVersion,
+			BusinessTimezone:  tzName,
+			PeriodStartAt:     periodStartAt,
+			PeriodEndAt:       periodEndAt,
+			CutoffWatermarkAt: cutoffWatermark,
+			Summary: canonicalStatementSummary{
+				TotalOperations:            totalOperations,
+				GrossSalesQuota:            grossSalesQuota,
+				RefundsAndAdjustmentsQuota: refundsAndAdjustmentsQuota,
+				UncoveredQuota:             uncoveredQuota,
+				NetSalesQuota:              netSalesQuota,
+				DepositsQuota:              depositsQuota,
+				OpeningBalanceQuota:        openingBalanceQuota,
+				ClosingBalanceQuota:        closingBalanceQuota,
+			},
+			ProjectBreakdown: projectBreakdown,
+			LineItems:        lineItems,
+			TotalLineItems:   len(lineItems),
+		}
+
+		canonicalPayload, err := marshalBoundedStatementPayload(&doc)
+		if err != nil {
+			return nil, err
+		}
+		contentSHA256 := SHA256Hex(canonicalPayload)
+
+		pubID, err := NewPublicID(PrefixStatement)
+		if err != nil {
+			return nil, fmt.Errorf("%w: generate statement id: %v", ErrMaaSUnavailable, err)
+		}
+
+		// Phase 3: Short write transaction locking only MonthlyStatement rows for (org, period, currency)
+		// to verify idempotency, supersede prior versions, and insert the new statement.
+		err = db.Transaction(func(tx *gorm.DB) error {
+			var lockedStatements []MonthlyStatement
+			if err := lockForUpdate(tx).
+				Where("organization_id = ? AND period_key = ? AND currency = ?", org.ID, periodKey, currency).
+				Order("statement_version DESC").
+				Find(&lockedStatements).Error; err != nil {
+				return fmt.Errorf("%w: load existing monthly statements: %v", ErrMaaSUnavailable, err)
 			}
 
-			canonicalPayload, err := marshalBoundedStatementPayload(&doc)
-			if err != nil {
-				return err
+			actualNextVersion := 1
+			for i := range lockedStatements {
+				st := &lockedStatements[i]
+				if st.StatementVersion >= actualNextVersion {
+					actualNextVersion = st.StatementVersion + 1
+				}
+				if st.Status == StatementStatusSealed && st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
+					result = toMonthlyStatementView(st, true)
+					return nil
+				}
 			}
-			contentSHA256 := SHA256Hex(canonicalPayload)
+			if actualNextVersion != expectedVersion {
+				return errStatementVersionRace
+			}
 
-			pubID, err := NewPublicID(PrefixStatement)
-			if err != nil {
-				return fmt.Errorf("%w: generate statement id: %v", ErrMaaSUnavailable, err)
+			if len(lockedStatements) > 0 {
+				if err := tx.Model(&MonthlyStatement{}).
+					Where("organization_id = ? AND period_key = ? AND currency = ? AND status = ?", org.ID, periodKey, currency, StatementStatusSealed).
+					Update("status", StatementStatusSuperseded).Error; err != nil {
+					return fmt.Errorf("%w: supersede prior monthly statement: %v", ErrMaaSUnavailable, err)
+				}
 			}
 
 			stmt := MonthlyStatement{
@@ -543,7 +593,7 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 				OrganizationID:             org.ID,
 				PeriodKey:                  periodKey,
 				Currency:                   currency,
-				StatementVersion:           nextVersion,
+				StatementVersion:           expectedVersion,
 				BusinessTimezone:           tzName,
 				PeriodStartAt:              periodStartAt,
 				PeriodEndAt:                periodEndAt,
@@ -572,7 +622,7 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 		if err == nil {
 			return &result, nil
 		}
-		if attempt == 0 && isUniqueConstraintError(err) {
+		if attempt < maxSealAttempts-1 && (errors.Is(err, errStatementVersionRace) || isUniqueConstraintError(err)) {
 			continue
 		}
 		return nil, err

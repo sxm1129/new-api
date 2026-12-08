@@ -1,0 +1,80 @@
+package volcengine
+
+import (
+	"encoding/json"
+	"io"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestConvertAudioRequestProtectsAppAndRequestFieldsFromMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+
+	newInfo := func() *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeAudioSpeech,
+			OriginModelName: "volc-tts-v1",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ApiKey: "app123|tok456",
+			},
+		}
+	}
+
+	t.Run("allows benign audio and extra_param metadata while keeping protected fields", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := newInfo()
+		reader, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+			Model:          "volc-tts-v1",
+			Input:          "hello world",
+			Voice:          "alloy",
+			ResponseFormat: "mp3",
+			Metadata:       json.RawMessage(`{"audio":{"emotion":"happy","enable_emotion":true},"request":{"text_type":"ssml"}}`),
+		})
+		require.NoError(t, err)
+		raw, err := io.ReadAll(reader)
+		require.NoError(t, err)
+
+		var out VolcengineTTSRequest
+		require.NoError(t, common.Unmarshal(raw, &out))
+		assert.Equal(t, "app123", out.App.AppID)
+		assert.Equal(t, "tok456", out.App.Token)
+		assert.Equal(t, "volcano_tts", out.App.Cluster)
+		assert.Equal(t, "hello world", out.Request.Text)
+		assert.Equal(t, "volc-tts-v1", out.Request.Model)
+		assert.Equal(t, "submit", out.Request.Operation)
+		assert.Equal(t, "ssml", out.Request.TextType)
+		assert.Equal(t, "happy", out.Audio.Emotion)
+		assert.True(t, info.IsStream)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		metadata string
+	}{
+		{name: "request.text overwrite", metadata: `{"request":{"text":"spoofed 500k payload"}}`},
+		{name: "request.TEXT case-folded overwrite", metadata: `{"Request":{"TEXT":"spoofed"}}`},
+		{name: "request.model overwrite", metadata: `{"request":{"model":"expensive-tts"}}`},
+		{name: "request.operation overwrite", metadata: `{"request":{"operation":"query"}}`},
+		{name: "app credential overwrite", metadata: `{"app":{"appid":"evil","token":"evil","cluster":"other"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			_, err := adaptor.ConvertAudioRequest(c, newInfo(), dto.AudioRequest{
+				Model:    "volc-tts-v1",
+				Input:    "a",
+				Metadata: json.RawMessage(tc.metadata),
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "protected")
+		})
+	}
+}

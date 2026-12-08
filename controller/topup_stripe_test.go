@@ -542,6 +542,78 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 		assert.Equal(t, capturedForm.Get("client_reference_id"), capturedForm.Get("payment_intent_data[metadata][maas_org_reference_id]"))
 	})
 
+	t.Run("non-USD billing account blocked on checkout creation and audited on USD webhook mismatch", func(t *testing.T) {
+		eurOrg := maas.Organization{
+			PublicID:    "org_stripe_eur_acct_1",
+			Name:        "EUR MaaS Org",
+			OwnerUserID: 303,
+			Status:      maas.StatusActive,
+			Version:     1,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		require.NoError(t, db.Create(&eurOrg).Error)
+		eurAcct := maas.BillingAccount{
+			PublicID:       "acct_stripe_eur_1",
+			OrganizationID: eurOrg.ID,
+			Currency:       "EUR",
+			AvailableQuota: 1_000_000,
+			NextEntrySeq:   1,
+			Status:         maas.BillingAccountStatusActive,
+			Version:        1,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		require.NoError(t, db.Create(&eurAcct).Error)
+
+		calledStripe := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calledStripe = true
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		oldBackend := stripe.GetBackend(stripe.APIBackend)
+		stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+			URL: stripe.String(srv.URL),
+		}))
+		t.Cleanup(func() {
+			stripe.SetBackend(stripe.APIBackend, oldBackend)
+		})
+
+		_, _, err := CreateMaaSOrgStripeCheckoutSession(
+			context.Background(),
+			eurOrg.PublicID,
+			eurOrg.Name,
+			0,
+			25.0,
+			"",
+			"",
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, maas.ErrInvalidInput)
+		assert.Contains(t, err.Error(), "USD billing accounts only")
+		assert.False(t, calledStripe, "must reject non-USD org before calling Stripe API")
+
+		// USD webhook arriving for an EUR billing account is rejected cleanly and audited in PaymentEvent without crediting balance.
+		mismatchPayload := `{"id":"evt_maas_usd_to_eur_1","type":"checkout.session.completed","data":{"object":{"id":"cs_maas_usd_to_eur_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_eur_acct_1"}}}}`
+		rec := sendWebhook(mismatchPayload)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		var pe maas.PaymentEvent
+		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_usd_to_eur_1").First(&pe).Error)
+		assert.Equal(t, maas.PaymentEventStateFailed, pe.State)
+		assert.Equal(t, eurOrg.ID, pe.OrganizationID)
+		assert.Equal(t, int64(5_000_000), pe.AmountQuota)
+		assert.Equal(t, "10.00", pe.SourceAmount)
+		assert.Contains(t, pe.ErrorMessage, "currency mismatch")
+		assert.Contains(t, pe.ErrorMessage, "EUR")
+
+		var eurAcctAfter maas.BillingAccount
+		require.NoError(t, db.Where("organization_id = ?", eurOrg.ID).First(&eurAcctAfter).Error)
+		assert.Equal(t, int64(1_000_000), eurAcctAfter.AvailableQuota)
+	})
+
 	t.Run("out-of-order reversal before billing account exists returns 500 for Stripe retry", func(t *testing.T) {
 		noAcctOrg := maas.Organization{
 			PublicID:    "org_stripe_no_acct_1",

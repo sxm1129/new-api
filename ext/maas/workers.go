@@ -1723,7 +1723,27 @@ func handleAssetTransferOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc 
 	}
 
 	now := time.Now().UTC().Unix()
-	if asset.DeliveryState == DeliveryStateReady || asset.DeliveryState == DeliveryStateDeleted || asset.DeliveryState == DeliveryStateExpired {
+	if asset.DeliveryState == DeliveryStateReady ||
+		asset.DeliveryState == DeliveryStateDeleted ||
+		asset.DeliveryState == DeliveryStateExpired ||
+		asset.DeliveryState == assetDeliveryStateDeleting ||
+		asset.DeliveryState == assetDeliveryStateExpiring {
+		if asset.DeliveryState != DeliveryStateReady {
+			// Best-effort cleanup of any storage object left by a prior aborted transfer attempt.
+			key := strings.TrimSpace(asset.StorageKey)
+			if key == "" {
+				key = fmt.Sprintf("org_%d/prj_%d/%s", asset.OrganizationID, asset.ProjectID, asset.PublicID)
+			}
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			delErr := DefaultAssetStorage().Delete(delCtx, key)
+			cancel()
+			if delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
+				if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, fmt.Sprintf("cleanup orphaned transfer object %s: %v", key, delErr), 0); failErr != nil {
+					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+				}
+				return false, nil
+			}
+		}
 		if payload.OperationID > 0 {
 			var updatedOp *Operation
 			if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1797,16 +1817,25 @@ func handleAssetTransferOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc 
 		return false, nil
 	}
 
-	var updatedOp *Operation
+	var (
+		updatedOp            *Operation
+		cleanupOrphanStorage bool
+	)
 	if err := db.WithContext(settleCtx).Transaction(func(tx *gorm.DB) error {
 		var lockedAsset Asset
 		if err := lockForUpdate(tx).Where("id = ?", asset.ID).First(&lockedAsset).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
+				cleanupOrphanStorage = true
 				return nil
 			}
 			return fmt.Errorf("%w: lock asset %d: %v", ErrMaaSUnavailable, asset.ID, err)
 		}
-		if lockedAsset.DeliveryState == DeliveryStateDeleted || lockedAsset.DeliveryState == DeliveryStateExpired {
+		if lockedAsset.DeliveryState == DeliveryStateDeleted ||
+			lockedAsset.DeliveryState == DeliveryStateExpired ||
+			lockedAsset.DeliveryState == assetDeliveryStateDeleting ||
+			lockedAsset.DeliveryState == assetDeliveryStateExpiring ||
+			lockedAsset.DeletedAt > 0 {
+			cleanupOrphanStorage = true
 			return nil
 		}
 		updateRes := tx.Model(&Asset{}).
@@ -1839,6 +1868,17 @@ func handleAssetTransferOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc 
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 		}
 		return false, nil
+	}
+	if cleanupOrphanStorage && storage != nil && storageKey != "" {
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(settleCtx), 5*time.Second)
+		delErr := storage.Delete(delCtx, storageKey)
+		cancel()
+		if delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
+			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, fmt.Sprintf("cleanup orphaned transfer object %s: %v", storageKey, delErr), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, nil
+		}
 	}
 	if updatedOp != nil {
 		InvalidateJobStatusCache(settleCtx, updatedOp.OrganizationID, updatedOp.ProjectID, updatedOp.PublicID)
@@ -1959,11 +1999,17 @@ func recomputeOperationDeliveryStateTx(tx *gorm.DB, opID, now int64) (*Operation
 	return &op, nil
 }
 
-// RunExpiredAssetGCTick reclaims expired private media assets whose retention window has elapsed,
-// skipping any asset still referenced by a non-terminal or outcome_unknown Operation.
-// Storage deletion uses a detached timeout context so shutdown cancellation does not leak files,
-// and missing storage objects (os.ErrNotExist) are treated as already deleted.
+// RunExpiredAssetGCTick reclaims expired private media assets whose retention window has elapsed
+// and retries any crash/failure-interrupted expiring/deleting assets, skipping any asset still
+// referenced by a non-terminal or outcome_unknown Operation.
+// Storage deletion runs strictly outside DB transactions using a detached timeout context;
+// delivery_state only transitions to final expired/deleted AFTER storage.Delete succeeds (or os.ErrNotExist),
+// so transient storage errors are automatically retried on the next tick with zero permanent leaks.
 func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
+	return runExpiredAssetGCTickWithStorage(ctx, db, DefaultAssetStorage(), limit)
+}
+
+func runExpiredAssetGCTickWithStorage(ctx context.Context, db *gorm.DB, storage AssetStorage, limit int) (int, error) {
 	if db == nil {
 		return 0, ErrMaaSUnavailable
 	}
@@ -1982,22 +2028,28 @@ func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, er
 		ExecStateFailed,
 		ExecStateCancelled,
 	}
-	storage := DefaultAssetStorage()
+	maxScanned := max(limit*5, 100)
 
 	var (
 		reclaimed int
+		scanned   int
 		errs      []error
 		lastID    int64
 	)
-	for reclaimed < limit {
+	for reclaimed < limit && scanned < maxScanned {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
 		var expiredAssets []Asset
 		if err := db.WithContext(ctx).
-			Where("id > ? AND expires_at > 0 AND expires_at <= ? AND delivery_state NOT IN ? AND deleted_at = 0",
-				lastID, now, []string{DeliveryStateExpired, DeliveryStateDeleted}).
+			Where(
+				"id > ? AND (delivery_state IN ? OR (expires_at > 0 AND expires_at <= ? AND delivery_state NOT IN ? AND deleted_at = 0))",
+				lastID,
+				[]string{assetDeliveryStateExpiring, assetDeliveryStateDeleting},
+				now,
+				[]string{DeliveryStateExpired, DeliveryStateDeleted},
+			).
 			Order("id ASC").
 			Limit(limit).
 			Find(&expiredAssets).Error; err != nil {
@@ -2009,17 +2061,21 @@ func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, er
 
 		for _, asset := range expiredAssets {
 			lastID = asset.ID
-			if reclaimed >= limit {
+			if reclaimed >= limit || scanned >= maxScanned {
 				break
 			}
 			if err := ctx.Err(); err != nil {
 				errs = append(errs, err)
 				break
 			}
+			scanned++
 
 			var (
-				updated    bool
-				storageKey string
+				shouldDelete      bool
+				storageKey        string
+				intermediateState string
+				targetFinalState  string
+				claimedVersion    int64
 			)
 			txErr := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 				var locked Asset
@@ -2029,10 +2085,26 @@ func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, er
 					}
 					return err
 				}
-				if locked.DeletedAt > 0 || locked.DeliveryState == DeliveryStateExpired || locked.DeliveryState == DeliveryStateDeleted {
+				switch locked.DeliveryState {
+				case DeliveryStateExpired, DeliveryStateDeleted:
+					return nil
+				case assetDeliveryStateDeleting:
+					shouldDelete = true
+					storageKey = strings.TrimSpace(locked.StorageKey)
+					intermediateState = assetDeliveryStateDeleting
+					targetFinalState = DeliveryStateDeleted
+					claimedVersion = locked.Version
+					return nil
+				case assetDeliveryStateExpiring:
+					shouldDelete = true
+					storageKey = strings.TrimSpace(locked.StorageKey)
+					intermediateState = assetDeliveryStateExpiring
+					targetFinalState = DeliveryStateExpired
+					claimedVersion = locked.Version
 					return nil
 				}
-				if locked.ExpiresAt <= 0 || locked.ExpiresAt > now {
+
+				if locked.DeletedAt > 0 || locked.ExpiresAt <= 0 || locked.ExpiresAt > now {
 					return nil
 				}
 				var txActiveRefCount int64
@@ -2048,7 +2120,7 @@ func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, er
 				res := tx.Model(&Asset{}).
 					Where("id = ? AND version = ?", locked.ID, locked.Version).
 					Updates(map[string]any{
-						"delivery_state": DeliveryStateExpired,
+						"delivery_state": assetDeliveryStateExpiring,
 						"version":        locked.Version + 1,
 						"updated_at":     now,
 					})
@@ -2056,27 +2128,48 @@ func RunExpiredAssetGCTick(ctx context.Context, db *gorm.DB, limit int) (int, er
 					return res.Error
 				}
 				if res.RowsAffected > 0 {
-					updated = true
+					shouldDelete = true
 					storageKey = strings.TrimSpace(locked.StorageKey)
+					intermediateState = assetDeliveryStateExpiring
+					targetFinalState = DeliveryStateExpired
+					claimedVersion = locked.Version + 1
 				}
 				return nil
 			})
 			if txErr != nil {
-				errs = append(errs, fmt.Errorf("mark expired asset %d: %w", asset.ID, txErr))
+				errs = append(errs, fmt.Errorf("claim expired asset %d: %w", asset.ID, txErr))
 				continue
 			}
-			if !updated {
+			if !shouldDelete {
 				continue
 			}
 			if storage != nil && storageKey != "" {
 				delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				delErr := storage.Delete(delCtx, storageKey)
+				stagingDelErr := storage.Delete(delCtx, storageKey+".staging")
 				cancel()
-				if delErr != nil && !errors.Is(delErr, os.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("delete expired asset %d object: %w", asset.ID, delErr))
+				if (delErr != nil && !errors.Is(delErr, os.ErrNotExist)) || (stagingDelErr != nil && !errors.Is(stagingDelErr, os.ErrNotExist)) {
+					errs = append(errs, fmt.Errorf("delete expired asset %d object: %v / %v", asset.ID, delErr, stagingDelErr))
+					continue
 				}
 			}
-			reclaimed++
+
+			finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			finRes := db.WithContext(finCtx).Model(&Asset{}).
+				Where("id = ? AND delivery_state = ? AND version = ?", asset.ID, intermediateState, claimedVersion).
+				Updates(map[string]any{
+					"delivery_state": targetFinalState,
+					"version":        claimedVersion + 1,
+					"updated_at":     now,
+				})
+			cancel()
+			if finRes.Error != nil {
+				errs = append(errs, fmt.Errorf("finalize %s asset %d: %w", targetFinalState, asset.ID, finRes.Error))
+				continue
+			}
+			if finRes.RowsAffected > 0 {
+				reclaimed++
+			}
 		}
 		if len(expiredAssets) < limit {
 			break

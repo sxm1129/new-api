@@ -3,6 +3,8 @@ package maas
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -781,4 +783,124 @@ func TestVendorReconciliation_MigrateLegacyBalanceAtomicTxAndPostCommit(t *testi
 	assert.True(t, res2.Replayed)
 	assert.Equal(t, 1, txDebitCalls, "replay must not re-run txDebiter")
 	assert.Equal(t, 1, postCommitCalls, "replay must not re-run postCommit")
+}
+
+func TestVendorReconciliation_SummarySQLAggregateLargeSetColumnBoundsAndNonUSDMigration(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	now := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	vrecSvc := NewVendorReconciliationService(db, func() time.Time { return now })
+
+	// 1. Validate MySQL 5.7.8 767B composite index column width limits (vendor_account<=96, import_batch_key<=76).
+	_, err := vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:  strings.Repeat("v", 97),
+		PeriodKey:      "2026-11",
+		ImportBatchKey: "batch-ok",
+		Items:          []VendorBillLineInput{{LineKey: "l1", VendorCostQuota: 10}},
+	})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:  "vendor-ok",
+		PeriodKey:      "2026-11",
+		ImportBatchKey: strings.Repeat("b", 77),
+		Items:          []VendorBillLineInput{{LineKey: "l1", VendorCostQuota: 10}},
+	})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	// 2. Summary SQL aggregate across 600 operations (exceeding old 500 chunk size) with populated TEXT blobs.
+	const opCount = 600
+	ops := make([]Operation, 0, opCount)
+	for i := range opCount {
+		ops = append(ops, Operation{
+			PublicID:          fmt.Sprintf("op_vrec_sum_%04d", i),
+			RootRequestID:     fmt.Sprintf("req_vrec_sum_%04d", i),
+			RequestID:         fmt.Sprintf("req_vrec_sum_%04d", i),
+			OrganizationID:    1,
+			ProjectID:         1,
+			OperationType:     OperationChat,
+			Scenario:          DefaultScenario,
+			RequestedModel:    "gpt-summary-bulk",
+			PayloadHash:       SHA256Hex(fmt.Sprintf("bulk-%d", i)),
+			AdmissionSnapshot: strings.Repeat("x", 1024),
+			CreatedAt:         now.Unix() + int64(i),
+			UpdatedAt:         now.Unix() + int64(i),
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&ops, 200).Error)
+
+	charges := make([]ChargeRecord, 0, opCount)
+	for i, op := range ops {
+		charges = append(charges, ChargeRecord{
+			PublicID:       fmt.Sprintf("chg_vrec_sum_%04d", i),
+			BusinessKey:    fmt.Sprintf("cost:vrec:bulk:%d", i),
+			RecordType:     ChargeTypeCost,
+			OrganizationID: 1,
+			ProjectID:      1,
+			OperationID:    op.ID,
+			AmountQuota:    100,
+			Currency:       "USD",
+			UsageSnapshot:  strings.Repeat("u", 1024),
+			PriceSnapshot:  strings.Repeat("p", 1024),
+			CreatedAt:      now.Unix() + int64(i),
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&charges, 200).Error)
+
+	batch, err := vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:    strings.Repeat("a", 96),
+		PeriodKey:        "2026-11",
+		ImportBatchKey:   strings.Repeat("k", 76),
+		Currency:         "USD",
+		ImportedByUserID: 9001,
+		Items: []VendorBillLineInput{
+			{
+				LineKey:         "line-bulk-summary",
+				MatchMode:       VendorMatchModeSummary,
+				ModelName:       "gpt-summary-bulk",
+				VendorCostQuota: opCount * 100,
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, VendorBatchStatusMatched, batch.Status)
+	assert.Equal(t, 1, batch.MatchedItems)
+	assert.Equal(t, int64(opCount*100), batch.TotalInternalCostQuota)
+	assert.Equal(t, int64(0), batch.TotalVarianceQuota)
+
+	// 3. MigrateLegacyBalance with omitted currency inherits non-USD billing account currency.
+	eurOrg := Organization{
+		PublicID:    "org_eur_legacy_mig",
+		Name:        "EUR Legacy Org",
+		OwnerUserID: 950,
+		CreatedAt:   now.Unix(),
+		UpdatedAt:   now.Unix(),
+	}
+	require.NoError(t, db.Create(&eurOrg).Error)
+	eurAcct := BillingAccount{
+		PublicID:       "acct_eur_legacy_mig",
+		OrganizationID: eurOrg.ID,
+		Currency:       "EUR",
+		Status:         BillingAccountStatusActive,
+		NextEntrySeq:   1,
+		Version:        1,
+		CreatedAt:      now.Unix(),
+		UpdatedAt:      now.Unix(),
+	}
+	require.NoError(t, db.Create(&eurAcct).Error)
+	require.NoError(t, db.Model(&Organization{}).Where("id = ?", eurOrg.ID).Update("billing_account_id", eurAcct.ID).Error)
+
+	migRes, err := vrecSvc.MigrateLegacyBalance(ctx, MigrateLegacyBalanceInput{
+		OrganizationID:   eurOrg.ID,
+		LegacyUserID:     951,
+		AmountQuota:      4200,
+		FundingSource:    LegacyFundingSourcePaid,
+		ResponsibleParty: "finance-ops",
+		ActorUserID:      9001,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "EUR", migRes.Currency)
+	assert.Equal(t, int64(4200), migRes.AvailableAfter)
 }

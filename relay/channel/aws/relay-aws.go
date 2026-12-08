@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -178,7 +179,8 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.
 func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeReq any) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) &&
+		!service.HasMaaSAdmittedOperation(c) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body for pass-through fail")
@@ -275,6 +277,19 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	stream := awsResp.GetStream()
 	defer stream.Close()
 
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+	sseHeadersSet := false
+	ensureSSEHeaders := func() {
+		if !sseHeadersSet && c != nil {
+			helper.SetEventStreamHeaders(c)
+			sseHeadersSet = true
+		}
+	}
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+
 	claudeInfo := &claude.ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
 		Created:      common.GetTimestamp(),
@@ -283,6 +298,8 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 		Usage:        &dto.Usage{},
 	}
 
+	hasDeliveredOutput := false
+	var streamErr *types.NewAPIError
 	events := stream.Events()
 streamLoop:
 	for {
@@ -300,21 +317,58 @@ streamLoop:
 			switch v := event.(type) {
 			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
 				info.SetFirstResponseTime()
-				respErr := claude.HandleStreamResponseData(c, info, claudeInfo, string(v.Value.Bytes))
+				var chunkEnvelope struct {
+					Type string `json:"type"`
+				}
+				if err := common.Unmarshal(v.Value.Bytes, &chunkEnvelope); err != nil || chunkEnvelope.Type != "error" {
+					ensureSSEHeaders()
+				}
+				delivered, respErr := claude.HandleStreamResponseChunk(c, info, claudeInfo, string(v.Value.Bytes))
+				if delivered {
+					hasDeliveredOutput = true
+				}
 				if respErr != nil {
-					return respErr, nil
+					streamErr = respErr
+					break streamLoop
 				}
 			case *bedrockruntimeTypes.UnknownUnionMember:
 				fmt.Println(common.LogText("unknown tag: %v", v.Tag))
-				return types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest), nil
+				streamErr = types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest)
+				break streamLoop
 			default:
 				fmt.Println(common.LogText("union is nil or unknown type"))
-				return types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest), nil
+				streamErr = types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest)
+				break streamLoop
 			}
 		}
 	}
 
+	if streamErr == nil && requestContext.Err() == nil {
+		if sErr := stream.Err(); sErr != nil {
+			streamErr = newAwsInvokeError(requestContext, sErr, "InvokeModelWithResponseStream")
+		} else if ctx.Err() != nil {
+			streamErr = newAwsInvokeError(requestContext, ctx.Err(), "InvokeModelWithResponseStream")
+		}
+	}
+
 	_ = stream.Close()
+	if streamErr != nil {
+		if !hasDeliveredOutput {
+			info.StreamStatus.MarkResponseFailed()
+			info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), streamErr.ToOpenAIError().Type, streamErr.StatusCode)
+			return streamErr, nil
+		}
+		ensureSSEHeaders()
+		claude.HandleMidStreamError(c, info, claudeInfo, streamErr)
+		return nil, claudeInfo.Usage
+	}
+
+	if requestContext.Err() != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+	ensureSSEHeaders()
 	claude.HandleStreamFinalResponse(c, info, claudeInfo)
 	return nil, claudeInfo.Usage
 }

@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -568,6 +570,24 @@ func (h *adminHandler) publishRevision(c *gin.Context) {
 	rev, err := h.svc.ValidateRevisionPublishPreconditions(c.Request.Context(), revisionPublicID, req.ExpectedVersion)
 	if err != nil {
 		writeError(c, err)
+		return
+	}
+
+	readiness, err := h.svc.GetRevisionReadiness(c.Request.Context(), rev.PublicID, 0)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if slices.Contains(readiness.NotReadyReasons, maas.ReasonPricingNotReady) {
+		writeError(c, maas.ErrPublishPricingNotReady)
+		return
+	}
+	if slices.Contains(readiness.NotReadyReasons, maas.ReasonPriceInversion) {
+		writeError(c, maas.ErrPriceInversion)
+		return
+	}
+	if len(readiness.NotReadyReasons) > 0 {
+		writeError(c, fmt.Errorf("%w: revision %s not ready for publication (%s)", maas.ErrCatalogConflict, rev.PublicID, strings.Join(readiness.NotReadyReasons, ", ")))
 		return
 	}
 

@@ -220,17 +220,29 @@ type MarginSummaryItem struct {
 	RecordCount      int64   `json:"record_count"`
 }
 
+// MarginSummaryCurrencyTotal aggregates sale, cost, adjustment, and gross margin totals for a single currency.
+type MarginSummaryCurrencyTotal struct {
+	Currency             string `json:"currency"`
+	TotalSaleQuota       int64  `json:"total_sale_quota"`
+	TotalCostQuota       int64  `json:"total_cost_quota"`
+	TotalAdjustmentQuota int64  `json:"total_adjustment_quota"`
+	TotalMarginQuota     int64  `json:"total_margin_quota"`
+	RecordCount          int64  `json:"record_count"`
+}
+
 // MarginSummaryReport summarizes commercial gross margin and negative-margin alerts over [FromUnix, ToUnix).
 type MarginSummaryReport struct {
-	FromUnix             int64               `json:"from_unix"`
-	ToUnix               int64               `json:"to_unix"`
-	Truncated            bool                `json:"truncated"`
-	TotalSaleQuota       int64               `json:"total_sale_quota"`
-	TotalCostQuota       int64               `json:"total_cost_quota"`
-	TotalAdjustmentQuota int64               `json:"total_adjustment_quota"`
-	TotalMarginQuota     int64               `json:"total_margin_quota"`
-	Items                []MarginSummaryItem `json:"items"`
-	NegativeMarginItems  []MarginSummaryItem `json:"negative_margin_items"`
+	FromUnix             int64                        `json:"from_unix"`
+	ToUnix               int64                        `json:"to_unix"`
+	Truncated            bool                         `json:"truncated"`
+	MixedCurrency        bool                         `json:"mixed_currency"`
+	TotalSaleQuota       int64                        `json:"total_sale_quota"`
+	TotalCostQuota       int64                        `json:"total_cost_quota"`
+	TotalAdjustmentQuota int64                        `json:"total_adjustment_quota"`
+	TotalMarginQuota     int64                        `json:"total_margin_quota"`
+	TotalsByCurrency     []MarginSummaryCurrencyTotal `json:"totals_by_currency"`
+	Items                []MarginSummaryItem          `json:"items"`
+	NegativeMarginItems  []MarginSummaryItem          `json:"negative_margin_items"`
 }
 
 type pricingProbeScenario struct {
@@ -1120,8 +1132,8 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 
 	var maxOutTokens int64
 	if in.MaxTokens != nil {
-		if *in.MaxTokens < 0 || *in.MaxTokens > tokenCeiling {
-			return nil, fmt.Errorf("%w: max_tokens %d must be between 0 and %d", ErrInvalidInput, *in.MaxTokens, tokenCeiling)
+		if *in.MaxTokens <= 0 || *in.MaxTokens > tokenCeiling {
+			return nil, fmt.Errorf("%w: max_tokens %d must be between 1 and %d", ErrInvalidInput, *in.MaxTokens, tokenCeiling)
 		}
 		maxOutTokens = *in.MaxTokens
 	} else if schemaMaxTokens > 0 {
@@ -1257,6 +1269,7 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 	}
 	var records []ChargeRecord
 	if err := s.db.WithContext(ctx).
+		Select("id", "organization_id", "operation_id", "attempt_id", "record_type", "amount_quota", "currency").
 		Where("created_at >= ? AND created_at < ?", fromUnix, toUnix).
 		Order("id ASC").
 		Limit(rowLimit + 1).
@@ -1301,10 +1314,12 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 	}
 
 	buckets := make(map[bucketKey]*bucketAgg)
+	currencyTotals := make(map[string]*MarginSummaryCurrencyTotal)
 	report := &MarginSummaryReport{
 		FromUnix:            fromUnix,
 		ToUnix:              toUnix,
 		Truncated:           truncated,
+		TotalsByCurrency:    make([]MarginSummaryCurrencyTotal, 0),
 		Items:               make([]MarginSummaryItem, 0),
 		NegativeMarginItems: make([]MarginSummaryItem, 0),
 	}
@@ -1346,20 +1361,42 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 			agg.bindingSet[attempt.BindingID] = struct{}{}
 		}
 
+		ct, ok := currencyTotals[currency]
+		if !ok {
+			ct = &MarginSummaryCurrencyTotal{Currency: currency}
+			currencyTotals[currency] = ct
+		}
+		ct.RecordCount++
+
 		switch rec.RecordType {
 		case ChargeTypeSale:
 			agg.item.SaleQuota += rec.AmountQuota
-			report.TotalSaleQuota += rec.AmountQuota
+			ct.TotalSaleQuota += rec.AmountQuota
 		case ChargeTypeCost:
 			agg.item.CostQuota += rec.AmountQuota
-			report.TotalCostQuota += rec.AmountQuota
+			ct.TotalCostQuota += rec.AmountQuota
 		case ChargeTypeAdjustment:
 			agg.item.AdjustmentQuota += rec.AmountQuota
-			report.TotalAdjustmentQuota += rec.AmountQuota
+			ct.TotalAdjustmentQuota += rec.AmountQuota
 		}
 	}
 
-	report.TotalMarginQuota = report.TotalSaleQuota - report.TotalCostQuota - report.TotalAdjustmentQuota
+	for _, ct := range currencyTotals {
+		ct.TotalMarginQuota = ct.TotalSaleQuota - ct.TotalCostQuota - ct.TotalAdjustmentQuota
+		report.TotalsByCurrency = append(report.TotalsByCurrency, *ct)
+	}
+	slices.SortFunc(report.TotalsByCurrency, func(a, b MarginSummaryCurrencyTotal) int {
+		return cmp.Compare(a.Currency, b.Currency)
+	})
+	if len(report.TotalsByCurrency) == 1 {
+		only := report.TotalsByCurrency[0]
+		report.TotalSaleQuota = only.TotalSaleQuota
+		report.TotalCostQuota = only.TotalCostQuota
+		report.TotalAdjustmentQuota = only.TotalAdjustmentQuota
+		report.TotalMarginQuota = only.TotalMarginQuota
+	} else if len(report.TotalsByCurrency) > 1 {
+		report.MixedCurrency = true
+	}
 
 	for _, agg := range buckets {
 		if len(agg.bindingSet) > 0 {
@@ -1550,7 +1587,10 @@ func (s *PricingService) loadOperationsByIDs(ctx context.Context, idSet map[int6
 	for start := 0; start < len(ids); start += maxSQLInChunkSize {
 		end := min(start+maxSQLInChunkSize, len(ids))
 		var chunk []Operation
-		if err := s.db.WithContext(ctx).Where("id IN ?", ids[start:end]).Find(&chunk).Error; err != nil {
+		if err := s.db.WithContext(ctx).
+			Select("id", "catalog_model_id", "requested_model").
+			Where("id IN ?", ids[start:end]).
+			Find(&chunk).Error; err != nil {
 			return nil, err
 		}
 		for _, op := range chunk {
@@ -1573,7 +1613,10 @@ func (s *PricingService) loadAttemptsByIDs(ctx context.Context, idSet map[int64]
 	for start := 0; start < len(ids); start += maxSQLInChunkSize {
 		end := min(start+maxSQLInChunkSize, len(ids))
 		var chunk []OperationAttempt
-		if err := s.db.WithContext(ctx).Where("id IN ?", ids[start:end]).Find(&chunk).Error; err != nil {
+		if err := s.db.WithContext(ctx).
+			Select("id", "binding_id").
+			Where("id IN ?", ids[start:end]).
+			Find(&chunk).Error; err != nil {
 			return nil, err
 		}
 		for _, att := range chunk {

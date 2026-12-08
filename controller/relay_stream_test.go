@@ -16,6 +16,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -24,8 +26,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
@@ -322,4 +326,98 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	_, err := c.Writer.WriteString("data: done\n\n")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
+}
+
+func TestRelayMidStreamErrorDoesNotPolluteRouteHealth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	originalSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() {
+		constant.StreamingTimeout = originalTimeout
+		operation_setting.SelfUseModeEnabled = originalSelfUse
+	})
+	service.InitHttpClient()
+	service.ResetSmartRouterForTest()
+	t.Cleanup(service.ResetSmartRouterForTest)
+
+	fetchSettings := system_setting.GetFetchSetting()
+	previousFetchSettings := *fetchSettings
+	fetchSettings.AllowPrivateIp = true
+	fetchSettings.AllowedPorts = []string{"1-65535"}
+	t.Cleanup(func() { *fetchSettings = previousFetchSettings })
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousRedisEnabled := common.RedisEnabled
+	previousMainDB := common.MainDatabaseType()
+	previousLogDBType := common.LogDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.Channel{}, &model.Token{}, &model.Log{}))
+	model.DB, model.LOG_DB = database, database
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.RedisEnabled = previousRedisEnabled
+		common.SetDatabaseTypes(previousMainDB, previousLogDBType)
+		_ = sqlDB.Close()
+	})
+
+	require.NoError(t, database.Create(&model.User{Id: 42, Username: "stream-health-user", Group: "default", Quota: 1_000_000}).Error)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_health\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-20250514\",\"content\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial streamed answer before crash\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded mid-stream\"}}\n\n")
+	}))
+	defer upstream.Close()
+
+	require.NoError(t, database.Create(&model.Channel{
+		Id:      777,
+		Type:    constant.ChannelTypeAnthropic,
+		Name:    "claude-midstream-err",
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-ant-test",
+		BaseURL: common.GetPointer(upstream.URL),
+		Models:  "claude-sonnet-4-20250514",
+		Group:   "default",
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	reqBody := `{"model":"claude-sonnet-4-20250514","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello"}]}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+	common.SetContextKey(c, constant.ContextKeyUserId, 42)
+	common.SetContextKey(c, constant.ContextKeyUserQuota, 1_000_000)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-sonnet-4-20250514")
+	c.Set("channel_id", 777)
+	c.Set("channel_type", constant.ChannelTypeAnthropic)
+	common.SetContextKey(c, constant.ContextKeyChannelId, 777)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-ant-test")
+
+	Relay(c, types.RelayFormatOpenAI)
+
+	assert.Contains(t, recorder.Body.String(), "Partial streamed answer before crash")
+	assert.Contains(t, recorder.Body.String(), `"error":`)
+	assert.NotContains(t, recorder.Body.String(), "[DONE]")
+
+	policy := service.RequestPolicy(c)
+	assert.False(t, policy.Successful, "mid-stream upstream error must not mark request policy as clean success")
+	assert.Empty(t, service.GetSmartRouteHealthSnapshot(), "mid-stream upstream error must not record route success sample")
 }

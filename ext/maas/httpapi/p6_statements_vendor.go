@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -393,33 +394,38 @@ func (h *p6StatementsVendorHandler) migrateOrgLegacyBalance(c *gin.Context) {
 	}
 	fundingSource := strings.TrimSpace(req.FundingSource)
 	responsibleParty := strings.TrimSpace(req.ResponsibleParty)
-	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
-	if currency == "" {
-		currency = "USD"
-	}
+	rawCurrency := strings.ToUpper(strings.TrimSpace(req.Currency))
 	referenceNote := strings.TrimSpace(req.ReferenceNote)
 	if req.LegacyUserID <= 0 ||
 		req.AmountQuota <= 0 ||
 		req.AmountQuota > int64(common.MaxWalletQuota) ||
 		!maas.IsValidLegacyFundingSource(fundingSource) ||
 		responsibleParty == "" ||
-		len(currency) > 12 ||
+		len(responsibleParty) > maxP6NoteBytes ||
+		len(rawCurrency) > 12 ||
 		len(req.ReferenceNote) > maxP6NoteBytes {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
 
-	// Pre-check currency consistency against existing BillingAccount (default "USD") and
-	// existing business_key intent match BEFORE consuming one-time Step-Up MFA proof.
+	// Pre-check currency resolution/consistency against existing BillingAccount (default "USD"),
+	// existing business_key intent match, wallet ceiling, and legacy user balance BEFORE consuming
+	// the one-time Step-Up MFA proof.
 	expectedCurrency := "USD"
 	var acct maas.BillingAccount
-	if err := h.db.WithContext(c.Request.Context()).Where("organization_id = ?", org.ID).First(&acct).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			writeError(c, maas.ErrMaaSUnavailable)
-			return
+	acctErr := h.db.WithContext(c.Request.Context()).Where("organization_id = ?", org.ID).First(&acct).Error
+	if acctErr != nil && !errors.Is(acctErr, gorm.ErrRecordNotFound) {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	if acctErr == nil {
+		if acctCurr := strings.ToUpper(strings.TrimSpace(acct.Currency)); acctCurr != "" {
+			expectedCurrency = acctCurr
 		}
-	} else if acctCurr := strings.ToUpper(strings.TrimSpace(acct.Currency)); acctCurr != "" {
-		expectedCurrency = acctCurr
+	}
+	currency := rawCurrency
+	if currency == "" {
+		currency = expectedCurrency
 	}
 	if currency != expectedCurrency {
 		writeError(c, maas.ErrInvalidInput)
@@ -429,12 +435,12 @@ func (h *p6StatementsVendorHandler) migrateOrgLegacyBalance(c *gin.Context) {
 	bizKey := fmt.Sprintf("migrate:legacy:user:%d:%s", req.LegacyUserID, fundingSource)
 	chargeRef := fmt.Sprintf("legacy_user:%d:%s", req.LegacyUserID, fundingSource)
 	var existingOp maas.BillingOperation
-	if err := h.db.WithContext(c.Request.Context()).Where("business_key = ?", bizKey).First(&existingOp).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			writeError(c, maas.ErrMaaSUnavailable)
-			return
-		}
-	} else {
+	opErr := h.db.WithContext(c.Request.Context()).Where("business_key = ?", bizKey).First(&existingOp).Error
+	if opErr != nil && !errors.Is(opErr, gorm.ErrRecordNotFound) {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	if opErr == nil {
 		existingCurr := strings.ToUpper(strings.TrimSpace(existingOp.Currency))
 		if existingCurr == "" {
 			existingCurr = "USD"
@@ -448,11 +454,43 @@ func (h *p6StatementsVendorHandler) migrateOrgLegacyBalance(c *gin.Context) {
 			writeError(c, maas.ErrBillingIntentMismatch)
 			return
 		}
+	} else {
+		if acctErr == nil {
+			maxWallet := int64(common.MaxWalletQuota)
+			if acct.AvailableQuota < 0 || acct.ReservedQuota < 0 ||
+				acct.AvailableQuota > maxWallet ||
+				req.AmountQuota > maxWallet-acct.AvailableQuota ||
+				acct.ReservedQuota > maxWallet-(acct.AvailableQuota+req.AmountQuota) {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		}
+		if common.BatchUpdateEnabled {
+			model.FlushBatchUpdate()
+		}
+		var legacyUser model.User
+		if err := h.db.WithContext(c.Request.Context()).
+			Select("id", "quota").
+			Where("id = ? AND deleted_at IS NULL", req.LegacyUserID).
+			First(&legacyUser).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeError(c, fmt.Errorf("%w: legacy user not found", maas.ErrNotFound))
+				return
+			}
+			writeError(c, maas.ErrMaaSUnavailable)
+			return
+		}
+		if int64(legacyUser.Quota) < req.AmountQuota {
+			writeError(c, maas.ErrInsufficientFunds)
+			return
+		}
 	}
 
 	proofCtx, err := common.Marshal(service.MaaSBillingMigrateContext{
 		OrganizationID: org.PublicID,
 		AmountQuota:    req.AmountQuota,
+		LegacyUserID:   req.LegacyUserID,
+		FundingSource:  fundingSource,
 	})
 	if err != nil {
 		writeError(c, maas.ErrInvalidInput)

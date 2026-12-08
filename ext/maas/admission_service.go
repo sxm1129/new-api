@@ -93,34 +93,35 @@ type AdmittedLanguageOperation struct {
 
 // SettleLanguageInput defines parameters for settling a completed language operation.
 type SettleLanguageInput struct {
-	OrganizationID      int64
-	OperationID         int64
-	AttemptID           int64
-	ExpectedVersion     int64
-	ProviderRequestID   string
-	ProviderTaskID      string
-	HTTPStatus          int
-	LatencyMs           int64
-	TTFTMs              int64
-	PromptTokens        int64
-	CompletionTokens    int64
-	ContextLength       int64
-	CacheReadTokens     int64
-	CacheCreationTokens int64
-	CacheCreation1h     int64
-	CacheCreation12h    int64
-	ImageInputTokens    int64
-	ImageCacheTokens    int64
-	ImageOutputTokens   int64
-	AudioInputTokens    int64
-	AudioOutputTokens   int64
-	UsageSource         string
-	UsageEventKey       string
-	UsageEvidenceRef    string
-	UsageCompleteness   string
-	Confidence          string
-	Headers             map[string]string
-	Body                []byte
+	OrganizationID               int64
+	OperationID                  int64
+	AttemptID                    int64
+	ExpectedVersion              int64
+	ProviderRequestID            string
+	ProviderTaskID               string
+	HTTPStatus                   int
+	LatencyMs                    int64
+	TTFTMs                       int64
+	PromptTokens                 int64
+	CompletionTokens             int64
+	ContextLength                int64
+	CacheReadTokens              int64
+	CacheCreationTokens          int64
+	CacheCreation1h              int64
+	CacheCreation12h             int64
+	ImageInputTokens             int64
+	ImageCacheTokens             int64
+	ImageOutputTokens            int64
+	AudioInputTokens             int64
+	AudioOutputTokens            int64
+	UsageSource                  string
+	UsageEventKey                string
+	UsageEvidenceRef             string
+	UsageCompleteness            string
+	Confidence                   string
+	Headers                      map[string]string
+	Body                         []byte
+	AllowOutcomeUnknownReconcile bool
 }
 
 // SettledLanguageOperation returns the finalized operation, attempt, usage event,
@@ -607,7 +608,8 @@ func (s *AdmissionService) SettleLanguageOperation(ctx context.Context, input Se
 	alreadySettled := op.ExecutionState == ExecStateSucceeded &&
 		(op.FundingState == FundingStateSettled || op.FundingState == FundingStateReconciliationRequired)
 	if !alreadySettled {
-		if slices.Contains(validTerminalExecStates, op.ExecutionState) {
+		allowUnknown := input.AllowOutcomeUnknownReconcile && op.ExecutionState == ExecStateOutcomeUnknown
+		if !allowUnknown && slices.Contains(validTerminalExecStates, op.ExecutionState) {
 			return nil, fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, op.ID, op.ExecutionState)
 		}
 		if input.ExpectedVersion > 0 && op.Version != input.ExpectedVersion {
@@ -814,7 +816,8 @@ func (s *AdmissionService) SettleLanguageOperation(ctx context.Context, input Se
 			opAlreadySettled := lockedOp.ExecutionState == ExecStateSucceeded &&
 				(lockedOp.FundingState == FundingStateSettled || lockedOp.FundingState == FundingStateReconciliationRequired)
 			if !opAlreadySettled {
-				if slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
+				allowUnknown := input.AllowOutcomeUnknownReconcile && lockedOp.ExecutionState == ExecStateOutcomeUnknown
+				if !allowUnknown && slices.Contains(validTerminalExecStates, lockedOp.ExecutionState) {
 					return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
 				}
 				if input.ExpectedVersion > 0 && lockedOp.Version != input.ExpectedVersion {

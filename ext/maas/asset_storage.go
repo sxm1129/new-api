@@ -70,8 +70,10 @@ var (
 		"application/octet-stream": {},
 	}
 
-	ephemeralAssetSecretOnce sync.Once
-	ephemeralAssetSecret     []byte
+	ephemeralAssetSecretOnce    sync.Once
+	ephemeralAssetSecret        []byte
+	assetSecretFallbackWarnOnce sync.Once
+	assetTmpFallbackWarnOnce    sync.Once
 
 	blockedExternalIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -109,37 +111,67 @@ type LocalPrivateAssetStorage struct {
 	baseDir string
 }
 
+func configuredAssetStorageDir() string {
+	if dir := strings.TrimSpace(os.Getenv("MAAS_ASSET_STORAGE_DIR")); dir != "" {
+		return dir
+	}
+	return strings.TrimSpace(os.Getenv("MAAS_ASSET_LOCAL_DIR"))
+}
+
+func defaultPersistentAssetStorageDir() string {
+	return filepath.Join("data", "maas-assets")
+}
+
 // NewLocalPrivateAssetStorage creates a LocalPrivateAssetStorage rooted at baseDir.
-// If baseDir is empty, it falls back to MAAS_ASSET_STORAGE_DIR or os.TempDir()/new-api-maas-assets.
+// If baseDir is empty, it checks MAAS_ASSET_STORAGE_DIR, then MAAS_ASSET_LOCAL_DIR, then
+// data/maas-assets (falling back to os.TempDir()/new-api-maas-assets only if data/maas-assets is unwritable).
 func NewLocalPrivateAssetStorage(baseDir string) (*LocalPrivateAssetStorage, error) {
 	dir := strings.TrimSpace(baseDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("MAAS_ASSET_STORAGE_DIR"))
+	explicit := dir != ""
+	if !explicit {
+		dir = configuredAssetStorageDir()
+		explicit = dir != ""
 	}
 	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "new-api-maas-assets")
+		dir = defaultPersistentAssetStorageDir()
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve asset storage directory: %w", err)
 	}
 	if err := os.MkdirAll(absDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create asset storage directory: %w", err)
+		if explicit {
+			return nil, fmt.Errorf("create asset storage directory: %w", err)
+		}
+		fallbackDir := filepath.Join(os.TempDir(), "new-api-maas-assets")
+		absFallback, absErr := filepath.Abs(fallbackDir)
+		if absErr != nil {
+			return nil, fmt.Errorf("create asset storage directory: %w", err)
+		}
+		if fbErr := os.MkdirAll(absFallback, 0o700); fbErr != nil {
+			return nil, fmt.Errorf("create asset storage directory: %w", err)
+		}
+		assetTmpFallbackWarnOnce.Do(func() {
+			common.SysError(common.LogText(
+				"WARNING: default MaaS asset storage dir %s is unwritable (%v); falling back to temporary dir %s. Configure MAAS_ASSET_STORAGE_DIR for persistent storage.",
+				absDir, err, absFallback,
+			))
+		})
+		return &LocalPrivateAssetStorage{baseDir: absFallback}, nil
 	}
 	return &LocalPrivateAssetStorage{baseDir: absDir}, nil
 }
 
 // DefaultAssetStorage returns the default private LocalPrivateAssetStorage instance.
 func DefaultAssetStorage() AssetStorage {
-	dir := strings.TrimSpace(os.Getenv("MAAS_ASSET_STORAGE_DIR"))
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), "new-api-maas-assets")
+	if storage, err := NewLocalPrivateAssetStorage(""); err == nil {
+		return storage
 	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		absDir = filepath.Join(os.TempDir(), "new-api-maas-assets")
+	fallbackDir := filepath.Join(os.TempDir(), "new-api-maas-assets")
+	if absDir, err := filepath.Abs(fallbackDir); err == nil {
+		fallbackDir = absDir
 	}
-	return &LocalPrivateAssetStorage{baseDir: absDir}
+	return &LocalPrivateAssetStorage{baseDir: fallbackDir}
 }
 
 // BackendName returns the storage backend identifier.
@@ -147,8 +179,8 @@ func (s *LocalPrivateAssetStorage) BackendName() string {
 	return AssetStorageBackendLocal
 }
 
-// resolvePath validates key and returns an absolute path strictly contained within s.baseDir.
-func (s *LocalPrivateAssetStorage) resolvePath(key string) (string, error) {
+// normalizeRelKey validates key and returns a clean slash-separated relative path strictly inside s.baseDir.
+func (s *LocalPrivateAssetStorage) normalizeRelKey(key string) (string, error) {
 	if s == nil || strings.TrimSpace(s.baseDir) == "" {
 		return "", ErrMaaSUnavailable
 	}
@@ -172,17 +204,17 @@ func (s *LocalPrivateAssetStorage) resolvePath(key string) (string, error) {
 	if cleanSlash == "." || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") || strings.HasPrefix(cleanSlash, "/") {
 		return "", fmt.Errorf("%w: invalid asset storage key", ErrInvalidInput)
 	}
+	return cleanSlash, nil
+}
 
-	absBase, err := filepath.Abs(s.baseDir)
-	if err != nil {
-		return "", fmt.Errorf("resolve asset base dir: %w", err)
+func wrapAssetRootErr(op string, err error) error {
+	if err == nil {
+		return nil
 	}
-	fullPath := filepath.Join(absBase, filepath.FromSlash(cleanSlash))
-	rel, err := filepath.Rel(absBase, fullPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: asset storage key escapes base directory", ErrInvalidInput)
+	if errors.Is(err, os.ErrInvalid) || strings.Contains(err.Error(), "escapes from parent") {
+		return fmt.Errorf("%w: %s: %v", ErrInvalidInput, op, err)
 	}
-	return fullPath, nil
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 // Put streams r to key with a strict upper bound of maxBytes, returning the written byte count and SHA-256 hex digest.
@@ -196,24 +228,54 @@ func (s *LocalPrivateAssetStorage) Put(ctx context.Context, key string, r io.Rea
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxAssetBytes
 	}
-	fullPath, err := s.resolvePath(key)
+	relPath, err := s.normalizeRelKey(key)
 	if err != nil {
 		return 0, "", err
 	}
-	parentDir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return 0, "", fmt.Errorf("create asset parent directory: %w", err)
+	absBase, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return 0, "", fmt.Errorf("resolve asset base dir: %w", err)
+	}
+	if err := os.MkdirAll(absBase, 0o700); err != nil {
+		return 0, "", fmt.Errorf("create asset base directory: %w", err)
+	}
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		return 0, "", fmt.Errorf("open asset storage root: %w", err)
+	}
+	defer root.Close()
+
+	parentRel := path.Dir(relPath)
+	if parentRel != "." {
+		if err := root.MkdirAll(parentRel, 0o700); err != nil {
+			return 0, "", wrapAssetRootErr("create asset parent directory", err)
+		}
+	}
+	if info, statErr := root.Lstat(relPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return 0, "", fmt.Errorf("%w: symlink asset target is not permitted", ErrInvalidInput)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return 0, "", wrapAssetRootErr("stat asset target", statErr)
 	}
 
-	tmpFile, err := os.CreateTemp(parentDir, ".asset-upload-*")
-	if err != nil {
-		return 0, "", fmt.Errorf("create temporary asset file: %w", err)
+	var randBuf [12]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return 0, "", fmt.Errorf("generate temporary asset name: %w", err)
 	}
-	tmpPath := tmpFile.Name()
+	tmpName := ".asset-upload-" + hex.EncodeToString(randBuf[:])
+	tmpRel := tmpName
+	if parentRel != "." {
+		tmpRel = path.Join(parentRel, tmpName)
+	}
+	tmpFile, err := root.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, "", wrapAssetRootErr("create temporary asset file", err)
+	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpRel)
 		}
 	}()
 
@@ -233,81 +295,149 @@ func (s *LocalPrivateAssetStorage) Put(ctx context.Context, key string, r io.Rea
 	if written > maxBytes {
 		return 0, "", fmt.Errorf("%w: asset exceeds maximum allowed size of %d bytes", ErrInvalidInput, maxBytes)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		return 0, "", fmt.Errorf("chmod asset file: %w", err)
+	if err := root.Chmod(tmpRel, 0o600); err != nil {
+		return 0, "", wrapAssetRootErr("chmod asset file", err)
 	}
-	if err := os.Rename(tmpPath, fullPath); err != nil {
-		return 0, "", fmt.Errorf("commit asset file: %w", err)
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		return 0, "", wrapAssetRootErr("commit asset file", err)
 	}
 	cleanupTmp = false
 	return written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// Open opens a stored asset for reading.
+// Open opens a stored asset for reading, strictly confined to s.baseDir via os.OpenRoot.
 func (s *LocalPrivateAssetStorage) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	fullPath, err := s.resolvePath(key)
+	relPath, err := s.normalizeRelKey(key)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(fullPath)
+	absBase, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve asset base dir: %w", err)
+	}
+	root, err := os.OpenRoot(absBase)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("stat asset file: %w", err)
+		return nil, fmt.Errorf("open asset storage root: %w", err)
+	}
+	defer root.Close()
+
+	info, err := root.Lstat(relPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, wrapAssetRootErr("stat asset file", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: symlink asset is not permitted", ErrInvalidInput)
 	}
 	if info.IsDir() {
 		return nil, ErrNotFound
 	}
-	f, err := os.Open(fullPath)
+	f, err := root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("open asset file: %w", err)
+		return nil, wrapAssetRootErr("open asset file", err)
+	}
+	if fInfo, statErr := f.Stat(); statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat open asset file: %w", statErr)
+	} else if fInfo.IsDir() {
+		_ = f.Close()
+		return nil, ErrNotFound
 	}
 	return f, nil
 }
 
-// Delete removes a stored asset idempotently (missing files do not return an error).
+// Delete removes a stored asset idempotently within s.baseDir (missing files do not return an error).
 func (s *LocalPrivateAssetStorage) Delete(ctx context.Context, key string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	fullPath, err := s.resolvePath(key)
+	relPath, err := s.normalizeRelKey(key)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("delete asset file: %w", err)
+	absBase, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return fmt.Errorf("resolve asset base dir: %w", err)
+	}
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open asset storage root: %w", err)
+	}
+	defer root.Close()
+
+	if err := root.Remove(relPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return wrapAssetRootErr("delete asset file", err)
 	}
 	return nil
 }
 
-// Rename atomically moves a stored object from srcKey to dstKey within baseDir.
+// Rename atomically moves a stored object from srcKey to dstKey strictly within s.baseDir.
 func (s *LocalPrivateAssetStorage) Rename(ctx context.Context, srcKey, dstKey string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	srcPath, err := s.resolvePath(srcKey)
+	srcRel, err := s.normalizeRelKey(srcKey)
 	if err != nil {
 		return err
 	}
-	dstPath, err := s.resolvePath(dstKey)
+	dstRel, err := s.normalizeRelKey(dstKey)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
-		return fmt.Errorf("create asset parent directory: %w", err)
+	absBase, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return fmt.Errorf("resolve asset base dir: %w", err)
 	}
-	if err := os.Rename(srcPath, dstPath); err != nil {
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrNotFound
 		}
-		return fmt.Errorf("rename asset file: %w", err)
+		return fmt.Errorf("open asset storage root: %w", err)
+	}
+	defer root.Close()
+
+	srcInfo, err := root.Lstat(srcRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return wrapAssetRootErr("stat source asset file", err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink source asset is not permitted", ErrInvalidInput)
+	}
+	if dstParent := path.Dir(dstRel); dstParent != "." {
+		if err := root.MkdirAll(dstParent, 0o700); err != nil {
+			return wrapAssetRootErr("create asset parent directory", err)
+		}
+	}
+	if dstInfo, statErr := root.Lstat(dstRel); statErr == nil {
+		if dstInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink destination asset is not permitted", ErrInvalidInput)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return wrapAssetRootErr("stat destination asset file", statErr)
+	}
+	if err := root.Rename(srcRel, dstRel); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return wrapAssetRootErr("rename asset file", err)
 	}
 	return nil
 }
@@ -329,15 +459,26 @@ func resolveAssetSigningSecret(override []byte) []byte {
 		raw = []byte(strings.TrimSpace(os.Getenv("MAAS_ASSET_SIGNING_SECRET")))
 	case strings.TrimSpace(os.Getenv("SESSION_SECRET")) != "":
 		raw = []byte(strings.TrimSpace(os.Getenv("SESSION_SECRET")))
+	case strings.TrimSpace(os.Getenv("CRYPTO_SECRET")) != "":
+		raw = []byte(strings.TrimSpace(os.Getenv("CRYPTO_SECRET")))
 	default:
-		ephemeralAssetSecretOnce.Do(func() {
-			buf := make([]byte, 32)
-			if _, err := rand.Read(buf); err != nil {
-				panic("failed to generate ephemeral maas asset signing secret: " + err.Error())
-			}
-			ephemeralAssetSecret = buf
+		assetSecretFallbackWarnOnce.Do(func() {
+			common.SysError(common.LogText(
+				"WARNING: MAAS_ASSET_SIGNING_SECRET, SESSION_SECRET, and CRYPTO_SECRET are unset; using process-local asset signing secret. Multi-replica deployments and restarts require configuring MAAS_ASSET_SIGNING_SECRET, SESSION_SECRET, or CRYPTO_SECRET.",
+			))
 		})
-		raw = ephemeralAssetSecret
+		if secret := strings.TrimSpace(common.CryptoSecret); secret != "" {
+			raw = []byte(secret)
+		} else {
+			ephemeralAssetSecretOnce.Do(func() {
+				buf := make([]byte, 32)
+				if _, err := rand.Read(buf); err != nil {
+					panic("failed to generate ephemeral maas asset signing secret: " + err.Error())
+				}
+				ephemeralAssetSecret = buf
+			})
+			raw = ephemeralAssetSecret
+		}
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(assetSigningSecretDomain))

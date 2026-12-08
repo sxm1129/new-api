@@ -3,9 +3,11 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -374,31 +376,138 @@ func (h *billingHandler) createOrgDeposit(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if strings.TrimSpace(req.BusinessKey) == "" || req.AmountQuota <= 0 || req.AmountQuota > int64(common.MaxWalletQuota) {
+	businessKey := strings.TrimSpace(req.BusinessKey)
+	if businessKey == "" || len(businessKey) > 128 || req.AmountQuota <= 0 || req.AmountQuota > int64(common.MaxWalletQuota) {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
-	if rawCurrency := strings.TrimSpace(req.Currency); rawCurrency != "" {
-		reqCurrency := strings.ToUpper(rawCurrency)
-		if len(reqCurrency) > 12 {
-			writeError(c, maas.ErrInvalidInput)
-			return
-		}
-		expectedCurrency := "USD"
-		var acct maas.BillingAccount
-		err := h.db.WithContext(c.Request.Context()).Where("organization_id = ?", org.ID).First(&acct).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			writeError(c, maas.ErrMaaSUnavailable)
-			return
-		}
-		if err == nil && strings.TrimSpace(acct.Currency) != "" {
-			expectedCurrency = strings.ToUpper(strings.TrimSpace(acct.Currency))
-		}
-		if reqCurrency != expectedCurrency {
+	if len(req.Metadata) > maas.MaxP6TextBytes || len(req.Payload) > maas.MaxP6TextBytes {
+		writeError(c, maas.ErrInvalidInput)
+		return
+	}
+	provider := strings.TrimSpace(req.Provider)
+	providerEventID := strings.TrimSpace(req.ProviderEventID)
+	providerOrderID := strings.TrimSpace(req.ProviderOrderID)
+	if provider != "" || providerEventID != "" || providerOrderID != "" {
+		if provider == "" || providerEventID == "" ||
+			len(provider) > 32 || len(providerEventID) > 128 || len(providerOrderID) > 128 {
 			writeError(c, maas.ErrInvalidInput)
 			return
 		}
 	}
+	sourceAmount := strings.TrimSpace(req.SourceAmount)
+	chargeRef := strings.TrimSpace(req.ChargeRef)
+	eventType := strings.TrimSpace(req.EventType)
+	if eventType == "" && provider != "" {
+		eventType = maas.BillingOpTypeDeposit
+	}
+	if len(sourceAmount) > 48 || len(chargeRef) > 128 || len(eventType) > 48 {
+		writeError(c, maas.ErrInvalidInput)
+		return
+	}
+
+	rawCurrency := strings.ToUpper(strings.TrimSpace(req.Currency))
+	if len(rawCurrency) > 12 {
+		writeError(c, maas.ErrInvalidInput)
+		return
+	}
+	expectedCurrency := "USD"
+	var acct maas.BillingAccount
+	acctErr := h.db.WithContext(c.Request.Context()).Where("organization_id = ?", org.ID).First(&acct).Error
+	if acctErr != nil && !errors.Is(acctErr, gorm.ErrRecordNotFound) {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	if acctErr == nil {
+		if acctCurr := strings.ToUpper(strings.TrimSpace(acct.Currency)); acctCurr != "" {
+			expectedCurrency = acctCurr
+		}
+	}
+	currency := rawCurrency
+	if currency == "" {
+		currency = expectedCurrency
+	}
+	if currency != expectedCurrency {
+		writeError(c, maas.ErrInvalidInput)
+		return
+	}
+
+	rawIntent, err := common.Marshal(struct {
+		OpType          string `json:"op_type"`
+		OrganizationID  int64  `json:"organization_id"`
+		AmountQuota     int64  `json:"amount_quota"`
+		Currency        string `json:"currency"`
+		SourceAmount    string `json:"source_amount"`
+		ChargeRef       string `json:"charge_ref"`
+		Provider        string `json:"provider"`
+		ProviderOrderID string `json:"provider_order_id"`
+	}{
+		OpType:          maas.BillingOpTypeDeposit,
+		OrganizationID:  org.ID,
+		AmountQuota:     req.AmountQuota,
+		Currency:        currency,
+		SourceAmount:    sourceAmount,
+		ChargeRef:       chargeRef,
+		Provider:        provider,
+		ProviderOrderID: providerOrderID,
+	})
+	if err != nil {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	expectedIntentHash := maas.SHA256Hex(string(rawIntent))
+
+	var existingOp maas.BillingOperation
+	opErr := h.db.WithContext(c.Request.Context()).Where("business_key = ?", businessKey).First(&existingOp).Error
+	if opErr != nil && !errors.Is(opErr, gorm.ErrRecordNotFound) {
+		writeError(c, maas.ErrMaaSUnavailable)
+		return
+	}
+	if opErr == nil {
+		if existingOp.IntentHash != expectedIntentHash {
+			writeError(c, maas.ErrBillingIntentMismatch)
+			return
+		}
+	} else {
+		if provider != "" {
+			var pe maas.PaymentEvent
+			peErr := h.db.WithContext(c.Request.Context()).
+				Where("provider = ? AND provider_event_id = ?", provider, providerEventID).
+				First(&pe).Error
+			if peErr != nil && !errors.Is(peErr, gorm.ErrRecordNotFound) {
+				writeError(c, maas.ErrMaaSUnavailable)
+				return
+			}
+			if peErr == nil {
+				if pe.OrganizationID != org.ID || pe.AmountQuota != req.AmountQuota || pe.EventType != eventType {
+					writeError(c, maas.ErrBillingIntentMismatch)
+					return
+				}
+				if pe.BillingOperationID > 0 {
+					var linkedOp maas.BillingOperation
+					if err := h.db.WithContext(c.Request.Context()).Where("id = ?", pe.BillingOperationID).First(&linkedOp).Error; err != nil {
+						writeError(c, maas.ErrMaaSUnavailable)
+						return
+					}
+					if linkedOp.Type != maas.BillingOpTypeDeposit {
+						writeError(c, maas.ErrBillingIntentMismatch)
+						return
+					}
+				}
+			}
+		}
+		if acctErr == nil {
+			maxWallet := int64(common.MaxWalletQuota)
+			if acct.AvailableQuota < 0 || acct.ReservedQuota < 0 ||
+				acct.AvailableQuota > maxWallet ||
+				req.AmountQuota > maxWallet-acct.AvailableQuota ||
+				acct.ReservedQuota > maxWallet-(acct.AvailableQuota+req.AmountQuota) {
+				writeError(c, maas.ErrInvalidInput)
+				return
+			}
+		}
+	}
+
 	proofCtx, err := common.Marshal(service.MaaSBillingDepositContext{
 		OrganizationID: org.PublicID,
 		AmountQuota:    req.AmountQuota,
@@ -414,17 +523,17 @@ func (h *billingHandler) createOrgDeposit(c *gin.Context) {
 		return
 	}
 	op, err := h.ledgerSvc.Deposit(c.Request.Context(), maas.DepositInput{
-		BusinessKey:     req.BusinessKey,
+		BusinessKey:     businessKey,
 		OrganizationID:  org.ID,
 		AmountQuota:     req.AmountQuota,
-		Currency:        req.Currency,
-		SourceAmount:    req.SourceAmount,
-		ChargeRef:       req.ChargeRef,
+		Currency:        currency,
+		SourceAmount:    sourceAmount,
+		ChargeRef:       chargeRef,
 		Metadata:        req.Metadata,
-		Provider:        req.Provider,
-		ProviderEventID: req.ProviderEventID,
-		ProviderOrderID: req.ProviderOrderID,
-		EventType:       req.EventType,
+		Provider:        provider,
+		ProviderEventID: providerEventID,
+		ProviderOrderID: providerOrderID,
+		EventType:       eventType,
 		Payload:         req.Payload,
 	})
 	if err != nil {
@@ -543,12 +652,14 @@ type reconcileBillingRequest struct {
 }
 
 type reconcileOutcomeUnknownRequest struct {
-	Decision              string   `json:"decision"`
-	EvidenceNote          string   `json:"evidence_note,omitempty"`
-	ActualDurationSeconds int      `json:"actual_duration_seconds,omitempty"`
-	ActualImageCount      int      `json:"actual_image_count,omitempty"`
-	ActualCharacters      int64    `json:"actual_characters,omitempty"`
-	OutputURLs            []string `json:"output_urls,omitempty"`
+	Decision               string   `json:"decision"`
+	EvidenceNote           string   `json:"evidence_note,omitempty"`
+	ActualDurationSeconds  int      `json:"actual_duration_seconds,omitempty"`
+	ActualImageCount       int      `json:"actual_image_count,omitempty"`
+	ActualCharacters       int64    `json:"actual_characters,omitempty"`
+	ActualPromptTokens     int64    `json:"actual_prompt_tokens,omitempty"`
+	ActualCompletionTokens int64    `json:"actual_completion_tokens,omitempty"`
+	OutputURLs             []string `json:"output_urls,omitempty"`
 }
 
 // GET /api/maas/v1/admin/price-revisions
@@ -1015,9 +1126,22 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
-	if req.ActualDurationSeconds < 0 || req.ActualImageCount < 0 || req.ActualCharacters < 0 {
+	if req.ActualDurationSeconds < 0 || req.ActualImageCount < 0 || req.ActualCharacters < 0 ||
+		req.ActualPromptTokens < 0 || req.ActualCompletionTokens < 0 {
 		writeError(c, maas.ErrInvalidInput)
 		return
+	}
+	for _, rawURL := range req.OutputURLs {
+		trimmedURL := strings.TrimSpace(rawURL)
+		if trimmedURL == "" {
+			writeError(c, fmt.Errorf("%w: output_urls must contain valid http(s) URLs", maas.ErrInvalidInput))
+			return
+		}
+		parsedURL, parseErr := url.Parse(trimmedURL)
+		if parseErr != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || strings.TrimSpace(parsedURL.Host) == "" {
+			writeError(c, fmt.Errorf("%w: output_urls must contain valid http(s) URLs", maas.ErrInvalidInput))
+			return
+		}
 	}
 
 	// Pre-check target existence, state, and modality bounds BEFORE consuming one-time Step-Up MFA proof.
@@ -1056,6 +1180,8 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 				writeError(c, maas.ErrInvalidInput)
 				return
 			}
+		case op.OperationType == maas.OperationChat || op.OperationType == maas.OperationResponses:
+			// Supported: uses optional token overrides or saved settlement_failed outbox usage.
 		default:
 			writeError(c, maas.ErrConflict)
 			return
@@ -1078,14 +1204,16 @@ func (h *billingHandler) reconcileOutcomeUnknownOperation(c *gin.Context) {
 	}
 
 	job, err := h.jobSvc.ReconcileOutcomeUnknownJob(c.Request.Context(), maas.ReconcileOutcomeUnknownInput{
-		OperationPublicID:     op.PublicID,
-		Decision:              decision,
-		EvidenceNote:          strings.TrimSpace(req.EvidenceNote),
-		ActualDurationSeconds: req.ActualDurationSeconds,
-		ActualImageCount:      req.ActualImageCount,
-		ActualCharacters:      req.ActualCharacters,
-		OutputURLs:            req.OutputURLs,
-		ActorUserID:           int64(actorUserIDFromContext(c)),
+		OperationPublicID:      op.PublicID,
+		Decision:               decision,
+		EvidenceNote:           strings.TrimSpace(req.EvidenceNote),
+		ActualDurationSeconds:  req.ActualDurationSeconds,
+		ActualImageCount:       req.ActualImageCount,
+		ActualCharacters:       req.ActualCharacters,
+		ActualPromptTokens:     req.ActualPromptTokens,
+		ActualCompletionTokens: req.ActualCompletionTokens,
+		OutputURLs:             req.OutputURLs,
+		ActorUserID:            int64(actorUserIDFromContext(c)),
 	})
 	if err != nil {
 		writeError(c, err)
@@ -1213,6 +1341,22 @@ func (h *billingHandler) createOrgStripeCheckout(c *gin.Context) {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}
+
+	acctCurrency := "USD"
+	summary, err := h.ledgerSvc.GetAccountSummary(c.Request.Context(), org.ID)
+	if err != nil {
+		if !errors.Is(err, maas.ErrNotFound) {
+			writeError(c, err)
+			return
+		}
+	} else if ccy := strings.ToUpper(strings.TrimSpace(summary.Account.Currency)); ccy != "" {
+		acctCurrency = ccy
+	}
+	if acctCurrency != "USD" {
+		writeError(c, fmt.Errorf("%w: Stripe checkout currently supports USD billing accounts only", maas.ErrInvalidInput))
+		return
+	}
+
 	if h.stripeCheckoutCreator == nil {
 		writeError(c, maas.ErrMaaSUnavailable)
 		return

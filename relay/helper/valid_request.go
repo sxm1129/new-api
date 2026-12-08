@@ -14,10 +14,34 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
 )
+
+var openAIImageMultipartScalarKeys = []string{
+	"model",
+	"n",
+	"parameters",
+	"quality",
+	"size",
+	"response_format",
+	"stream",
+	"background",
+	"output_format",
+	"moderation",
+	"input_fidelity",
+}
+
+func hasZeroMaxTokens(values ...*uint) bool {
+	for _, v := range values {
+		if v != nil && *v == 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dto.Request, err error) {
 	relayMode := relayconstant.Path2RelayMode(c.Request.URL.Path)
@@ -146,7 +170,8 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if request.Input == nil {
 		return nil, errors.New("input is required")
 	}
-	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
+	if ExceedsMaxTokensLimit(request.MaxOutputTokens) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(request.MaxOutputTokens)) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
 	return request, nil
@@ -214,6 +239,11 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			form, err := common.ParseMultipartFormReusable(c)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse image edit form request: %w", err)
+			}
+			for _, key := range openAIImageMultipartScalarKeys {
+				if len(form.Value[key]) > 1 {
+					return nil, fmt.Errorf("duplicate multipart form field %q", key)
+				}
 			}
 			formData := url.Values(form.Value)
 			c.Request.MultipartForm = form
@@ -324,7 +354,8 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
-	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
+	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxTokensToSample)) {
 		return nil, errors.New("max_tokens is invalid")
 	}
 
@@ -349,7 +380,8 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		textRequest.Model = c.Param("model")
 	}
 
-	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxCompletionTokens) {
+	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxCompletionTokens) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxCompletionTokens)) {
 		return nil, errors.New("max_tokens is invalid")
 	}
 	if ExceedsMaxTokensLimit(textRequest.MinTokens) {

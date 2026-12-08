@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -17,26 +18,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) *dto.Usage {
-	// the status code has been judged before, if there is a body reading failure,
-	// it should be regarded as a non-recoverable error, so it should not return err for external retry.
-	// Analogous to nginx's load balancing, it will only retry if it can't be requested or
-	// if the upstream returns a specific status code, once the upstream has already written the header,
-	// the subsequent failure of the response body should be regarded as a non-recoverable error,
-	// and can be terminated directly.
+func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.TotalTokens = info.GetEstimatePromptTokens()
-	for k, v := range resp.Header {
-		if !service.ShouldCopyUpstreamHeader(c, k, v) {
-			continue
-		}
-		c.Writer.Header().Set(k, v[0])
-	}
-	c.Writer.WriteHeader(resp.StatusCode)
 
 	if info.IsStream {
+		for k, v := range resp.Header {
+			if !service.ShouldCopyUpstreamHeader(c, k, v) {
+				continue
+			}
+			c.Writer.Header().Set(k, v[0])
+		}
+		c.Writer.WriteHeader(resp.StatusCode)
 		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 			if service.SundaySearch(data, "usage") {
 				var simpleResponse dto.SimpleResponse
@@ -55,15 +50,20 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		})
 	} else {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
-		// 读取响应体到缓冲区
+		// 读取响应体到缓冲区（成功读取后再写入响应头，避免读取失败时仍向客户端返回 200 并按全额字符扣费）
 		bodyBytes, err := io.ReadAll(resp.Body)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to read TTS response body: %v", err))
-			c.Writer.WriteHeaderNow()
-			return usage
+			return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 		}
 
-		// 写入响应到客户端
+		for k, v := range resp.Header {
+			if !service.ShouldCopyUpstreamHeader(c, k, v) {
+				continue
+			}
+			c.Writer.Header().Set(k, v[0])
+		}
+		c.Writer.WriteHeader(resp.StatusCode)
 		c.Writer.WriteHeaderNow()
 		_, err = c.Writer.Write(bodyBytes)
 		if err != nil {
@@ -111,7 +111,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 
-	return usage
+	return usage, nil
 }
 
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
@@ -124,19 +124,47 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	var responseData struct {
-		Usage *dto.Usage `json:"usage"`
+	var responseMeta struct {
+		Duration *float64          `json:"duration"`
+		Usage    common.RawMessage `json:"usage"`
 	}
-	if err := common.Unmarshal(responseBody, &responseData); err == nil && responseData.Usage != nil {
-		if responseData.Usage.TotalTokens > 0 {
-			usage := responseData.Usage
-			if usage.PromptTokens == 0 {
-				usage.PromptTokens = usage.InputTokens
+	if err := common.Unmarshal(responseBody, &responseMeta); err == nil {
+		var upstreamDuration float64
+		if len(responseMeta.Usage) > 0 {
+			var usageDur struct {
+				Type    string   `json:"type"`
+				Seconds *float64 `json:"seconds"`
 			}
-			if usage.CompletionTokens == 0 {
-				usage.CompletionTokens = usage.OutputTokens
+			if err := common.Unmarshal(responseMeta.Usage, &usageDur); err == nil &&
+				strings.EqualFold(strings.TrimSpace(usageDur.Type), "duration") &&
+				usageDur.Seconds != nil &&
+				!math.IsNaN(*usageDur.Seconds) &&
+				!math.IsInf(*usageDur.Seconds, 0) &&
+				*usageDur.Seconds > 0 {
+				upstreamDuration = *usageDur.Seconds
 			}
-			return nil, usage
+		}
+		if upstreamDuration <= 0 &&
+			responseMeta.Duration != nil &&
+			!math.IsNaN(*responseMeta.Duration) &&
+			!math.IsInf(*responseMeta.Duration, 0) &&
+			*responseMeta.Duration > 0 {
+			upstreamDuration = *responseMeta.Duration
+		}
+		if upstreamDuration > 0 && c != nil {
+			c.Set(service.MaaSUpstreamAudioDurationContextKey, upstreamDuration)
+		}
+		if len(responseMeta.Usage) > 0 {
+			var parsedUsage dto.Usage
+			if err := common.Unmarshal(responseMeta.Usage, &parsedUsage); err == nil && parsedUsage.TotalTokens > 0 {
+				if parsedUsage.PromptTokens == 0 {
+					parsedUsage.PromptTokens = parsedUsage.InputTokens
+				}
+				if parsedUsage.CompletionTokens == 0 {
+					parsedUsage.CompletionTokens = parsedUsage.OutputTokens
+				}
+				return nil, &parsedUsage
+			}
 		}
 	}
 

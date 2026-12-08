@@ -52,7 +52,7 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 
 	var ch model.Channel
 	err := model.DB.WithContext(ctx).
-		Select("id", "name", "type", "status", "key", "models").
+		Select("id", "name", "type", "status", "key", "models", "setting", "model_mapping", "channel_info").
 		Where("id = ?", in.Binding.ChannelID).
 		First(&ch).Error
 	if err != nil {
@@ -86,7 +86,20 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 			EvidencePayload: payload,
 		}, nil
 	}
-	if strings.TrimSpace(ch.Key) == "" && !service.ChannelSupportsPluginLogin(&ch) && ch.Type != constant.ChannelTypeOllama {
+	apiKey := strings.TrimSpace(ch.Key)
+	if ch.ChannelInfo.IsMultiKey {
+		nextKey, _, keyErr := ch.GetNextEnabledKey()
+		if keyErr != nil {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("channel %d has no enabled keys", ch.Id),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+		apiKey = strings.TrimSpace(nextKey)
+	}
+	if apiKey == "" && !service.ChannelSupportsPluginLogin(&ch) && ch.Type != constant.ChannelTypeOllama {
 		return &maas.ContractTestProbeResult{
 			Passed:          false,
 			Summary:         fmt.Sprintf("channel %d has empty credentials", ch.Id),
@@ -99,9 +112,22 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 	if strings.TrimSpace(ch.Models) != "" {
 		supported := false
 		for part := range strings.SplitSeq(ch.Models, ",") {
-			if strings.TrimSpace(part) == upstreamModel {
+			if trimmed := strings.TrimSpace(part); trimmed != "" && trimmed == upstreamModel {
 				supported = true
 				break
+			}
+		}
+		if !supported {
+			if rawMapping := strings.TrimSpace(ch.GetModelMapping()); rawMapping != "" && rawMapping != "{}" {
+				var modelMapping map[string]string
+				if err := common.UnmarshalJsonStr(rawMapping, &modelMapping); err == nil {
+					for _, target := range modelMapping {
+						if trimmed := strings.TrimSpace(target); trimmed != "" && trimmed == upstreamModel {
+							supported = true
+							break
+						}
+					}
+				}
 			}
 		}
 		if !supported {
