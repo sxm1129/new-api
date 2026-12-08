@@ -24,6 +24,8 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
+import type { AxiosRequestConfig } from 'axios'
+import { toast } from 'sonner'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useSidebarData } from '@/hooks/use-sidebar-data'
@@ -1940,6 +1942,7 @@ describe('MaaSAdminWorkspace', () => {
             organization_id: 10,
             catalog_model_id: 1,
             requested_model: 'gpt-4o',
+            currency: 'USD',
             sale_quota: 10000,
             cost_quota: 12000,
             adjustment_quota: 0,
@@ -2284,6 +2287,7 @@ describe('MaaSAdminWorkspace', () => {
         {
           business_key: 'dep_admin_01',
           amount_quota: 300000,
+          currency: 'USD',
           charge_ref: 'inv_admin_99',
         },
         expect.objectContaining({
@@ -2457,11 +2461,12 @@ describe('MaaSAdminWorkspace', () => {
       name: 'Extra Family',
     }
     mockedApi.get.mockImplementation(
-      (url: string, config?: { params?: Record<string, unknown> }) => {
+      (url: string, config?: AxiosRequestConfig) => {
+        const params = (config?.params ?? {}) as Record<string, unknown>
         const p2Result = resolveP2DefaultGet(url)
         if (p2Result) return p2Result
         if (url === '/api/maas/v1/admin/model-products') {
-          const isAllOptions = config?.params?.size === 100
+          const isAllOptions = params.size === 100
           return Promise.resolve({
             data: {
               success: true,
@@ -2470,14 +2475,14 @@ describe('MaaSAdminWorkspace', () => {
                   ? [sampleProduct, extraProduct]
                   : [sampleProduct],
                 total: 25,
-                page: Number(config?.params?.page ?? 1),
-                size: Number(config?.params?.size ?? 20),
+                page: Number(params.page ?? 1),
+                size: Number(params.size ?? 20),
               },
             },
           })
         }
         if (url === '/api/maas/v1/admin/catalog-models') {
-          const page = Number(config?.params?.page ?? 1)
+          const page = Number(params.page ?? 1)
           return Promise.resolve({
             data: {
               success: true,
@@ -2820,7 +2825,19 @@ describe('MaaSAdminWorkspace', () => {
     })
   })
 
-  test('defaults canRead to false (fail-closed) and lets billing-only admins land on pricing without calling catalog endpoints', async () => {
+  test('defaults canRead to false (fail-closed) and lets billing-only admins land on pricing without calling catalog endpoints until opening Catalog tab', async () => {
+    const unprivClient = createTestQueryClient()
+    const { unmount } = render(
+      <QueryClientProvider client={unprivClient}>
+        <MaaSAdminWorkspace />
+      </QueryClientProvider>
+    )
+    expect(
+      await screen.findByTestId('maas-admin-catalog-readonly-notice')
+    ).toBeInTheDocument()
+    expect(mockedApi.get).not.toHaveBeenCalled()
+    unmount()
+
     const queryClient = createTestQueryClient()
     render(
       <QueryClientProvider client={queryClient}>
@@ -2831,19 +2848,17 @@ describe('MaaSAdminWorkspace', () => {
     // Billing-only admin lands directly on the Pricing tab
     expect(await screen.findByText('prc_sale_v1')).toBeInTheDocument()
 
-    // Catalog endpoints must NOT be called when canRead is omitted/false
+    // Catalog endpoints must NOT be called on mount while on Pricing tab
     const calledUrls = mockedApi.get.mock.calls.map((call) => call[0])
     expect(calledUrls).not.toContain('/api/maas/v1/admin/model-products')
     expect(calledUrls).not.toContain('/api/maas/v1/admin/catalog-models')
     expect(calledUrls).not.toContain('/api/maas/v1/admin/channels')
 
-    // Switching to Catalog tab shows Restricted Access notice inside the tab
+    // Switching to Catalog tab now opens Catalog for billing-only SoD admin
     fireEvent.click(
       screen.getByRole('tab', { name: /Catalog & Bindings/i })
     )
-    expect(
-      await screen.findByTestId('maas-admin-catalog-readonly-notice')
-    ).toBeInTheDocument()
+    expect(await screen.findByText('OpenAI GPT')).toBeInTheDocument()
   })
 
   test('renders catalog error state inside the catalog tab while keeping billing tabs accessible', async () => {
@@ -3087,6 +3102,7 @@ describe('MaaSAdminWorkspace', () => {
         {
           period_key: '2026-04',
           business_timezone: 'UTC',
+          currency: 'USD',
         },
         expect.any(Object)
       )
@@ -3283,6 +3299,8 @@ describe('MaaSAdminWorkspace', () => {
           context: {
             organization_id: 'org_beta',
             amount_quota: 250000,
+            legacy_user_id: 1042,
+            funding_source: 'legacy_grant',
           },
         })
       )
@@ -3294,6 +3312,7 @@ describe('MaaSAdminWorkspace', () => {
         {
           legacy_user_id: 1042,
           amount_quota: 250000,
+          currency: 'USD',
           funding_source: 'legacy_grant',
           responsible_party: 'finance-ops',
           reference_note: 'Ticket #402',
@@ -4061,5 +4080,582 @@ describe('MaaSAdminWorkspace', () => {
     } finally {
       useSystemConfigStore.setState({ config: prevConfig })
     }
+  })
+
+  test('billing-only admin (no maas.catalog:write) can edit draft and validated revision pricing and binding pricing/subsidy without submitting catalog fields', async () => {
+    const validatedRev: AdminModelRevision = {
+      ...sampleRevision,
+      id: 101,
+      public_id: 'rev_v2_val',
+      revision: 'v2',
+      lifecycle: 'validated',
+      version: 4,
+    }
+    const publishedSaleRev: AdminPriceRevision = {
+      ...sampleSalePriceRevision,
+      id: 501,
+      public_id: 'prc_sale_pub',
+      status: 'published',
+    }
+    setupDefaultGets({
+      revisions: [sampleRevision, validatedRev],
+      priceRevisions: [publishedSaleRev, sampleCostPriceRevision],
+    })
+    mockedApi.patch.mockResolvedValue({
+      data: { success: true, data: sampleRevision },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace
+          canRead={false}
+          canWrite={false}
+          canPublish={false}
+          canReadBilling
+          canWriteBilling
+          canPublishBilling
+        />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Catalog & Bindings/i })
+    )
+    expect(await screen.findByText('OpenAI GPT')).toBeInTheDocument()
+
+    // Catalog-only creation buttons remain disabled
+    expect(
+      screen.getByRole('button', { name: /Create Product/i })
+    ).toBeDisabled()
+    expect(
+      await screen.findByRole('button', { name: /Validate Draft/i })
+    ).toBeDisabled()
+    expect(
+      await screen.findByRole('button', { name: /Add Endpoint Binding/i })
+    ).toBeDisabled()
+
+    // Both draft and validated revisions expose "Edit Pricing"
+    const editPricingBtns = await screen.findAllByRole('button', {
+      name: /Edit Pricing/i,
+    })
+    expect(editPricingBtns).toHaveLength(2)
+
+    // 1. Draft revision pricing edit omits capability_schema
+    fireEvent.click(editPricingBtns[0])
+    const schemaTextarea = await screen.findByLabelText(
+      'Capability Schema (JSON)'
+    )
+    expect(schemaTextarea).toHaveAttribute('readonly')
+    fireEvent.change(screen.getByLabelText('Sale Price Revision ID'), {
+      target: { value: '501' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => {
+      expect(mockedApi.patch).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/model-revisions/rev_v1',
+        {
+          sale_price_revision_id: 501,
+          expected_version: 3,
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 2. Endpoint binding pricing/subsidy edit disables catalog fields and omits them from PATCH
+    const bindingRowEditBtns = screen
+      .getAllByRole('button', { name: /^Edit$/i })
+      .filter((btn) => !btn.hasAttribute('disabled'))
+    expect(bindingRowEditBtns).toHaveLength(1)
+    fireEvent.click(bindingRowEditBtns[0])
+
+    expect(await screen.findByLabelText('Upstream Model')).toBeDisabled()
+    expect(screen.getByLabelText('Protocol')).toBeDisabled()
+    expect(screen.getByLabelText('Status')).toBeDisabled()
+    expect(
+      screen.getByLabelText('Execution Config (Optional JSON)')
+    ).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Cost Price Revision ID'), {
+      target: { value: '502' },
+    })
+    fireEvent.change(
+      screen.getByLabelText('Max Cost Per Operation (Quota)'),
+      {
+        target: { value: '80000' },
+      }
+    )
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: /Subsidy Approved \(allow negative margin\)/i,
+      })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => {
+      expect(mockedApi.patch).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/endpoint-bindings/bnd_01',
+        {
+          cost_price_revision_id: 502,
+          max_cost_per_operation: 80000,
+          subsidy_approved: 1,
+          expected_version: 1,
+        },
+        expect.any(Object)
+      )
+    })
+  })
+
+  test('contract test failure shows scenario summary toast, auto-opens BindingVerificationsPanel, and renders parsed evidence_ref with latency badge, details, and raw fallback', async () => {
+    const toastErrorSpy = vi.spyOn(toast, 'error')
+    const failedEvidenceJson = JSON.stringify({
+      passed: false,
+      summary: 'upstream returned 401 unauthorized',
+      latency_ms: 142,
+      payload: { http_status: 401, code: 'invalid_api_key' },
+    })
+
+    mockedApi.get.mockImplementation((url: string) => {
+      const p2Result = resolveP2DefaultGet(url)
+      if (p2Result) return p2Result
+      if (url === '/api/maas/v1/admin/model-products') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [sampleProduct], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/admin/catalog-models') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [sampleModel], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/admin/catalog-models/mdl_gpt_4o/revisions') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [sampleRevision], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url.endsWith('/bindings')) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [sampleBinding], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (
+        url === '/api/maas/v1/admin/endpoint-bindings/bnd_01/verifications'
+      ) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              items: [
+                {
+                  ...sampleVerification,
+                  id: 301,
+                  operation: 'responses',
+                  scenario: 'streaming',
+                  evidence_kind: 'contract_test',
+                  evidence_ref: failedEvidenceJson,
+                  result: 'failed',
+                },
+                sampleVerification,
+              ],
+              total: 2,
+              page: 1,
+              size: 20,
+            },
+          },
+        })
+      }
+      if (url.endsWith('/readiness')) {
+        return Promise.resolve({
+          data: { success: true, data: sampleReadiness },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          verifications: [
+            {
+              id: 300,
+              operation: 'chat',
+              scenario: 'default',
+              evidence_kind: 'contract_test',
+              result: 'passed',
+              expires_at: 1702593000,
+            },
+            {
+              id: 301,
+              operation: 'responses',
+              scenario: 'streaming',
+              evidence_kind: 'contract_test',
+              evidence_ref: failedEvidenceJson,
+              result: 'failed',
+              expires_at: 1702593000,
+            },
+          ],
+        },
+      },
+    })
+
+    try {
+      const queryClient = createTestQueryClient()
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MaaSAdminWorkspace canRead canWrite canPublish />
+        </QueryClientProvider>
+      )
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Run Contract Test' })
+      )
+
+      await waitFor(() => {
+        expect(toastErrorSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'responses:streaming: upstream returned 401 unauthorized'
+          )
+        )
+      })
+      expect(toastErrorSpy).not.toHaveBeenCalledWith(
+        'Failed to run contract test'
+      )
+
+      // Auto-selects binding so BindingVerificationsPanel opens immediately
+      const panel = await screen.findByTestId(
+        'maas-binding-verifications-panel'
+      )
+      expect(panel).toBeInTheDocument()
+      expect(
+        await screen.findByText('upstream returned 401 unauthorized')
+      ).toBeInTheDocument()
+      expect(screen.getByText('142 ms')).toBeInTheDocument()
+      expect(screen.getByText('AUDIT-99')).toBeInTheDocument()
+
+      // Expand collapsible details
+      fireEvent.click(screen.getByRole('button', { name: /Details/i }))
+      expect(
+        await screen.findByText(/invalid_api_key/)
+      ).toBeInTheDocument()
+    } finally {
+      toastErrorSpy.mockRestore()
+    }
+  })
+
+  test('renders multi-currency MarginSummary breakdown with truncation alert and currency column, and passes non-USD org currency through Deposit, Seal, and Migrate', async () => {
+    const eurOrg: AdminOrganizationItem = {
+      public_id: 'org_eur',
+      name: 'Euro Corp',
+      status: 'active',
+      currency: 'EUR',
+      available_quota: 500000,
+    }
+    setupDefaultGets({
+      organizations: [...sampleOrganizations, eurOrg],
+      marginSummary: {
+        from_unix: 1700000000,
+        to_unix: 1700086400,
+        total_sale_quota: 0,
+        total_cost_quota: 0,
+        total_adjustment_quota: 0,
+        total_margin_quota: 0,
+        truncated: true,
+        mixed_currency: true,
+        totals_by_currency: [
+          {
+            currency: 'EUR',
+            total_sale_quota: 80000,
+            total_cost_quota: 50000,
+            total_adjustment_quota: 0,
+            total_margin_quota: 30000,
+            record_count: 4,
+          },
+          {
+            currency: 'USD',
+            total_sale_quota: 150000,
+            total_cost_quota: 90000,
+            total_adjustment_quota: 0,
+            total_margin_quota: 60000,
+            record_count: 9,
+          },
+        ],
+        items: [
+          {
+            organization_id: 10,
+            catalog_model_id: 1,
+            requested_model: 'gpt-4o',
+            currency: 'USD',
+            sale_quota: 150000,
+            cost_quota: 90000,
+            adjustment_quota: 0,
+            gross_margin_quota: 60000,
+            margin_rate: 0.4,
+            negative_margin: false,
+            record_count: 9,
+          },
+          {
+            organization_id: 10,
+            catalog_model_id: 1,
+            requested_model: 'gpt-4o',
+            currency: 'EUR',
+            sale_quota: 80000,
+            cost_quota: 50000,
+            adjustment_quota: 0,
+            gross_margin_quota: 30000,
+            margin_rate: 0.375,
+            negative_margin: false,
+            record_count: 4,
+          },
+        ],
+        negative_margin_items: [],
+      },
+    })
+
+    const depositProofSpy = vi.fn().mockResolvedValue('proof_dep_eur')
+    mockRequestVerification.mockResolvedValueOnce({
+      proof_token: 'proof_mig_eur',
+      expires_at: 1700003600,
+      method: '2fa',
+      scope: 'maas.billing.migrate',
+    })
+    mockedApi.post
+      .mockResolvedValueOnce({
+        data: { success: true, data: { public_id: 'bop_eur_dep' } },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { public_id: 'stmt_eur_01', period_key: '2026-04' },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { billing_op_public_id: 'bop_eur_mig' },
+        },
+      })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace
+          canReadBilling
+          canWriteBilling
+          requestOrgDepositProof={depositProofSpy}
+        />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+
+    // 1. MarginSummary truncation banner + per-currency breakdown + table Currency column
+    expect(
+      await screen.findByTestId('maas-margin-truncated-alert')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTestId('maas-margin-totals-by-currency')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTestId('maas-margin-currency-total-EUR')
+    ).toHaveTextContent('80,000')
+    expect(
+      screen.getByTestId('maas-margin-currency-total-USD')
+    ).toHaveTextContent('150,000')
+    const marginTable = screen.getByTestId('maas-margin-summary-table')
+    expect(marginTable).toHaveTextContent('Currency')
+    expect(marginTable).toHaveTextContent('EUR')
+    expect(marginTable).toHaveTextContent('USD')
+
+    // 2. Deposit for EUR org passes currency: 'EUR'
+    fireEvent.click(
+      screen.getByRole('button', { name: /Record Org Deposit/i })
+    )
+    const depositPicker = await screen.findByLabelText('Organization Picker')
+    await waitFor(() => {
+      expect(depositPicker).toHaveTextContent('Euro Corp (org_eur) · EUR')
+    })
+    fireEvent.change(depositPicker, { target: { value: 'org_eur' } })
+    expect(
+      screen.getByTestId('maas-admin-deposit-org-currency')
+    ).toHaveTextContent('EUR')
+    fireEvent.change(screen.getByLabelText('Business Key'), {
+      target: { value: 'dep_eur_01' },
+    })
+    fireEvent.change(screen.getByLabelText('Amount (Quota)'), {
+      target: { value: '100000' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Deposit' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/organizations/org_eur/billing/deposits',
+        {
+          business_key: 'dep_eur_01',
+          amount_quota: 100000,
+          currency: 'EUR',
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 3. Seal Monthly Statement for EUR org passes currency: 'EUR'
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Seal Monthly Statement/i })
+    )
+    fireEvent.change(await screen.findByLabelText('Organization Picker'), {
+      target: { value: 'org_eur' },
+    })
+    expect(
+      screen.getByTestId('maas-admin-seal-org-currency')
+    ).toHaveTextContent('EUR')
+    fireEvent.change(screen.getByLabelText('Period (YYYY-MM)'), {
+      target: { value: '2026-04' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Seal' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/organizations/org_eur/billing/statements/seal',
+        {
+          period_key: '2026-04',
+          business_timezone: 'UTC',
+          currency: 'EUR',
+        },
+        expect.any(Object)
+      )
+    })
+
+    // 4. Migrate Legacy Balance for EUR org passes currency: 'EUR' + full MFA context
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Migrate Legacy Balance/i })
+    )
+    fireEvent.change(await screen.findByLabelText('Organization Picker'), {
+      target: { value: 'org_eur' },
+    })
+    expect(
+      screen.getByTestId('maas-admin-migrate-org-currency')
+    ).toHaveTextContent('EUR')
+    fireEvent.change(screen.getByLabelText('Legacy User ID'), {
+      target: { value: '77' },
+    })
+    fireEvent.change(screen.getByLabelText('Amount (Quota)'), {
+      target: { value: '200000' },
+    })
+    fireEvent.change(screen.getByLabelText('Responsible Party'), {
+      target: { value: 'eu-finance' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Migration' }))
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/organizations/org_eur/billing/migrate-legacy-balance',
+        {
+          legacy_user_id: 77,
+          amount_quota: 200000,
+          currency: 'EUR',
+          funding_source: 'legacy_paid',
+          responsible_party: 'eu-finance',
+        },
+        expect.any(Object)
+      )
+    })
+  })
+
+  test('submits trimmed non-empty output_urls lines when reconciling video outcome-unknown operations', async () => {
+    setupDefaultGets({
+      outcomeUnknownOps: [
+        {
+          public_id: 'op_vid_99',
+          organization_public_id: 'org_alpha',
+          project_public_id: 'proj_one',
+          operation: 'video.generate',
+          model_id: 'sora-2',
+          max_charge_quota: 500000,
+          execution_state: 'outcome_unknown',
+          funding_state: 'reconciliation_required',
+          created_at: 1700000000,
+          updated_at: 1700000600,
+        },
+      ],
+    })
+    mockRequestVerification.mockResolvedValueOnce({
+      proof_token: 'proof_vid_99',
+      expires_at: 1700003600,
+      method: '2fa',
+      scope: 'maas.billing.operation.reconcile',
+    })
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: { id: 'op_vid_99', execution_state: 'succeeded' },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace canReadBilling canWriteBilling />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Deposits & Operations/i })
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Reconcile' }))
+    fireEvent.change(await screen.findByLabelText('Decision'), {
+      target: { value: 'confirm_succeeded_settle' },
+    })
+    fireEvent.change(screen.getByLabelText('Evidence Note'), {
+      target: { value: 'Upstream video artifact verified' },
+    })
+    fireEvent.change(screen.getByLabelText('Actual Duration (Seconds)'), {
+      target: { value: '12' },
+    })
+    fireEvent.change(
+      screen.getByLabelText('Output URLs (Optional, one per line)'),
+      {
+        target: {
+          value:
+            '  https://cdn.example.com/v1.mp4 \n\n https://cdn.example.com/v2.mp4  \n',
+        },
+      }
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Confirm Reconciliation' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/operations/op_vid_99/reconcile-unknown',
+        {
+          decision: 'confirm_succeeded_settle',
+          evidence_note: 'Upstream video artifact verified',
+          actual_duration_seconds: 12,
+          output_urls: [
+            'https://cdn.example.com/v1.mp4',
+            'https://cdn.example.com/v2.mp4',
+          ],
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'proof_vid_99' },
+        })
+      )
+    })
   })
 })

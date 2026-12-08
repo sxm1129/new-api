@@ -119,6 +119,7 @@ export function TablePagination(props: TablePaginationProps) {
 export interface ProtocolFieldProps {
   idPrefix: string
   value: string
+  disabled?: boolean
   onChange: (protocol: string) => void
 }
 
@@ -147,6 +148,7 @@ export function ProtocolField(props: ProtocolFieldProps) {
           aria-label={t('Protocol')}
           className='w-full'
           value={selectValue}
+          disabled={props.disabled}
           onChange={(event) => {
             const next = event.target.value
             if (next === 'custom') {
@@ -176,9 +178,10 @@ export function ProtocolField(props: ProtocolFieldProps) {
           <Input
             id={`${props.idPrefix}-protocol-custom`}
             value={props.value}
+            disabled={props.disabled}
             onChange={(event) => props.onChange(event.target.value)}
             placeholder={t('e.g. bedrock-converse')}
-            required
+            required={!props.disabled}
           />
         </div>
       )}
@@ -189,6 +192,7 @@ export function ProtocolField(props: ProtocolFieldProps) {
 export interface OperationScenariosEditorProps {
   idPrefix: string
   scenarios: OperationScenario[]
+  disabled?: boolean
   onChange: React.Dispatch<React.SetStateAction<OperationScenario[]>>
   testId?: string
 }
@@ -249,14 +253,16 @@ export function OperationScenariosEditor(props: OperationScenariosEditorProps) {
             <label
               key={op}
               htmlFor={inputId}
-              className='inline-flex cursor-pointer items-center gap-1.5 text-xs'
+              className={`inline-flex items-center gap-1.5 text-xs ${props.disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
             >
               <Checkbox
                 id={inputId}
                 checked={checked}
-                onCheckedChange={(next) =>
+                disabled={props.disabled}
+                onCheckedChange={(next) => {
+                  if (props.disabled) return
                   handleToggleDefault(op, Boolean(next))
-                }
+                }}
               />
               <span>{`${op}:default`}</span>
             </label>
@@ -273,6 +279,7 @@ export function OperationScenariosEditor(props: OperationScenariosEditorProps) {
             aria-label={t('Operation')}
             className='w-full'
             value={customOp}
+            disabled={props.disabled}
             onChange={(event) =>
               setCustomOp(event.target.value as MaaSOperation)
             }
@@ -291,6 +298,7 @@ export function OperationScenariosEditor(props: OperationScenariosEditorProps) {
           <Input
             id={`${props.idPrefix}-custom-scenario`}
             value={customScenario}
+            disabled={props.disabled}
             onChange={(event) => setCustomScenario(event.target.value)}
             placeholder={t('e.g. streaming')}
           />
@@ -299,7 +307,7 @@ export function OperationScenariosEditor(props: OperationScenariosEditorProps) {
           type='button'
           size='sm'
           variant='outline'
-          disabled={!customScenario.trim()}
+          disabled={props.disabled || !customScenario.trim()}
           onClick={handleAddCustom}
         >
           {t('Add Scenario')}
@@ -316,16 +324,18 @@ export function OperationScenariosEditor(props: OperationScenariosEditorProps) {
                 className='inline-flex items-center gap-1'
               >
                 <span>{label}</span>
-                <button
-                  type='button'
-                  className='hover:text-foreground text-muted-foreground rounded-sm p-0.5'
-                  aria-label={t('Remove scenario {{scenario}}', {
-                    scenario: label,
-                  })}
-                  onClick={() => handleRemove(sc)}
-                >
-                  <X className='size-3' aria-hidden='true' />
-                </button>
+                {!props.disabled && (
+                  <button
+                    type='button'
+                    className='hover:text-foreground text-muted-foreground rounded-sm p-0.5'
+                    aria-label={t('Remove scenario {{scenario}}', {
+                      scenario: label,
+                    })}
+                    onClick={() => handleRemove(sc)}
+                  >
+                    <X className='size-3' aria-hidden='true' />
+                  </button>
+                )}
               </Badge>
             )
           })}
@@ -587,13 +597,12 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   const [salePriceRevisionIdText, setSalePriceRevisionIdText] =
     React.useState('0')
 
-  const canWriteBilling = props.canWriteBilling ?? props.canWrite
+  const canWriteBilling = props.canWriteBilling ?? false
   const canEditSchema =
     props.revision?.lifecycle === 'draft' && props.canWrite
   const canEditPricing =
     (props.revision?.lifecycle === 'draft' ||
       props.revision?.lifecycle === 'validated') &&
-    props.canWrite &&
     canWriteBilling
 
   React.useEffect(() => {
@@ -630,10 +639,16 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
         { rev: props.revision.revision }
       )
     } else if (canEditPricing) {
-      description = t(
-        'Update sale price revision for validated revision {{rev}}. Capability schema is read-only.',
-        { rev: props.revision.revision }
-      )
+      description =
+        props.revision.lifecycle === 'draft'
+          ? t(
+              'Update sale price revision for draft revision {{rev}}. Capability schema is read-only.',
+              { rev: props.revision.revision }
+            )
+          : t(
+              'Update sale price revision for validated revision {{rev}}. Capability schema is read-only.',
+              { rev: props.revision.revision }
+            )
     } else {
       description = t('Read-only capability schema for revision {{rev}}.', {
         rev: props.revision.revision,
@@ -765,16 +780,17 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
 export interface EditBindingDialogProps {
   binding: AdminEndpointBinding | null
   costPriceRevisions?: AdminPriceRevision[]
+  canWrite?: boolean
   canWriteBilling?: boolean
   canPublish?: boolean
   isPending: boolean
   onClose: () => void
   onSubmit: (input: {
     binding: AdminEndpointBinding
-    upstream_model: string
-    protocol: string
-    status: BindingStatus
-    operation_scenarios: OperationScenario[]
+    upstream_model?: string
+    protocol?: string
+    status?: BindingStatus
+    operation_scenarios?: OperationScenario[]
     execution_config?: Record<string, unknown>
     cost_price_revision_id?: number
     subsidy_approved?: number
@@ -784,7 +800,8 @@ export interface EditBindingDialogProps {
 
 export function EditBindingDialog(props: EditBindingDialogProps) {
   const { t } = useTranslation()
-  const canWriteBilling = props.canWriteBilling ?? true
+  const canWriteCatalog = props.canWrite ?? false
+  const canWriteBilling = props.canWriteBilling ?? false
   const canPublish = props.canPublish ?? false
   const [upstreamModel, setUpstreamModel] = React.useState('')
   const [protocol, setProtocol] = React.useState('openai')
@@ -831,6 +848,20 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
     currentCostPriceId > 0 &&
     costOptions.some((rev) => rev.id === currentCostPriceId)
 
+  let dialogDescription: string | undefined
+  if (props.binding) {
+    dialogDescription = canWriteCatalog
+      ? t('Update upstream routing and status for channel #{{channelId}}.', {
+          channelId: props.binding.channel_id,
+        })
+      : t(
+          'Update billing pricing and subsidy settings for channel #{{channelId}}. Routing fields are read-only.',
+          {
+            channelId: props.binding.channel_id,
+          }
+        )
+  }
+
   return (
     <Dialog
       open={props.binding !== null}
@@ -838,37 +869,41 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
         if (!open) props.onClose()
       }}
       title={t('Edit Endpoint Binding')}
-      description={
-        props.binding
-          ? t('Update upstream routing and status for channel #{{channelId}}.', {
-              channelId: props.binding.channel_id,
-            })
-          : undefined
-      }
+      description={dialogDescription}
     >
       <form
         className='flex flex-col gap-4'
         onSubmit={(event) => {
           event.preventDefault()
           if (!props.binding) return
-          const trimmedUpstream = upstreamModel.trim()
-          const trimmedProtocol = protocol.trim()
-          if (!trimmedUpstream || !trimmedProtocol || scenarios.length === 0) {
-            return
-          }
+          if (!canWriteCatalog && !canWriteBilling && !canPublish) return
+
+          let trimmedUpstream: string | undefined
+          let trimmedProtocol: string | undefined
           let executionConfig: Record<string, unknown> | undefined
-          const trimmedExecConfig = executionConfigText.trim()
-          if (trimmedExecConfig) {
-            const result = validateJsonObject(trimmedExecConfig)
-            if (!result.ok) {
-              setExecutionConfigError(
-                result.reason === 'not_object'
-                  ? t('Execution config must be a valid JSON object')
-                  : t('Execution config must be valid JSON')
-              )
+          if (canWriteCatalog) {
+            trimmedUpstream = upstreamModel.trim()
+            trimmedProtocol = protocol.trim()
+            if (
+              !trimmedUpstream ||
+              !trimmedProtocol ||
+              scenarios.length === 0
+            ) {
               return
             }
-            executionConfig = result.value
+            const trimmedExecConfig = executionConfigText.trim()
+            if (trimmedExecConfig) {
+              const result = validateJsonObject(trimmedExecConfig)
+              if (!result.ok) {
+                setExecutionConfigError(
+                  result.reason === 'not_object'
+                    ? t('Execution config must be a valid JSON object')
+                    : t('Execution config must be valid JSON')
+                )
+                return
+              }
+              executionConfig = result.value
+            }
           }
           let costPriceRevisionId: number | undefined
           if (canWriteBilling) {
@@ -878,7 +913,9 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
               return
             }
-            if (parsedCostPriceId !== (props.binding.cost_price_revision_id ?? 0)) {
+            if (
+              parsedCostPriceId !== (props.binding.cost_price_revision_id ?? 0)
+            ) {
               costPriceRevisionId = parsedCostPriceId
             }
           }
@@ -903,11 +940,15 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           setExecutionConfigError(null)
           props.onSubmit({
             binding: props.binding,
-            upstream_model: trimmedUpstream,
-            protocol: trimmedProtocol,
-            status,
-            operation_scenarios: scenarios,
-            execution_config: executionConfig,
+            ...(canWriteCatalog
+              ? {
+                  upstream_model: trimmedUpstream,
+                  protocol: trimmedProtocol,
+                  status,
+                  operation_scenarios: scenarios,
+                  execution_config: executionConfig,
+                }
+              : {}),
             ...(costPriceRevisionId !== undefined
               ? { cost_price_revision_id: costPriceRevisionId }
               : {}),
@@ -927,13 +968,15 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           <Input
             id='maas-edit-binding-upstream-model'
             value={upstreamModel}
+            disabled={!canWriteCatalog}
             onChange={(event) => setUpstreamModel(event.target.value)}
-            required
+            required={canWriteCatalog}
           />
         </div>
         <ProtocolField
           idPrefix='maas-edit-binding'
           value={protocol}
+          disabled={!canWriteCatalog}
           onChange={setProtocol}
         />
         <div className='flex flex-col gap-1.5'>
@@ -943,6 +986,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             aria-label={t('Status')}
             className='w-full'
             value={status}
+            disabled={!canWriteCatalog}
             onChange={(event) => setStatus(event.target.value as BindingStatus)}
           >
             <NativeSelectOption value='active'>{t('Active')}</NativeSelectOption>
@@ -954,6 +998,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
         <OperationScenariosEditor
           idPrefix='maas-edit-binding'
           scenarios={scenarios}
+          disabled={!canWriteCatalog}
           onChange={setScenarios}
           testId='maas-edit-binding-selected-scenarios'
         />
@@ -1025,6 +1070,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             id='maas-edit-binding-exec-config'
             className='min-h-[90px] font-mono text-xs'
             value={executionConfigText}
+            disabled={!canWriteCatalog}
             onChange={(event) => {
               setExecutionConfigText(event.target.value)
               if (executionConfigError) setExecutionConfigError(null)
@@ -1046,9 +1092,11 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             type='submit'
             disabled={
               props.isPending ||
-              !upstreamModel.trim() ||
-              !protocol.trim() ||
-              scenarios.length === 0
+              (canWriteCatalog
+                ? !upstreamModel.trim() ||
+                  !protocol.trim() ||
+                  scenarios.length === 0
+                : !canWriteBilling && !canPublish)
             }
           >
             {t('Save Changes')}

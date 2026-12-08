@@ -692,6 +692,10 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
 
   const accountSummary = accountQuery.data ?? null
   const account = accountSummary?.account ?? null
+  const normalizedAccountCurrency =
+    account?.currency?.trim().toUpperCase() || ''
+  const isNonUsdAccount =
+    Boolean(normalizedAccountCurrency) && normalizedAccountCurrency !== 'USD'
 
   const handleOpenThresholdDialog = () => {
     if (!account) return
@@ -721,7 +725,14 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
     event: React.FormEvent<HTMLFormElement>
   ) => {
     event.preventDefault()
-    if (!activeOrgId || !canTopUpViaStripe || !isOrgActive) return
+    if (
+      !activeOrgId ||
+      !canTopUpViaStripe ||
+      !isOrgActive ||
+      isNonUsdAccount
+    ) {
+      return
+    }
     if (!isStripeAmountValid) return
     setStripeFallbackUrl(null)
     stripeCheckoutMutation.mutate({
@@ -1002,6 +1013,16 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                 quota: formatNumber(row.closing_balance_quota, locale),
               })}
             </span>
+            {(row.uncovered_quota ?? 0) > 0 && (
+              <span
+                className='text-destructive font-mono text-[11px]'
+                data-testid='maas-statement-uncovered-quota'
+              >
+                {t('Uncovered: {{quota}} quota', {
+                  quota: formatNumber(row.uncovered_quota ?? 0, locale),
+                })}
+              </span>
+            )}
           </div>
         ),
       },
@@ -1284,6 +1305,22 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
           </Alert>
         )}
 
+        {canTopUpViaStripe && isNonUsdAccount && (
+          <Alert data-testid='maas-stripe-usd-only-notice'>
+            <CreditCard className='size-4' aria-hidden='true' />
+            <AlertTitle>
+              {t('Stripe Checkout unavailable ({{currency}})', {
+                currency: normalizedAccountCurrency,
+              })}
+            </AlertTitle>
+            <AlertDescription>
+              {t(
+                'Stripe online checkout currently supports USD billing accounts only. Please contact an administrator to deposit funds.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+
         <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
           <div className='rounded-lg border p-3'>
             <div className='text-muted-foreground text-xs'>
@@ -1542,8 +1579,12 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
               <Button
                 type='button'
                 size='sm'
-                disabled={!isOrgActive}
-                onClick={() => setStripeDialogOpen(true)}
+                disabled={!account || !isOrgActive || isNonUsdAccount}
+                onClick={() => {
+                  if (account && !isNonUsdAccount) {
+                    setStripeDialogOpen(true)
+                  }
+                }}
               >
                 <CreditCard className='mr-1.5 size-3.5' aria-hidden='true' />
                 {t('Top Up via Stripe')}
@@ -2113,6 +2154,21 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
             </Alert>
           )}
 
+          {isNonUsdAccount && (
+            <Alert data-testid='maas-stripe-dialog-usd-only-notice'>
+              <AlertTriangle className='size-4' aria-hidden='true' />
+              <AlertTitle>
+                {t('Stripe Checkout Unavailable for Non-USD Accounts')}
+              </AlertTitle>
+              <AlertDescription>
+                {t(
+                  'Stripe online checkout currently supports USD billing accounts only. Please contact your platform administrator to top up this {{currency}} account.',
+                  { currency: normalizedAccountCurrency }
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+
           <div className='flex justify-end gap-2 pt-2'>
             <Button
               type='button'
@@ -2129,7 +2185,8 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
               disabled={
                 stripeCheckoutMutation.isPending ||
                 !isStripeAmountValid ||
-                !isOrgActive
+                !isOrgActive ||
+                isNonUsdAccount
               }
             >
               {t('Proceed to Checkout')}

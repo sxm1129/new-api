@@ -103,6 +103,7 @@ import {
   type CreateAdminPriceRevisionPayload,
   type ImportAdminVendorBatchPayload,
   type LegacyFundingSource,
+  type MarginSummaryItem,
   type OutcomeUnknownReconcileDecision,
   type PriceRevisionKind,
   type PriceRevisionTargetType,
@@ -468,6 +469,8 @@ export function MaaSAdminPricingWatchdogPanel(
     React.useState('')
   const [reconcileActualCharacters, setReconcileActualCharacters] =
     React.useState('')
+  const [reconcileOutputUrlsText, setReconcileOutputUrlsText] =
+    React.useState('')
 
   // Seal Monthly Statement dialog state
   const [sealStatementDialogOpen, setSealStatementDialogOpen] =
@@ -811,6 +814,7 @@ export function MaaSAdminPricingWatchdogPanel(
       orgPublicId: string
       business_key: string
       amount_quota: number
+      currency?: string
       charge_ref?: string
     }) => {
       let proofToken: string | null = null
@@ -841,6 +845,7 @@ export function MaaSAdminPricingWatchdogPanel(
         {
           business_key: input.business_key,
           amount_quota: input.amount_quota,
+          ...(input.currency ? { currency: input.currency } : {}),
           ...(input.charge_ref ? { charge_ref: input.charge_ref } : {}),
         },
         proofToken
@@ -880,6 +885,7 @@ export function MaaSAdminPricingWatchdogPanel(
       actual_duration_seconds?: number
       actual_image_count?: number
       actual_characters?: number
+      output_urls?: string[]
     }) => {
       const proof = await verification.requestVerification({
         scope: 'maas.billing.operation.reconcile',
@@ -910,6 +916,9 @@ export function MaaSAdminPricingWatchdogPanel(
           ...(input.actual_characters !== undefined
             ? { actual_characters: input.actual_characters }
             : {}),
+          ...(input.output_urls && input.output_urls.length > 0
+            ? { output_urls: input.output_urls }
+            : {}),
         },
         proofToken
       )
@@ -925,6 +934,7 @@ export function MaaSAdminPricingWatchdogPanel(
       setReconcileActualDuration('')
       setReconcileActualImageCount('')
       setReconcileActualCharacters('')
+      setReconcileOutputUrlsText('')
       toast.success(
         t('Operation {{id}} reconciled ({{state}})', {
           id: job.id,
@@ -950,6 +960,7 @@ export function MaaSAdminPricingWatchdogPanel(
       setReconcileActualDuration('')
       setReconcileActualImageCount('')
       setReconcileActualCharacters('')
+      setReconcileOutputUrlsText('')
       setReconcileOpDialogOpen(true)
     },
     []
@@ -961,10 +972,12 @@ export function MaaSAdminPricingWatchdogPanel(
       orgPublicId: string
       period_key: string
       business_timezone: string
+      currency?: string
     }) =>
       sealAdminOrgStatement(input.orgPublicId, {
         period_key: input.period_key,
         business_timezone: input.business_timezone,
+        ...(input.currency ? { currency: input.currency } : {}),
       }),
     onSuccess: (stmt, input) => {
       setSealStatementDialogOpen(false)
@@ -1089,6 +1102,7 @@ export function MaaSAdminPricingWatchdogPanel(
       orgPublicId: string
       legacy_user_id: number
       amount_quota: number
+      currency?: string
       funding_source: LegacyFundingSource
       responsible_party: string
       reference_note?: string
@@ -1098,6 +1112,8 @@ export function MaaSAdminPricingWatchdogPanel(
         context: {
           organization_id: input.orgPublicId,
           amount_quota: input.amount_quota,
+          legacy_user_id: input.legacy_user_id,
+          funding_source: input.funding_source,
         },
         title: t('Verify legacy balance migration'),
         description: t(
@@ -1113,6 +1129,7 @@ export function MaaSAdminPricingWatchdogPanel(
         {
           legacy_user_id: input.legacy_user_id,
           amount_quota: input.amount_quota,
+          ...(input.currency ? { currency: input.currency } : {}),
           funding_source: input.funding_source,
           responsible_party: input.responsible_party,
           ...(input.reference_note
@@ -1521,6 +1538,104 @@ export function MaaSAdminPricingWatchdogPanel(
     [approveVendorItemMutation, canWrite, locale, t, vendorApprovalNote]
   )
 
+  const marginItemColumns = React.useMemo<
+    StaticDataTableColumn<MarginSummaryItem>[]
+  >(
+    () => [
+      {
+        id: 'model',
+        header: t('Model'),
+        cell: (row) => (
+          <span className='font-mono text-xs font-medium'>
+            {row.requested_model ||
+              `model #${formatNumber(row.catalog_model_id, locale)}`}
+          </span>
+        ),
+      },
+      {
+        id: 'organization',
+        header: t('Organization'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {t('Org #{{orgId}}', {
+              orgId: formatNumber(row.organization_id, locale),
+            })}
+          </span>
+        ),
+      },
+      {
+        id: 'currency',
+        header: t('Currency'),
+        cell: (row) => (
+          <Badge variant='outline' className='font-mono text-xs'>
+            {row.currency || 'USD'}
+          </Badge>
+        ),
+      },
+      {
+        id: 'sale_quota',
+        header: t('Sale Quota'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {formatNumber(row.sale_quota, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'cost_quota',
+        header: t('Cost Quota'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {formatNumber(row.cost_quota, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'gross_margin_quota',
+        header: t('Gross Margin'),
+        cell: (row) => (
+          <span
+            className={
+              row.negative_margin
+                ? 'text-destructive font-mono text-xs font-semibold'
+                : 'font-mono text-xs'
+            }
+          >
+            {formatNumber(row.gross_margin_quota, locale)}
+          </span>
+        ),
+      },
+      {
+        id: 'margin_rate',
+        header: t('Margin Rate'),
+        cell: (row) => (
+          <span
+            className={
+              row.negative_margin
+                ? 'text-destructive font-mono text-xs'
+                : 'font-mono text-xs'
+            }
+          >
+            {new Intl.NumberFormat(locale, {
+              style: 'percent',
+              maximumFractionDigits: 1,
+            }).format(row.margin_rate)}
+          </span>
+        ),
+      },
+      {
+        id: 'record_count',
+        header: t('Records'),
+        cell: (row) => (
+          <span className='font-mono text-xs'>
+            {formatNumber(row.record_count, locale)}
+          </span>
+        ),
+      },
+    ],
+    [locale, t]
+  )
+
   const renderBillingRestrictedAlert = (testId: string) => (
     <Alert data-testid={testId}>
       <Lock className='size-4' aria-hidden='true' />
@@ -1590,55 +1705,160 @@ export function MaaSAdminPricingWatchdogPanel(
       return null
     }
     const negativeItems = report.negative_margin_items ?? []
+    const marginItems = report.items ?? []
+    const totalsByCurrency = report.totals_by_currency ?? []
+    const isMixedCurrency =
+      Boolean(report.mixed_currency) || totalsByCurrency.length > 1
+    const singleCurrencyCode =
+      !isMixedCurrency && totalsByCurrency.length === 1
+        ? totalsByCurrency[0].currency
+        : undefined
+
+    const negativeAlertsCard = (
+      <div className='flex flex-col justify-between rounded-md border p-3'>
+        <div className='text-muted-foreground text-xs'>
+          {t('Negative Margin Alerts')}
+        </div>
+        <div className='mt-1'>
+          <StatusBadge
+            label={
+              negativeItems.length > 0
+                ? t('{{count}} negative margin', {
+                    count: formatNumber(negativeItems.length, locale),
+                  })
+                : t('Healthy')
+            }
+            variant={negativeItems.length > 0 ? 'danger' : 'success'}
+            copyable={false}
+          />
+        </div>
+      </div>
+    )
+
     return (
       <div
         className='flex flex-col gap-3'
         data-testid='maas-admin-margin-summary'
       >
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <div className='rounded-md border p-3'>
-            <div className='text-muted-foreground text-xs'>
-              {t('Total Sale Quota (24h)')}
+        {report.truncated && (
+          <Alert
+            variant='destructive'
+            data-testid='maas-margin-truncated-alert'
+          >
+            <AlertTriangle className='size-4' aria-hidden='true' />
+            <AlertTitle>{t('Margin summary truncated')}</AlertTitle>
+            <AlertDescription>
+              {t(
+                'Results reached the maximum row limit. Totals and item breakdowns may be incomplete.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {isMixedCurrency ? (
+          <div
+            className='flex flex-col gap-3'
+            data-testid='maas-margin-totals-by-currency'
+          >
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Multiple billing currencies detected — totals are broken down per currency instead of a cross-currency sum.'
+                )}
+              </p>
+              {negativeAlertsCard}
             </div>
-            <div className='mt-1 font-mono text-lg font-semibold'>
-              {formatNumber(report.total_sale_quota, locale)}
+            <div className='grid gap-3 sm:grid-cols-2'>
+              {totalsByCurrency.map((cur) => (
+                <div
+                  key={cur.currency}
+                  data-testid={`maas-margin-currency-total-${cur.currency}`}
+                  className='flex flex-col gap-2 rounded-md border p-3'
+                >
+                  <div className='flex items-center justify-between gap-2'>
+                    <Badge variant='outline' className='font-mono text-xs'>
+                      {cur.currency}
+                    </Badge>
+                    <span className='text-muted-foreground text-xs'>
+                      {t('{{count}} records', {
+                        count: formatNumber(cur.record_count, locale),
+                      })}
+                    </span>
+                  </div>
+                  <div className='grid grid-cols-3 gap-2'>
+                    <div>
+                      <div className='text-muted-foreground text-[11px]'>
+                        {t('Sale Quota')}
+                      </div>
+                      <div className='font-mono text-sm font-semibold'>
+                        {formatNumber(cur.total_sale_quota, locale)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className='text-muted-foreground text-[11px]'>
+                        {t('Cost Quota')}
+                      </div>
+                      <div className='font-mono text-sm font-semibold'>
+                        {formatNumber(cur.total_cost_quota, locale)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className='text-muted-foreground text-[11px]'>
+                        {t('Gross Margin')}
+                      </div>
+                      <div className='font-mono text-sm font-semibold'>
+                        {formatNumber(cur.total_margin_quota, locale)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
-          <div className='rounded-md border p-3'>
-            <div className='text-muted-foreground text-xs'>
-              {t('Total Cost Quota (24h)')}
+        ) : (
+          <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
+            <div className='rounded-md border p-3'>
+              <div className='text-muted-foreground flex items-center justify-between gap-1 text-xs'>
+                <span>{t('Total Sale Quota (24h)')}</span>
+                {singleCurrencyCode && (
+                  <Badge variant='outline' className='font-mono text-[10px]'>
+                    {singleCurrencyCode}
+                  </Badge>
+                )}
+              </div>
+              <div className='mt-1 font-mono text-lg font-semibold'>
+                {formatNumber(report.total_sale_quota, locale)}
+              </div>
             </div>
-            <div className='mt-1 font-mono text-lg font-semibold'>
-              {formatNumber(report.total_cost_quota, locale)}
+            <div className='rounded-md border p-3'>
+              <div className='text-muted-foreground flex items-center justify-between gap-1 text-xs'>
+                <span>{t('Total Cost Quota (24h)')}</span>
+                {singleCurrencyCode && (
+                  <Badge variant='outline' className='font-mono text-[10px]'>
+                    {singleCurrencyCode}
+                  </Badge>
+                )}
+              </div>
+              <div className='mt-1 font-mono text-lg font-semibold'>
+                {formatNumber(report.total_cost_quota, locale)}
+              </div>
             </div>
+            <div className='rounded-md border p-3'>
+              <div className='text-muted-foreground flex items-center justify-between gap-1 text-xs'>
+                <span>{t('Gross Margin Quota (24h)')}</span>
+                {singleCurrencyCode && (
+                  <Badge variant='outline' className='font-mono text-[10px]'>
+                    {singleCurrencyCode}
+                  </Badge>
+                )}
+              </div>
+              <div className='mt-1 font-mono text-lg font-semibold'>
+                {formatNumber(report.total_margin_quota, locale)}
+              </div>
+            </div>
+            {negativeAlertsCard}
           </div>
-          <div className='rounded-md border p-3'>
-            <div className='text-muted-foreground text-xs'>
-              {t('Gross Margin Quota (24h)')}
-            </div>
-            <div className='mt-1 font-mono text-lg font-semibold'>
-              {formatNumber(report.total_margin_quota, locale)}
-            </div>
-          </div>
-          <div className='flex flex-col justify-between rounded-md border p-3'>
-            <div className='text-muted-foreground text-xs'>
-              {t('Negative Margin Alerts')}
-            </div>
-            <div className='mt-1'>
-              <StatusBadge
-                label={
-                  negativeItems.length > 0
-                    ? t('{{count}} negative margin', {
-                        count: formatNumber(negativeItems.length, locale),
-                      })
-                    : t('Healthy')
-                }
-                variant={negativeItems.length > 0 ? 'danger' : 'success'}
-                copyable={false}
-              />
-            </div>
-          </div>
-        </div>
+        )}
 
         {negativeItems.length > 0 && (
           <Alert
@@ -1651,7 +1871,7 @@ export function MaaSAdminPricingWatchdogPanel(
               <div className='mt-1 flex flex-wrap gap-1.5'>
                 {negativeItems.map((item) => (
                   <Badge
-                    key={`${item.organization_id}-${item.catalog_model_id}-${item.requested_model ?? ''}`}
+                    key={`${item.organization_id}-${item.catalog_model_id}-${item.requested_model ?? ''}-${item.currency ?? ''}`}
                     variant='destructive'
                   >
                     {item.requested_model ||
@@ -1660,6 +1880,7 @@ export function MaaSAdminPricingWatchdogPanel(
                     {t('Org #{{orgId}}', {
                       orgId: formatNumber(item.organization_id, locale),
                     })}
+                    {item.currency ? ` · ${item.currency}` : ''}
                     {' · '}
                     {formatNumber(item.gross_margin_quota, locale)}
                   </Badge>
@@ -1667,6 +1888,18 @@ export function MaaSAdminPricingWatchdogPanel(
               </div>
             </AlertDescription>
           </Alert>
+        )}
+
+        {marginItems.length > 0 && (
+          <div data-testid='maas-margin-summary-table'>
+            <StaticDataTable
+              columns={marginItemColumns}
+              data={marginItems}
+              getRowKey={(item) =>
+                `${item.organization_id}-${item.catalog_model_id}-${item.requested_model ?? ''}-${item.currency ?? ''}`
+              }
+            />
+          </div>
         )}
       </div>
     )
@@ -2993,98 +3226,122 @@ export function MaaSAdminPricingWatchdogPanel(
       )}
 
       {/* Admin Record Org Deposit Dialog */}
-      {showOperations && (
-        <Dialog
-          open={orgDepositDialogOpen}
-          onOpenChange={(open) => {
-            setOrgDepositDialogOpen(open)
-            if (!open) {
-              setDepositOrgPublicId('')
-              setDepositBusinessKey('')
-              setDepositAmountQuota('')
-              setDepositChargeRef('')
-            }
-          }}
-          title={t('Record Org Deposit')}
-          description={t(
-            'Credit quota to an organization billing account using an idempotent business key.'
-          )}
-        >
-          <form
-            className='flex flex-col gap-4'
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!canWrite) return
-              const trimmedOrg = depositOrgPublicId.trim()
-              const trimmedKey = depositBusinessKey.trim()
-              const parsedAmount = Number.parseInt(depositAmountQuota.trim(), 10)
-              if (
-                !trimmedOrg ||
-                !trimmedKey ||
-                !Number.isFinite(parsedAmount) ||
-                parsedAmount <= 0
-              ) {
-                return
+      {showOperations && (() => {
+        const selectedDepositOrg = organizationOptions.find(
+          (org) => org.public_id === depositOrgPublicId.trim()
+        )
+        const selectedDepositCurrency = selectedDepositOrg?.currency?.trim()
+        return (
+          <Dialog
+            open={orgDepositDialogOpen}
+            onOpenChange={(open) => {
+              setOrgDepositDialogOpen(open)
+              if (!open) {
+                setDepositOrgPublicId('')
+                setDepositBusinessKey('')
+                setDepositAmountQuota('')
+                setDepositChargeRef('')
               }
-              const trimmedRef = depositChargeRef.trim()
-              createOrgDepositMutation.mutate({
-                orgPublicId: trimmedOrg,
-                business_key: trimmedKey,
-                amount_quota: parsedAmount,
-                ...(trimmedRef ? { charge_ref: trimmedRef } : {}),
-              })
             }}
-          >
-            {canRead && (
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-deposit-org-picker'>
-                  {t('Organization Picker')}
-                </Label>
-                <NativeSelect
-                  id='maas-admin-deposit-org-picker'
-                  aria-label={t('Organization Picker')}
-                  className='w-full'
-                  value={
-                    organizationOptions.some(
-                      (org) => org.public_id === depositOrgPublicId
-                    )
-                      ? depositOrgPublicId
-                      : ''
-                  }
-                  onChange={(event) => {
-                    if (event.target.value) {
-                      setDepositOrgPublicId(event.target.value)
-                    }
-                  }}
-                >
-                  <NativeSelectOption value=''>
-                    {organizationsQuery.isLoading
-                      ? t('Loading organizations...')
-                      : t('Select an organization')}
-                  </NativeSelectOption>
-                  {organizationOptions.map((org) => (
-                    <NativeSelectOption
-                      key={org.public_id}
-                      value={org.public_id}
-                    >
-                      {`${org.name} (${org.public_id})`}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-              </div>
+            title={t('Record Org Deposit')}
+            description={t(
+              'Credit quota to an organization billing account using an idempotent business key.'
             )}
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-deposit-org-id'>
-                {t('Organization Public ID')}
-              </Label>
-              <Input
-                id='maas-admin-deposit-org-id'
-                value={depositOrgPublicId}
-                onChange={(event) => setDepositOrgPublicId(event.target.value)}
-                placeholder='org_...'
-                required
-              />
-            </div>
+          >
+            <form
+              className='flex flex-col gap-4'
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (!canWrite) return
+                const trimmedOrg = depositOrgPublicId.trim()
+                const trimmedKey = depositBusinessKey.trim()
+                const parsedAmount = Number.parseInt(
+                  depositAmountQuota.trim(),
+                  10
+                )
+                if (
+                  !trimmedOrg ||
+                  !trimmedKey ||
+                  !Number.isFinite(parsedAmount) ||
+                  parsedAmount <= 0
+                ) {
+                  return
+                }
+                const trimmedRef = depositChargeRef.trim()
+                createOrgDepositMutation.mutate({
+                  orgPublicId: trimmedOrg,
+                  business_key: trimmedKey,
+                  amount_quota: parsedAmount,
+                  ...(selectedDepositCurrency
+                    ? { currency: selectedDepositCurrency }
+                    : {}),
+                  ...(trimmedRef ? { charge_ref: trimmedRef } : {}),
+                })
+              }}
+            >
+              {canRead && (
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-org-picker'>
+                    {t('Organization Picker')}
+                  </Label>
+                  <NativeSelect
+                    id='maas-admin-deposit-org-picker'
+                    aria-label={t('Organization Picker')}
+                    className='w-full'
+                    value={
+                      organizationOptions.some(
+                        (org) => org.public_id === depositOrgPublicId
+                      )
+                        ? depositOrgPublicId
+                        : ''
+                    }
+                    onChange={(event) => {
+                      if (event.target.value) {
+                        setDepositOrgPublicId(event.target.value)
+                      }
+                    }}
+                  >
+                    <NativeSelectOption value=''>
+                      {organizationsQuery.isLoading
+                        ? t('Loading organizations...')
+                        : t('Select an organization')}
+                    </NativeSelectOption>
+                    {organizationOptions.map((org) => (
+                      <NativeSelectOption
+                        key={org.public_id}
+                        value={org.public_id}
+                      >
+                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </div>
+              )}
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-deposit-org-id'>
+                  {t('Organization Public ID')}
+                </Label>
+                <Input
+                  id='maas-admin-deposit-org-id'
+                  value={depositOrgPublicId}
+                  onChange={(event) =>
+                    setDepositOrgPublicId(event.target.value)
+                  }
+                  placeholder='org_...'
+                  required
+                />
+                {selectedDepositCurrency && (
+                  <div
+                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                    data-testid='maas-admin-deposit-org-currency'
+                  >
+                    <span>{t('Account Currency')}:</span>
+                    <Badge variant='outline' className='font-mono text-[11px]'>
+                      {selectedDepositCurrency}
+                    </Badge>
+                  </div>
+                )}
+              </div>
           <div className='flex flex-col gap-1.5'>
             <Label htmlFor='maas-admin-deposit-business-key'>
               {t('Business Key')}
@@ -3148,7 +3405,8 @@ export function MaaSAdminPricingWatchdogPanel(
           </div>
         </form>
         </Dialog>
-      )}
+        )
+      })()}
 
       {/* Reconcile Outcome-Unknown Operation Dialog */}
       {showOperations && (() => {
@@ -3195,6 +3453,29 @@ export function MaaSAdminPricingWatchdogPanel(
           }
         }
 
+        let reconcileOutputUrlsValid = true
+        let parsedOutputUrlsList: string[] = []
+        if (
+          reconcileDecision === 'confirm_succeeded_settle' &&
+          (reconcileUsageMode === 'image' || reconcileUsageMode === 'video')
+        ) {
+          parsedOutputUrlsList = reconcileOutputUrlsText
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0)
+          reconcileOutputUrlsValid = parsedOutputUrlsList.every((rawUrl) => {
+            try {
+              const parsed = new URL(rawUrl)
+              return (
+                (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+                parsed.hostname.length > 0
+              )
+            } catch {
+              return false
+            }
+          })
+        }
+
         return (
           <Dialog
             open={reconcileOpDialogOpen}
@@ -3209,6 +3490,7 @@ export function MaaSAdminPricingWatchdogPanel(
                 setReconcileActualDuration('')
                 setReconcileActualImageCount('')
                 setReconcileActualCharacters('')
+                setReconcileOutputUrlsText('')
               }
             }}
             title={t('Reconcile Outcome-Unknown Operation')}
@@ -3223,9 +3505,15 @@ export function MaaSAdminPricingWatchdogPanel(
                 if (!canWrite) return
                 const trimmedOpId = reconcileOpPublicId.trim()
                 const trimmedNote = reconcileEvidenceNote.trim()
-                if (!trimmedOpId || !trimmedNote || !reconcileActualValid) {
+                if (
+                  !trimmedOpId ||
+                  !trimmedNote ||
+                  !reconcileActualValid ||
+                  !reconcileOutputUrlsValid
+                ) {
                   return
                 }
+                const parsedOutputUrls = parsedOutputUrlsList
                 reconcileOutcomeUnknownMutation.mutate({
                   operationPublicId: trimmedOpId,
                   decision: reconcileDecision,
@@ -3238,6 +3526,9 @@ export function MaaSAdminPricingWatchdogPanel(
                     : {}),
                   ...(parsedCharacters !== undefined
                     ? { actual_characters: parsedCharacters }
+                    : {}),
+                  ...(parsedOutputUrls.length > 0
+                    ? { output_urls: parsedOutputUrls }
                     : {}),
                 })
               }}
@@ -3320,6 +3611,7 @@ export function MaaSAdminPricingWatchdogPanel(
                         setReconcileActualDuration('')
                         setReconcileActualImageCount('')
                         setReconcileActualCharacters('')
+                        setReconcileOutputUrlsText('')
                       }}
                     >
                       <NativeSelectOption value='audio.transcribe'>
@@ -3406,6 +3698,35 @@ export function MaaSAdminPricingWatchdogPanel(
                   </div>
                 )}
 
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                (reconcileUsageMode === 'image' ||
+                  reconcileUsageMode === 'video') && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-reconcile-output-urls'>
+                      {t('Output URLs (Optional, one per line)')}
+                    </Label>
+                    <Textarea
+                      id='maas-admin-reconcile-output-urls'
+                      className='min-h-[80px] font-mono text-xs'
+                      value={reconcileOutputUrlsText}
+                      onChange={(event) =>
+                        setReconcileOutputUrlsText(event.target.value)
+                      }
+                      placeholder={
+                        'https://example.com/output-1.png\nhttps://example.com/output-2.png'
+                      }
+                      aria-invalid={!reconcileOutputUrlsValid}
+                    />
+                    {!reconcileOutputUrlsValid && (
+                      <p className='text-destructive text-xs'>
+                        {t(
+                          'Each output URL must be a valid http:// or https:// URL.'
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
+
               <div className='flex justify-end gap-2 pt-2'>
                 <Button
                   type='button'
@@ -3421,7 +3742,8 @@ export function MaaSAdminPricingWatchdogPanel(
                     reconcileOutcomeUnknownMutation.isPending ||
                     !reconcileOpPublicId.trim() ||
                     !reconcileEvidenceNote.trim() ||
-                    !reconcileActualValid
+                    !reconcileActualValid ||
+                    !reconcileOutputUrlsValid
                   }
                 >
                   {t('Confirm Reconciliation')}
@@ -3433,90 +3755,109 @@ export function MaaSAdminPricingWatchdogPanel(
       })()}
 
       {/* Seal Monthly Statement Dialog */}
-      {showOperations && (
-        <Dialog
-          open={sealStatementDialogOpen}
-          onOpenChange={(open) => {
-            setSealStatementDialogOpen(open)
-            if (!open) {
-              setSealOrgPublicId('')
-              setSealPeriodKey('')
-              setSealTimezone('UTC')
-            }
-          }}
-          title={t('Seal Monthly Statement')}
-          description={t(
-            'Generate and seal an immutable monthly billing statement for an organization.'
-          )}
-        >
-          <form
-            className='flex flex-col gap-4'
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!canWrite) return
-              const trimmedOrg = sealOrgPublicId.trim()
-              const trimmedPeriod = sealPeriodKey.trim()
-              const trimmedTz = sealTimezone.trim() || 'UTC'
-              if (!trimmedOrg || !/^\d{4}-\d{2}$/.test(trimmedPeriod)) {
-                return
+      {showOperations && (() => {
+        const selectedSealOrg = organizationOptions.find(
+          (org) => org.public_id === sealOrgPublicId.trim()
+        )
+        const selectedSealCurrency = selectedSealOrg?.currency?.trim()
+        return (
+          <Dialog
+            open={sealStatementDialogOpen}
+            onOpenChange={(open) => {
+              setSealStatementDialogOpen(open)
+              if (!open) {
+                setSealOrgPublicId('')
+                setSealPeriodKey('')
+                setSealTimezone('UTC')
               }
-              sealStatementMutation.mutate({
-                orgPublicId: trimmedOrg,
-                period_key: trimmedPeriod,
-                business_timezone: trimmedTz,
-              })
             }}
-          >
-            {canRead && (
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-seal-org-picker'>
-                  {t('Organization Picker')}
-                </Label>
-                <NativeSelect
-                  id='maas-admin-seal-org-picker'
-                  aria-label={t('Organization Picker')}
-                  className='w-full'
-                  value={
-                    organizationOptions.some(
-                      (org) => org.public_id === sealOrgPublicId
-                    )
-                      ? sealOrgPublicId
-                      : ''
-                  }
-                  onChange={(event) => {
-                    if (event.target.value) {
-                      setSealOrgPublicId(event.target.value)
-                    }
-                  }}
-                >
-                  <NativeSelectOption value=''>
-                    {organizationsQuery.isLoading
-                      ? t('Loading organizations...')
-                      : t('Select an organization')}
-                  </NativeSelectOption>
-                  {organizationOptions.map((org) => (
-                    <NativeSelectOption
-                      key={org.public_id}
-                      value={org.public_id}
-                    >
-                      {`${org.name} (${org.public_id})`}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-              </div>
+            title={t('Seal Monthly Statement')}
+            description={t(
+              'Generate and seal an immutable monthly billing statement for an organization.'
             )}
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-seal-org-id'>
-                {t('Organization Public ID')}
-              </Label>
-              <Input
-                id='maas-admin-seal-org-id'
-                value={sealOrgPublicId}
-                onChange={(event) => setSealOrgPublicId(event.target.value)}
-                placeholder='org_...'
-                required
-              />
-            </div>
+          >
+            <form
+              className='flex flex-col gap-4'
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (!canWrite) return
+                const trimmedOrg = sealOrgPublicId.trim()
+                const trimmedPeriod = sealPeriodKey.trim()
+                const trimmedTz = sealTimezone.trim() || 'UTC'
+                if (!trimmedOrg || !/^\d{4}-\d{2}$/.test(trimmedPeriod)) {
+                  return
+                }
+                sealStatementMutation.mutate({
+                  orgPublicId: trimmedOrg,
+                  period_key: trimmedPeriod,
+                  business_timezone: trimmedTz,
+                  ...(selectedSealCurrency
+                    ? { currency: selectedSealCurrency }
+                    : {}),
+                })
+              }}
+            >
+              {canRead && (
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-seal-org-picker'>
+                    {t('Organization Picker')}
+                  </Label>
+                  <NativeSelect
+                    id='maas-admin-seal-org-picker'
+                    aria-label={t('Organization Picker')}
+                    className='w-full'
+                    value={
+                      organizationOptions.some(
+                        (org) => org.public_id === sealOrgPublicId
+                      )
+                        ? sealOrgPublicId
+                        : ''
+                    }
+                    onChange={(event) => {
+                      if (event.target.value) {
+                        setSealOrgPublicId(event.target.value)
+                      }
+                    }}
+                  >
+                    <NativeSelectOption value=''>
+                      {organizationsQuery.isLoading
+                        ? t('Loading organizations...')
+                        : t('Select an organization')}
+                    </NativeSelectOption>
+                    {organizationOptions.map((org) => (
+                      <NativeSelectOption
+                        key={org.public_id}
+                        value={org.public_id}
+                      >
+                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </div>
+              )}
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-seal-org-id'>
+                  {t('Organization Public ID')}
+                </Label>
+                <Input
+                  id='maas-admin-seal-org-id'
+                  value={sealOrgPublicId}
+                  onChange={(event) => setSealOrgPublicId(event.target.value)}
+                  placeholder='org_...'
+                  required
+                />
+                {selectedSealCurrency && (
+                  <div
+                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                    data-testid='maas-admin-seal-org-currency'
+                  >
+                    <span>{t('Account Currency')}:</span>
+                    <Badge variant='outline' className='font-mono text-[11px]'>
+                      {selectedSealCurrency}
+                    </Badge>
+                  </div>
+                )}
+              </div>
             <div className='grid gap-3 sm:grid-cols-2'>
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='maas-admin-seal-period'>
@@ -3565,7 +3906,8 @@ export function MaaSAdminPricingWatchdogPanel(
             </div>
           </form>
         </Dialog>
-      )}
+        )
+      })()}
 
       {/* Import Vendor Batch JSON Dialog */}
       {showOperations && (
@@ -3728,111 +4070,132 @@ export function MaaSAdminPricingWatchdogPanel(
       )}
 
       {/* Migrate Legacy Balance Dialog */}
-      {showOperations && (
-        <Dialog
-          open={migrateBalanceDialogOpen}
-          onOpenChange={(open) => {
-            setMigrateBalanceDialogOpen(open)
-            if (!open) {
-              setMigrateOrgPublicId('')
-              setMigrateLegacyUserId('')
-              setMigrateAmountQuota('')
-              setMigrateFundingSource('legacy_paid')
-              setMigrateResponsibleParty('')
-              setMigrateReferenceNote('')
-            }
-          }}
-          title={t('Migrate Legacy Balance')}
-          description={t(
-            'Transfer an idempotent opening balance from a legacy user account into a MaaS organization.'
-          )}
-        >
-          <form
-            className='flex flex-col gap-4'
-            onSubmit={(event) => {
-              event.preventDefault()
-              if (!canWrite) return
-              const trimmedOrg = migrateOrgPublicId.trim()
-              const parsedLegacyUserId = Number.parseInt(
-                migrateLegacyUserId.trim(),
-                10
-              )
-              const parsedAmount = Number.parseInt(
-                migrateAmountQuota.trim(),
-                10
-              )
-              const trimmedParty = migrateResponsibleParty.trim()
-              const trimmedNote = migrateReferenceNote.trim()
-              if (
-                !trimmedOrg ||
-                !Number.isInteger(parsedLegacyUserId) ||
-                parsedLegacyUserId <= 0 ||
-                !Number.isInteger(parsedAmount) ||
-                parsedAmount <= 0 ||
-                !trimmedParty
-              ) {
-                return
+      {showOperations && (() => {
+        const selectedMigrateOrg = organizationOptions.find(
+          (org) => org.public_id === migrateOrgPublicId.trim()
+        )
+        const selectedMigrateCurrency = selectedMigrateOrg?.currency?.trim()
+        return (
+          <Dialog
+            open={migrateBalanceDialogOpen}
+            onOpenChange={(open) => {
+              setMigrateBalanceDialogOpen(open)
+              if (!open) {
+                setMigrateOrgPublicId('')
+                setMigrateLegacyUserId('')
+                setMigrateAmountQuota('')
+                setMigrateFundingSource('legacy_paid')
+                setMigrateResponsibleParty('')
+                setMigrateReferenceNote('')
               }
-              migrateLegacyBalanceMutation.mutate({
-                orgPublicId: trimmedOrg,
-                legacy_user_id: parsedLegacyUserId,
-                amount_quota: parsedAmount,
-                funding_source: migrateFundingSource,
-                responsible_party: trimmedParty,
-                ...(trimmedNote ? { reference_note: trimmedNote } : {}),
-              })
             }}
-          >
-            {canRead && (
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-org-picker'>
-                  {t('Organization Picker')}
-                </Label>
-                <NativeSelect
-                  id='maas-admin-migrate-org-picker'
-                  aria-label={t('Organization Picker')}
-                  className='w-full'
-                  value={
-                    organizationOptions.some(
-                      (org) => org.public_id === migrateOrgPublicId
-                    )
-                      ? migrateOrgPublicId
-                      : ''
-                  }
-                  onChange={(event) => {
-                    if (event.target.value) {
-                      setMigrateOrgPublicId(event.target.value)
-                    }
-                  }}
-                >
-                  <NativeSelectOption value=''>
-                    {organizationsQuery.isLoading
-                      ? t('Loading organizations...')
-                      : t('Select an organization')}
-                  </NativeSelectOption>
-                  {organizationOptions.map((org) => (
-                    <NativeSelectOption
-                      key={org.public_id}
-                      value={org.public_id}
-                    >
-                      {`${org.name} (${org.public_id})`}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-              </div>
+            title={t('Migrate Legacy Balance')}
+            description={t(
+              'Transfer an idempotent opening balance from a legacy user account into a MaaS organization.'
             )}
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-migrate-org-id'>
-                {t('Organization Public ID')}
-              </Label>
-              <Input
-                id='maas-admin-migrate-org-id'
-                value={migrateOrgPublicId}
-                onChange={(event) => setMigrateOrgPublicId(event.target.value)}
-                placeholder='org_...'
-                required
-              />
-            </div>
+          >
+            <form
+              className='flex flex-col gap-4'
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (!canWrite) return
+                const trimmedOrg = migrateOrgPublicId.trim()
+                const parsedLegacyUserId = Number.parseInt(
+                  migrateLegacyUserId.trim(),
+                  10
+                )
+                const parsedAmount = Number.parseInt(
+                  migrateAmountQuota.trim(),
+                  10
+                )
+                const trimmedParty = migrateResponsibleParty.trim()
+                const trimmedNote = migrateReferenceNote.trim()
+                if (
+                  !trimmedOrg ||
+                  !Number.isInteger(parsedLegacyUserId) ||
+                  parsedLegacyUserId <= 0 ||
+                  !Number.isInteger(parsedAmount) ||
+                  parsedAmount <= 0 ||
+                  !trimmedParty
+                ) {
+                  return
+                }
+                migrateLegacyBalanceMutation.mutate({
+                  orgPublicId: trimmedOrg,
+                  legacy_user_id: parsedLegacyUserId,
+                  amount_quota: parsedAmount,
+                  ...(selectedMigrateCurrency
+                    ? { currency: selectedMigrateCurrency }
+                    : {}),
+                  funding_source: migrateFundingSource,
+                  responsible_party: trimmedParty,
+                  ...(trimmedNote ? { reference_note: trimmedNote } : {}),
+                })
+              }}
+            >
+              {canRead && (
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-migrate-org-picker'>
+                    {t('Organization Picker')}
+                  </Label>
+                  <NativeSelect
+                    id='maas-admin-migrate-org-picker'
+                    aria-label={t('Organization Picker')}
+                    className='w-full'
+                    value={
+                      organizationOptions.some(
+                        (org) => org.public_id === migrateOrgPublicId
+                      )
+                        ? migrateOrgPublicId
+                        : ''
+                    }
+                    onChange={(event) => {
+                      if (event.target.value) {
+                        setMigrateOrgPublicId(event.target.value)
+                      }
+                    }}
+                  >
+                    <NativeSelectOption value=''>
+                      {organizationsQuery.isLoading
+                        ? t('Loading organizations...')
+                        : t('Select an organization')}
+                    </NativeSelectOption>
+                    {organizationOptions.map((org) => (
+                      <NativeSelectOption
+                        key={org.public_id}
+                        value={org.public_id}
+                      >
+                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </div>
+              )}
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-admin-migrate-org-id'>
+                  {t('Organization Public ID')}
+                </Label>
+                <Input
+                  id='maas-admin-migrate-org-id'
+                  value={migrateOrgPublicId}
+                  onChange={(event) =>
+                    setMigrateOrgPublicId(event.target.value)
+                  }
+                  placeholder='org_...'
+                  required
+                />
+                {selectedMigrateCurrency && (
+                  <div
+                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                    data-testid='maas-admin-migrate-org-currency'
+                  >
+                    <span>{t('Account Currency')}:</span>
+                    <Badge variant='outline' className='font-mono text-[11px]'>
+                      {selectedMigrateCurrency}
+                    </Badge>
+                  </div>
+                )}
+              </div>
             <div className='grid gap-3 sm:grid-cols-2'>
               <div className='flex flex-col gap-1.5'>
                 <Label htmlFor='maas-admin-migrate-legacy-user-id'>
@@ -3951,7 +4314,8 @@ export function MaaSAdminPricingWatchdogPanel(
             </div>
           </form>
         </Dialog>
-      )}
+        )
+      })()}
 
       <SecureVerificationDialog {...verification.dialogProps} />
     </div>

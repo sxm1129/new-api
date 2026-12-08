@@ -100,6 +100,32 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
     staleTime: 30_000,
   })
 
+  // Reconcile stale selection if the currently selected org disappeared from the user's
+  // org list and its detail query failed (e.g. revoked membership or after self-leave).
+  React.useEffect(() => {
+    if (
+      organizationId === null ||
+      !organizationsQuery.isSuccess ||
+      organizationsQuery.isFetching ||
+      !organizationDetailQuery.isError
+    ) {
+      return
+    }
+    const stillExists = organizations.some(
+      (org) => org.public_id === organizationId
+    )
+    if (!stillExists) {
+      setOrganizationId(organizations[0]?.public_id ?? null)
+      setProjectId(null)
+    }
+  }, [
+    organizationId,
+    organizations,
+    organizationsQuery.isSuccess,
+    organizationsQuery.isFetching,
+    organizationDetailQuery.isError,
+  ])
+
   const projectsQuery = useQuery({
     queryKey: maasQueryKeys.organizationProjects(organizationId ?? ''),
     queryFn: ({ signal }) =>

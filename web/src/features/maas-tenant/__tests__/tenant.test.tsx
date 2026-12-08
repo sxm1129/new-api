@@ -18,10 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { AxiosRequestConfig } from 'axios'
 import { toast } from 'sonner'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { MaaSAssetsJobsPanel } from '../assets-jobs-panel'
 import { MaaSTenantProvider } from '../context'
@@ -255,6 +258,7 @@ function renderWorkspace(
 describe('MaaSTenantWorkspace', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    useAuthStore.getState().auth.reset()
   })
 
   test('isolates project context so a late-resolving response from the previous project does not overwrite the active project', async () => {
@@ -1449,6 +1453,10 @@ describe('MaaSTenantWorkspace', () => {
       data: { success: true },
     })
 
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'platform_admin', role: ROLE.ADMIN })
+
     renderWorkspace({
       initialOrganizationId: 'org_alpha',
       initialProjectId: 'proj_one',
@@ -2170,7 +2178,8 @@ describe('MaaSTenantWorkspace', () => {
     }
 
     mockedApi.get.mockImplementation(
-      (url: string, config?: { params?: Record<string, unknown> }) => {
+      (url: string, config?: AxiosRequestConfig) => {
+        const params = (config?.params ?? {}) as Record<string, unknown>
         if (url === '/api/maas/v1/organizations') {
           return Promise.resolve({
             data: {
@@ -2202,11 +2211,10 @@ describe('MaaSTenantWorkspace', () => {
           '/api/maas/v1/organizations/org_alpha/projects/proj_one/operations'
         ) {
           const matchesExec =
-            !config?.params?.execution_state ||
-            config.params.execution_state === 'failed'
+            !params.execution_state || params.execution_state === 'failed'
           const matchesFunding =
-            !config?.params?.funding_state ||
-            config.params.funding_state === 'reconciliation_required'
+            !params.funding_state ||
+            params.funding_state === 'reconciliation_required'
           const items = matchesExec && matchesFunding ? [failedOp] : []
           return Promise.resolve({
             data: {
@@ -2329,7 +2337,8 @@ describe('MaaSTenantWorkspace', () => {
     }
 
     mockedApi.get.mockImplementation(
-      (url: string, config?: { params?: Record<string, unknown> }) => {
+      (url: string, config?: AxiosRequestConfig) => {
+        const params = (config?.params ?? {}) as Record<string, unknown>
         if (url === '/api/maas/v1/organizations') {
           return Promise.resolve({
             data: {
@@ -2357,7 +2366,7 @@ describe('MaaSTenantWorkspace', () => {
           })
         }
         if (url === '/api/maas/v1/projects/proj_one/model-policies') {
-          if (config?.params?.size === 100) {
+          if (params.size === 100) {
             return Promise.resolve({
               data: {
                 success: true,
@@ -2699,7 +2708,9 @@ describe('MaaSTenantWorkspace', () => {
       const topUpBtn = await screen.findByRole('button', {
         name: /Top Up via Stripe/i,
       })
-      expect(topUpBtn).toBeEnabled()
+      await waitFor(() => {
+        expect(topUpBtn).toBeEnabled()
+      })
       fireEvent.click(topUpBtn)
 
       expect(
@@ -4447,7 +4458,8 @@ describe('MaaSTenantWorkspace', () => {
 
   test('Media Jobs quick-select dropdown lists published catalog models for the selected operation while allowing custom model_id entry', async () => {
     mockedApi.get.mockImplementation(
-      (url: string, config?: { params?: Record<string, unknown> }) => {
+      (url: string, config?: AxiosRequestConfig) => {
+        const params = (config?.params ?? {}) as Record<string, unknown>
         if (url === '/maas/v1/assets') {
           return Promise.resolve({
             data: {
@@ -4465,7 +4477,7 @@ describe('MaaSTenantWorkspace', () => {
           })
         }
         if (url === '/maas/v1/catalog/models') {
-          const op = config?.params?.operation
+          const op = params.operation
           const items =
             op === 'video.generate'
               ? [
@@ -4559,5 +4571,406 @@ describe('MaaSTenantWorkspace', () => {
       screen.getByTestId('maas-project-members-readonly-notice')
     ).toBeInTheDocument()
     expect(mockedApi.get).not.toHaveBeenCalled()
+  })
+
+  test('disables Stripe Checkout with USD-only notice for non-USD billing accounts and displays non-zero uncovered_quota on monthly statements', async () => {
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url === '/api/maas/v1/organizations') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [orgAlpha], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha') {
+        return Promise.resolve({
+          data: { success: true, data: orgAlphaDetail },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/projects') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [projectOne], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/projects/proj_one') {
+        return Promise.resolve({
+          data: { success: true, data: projectOneDetail },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/billing/account') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              account: {
+                id: 10,
+                public_id: 'ba_org_eur',
+                organization_id: 1,
+                currency: 'eur',
+                available_quota: 50000,
+                reserved_quota: 0,
+                low_balance_threshold_quota: 10000,
+                next_entry_seq: 1,
+                status: 'active',
+                freeze_reason: '',
+                version: 1,
+                created_at: 1700000000,
+                updated_at: 1700000000,
+              },
+              low_balance_warning: false,
+            },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/billing/statements') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              items: [
+                {
+                  id: 1,
+                  public_id: 'stmt_eur_2026_03',
+                  organization_id: 1,
+                  period_key: '2026-03',
+                  currency: 'EUR',
+                  statement_version: 1,
+                  business_timezone: 'UTC',
+                  period_start_at: 1700000000,
+                  period_end_at: 1702592000,
+                  cutoff_watermark_at: 1702592000,
+                  status: 'sealed',
+                  total_operations: 12,
+                  gross_sales_quota: 90000,
+                  refunds_and_adjustments_quota: 0,
+                  net_sales_quota: 90000,
+                  deposits_quota: 100000,
+                  opening_balance_quota: 0,
+                  closing_balance_quota: 10000,
+                  uncovered_quota: 4200,
+                  canonical_payload: '{}',
+                  content_sha256: 'abcdef1234567890',
+                  sealed_by_user_id: 1,
+                  sealed_at: 1702600000,
+                  created_at: 1702600000,
+                  replayed: false,
+                },
+                {
+                  id: 2,
+                  public_id: 'stmt_eur_2026_02',
+                  organization_id: 1,
+                  period_key: '2026-02',
+                  currency: 'EUR',
+                  statement_version: 1,
+                  business_timezone: 'UTC',
+                  period_start_at: 1697000000,
+                  period_end_at: 1700000000,
+                  cutoff_watermark_at: 1700000000,
+                  status: 'sealed',
+                  total_operations: 5,
+                  gross_sales_quota: 20000,
+                  refunds_and_adjustments_quota: 0,
+                  net_sales_quota: 20000,
+                  deposits_quota: 20000,
+                  opening_balance_quota: 0,
+                  closing_balance_quota: 0,
+                  uncovered_quota: 0,
+                  canonical_payload: '{}',
+                  content_sha256: '1234567890abcdef',
+                  sealed_by_user_id: 1,
+                  sealed_at: 1700001000,
+                  created_at: 1700001000,
+                  replayed: false,
+                },
+              ],
+              total: 2,
+              page: 1,
+              size: 20,
+            },
+          },
+        })
+      }
+      if (
+        url.endsWith('/keys') ||
+        url.endsWith('/ledger') ||
+        url.endsWith('/operations')
+      ) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [], total: 0, page: 1, size: 20 },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    renderWorkspace({
+      initialOrganizationId: 'org_alpha',
+      initialProjectId: 'proj_one',
+    })
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: 'Billing & Operations' })
+    )
+
+    const notice = await screen.findByTestId('maas-stripe-usd-only-notice')
+    expect(notice).toHaveTextContent('Stripe Checkout unavailable (EUR)')
+
+    const topUpBtn = screen.getByRole('button', {
+      name: /Top Up via Stripe/i,
+    })
+    expect(topUpBtn).toBeDisabled()
+
+    const uncoveredBadges = await screen.findAllByTestId(
+      'maas-statement-uncovered-quota'
+    )
+    expect(uncoveredBadges).toHaveLength(1)
+    expect(uncoveredBadges[0]).toHaveTextContent('Uncovered: 4,200 quota')
+  })
+
+  test('gates direct Add Organization Member on platform admin role with info notice while preserving member editing and supporting non-owner self-leave', async () => {
+    const membersList: MaaSOrganizationMember[] = [
+      {
+        id: 1,
+        organization_id: 1,
+        user_id: 10,
+        role: 'owner',
+        status: 'active',
+        version: 1,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+      {
+        id: 2,
+        organization_id: 1,
+        user_id: 22,
+        role: 'admin',
+        status: 'active',
+        version: 2,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+      {
+        id: 3,
+        organization_id: 1,
+        user_id: 33,
+        role: 'member',
+        status: 'active',
+        version: 1,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+      },
+    ]
+
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url === '/api/maas/v1/organizations/org_alpha/members') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: membersList, total: 3, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/projects/proj_one/members') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [], total: 0, page: 1, size: 20 },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    mockedApi.patch.mockResolvedValue({
+      data: { success: true, data: membersList[2] },
+    })
+    mockedApi.delete.mockResolvedValue({
+      data: { success: true },
+    })
+
+    // Non-platform-admin org admin (role: ROLE.USER, id: 22)
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 22, username: 'org_admin_user', role: ROLE.USER })
+
+    const queryClient = createTestQueryClient()
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSMembersPanel
+          organization={{ ...orgAlpha, role: 'admin' }}
+          project={projectOne}
+          canManageOrg
+          canManageProject
+          canTransferOwnership={false}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByTestId('maas-org-direct-add-admin-notice')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /Add Organization Member/i })
+    ).toBeDisabled()
+
+    // Role editing for existing org member #33 still works
+    const editButtons = screen.getAllByRole('button', { name: /^Edit$/i })
+    fireEvent.click(editButtons[2])
+    fireEvent.change(await screen.findByLabelText('Role'), {
+      target: { value: 'billing' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => {
+      expect(mockedApi.patch).toHaveBeenCalledWith(
+        '/api/maas/v1/organizations/org_alpha/members/33',
+        { role: 'billing', status: 'active', expected_version: 1 },
+        expect.any(Object)
+      )
+    })
+
+    // User #22 sees "Leave" on their own row and can leave via DELETE /:self
+    const leaveBtn = screen.getByRole('button', { name: /^Leave$/i })
+    fireEvent.click(leaveBtn)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Confirm Leave' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.delete).toHaveBeenCalledWith(
+        '/api/maas/v1/organizations/org_alpha/members/22',
+        expect.any(Object)
+      )
+    })
+    unmount()
+
+    // Read-only non-owner member (id: 33, canManageOrg: false) can self-leave from card header
+    mockedApi.delete.mockClear()
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 33, username: 'regular_member', role: ROLE.USER })
+
+    const memberClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={memberClient}>
+        <MaaSMembersPanel
+          organization={{ ...orgAlpha, role: 'member' }}
+          project={null}
+          canManageOrg={false}
+          canManageProject={false}
+          canTransferOwnership={false}
+        />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Leave Organization/i })
+    )
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Confirm Leave' })
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.delete).toHaveBeenCalledWith(
+        '/api/maas/v1/organizations/org_alpha/members/33',
+        expect.any(Object)
+      )
+    })
+  })
+
+  test('reconciles selected organization after self-leave without 404 workspace error loop and shows header Leave for org admin', async () => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 22, username: 'org_admin_user', role: ROLE.USER })
+
+    const orgLeft: MaaSOrganization = {
+      id: 101,
+      public_id: 'org_left',
+      name: 'Departed Org',
+      owner_user_id: 1,
+      status: 'active',
+      version: 1,
+      created_at: 1700000000,
+      updated_at: 1700000000,
+      role: 'admin',
+      permissions: {
+        can_view: true,
+        can_manage: true,
+        can_transfer_ownership: false,
+      },
+    }
+    const orgRemaining: MaaSOrganization = {
+      ...orgLeft,
+      id: 102,
+      public_id: 'org_stay',
+      name: 'Remaining Org',
+    }
+
+    const wrapOk = (data: unknown) =>
+      Promise.resolve({ data: { success: true, data } })
+
+    let leftOrg = false
+    mockedApi.get.mockImplementation(async (url: string) => {
+      if (url === '/api/maas/v1/organizations') {
+        const items = leftOrg ? [orgRemaining] : [orgLeft, orgRemaining]
+        return wrapOk({ items, total: items.length, page: 1, size: 20 })
+      }
+      if (url === '/api/maas/v1/organizations/org_left') {
+        if (leftOrg) {
+          throw new Error('404 organization not found after self-leave')
+        }
+        return wrapOk({
+          organization: orgLeft,
+          role: 'admin',
+          permissions: orgLeft.permissions,
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_stay') {
+        return wrapOk({
+          organization: orgRemaining,
+          role: 'admin',
+          permissions: orgRemaining.permissions,
+        })
+      }
+      if (url.endsWith('/projects')) {
+        return wrapOk({ items: [], total: 0, page: 1, size: 20 })
+      }
+      if (url.endsWith('/members')) {
+        return wrapOk({ items: [], total: 0, page: 1, size: 20 })
+      }
+      return wrapOk({ items: [], total: 0, page: 1, size: 20 })
+    })
+    mockedApi.delete.mockImplementation(async () => {
+      leftOrg = true
+      return wrapOk({ id: 22, status: 'revoked' })
+    })
+
+    renderWorkspace()
+
+    // Wait for Departed Org to load and switch to Members tab
+    await screen.findByText('Departed Org')
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+
+    // Org admin sees header Leave Organization button even when member list is empty (>20 members case)
+    const leaveBtn = await screen.findByRole('button', {
+      name: /Leave Organization/i,
+    })
+    fireEvent.click(leaveBtn)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Confirm Leave' })
+    )
+
+    // Workspace cleanly switches to Remaining Org without hitting ErrorState
+    await waitFor(() => {
+      expect(screen.getByText('Remaining Org')).toBeInTheDocument()
+    })
+    expect(
+      screen.queryByText(/Failed to load tenant workspace/i)
+    ).not.toBeInTheDocument()
   })
 })

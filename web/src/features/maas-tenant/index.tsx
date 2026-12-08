@@ -1830,6 +1830,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             canManageProject={canManageProject}
             canTransferOwnership={canTransferOwnership}
             requestTransferOwnershipProof={props.requestTransferOwnershipProof}
+            onLeftOrganization={() => tenant.selectOrganization(null)}
           />
         </TabsContent>
       </Tabs>

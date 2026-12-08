@@ -148,8 +148,52 @@ export interface ContractTestVerificationItem {
   operation: string
   scenario: string
   evidence_kind: string
+  evidence_ref?: string
   result: string
   expires_at: number
+}
+
+export interface ParsedVerificationEvidence {
+  passed?: boolean
+  summary?: string
+  latency_ms?: number
+  payload?: Record<string, unknown>
+  raw: Record<string, unknown>
+}
+
+export function parseVerificationEvidenceRef(
+  raw: string | null | undefined
+): ParsedVerificationEvidence | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || !trimmed.startsWith('{')) return null
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+    const obj = parsed as Record<string, unknown>
+    return {
+      passed: typeof obj.passed === 'boolean' ? obj.passed : undefined,
+      summary:
+        typeof obj.summary === 'string' && obj.summary.trim() !== ''
+          ? obj.summary.trim()
+          : undefined,
+      latency_ms:
+        typeof obj.latency_ms === 'number' && Number.isFinite(obj.latency_ms)
+          ? obj.latency_ms
+          : undefined,
+      payload:
+        typeof obj.payload === 'object' &&
+        obj.payload !== null &&
+        !Array.isArray(obj.payload)
+          ? (obj.payload as Record<string, unknown>)
+          : undefined,
+      raw: obj,
+    }
+  } catch {
+    return null
+  }
 }
 
 export interface RunBindingContractTestResponse {

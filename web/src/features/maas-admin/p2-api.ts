@@ -117,6 +117,7 @@ export interface MarginSummaryItem {
   organization_id: number
   catalog_model_id: number
   requested_model?: string
+  currency: string
   binding_ids?: number[]
   sale_quota: number
   cost_quota: number
@@ -127,6 +128,15 @@ export interface MarginSummaryItem {
   record_count: number
 }
 
+export interface MarginSummaryCurrencyTotal {
+  currency: string
+  total_sale_quota: number
+  total_cost_quota: number
+  total_adjustment_quota: number
+  total_margin_quota: number
+  record_count: number
+}
+
 export interface MarginSummaryReport {
   from_unix: number
   to_unix: number
@@ -134,6 +144,9 @@ export interface MarginSummaryReport {
   total_cost_quota: number
   total_adjustment_quota: number
   total_margin_quota: number
+  truncated?: boolean
+  mixed_currency?: boolean
+  totals_by_currency?: MarginSummaryCurrencyTotal[]
   items: MarginSummaryItem[]
   negative_margin_items: MarginSummaryItem[]
 }

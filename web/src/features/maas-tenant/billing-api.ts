@@ -192,6 +192,7 @@ export interface MonthlyStatementView {
   deposits_quota: number
   opening_balance_quota: number
   closing_balance_quota: number
+  uncovered_quota?: number
   canonical_payload: string
   content_sha256: string
   sealed_by_user_id: number
@@ -199,6 +200,8 @@ export interface MonthlyStatementView {
   created_at: number
   replayed: boolean
 }
+
+export type MaaSMonthlyStatement = MonthlyStatementView
 
 export interface ListMonthlyStatementsParams extends MaaSPageParams {
   period_key?: string

@@ -20,6 +20,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Info,
+  LogOut,
   Pencil,
   Plus,
   Trash2,
@@ -56,10 +58,12 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
 import {
   getServerErrorSources,
   getServerErrorStatus,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   addOrganizationMember,
@@ -95,6 +99,7 @@ export interface MaaSMembersPanelProps {
   canManageProject: boolean
   canTransferOwnership: boolean
   requestTransferOwnershipProof?: RequestTransferOwnershipProofFn
+  onLeftOrganization?: (organizationPublicId: string) => void
 }
 
 type AssignableOrgRole = Exclude<OrgRole, 'owner'>
@@ -167,6 +172,15 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
 
   const activeOrgId = props.organization?.public_id ?? null
   const activeProjectId = props.project?.public_id ?? null
+  const currentUserId = useAuthStore((s) => s.auth.user?.id ?? null)
+  const currentUserRole = useAuthStore((s) => s.auth.user?.role ?? ROLE.GUEST)
+  const isPlatformAdmin = currentUserRole >= ROLE.ADMIN
+  const canDirectAddOrgMember = props.canManageOrg && isPlatformAdmin
+  const isCurrentUserOrgOwner =
+    props.canTransferOwnership ||
+    props.organization?.role === 'owner' ||
+    (currentUserId !== null && props.organization?.owner_user_id === currentUserId)
+  const canSelfLeaveOrg = currentUserId !== null && !isCurrentUserOrgOwner
 
   // Organization member dialog states
   const [addOrgMemberOpen, setAddOrgMemberOpen] = React.useState(false)
@@ -182,6 +196,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
     React.useState<MemberStatus>('active')
   const [orgMemberToRemove, setOrgMemberToRemove] =
     React.useState<MaaSOrganizationMember | null>(null)
+  const [selfLeaveOpen, setSelfLeaveOpen] = React.useState(false)
 
   // Ownership transfer dialog state
   const [transferDialogOpen, setTransferDialogOpen] = React.useState(false)
@@ -206,6 +221,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
     setAddOrgMemberOpen(false)
     setEditingOrgMember(null)
     setOrgMemberToRemove(null)
+    setSelfLeaveOpen(false)
     setTransferDialogOpen(false)
     setTransferTargetUserId('')
   }, [activeOrgId])
@@ -303,17 +319,37 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
 
   const removeOrgMemberMutation = useMutation({
     retry: false,
-    mutationFn: (input: { organizationId: string; userId: number }) =>
-      removeOrganizationMember(input.organizationId, input.userId),
+    mutationFn: (input: {
+      organizationId: string
+      userId: number
+      isSelfLeave?: boolean
+    }) => removeOrganizationMember(input.organizationId, input.userId),
     onSuccess: (_void, input) => {
+      if (input.isSelfLeave) {
+        setSelfLeaveOpen(false)
+        toast.success(t('Left organization'))
+        queryClient.removeQueries({
+          queryKey: ['maas', 'org', input.organizationId],
+        })
+        props.onLeftOrganization?.(input.organizationId)
+        void queryClient.invalidateQueries({
+          queryKey: maasQueryKeys.organizations(),
+        })
+        return
+      }
       setOrgMemberToRemove(null)
       toast.success(t('Organization member removed'))
       void queryClient.invalidateQueries({
         queryKey: maasQueryKeys.organizationMembers(input.organizationId),
       })
     },
-    onError: (error) => {
-      handleServerError(error, t('Failed to remove organization member'))
+    onError: (error, input) => {
+      handleServerError(
+        error,
+        input.isSelfLeave
+          ? t('Failed to leave organization')
+          : t('Failed to remove organization member')
+      )
     },
   })
 
@@ -506,39 +542,57 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
       {
         id: 'actions',
         header: t('Actions'),
-        cell: (row) => (
-          <div className='flex flex-wrap gap-2'>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={!props.canManageOrg || row.role === 'owner'}
-              onClick={() => {
-                setEditingOrgMember(row)
-                setEditOrgMemberRole(
-                  row.role === 'owner' ? 'admin' : row.role
-                )
-                setEditOrgMemberStatus(row.status)
-              }}
-            >
-              <Pencil className='mr-1.5 size-3.5' aria-hidden='true' />
-              {t('Edit')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              disabled={!props.canManageOrg || row.role === 'owner'}
-              onClick={() => setOrgMemberToRemove(row)}
-            >
-              <Trash2 className='mr-1.5 size-3.5' aria-hidden='true' />
-              {t('Remove')}
-            </Button>
-          </div>
-        ),
+        cell: (row) => {
+          const isSelfNonOwner =
+            currentUserId !== null &&
+            row.user_id === currentUserId &&
+            row.role !== 'owner'
+          return (
+            <div className='flex flex-wrap gap-2'>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={!props.canManageOrg || row.role === 'owner'}
+                onClick={() => {
+                  setEditingOrgMember(row)
+                  setEditOrgMemberRole(
+                    row.role === 'owner' ? 'admin' : row.role
+                  )
+                  setEditOrgMemberStatus(row.status)
+                }}
+              >
+                <Pencil className='mr-1.5 size-3.5' aria-hidden='true' />
+                {t('Edit')}
+              </Button>
+              {isSelfNonOwner ? (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='destructive'
+                  onClick={() => setSelfLeaveOpen(true)}
+                >
+                  <LogOut className='mr-1.5 size-3.5' aria-hidden='true' />
+                  {t('Leave')}
+                </Button>
+              ) : (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='destructive'
+                  disabled={!props.canManageOrg || row.role === 'owner'}
+                  onClick={() => setOrgMemberToRemove(row)}
+                >
+                  <Trash2 className='mr-1.5 size-3.5' aria-hidden='true' />
+                  {t('Remove')}
+                </Button>
+              )}
+            </div>
+          )
+        },
       },
     ],
-    [locale, props.canManageOrg, t]
+    [currentUserId, locale, props.canManageOrg, t]
   )
 
   const projectMemberColumns = React.useMemo<
@@ -634,17 +688,32 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
       )
     }
     return (
-      <StaticDataTable
-        columns={orgMemberColumns}
-        data={orgMembersQuery.data?.items ?? []}
-        getRowKey={(row) => String(row.user_id)}
-        emptyContent={
-          <EmptyState
-            className='min-h-[120px]'
-            title={t('No organization members found')}
-          />
-        }
-      />
+      <div className='flex flex-col gap-3'>
+        {!isPlatformAdmin && (
+          <Alert data-testid='maas-org-direct-add-admin-notice'>
+            <Info className='size-4' aria-hidden='true' />
+            <AlertTitle>
+              {t('Platform administrator required for direct addition')}
+            </AlertTitle>
+            <AlertDescription>
+              {t(
+                'Adding external users by User ID requires a platform administrator. You can still manage roles, remove members, and assign project access for existing organization members.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+        <StaticDataTable
+          columns={orgMemberColumns}
+          data={orgMembersQuery.data?.items ?? []}
+          getRowKey={(row) => String(row.user_id)}
+          emptyContent={
+            <EmptyState
+              className='min-h-[120px]'
+              title={t('No organization members found')}
+            />
+          }
+        />
+      </div>
     )
   }
 
@@ -723,11 +792,26 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
                 {t('Transfer Ownership')}
               </Button>
             )}
+            {canSelfLeaveOrg && (
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive'
+                onClick={() => setSelfLeaveOpen(true)}
+              >
+                <LogOut className='mr-1.5 size-4' aria-hidden='true' />
+                {t('Leave Organization')}
+              </Button>
+            )}
             <Button
               type='button'
               size='sm'
-              disabled={!props.canManageOrg}
-              onClick={() => setAddOrgMemberOpen(true)}
+              disabled={!canDirectAddOrgMember}
+              onClick={() => {
+                if (canDirectAddOrgMember) {
+                  setAddOrgMemberOpen(true)
+                }
+              }}
             >
               <Plus className='mr-1.5 size-4' aria-hidden='true' />
               {t('Add Organization Member')}
@@ -778,7 +862,9 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
           className='flex flex-col gap-4'
           onSubmit={(event) => {
             event.preventDefault()
-            if (!activeOrgId || !parsedNewOrgUserId) return
+            if (!canDirectAddOrgMember || !activeOrgId || !parsedNewOrgUserId) {
+              return
+            }
             addOrgMemberMutation.mutate({
               organizationId: activeOrgId,
               user_id: parsedNewOrgUserId,
@@ -926,6 +1012,28 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
             removeOrgMemberMutation.mutate({
               organizationId: activeOrgId,
               userId: orgMemberToRemove.user_id,
+            })
+          }
+        }}
+      />
+
+      {/* Self-Leave Organization ConfirmDialog */}
+      <ConfirmDialog
+        open={selfLeaveOpen}
+        onOpenChange={setSelfLeaveOpen}
+        title={t('Leave Organization')}
+        desc={t(
+          'You will immediately lose access to this organization and its projects.'
+        )}
+        confirmText={t('Confirm Leave')}
+        destructive
+        isLoading={removeOrgMemberMutation.isPending}
+        handleConfirm={() => {
+          if (activeOrgId && currentUserId !== null && canSelfLeaveOrg) {
+            removeOrgMemberMutation.mutate({
+              organizationId: activeOrgId,
+              userId: currentUserId,
+              isSelfLeave: true,
             })
           }
         }}

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { History, X } from 'lucide-react'
+import { ChevronDown, History, X } from 'lucide-react'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -31,12 +31,19 @@ import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { TitledCard } from '@/components/ui/titled-card'
 import { maasQueryKeys } from '@/features/maas-tenant/query-keys'
 import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 
 import {
   listAdminBindingVerifications,
+  parseVerificationEvidenceRef,
   type AdminCapabilityVerification,
   type AdminEndpointBinding,
 } from './api'
@@ -48,6 +55,61 @@ import {
 export interface BindingVerificationsPanelProps {
   binding: AdminEndpointBinding
   onClose: () => void
+}
+
+interface VerificationEvidenceCellProps {
+  evidenceRef?: string
+  locale: string | undefined
+}
+
+function VerificationEvidenceCell(props: VerificationEvidenceCellProps) {
+  const { t } = useTranslation()
+
+  if (!props.evidenceRef) {
+    return <span className='text-muted-foreground font-mono text-xs'>—</span>
+  }
+
+  const parsed = parseVerificationEvidenceRef(props.evidenceRef)
+  if (!parsed) {
+    return (
+      <span className='text-muted-foreground font-mono text-xs break-all'>
+        {props.evidenceRef}
+      </span>
+    )
+  }
+
+  const detailsObj = parsed.payload ?? parsed.raw
+
+  return (
+    <div
+      className='flex flex-col gap-1'
+      data-testid='maas-verification-evidence-parsed'
+    >
+      <div className='flex flex-wrap items-center gap-1.5'>
+        {parsed.summary && (
+          <span className='text-foreground text-xs'>{parsed.summary}</span>
+        )}
+        {parsed.latency_ms !== undefined && parsed.latency_ms >= 0 && (
+          <Badge variant='outline' className='font-mono text-[11px]'>
+            {t('{{ms}} ms', {
+              ms: formatNumber(parsed.latency_ms, props.locale),
+            })}
+          </Badge>
+        )}
+      </div>
+      <Collapsible>
+        <CollapsibleTrigger className='text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-xs underline-offset-2 hover:underline'>
+          <ChevronDown className='size-3.5' aria-hidden='true' />
+          <span>{t('Details')}</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <pre className='bg-muted/50 mt-1 max-h-48 overflow-auto rounded-md border p-2 font-mono text-[11px] break-all whitespace-pre-wrap'>
+            {JSON.stringify(detailsObj, null, 2)}
+          </pre>
+        </CollapsibleContent>
+      </Collapsible>
+    </div>
+  )
 }
 
 export function BindingVerificationsPanel(
@@ -97,9 +159,10 @@ export function BindingVerificationsPanel(
         id: 'evidence_ref',
         header: t('Evidence Reference'),
         cell: (row) => (
-          <span className='text-muted-foreground font-mono text-xs'>
-            {row.evidence_ref || '—'}
-          </span>
+          <VerificationEvidenceCell
+            evidenceRef={row.evidence_ref}
+            locale={locale}
+          />
         ),
       },
       {

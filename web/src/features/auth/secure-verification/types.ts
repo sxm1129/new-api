@@ -126,7 +126,12 @@ export type VerificationOperation =
     }
   | {
       scope: 'maas.billing.migrate'
-      context: { organization_id: string; amount_quota: number }
+      context: {
+        organization_id: string
+        amount_quota: number
+        legacy_user_id: number
+        funding_source: 'legacy_paid' | 'legacy_grant'
+      }
     }
   | {
       scope: Exclude<

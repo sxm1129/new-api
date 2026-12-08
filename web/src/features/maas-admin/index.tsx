@@ -88,6 +88,7 @@ import {
   listAdminModelRevisions,
   listAdminRevisionBindings,
   parseOperationScenarios,
+  parseVerificationEvidenceRef,
   publishAdminModelRevision,
   runBindingContractTest,
   updateAdminCatalogModel,
@@ -271,6 +272,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const canReadBilling = props.canReadBilling ?? false
   const canWriteBilling = props.canWriteBilling ?? false
   const canPublishBilling = props.canPublishBilling ?? false
+  const canAccessCatalog = canRead || canReadBilling
+  const canEditBinding = canWrite || canWriteBilling || canPublishBilling
 
   let defaultTab: AdminWorkspaceTab = 'catalog'
   if (!canRead && canReadBilling) {
@@ -381,7 +384,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         { page: productsPage, size: MAAS_ADMIN_PAGE_SIZE },
         signal
       ),
-    enabled: canRead,
+    enabled: canAccessCatalog && activeTab === 'catalog',
   })
 
   const productOptionsQuery = useQuery({
@@ -391,7 +394,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     }),
     queryFn: ({ signal }) =>
       listAdminModelProducts({ page: 1, size: 100 }, signal),
-    enabled: canRead && canWrite,
+    enabled: canAccessCatalog && canWrite && activeTab === 'catalog',
   })
 
   const modelsQuery = useQuery({
@@ -404,7 +407,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         { page: modelsPage, size: MAAS_ADMIN_PAGE_SIZE },
         signal
       ),
-    enabled: canRead,
+    enabled: canAccessCatalog && activeTab === 'catalog',
   })
 
   const products = React.useMemo(
@@ -459,7 +462,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     queryKey: maasQueryKeys.adminModelRevisions(selectedModelId ?? ''),
     queryFn: ({ signal }) =>
       listAdminModelRevisions(selectedModelId as string, undefined, signal),
-    enabled: canRead && Boolean(selectedModelId),
+    enabled:
+      canAccessCatalog && activeTab === 'catalog' && Boolean(selectedModelId),
   })
 
   const revisions = React.useMemo(
@@ -481,7 +485,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     queryKey: maasQueryKeys.adminRevisionBindings(selectedRevisionId ?? ''),
     queryFn: ({ signal }) =>
       listAdminRevisionBindings(selectedRevisionId as string, signal),
-    enabled: canRead && Boolean(selectedRevisionId),
+    enabled:
+      canAccessCatalog &&
+      activeTab === 'catalog' &&
+      Boolean(selectedRevisionId),
   })
 
   const bindings = React.useMemo(
@@ -498,13 +505,16 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     queryKey: maasQueryKeys.adminRevisionReadiness(selectedRevisionId ?? ''),
     queryFn: ({ signal }) =>
       getAdminRevisionReadiness(selectedRevisionId as string, signal),
-    enabled: canRead && Boolean(selectedRevisionId),
+    enabled:
+      canAccessCatalog &&
+      activeTab === 'catalog' &&
+      Boolean(selectedRevisionId),
   })
 
   const channelsQuery = useQuery({
     queryKey: ['maas', 'admin', 'channels', { limit: 100 }] as const,
     queryFn: ({ signal }) => listAdminChannels({ limit: 100 }, signal),
-    enabled: canRead && createBindingDialogOpen,
+    enabled: canAccessCatalog && canWrite && createBindingDialogOpen,
   })
 
   const channelOptions = React.useMemo(
@@ -915,20 +925,24 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     retry: false,
     mutationFn: (input: {
       binding: AdminEndpointBinding
-      upstream_model: string
-      protocol: string
-      status: BindingStatus
-      operation_scenarios: OperationScenario[]
+      upstream_model?: string
+      protocol?: string
+      status?: BindingStatus
+      operation_scenarios?: OperationScenario[]
       execution_config?: Record<string, unknown>
       cost_price_revision_id?: number
       subsidy_approved?: number
       max_cost_per_operation?: number
     }) =>
       updateAdminEndpointBinding(input.binding.public_id, {
-        upstream_model: input.upstream_model,
-        protocol: input.protocol,
-        status: input.status,
-        operation_scenarios: input.operation_scenarios,
+        ...(input.upstream_model !== undefined
+          ? { upstream_model: input.upstream_model }
+          : {}),
+        ...(input.protocol !== undefined ? { protocol: input.protocol } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.operation_scenarios !== undefined
+          ? { operation_scenarios: input.operation_scenarios }
+          : {}),
         ...(input.execution_config
           ? { execution_config: input.execution_config }
           : {}),
@@ -1134,11 +1148,40 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     onSuccess: (result, bindingPublicId) => {
       const verifications = result?.verifications ?? []
       const count = verifications.length
-      const failedCount = verifications.filter(
+      const failedItems = verifications.filter(
         (v) => v.result && v.result !== 'passed'
-      ).length
+      )
+      const failedCount = failedItems.length
       if (failedCount > 0) {
-        toast.error(t('Failed to run contract test'))
+        const firstFailed = failedItems[0]
+        const scenarioLabel = `${firstFailed.operation}:${firstFailed.scenario}`
+        const parsedEvidence = parseVerificationEvidenceRef(
+          firstFailed.evidence_ref
+        )
+        const reason =
+          parsedEvidence?.summary || firstFailed.evidence_ref?.trim() || ''
+        if (reason) {
+          toast.error(
+            t(
+              'Contract test failed ({{failed}}/{{total}}) — {{scenario}}: {{reason}}',
+              {
+                failed: formatNumber(failedCount, locale),
+                total: formatNumber(count, locale),
+                scenario: scenarioLabel,
+                reason,
+              }
+            )
+          )
+        } else {
+          toast.error(
+            t('Contract test failed ({{failed}}/{{total}}) — {{scenario}}', {
+              failed: formatNumber(failedCount, locale),
+              total: formatNumber(count, locale),
+              scenario: scenarioLabel,
+            })
+          )
+        }
+        setSelectedBindingId(bindingPublicId)
       } else {
         toast.success(
           count > 0
@@ -1343,10 +1386,12 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         id: 'actions',
         header: t('Actions'),
         cell: (row) => {
+          const isEditableLifecycle =
+            row.lifecycle === 'draft' || row.lifecycle === 'validated'
           let schemaBtnLabel = t('View Schema')
-          if (row.lifecycle === 'draft') {
+          if (row.lifecycle === 'draft' && canWrite) {
             schemaBtnLabel = t('Edit Schema')
-          } else if (row.lifecycle === 'validated' && canWrite && canWriteBilling) {
+          } else if (isEditableLifecycle && canWriteBilling) {
             schemaBtnLabel = t('Edit Pricing')
           }
           return (
@@ -1366,7 +1411,6 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={row.lifecycle === 'draft' && !canWrite}
                 onClick={() => setEditingSchemaRevision(row)}
               >
                 <Code2 className='mr-1 size-3.5' aria-hidden='true' />
@@ -1520,7 +1564,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               type='button'
               size='sm'
               variant='outline'
-              disabled={!canWrite}
+              disabled={!canEditBinding}
               onClick={() => setEditingBinding(row)}
             >
               <Pencil className='mr-1 size-3.5' aria-hidden='true' />
@@ -1571,6 +1615,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       },
     ],
     [
+      canEditBinding,
       canPublish,
       canWrite,
       handleOpenAttestDialog,
@@ -1759,13 +1804,15 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   }
 
   const renderCatalogTabContent = () => {
-    if (!canRead) {
+    if (!canAccessCatalog) {
       return (
         <Alert data-testid='maas-admin-catalog-readonly-notice'>
           <Lock className='size-4' aria-hidden='true' />
           <AlertTitle>{t('Restricted Access')}</AlertTitle>
           <AlertDescription>
-            {t('Catalog administration requires maas.catalog:read permission.')}
+            {t(
+              'Catalog administration requires maas.catalog:read or maas.billing:read permission.'
+            )}
           </AlertDescription>
         </Alert>
       )
@@ -2524,6 +2571,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       <EditBindingDialog
         binding={editingBinding}
         costPriceRevisions={publishedCostPrices}
+        canWrite={canWrite}
         canWriteBilling={canWriteBilling}
         canPublish={canPublishBilling}
         isPending={updateBindingMutation.isPending}
