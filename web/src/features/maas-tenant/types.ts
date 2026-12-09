@@ -71,6 +71,7 @@ export interface MaaSOrganization {
   public_id: string
   name: string
   owner_user_id: number
+  billing_account_id?: number
   status: TenantStatus
   version: number
   created_at: number

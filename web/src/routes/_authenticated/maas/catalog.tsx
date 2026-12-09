@@ -59,20 +59,42 @@ function MaaSCatalogRoute() {
     [isPublicMode, tenant.organization?.public_id, tenant.project?.public_id]
   )
 
+  const organizationOptions = React.useMemo(() => {
+    const selectedOrg = tenant.organization
+    if (
+      selectedOrg &&
+      !tenant.organizations.some((org) => org.public_id === selectedOrg.public_id)
+    ) {
+      return [selectedOrg, ...tenant.organizations]
+    }
+    return tenant.organizations
+  }, [tenant.organization, tenant.organizations])
+
+  const projectOptions = React.useMemo(() => {
+    const selectedProj = tenant.project
+    if (
+      selectedProj &&
+      !tenant.projects.some((proj) => proj.public_id === selectedProj.public_id)
+    ) {
+      return [selectedProj, ...tenant.projects]
+    }
+    return tenant.projects
+  }, [tenant.project, tenant.projects])
+
   const renderProjectOptions = () => {
     if (isPublicMode) {
       return (
         <NativeSelectOption value=''>{t('Public Catalog')}</NativeSelectOption>
       )
     }
-    if (tenant.projects.length === 0) {
+    if (projectOptions.length === 0) {
       return (
         <NativeSelectOption value=''>
           {t('No projects available')}
         </NativeSelectOption>
       )
     }
-    return tenant.projects.map((proj) => (
+    return projectOptions.map((proj) => (
       <NativeSelectOption key={proj.public_id} value={proj.public_id}>
         {proj.name}
       </NativeSelectOption>
@@ -113,7 +135,7 @@ function MaaSCatalogRoute() {
                 <NativeSelectOption value={PUBLIC_CATALOG_VALUE}>
                   {t('Public Catalog')}
                 </NativeSelectOption>
-                {tenant.organizations.map((org) => (
+                {organizationOptions.map((org) => (
                   <NativeSelectOption key={org.public_id} value={org.public_id}>
                     {org.name}
                   </NativeSelectOption>
@@ -133,7 +155,7 @@ function MaaSCatalogRoute() {
                 disabled={
                   isPublicMode ||
                   !tenant.organizationId ||
-                  tenant.projects.length === 0
+                  projectOptions.length === 0
                 }
                 onChange={(event) =>
                   tenant.selectProject(event.target.value || null)

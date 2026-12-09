@@ -139,17 +139,26 @@ const MAX_RECONCILE_DURATION_SECONDS = 7200
 const MAX_RECONCILE_VIDEO_DURATION_SECONDS = 300
 const MAX_RECONCILE_IMAGE_COUNT = 10
 const MAX_RECONCILE_CHARACTERS = 100_000
+const MAX_RECONCILE_TOKENS = 100_000_000
 const SAMPLE_VENDOR_PERIOD_KEY = '2026-04'
 const SAMPLE_VENDOR_IMPORT_BATCH_KEY = 'batch_2026_04_001'
 
-type ReconcileUsageMode = 'image' | 'audio_speech' | 'video' | 'audio_transcribe'
+type ReconcileUsageMode =
+  | 'language'
+  | 'image'
+  | 'audio_speech'
+  | 'video'
+  | 'audio_transcribe'
 type ManualReconcileModality =
+  | 'chat'
+  | 'responses'
   | 'audio.transcribe'
   | 'video.generate'
   | 'image.generate'
   | 'audio.synthesize'
 
 function resolveReconcileUsageMode(operation: string): ReconcileUsageMode {
+  if (operation === 'chat' || operation === 'responses') return 'language'
   if (operation.startsWith('image.')) return 'image'
   if (operation === 'audio.speech' || operation === 'audio.synthesize') {
     return 'audio_speech'
@@ -452,6 +461,9 @@ export function MaaSAdminPricingWatchdogPanel(
   const [depositBusinessKey, setDepositBusinessKey] = React.useState('')
   const [depositAmountQuota, setDepositAmountQuota] = React.useState('')
   const [depositChargeRef, setDepositChargeRef] = React.useState('')
+  const [depositProvider, setDepositProvider] = React.useState('')
+  const [depositProviderEventId, setDepositProviderEventId] = React.useState('')
+  const [depositProviderOrderId, setDepositProviderOrderId] = React.useState('')
 
   // Reconcile Outcome-Unknown Operation dialog state
   const [reconcileOpDialogOpen, setReconcileOpDialogOpen] =
@@ -468,6 +480,10 @@ export function MaaSAdminPricingWatchdogPanel(
   const [reconcileActualImageCount, setReconcileActualImageCount] =
     React.useState('')
   const [reconcileActualCharacters, setReconcileActualCharacters] =
+    React.useState('')
+  const [reconcileActualPromptTokens, setReconcileActualPromptTokens] =
+    React.useState('')
+  const [reconcileActualCompletionTokens, setReconcileActualCompletionTokens] =
     React.useState('')
   const [reconcileOutputUrlsText, setReconcileOutputUrlsText] =
     React.useState('')
@@ -816,6 +832,9 @@ export function MaaSAdminPricingWatchdogPanel(
       amount_quota: number
       currency?: string
       charge_ref?: string
+      provider?: string
+      provider_event_id?: string
+      provider_order_id?: string
     }) => {
       let proofToken: string | null = null
       if (props.requestOrgDepositProof) {
@@ -847,6 +866,13 @@ export function MaaSAdminPricingWatchdogPanel(
           amount_quota: input.amount_quota,
           ...(input.currency ? { currency: input.currency } : {}),
           ...(input.charge_ref ? { charge_ref: input.charge_ref } : {}),
+          ...(input.provider ? { provider: input.provider } : {}),
+          ...(input.provider_event_id
+            ? { provider_event_id: input.provider_event_id }
+            : {}),
+          ...(input.provider_order_id
+            ? { provider_order_id: input.provider_order_id }
+            : {}),
         },
         proofToken
       )
@@ -858,9 +884,17 @@ export function MaaSAdminPricingWatchdogPanel(
       setDepositBusinessKey('')
       setDepositAmountQuota('')
       setDepositChargeRef('')
+      setDepositProvider('')
+      setDepositProviderEventId('')
+      setDepositProviderOrderId('')
       toast.success(t('Organization deposit recorded'))
       void queryClient.invalidateQueries({
         queryKey: maasBillingQueryKeys.orgBillingRoot(input.orgPublicId),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: maasAdminP2QueryKeys.stuckPayments({
+          older_than_seconds: STUCK_PAYMENT_THRESHOLD_SECONDS,
+        }),
       })
     },
     onError: (error) => {
@@ -873,8 +907,35 @@ export function MaaSAdminPricingWatchdogPanel(
     setDepositBusinessKey(`dep_${Date.now()}`)
     setDepositAmountQuota('')
     setDepositChargeRef('')
+    setDepositProvider('')
+    setDepositProviderEventId('')
+    setDepositProviderOrderId('')
     setOrgDepositDialogOpen(true)
   }
+
+  const handleOpenRecoverStuckPaymentDialog = React.useCallback(
+    (row: AdminPaymentEvent) => {
+      const matchedOrgPublicId =
+        row.organization_public_id?.trim() ||
+        (row.organization_id > 0
+          ? organizationOptions.find(
+              (org) => org.id !== undefined && org.id === row.organization_id
+            )?.public_id
+          : undefined) ||
+        ''
+      setDepositOrgPublicId(matchedOrgPublicId)
+      setDepositBusinessKey(`recover_${row.provider_event_id}`.slice(0, 128))
+      setDepositAmountQuota(
+        row.amount_quota > 0 ? String(row.amount_quota) : ''
+      )
+      setDepositChargeRef(row.provider_order_id || '')
+      setDepositProvider(row.provider || 'stripe')
+      setDepositProviderEventId(row.provider_event_id || '')
+      setDepositProviderOrderId(row.provider_order_id || '')
+      setOrgDepositDialogOpen(true)
+    },
+    [organizationOptions]
+  )
 
   const reconcileOutcomeUnknownMutation = useMutation({
     retry: false,
@@ -885,6 +946,8 @@ export function MaaSAdminPricingWatchdogPanel(
       actual_duration_seconds?: number
       actual_image_count?: number
       actual_characters?: number
+      actual_prompt_tokens?: number
+      actual_completion_tokens?: number
       output_urls?: string[]
     }) => {
       const proof = await verification.requestVerification({
@@ -916,6 +979,12 @@ export function MaaSAdminPricingWatchdogPanel(
           ...(input.actual_characters !== undefined
             ? { actual_characters: input.actual_characters }
             : {}),
+          ...(input.actual_prompt_tokens !== undefined
+            ? { actual_prompt_tokens: input.actual_prompt_tokens }
+            : {}),
+          ...(input.actual_completion_tokens !== undefined
+            ? { actual_completion_tokens: input.actual_completion_tokens }
+            : {}),
           ...(input.output_urls && input.output_urls.length > 0
             ? { output_urls: input.output_urls }
             : {}),
@@ -934,6 +1003,8 @@ export function MaaSAdminPricingWatchdogPanel(
       setReconcileActualDuration('')
       setReconcileActualImageCount('')
       setReconcileActualCharacters('')
+      setReconcileActualPromptTokens('')
+      setReconcileActualCompletionTokens('')
       setReconcileOutputUrlsText('')
       toast.success(
         t('Operation {{id}} reconciled ({{state}})', {
@@ -960,6 +1031,8 @@ export function MaaSAdminPricingWatchdogPanel(
       setReconcileActualDuration('')
       setReconcileActualImageCount('')
       setReconcileActualCharacters('')
+      setReconcileActualPromptTokens('')
+      setReconcileActualCompletionTokens('')
       setReconcileOutputUrlsText('')
       setReconcileOpDialogOpen(true)
     },
@@ -1333,8 +1406,28 @@ export function MaaSAdminPricingWatchdogPanel(
           </span>
         ),
       },
+      ...(canWrite
+        ? [
+            {
+              id: 'actions',
+              header: t('Actions'),
+              cell: (row: AdminPaymentEvent) =>
+                row.state === 'received' || row.state === 'failed' ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    data-testid={`maas-recover-stuck-payment-${row.id}`}
+                    onClick={() => handleOpenRecoverStuckPaymentDialog(row)}
+                  >
+                    {t('Recover')}
+                  </Button>
+                ) : null,
+            },
+          ]
+        : []),
     ],
-    [locale, t]
+    [canWrite, handleOpenRecoverStuckPaymentDialog, locale, t]
   )
 
   const vendorBatchColumns = React.useMemo<
@@ -3231,6 +3324,16 @@ export function MaaSAdminPricingWatchdogPanel(
           (org) => org.public_id === depositOrgPublicId.trim()
         )
         const selectedDepositCurrency = selectedDepositOrg?.currency?.trim()
+        const trimmedProviderEventId = depositProviderEventId.trim()
+        const trimmedProvider = depositProvider.trim()
+        const trimmedProviderOrderId = depositProviderOrderId.trim()
+        const effectiveDepositProvider =
+          trimmedProvider || (trimmedProviderEventId ? 'stripe' : '')
+        const providerRecoveryValid =
+          (!trimmedProviderEventId &&
+            !trimmedProvider &&
+            !trimmedProviderOrderId) ||
+          Boolean(effectiveDepositProvider && trimmedProviderEventId)
         return (
           <Dialog
             open={orgDepositDialogOpen}
@@ -3241,6 +3344,9 @@ export function MaaSAdminPricingWatchdogPanel(
                 setDepositBusinessKey('')
                 setDepositAmountQuota('')
                 setDepositChargeRef('')
+                setDepositProvider('')
+                setDepositProviderEventId('')
+                setDepositProviderOrderId('')
               }
             }}
             title={t('Record Org Deposit')}
@@ -3263,7 +3369,8 @@ export function MaaSAdminPricingWatchdogPanel(
                   !trimmedOrg ||
                   !trimmedKey ||
                   !Number.isFinite(parsedAmount) ||
-                  parsedAmount <= 0
+                  parsedAmount <= 0 ||
+                  !providerRecoveryValid
                 ) {
                   return
                 }
@@ -3276,6 +3383,15 @@ export function MaaSAdminPricingWatchdogPanel(
                     ? { currency: selectedDepositCurrency }
                     : {}),
                   ...(trimmedRef ? { charge_ref: trimmedRef } : {}),
+                  ...(trimmedProviderEventId
+                    ? {
+                        provider: effectiveDepositProvider,
+                        provider_event_id: trimmedProviderEventId,
+                        ...(trimmedProviderOrderId
+                          ? { provider_order_id: trimmedProviderOrderId }
+                          : {}),
+                      }
+                    : {}),
                 })
               }}
             >
@@ -3379,6 +3495,52 @@ export function MaaSAdminPricingWatchdogPanel(
               placeholder={t('e.g. inv_2026_001')}
             />
           </div>
+          <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-admin-deposit-provider'>
+                {t('Payment Provider (Optional)')}
+              </Label>
+              <Input
+                id='maas-admin-deposit-provider'
+                value={depositProvider}
+                onChange={(event) => setDepositProvider(event.target.value)}
+                placeholder='stripe'
+              />
+            </div>
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-admin-deposit-provider-event-id'>
+                {t('Provider Event ID (Optional)')}
+              </Label>
+              <Input
+                id='maas-admin-deposit-provider-event-id'
+                value={depositProviderEventId}
+                onChange={(event) =>
+                  setDepositProviderEventId(event.target.value)
+                }
+                placeholder='evt_...'
+              />
+            </div>
+          </div>
+          <div className='flex flex-col gap-1.5'>
+            <Label htmlFor='maas-admin-deposit-provider-order-id'>
+              {t('Provider Order ID (Optional)')}
+            </Label>
+            <Input
+              id='maas-admin-deposit-provider-order-id'
+              value={depositProviderOrderId}
+              onChange={(event) =>
+                setDepositProviderOrderId(event.target.value)
+              }
+              placeholder='cs_... / pi_...'
+            />
+          </div>
+          {!providerRecoveryValid && (
+            <p className='text-destructive text-xs'>
+              {t(
+                'Provider Event ID is required when specifying payment provider recovery details.'
+              )}
+            </p>
+          )}
           <div className='flex justify-end gap-2 pt-2'>
             <Button
               type='button'
@@ -3393,6 +3555,7 @@ export function MaaSAdminPricingWatchdogPanel(
                 createOrgDepositMutation.isPending ||
                 !depositOrgPublicId.trim() ||
                 !depositBusinessKey.trim() ||
+                !providerRecoveryValid ||
                 !(
                   Number.isFinite(
                     Number.parseInt(depositAmountQuota.trim(), 10)
@@ -3424,9 +3587,25 @@ export function MaaSAdminPricingWatchdogPanel(
         let parsedDuration: number | undefined
         let parsedImageCount: number | undefined
         let parsedCharacters: number | undefined
+        let parsedPromptTokens: number | undefined
+        let parsedCompletionTokens: number | undefined
 
         if (reconcileDecision === 'confirm_succeeded_settle') {
-          if (reconcileUsageMode === 'image') {
+          if (reconcileUsageMode === 'language') {
+            const promptRes = parseOptionalBoundedInteger(
+              reconcileActualPromptTokens,
+              0,
+              MAX_RECONCILE_TOKENS
+            )
+            const completionRes = parseOptionalBoundedInteger(
+              reconcileActualCompletionTokens,
+              0,
+              MAX_RECONCILE_TOKENS
+            )
+            reconcileActualValid = promptRes.valid && completionRes.valid
+            parsedPromptTokens = promptRes.value
+            parsedCompletionTokens = completionRes.value
+          } else if (reconcileUsageMode === 'image') {
             const res = parseOptionalBoundedInteger(
               reconcileActualImageCount,
               1,
@@ -3490,6 +3669,8 @@ export function MaaSAdminPricingWatchdogPanel(
                 setReconcileActualDuration('')
                 setReconcileActualImageCount('')
                 setReconcileActualCharacters('')
+                setReconcileActualPromptTokens('')
+                setReconcileActualCompletionTokens('')
                 setReconcileOutputUrlsText('')
               }
             }}
@@ -3526,6 +3707,12 @@ export function MaaSAdminPricingWatchdogPanel(
                     : {}),
                   ...(parsedCharacters !== undefined
                     ? { actual_characters: parsedCharacters }
+                    : {}),
+                  ...(parsedPromptTokens !== undefined
+                    ? { actual_prompt_tokens: parsedPromptTokens }
+                    : {}),
+                  ...(parsedCompletionTokens !== undefined
+                    ? { actual_completion_tokens: parsedCompletionTokens }
                     : {}),
                   ...(parsedOutputUrls.length > 0
                     ? { output_urls: parsedOutputUrls }
@@ -3611,9 +3798,17 @@ export function MaaSAdminPricingWatchdogPanel(
                         setReconcileActualDuration('')
                         setReconcileActualImageCount('')
                         setReconcileActualCharacters('')
+                        setReconcileActualPromptTokens('')
+                        setReconcileActualCompletionTokens('')
                         setReconcileOutputUrlsText('')
                       }}
                     >
+                      <NativeSelectOption value='chat'>
+                        {`${t('Chat')} (chat)`}
+                      </NativeSelectOption>
+                      <NativeSelectOption value='responses'>
+                        {`${t('Responses')} (responses)`}
+                      </NativeSelectOption>
                       <NativeSelectOption value='audio.transcribe'>
                         {`${t('Audio Transcription')} (audio.transcribe)`}
                       </NativeSelectOption>
@@ -3627,6 +3822,46 @@ export function MaaSAdminPricingWatchdogPanel(
                         {`${t('Audio Synthesis')} (audio.synthesize)`}
                       </NativeSelectOption>
                     </NativeSelect>
+                  </div>
+                )}
+
+              {reconcileDecision === 'confirm_succeeded_settle' &&
+                reconcileUsageMode === 'language' && (
+                  <div className='grid gap-3 sm:grid-cols-2'>
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-prompt-tokens'>
+                        {t('Actual Prompt Tokens')}
+                      </Label>
+                      <Input
+                        id='maas-admin-reconcile-prompt-tokens'
+                        type='number'
+                        min={0}
+                        max={MAX_RECONCILE_TOKENS}
+                        step={1}
+                        value={reconcileActualPromptTokens}
+                        onChange={(event) =>
+                          setReconcileActualPromptTokens(event.target.value)
+                        }
+                        placeholder={t('Optional (0 or higher)')}
+                      />
+                    </div>
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-completion-tokens'>
+                        {t('Actual Completion Tokens')}
+                      </Label>
+                      <Input
+                        id='maas-admin-reconcile-completion-tokens'
+                        type='number'
+                        min={0}
+                        max={MAX_RECONCILE_TOKENS}
+                        step={1}
+                        value={reconcileActualCompletionTokens}
+                        onChange={(event) =>
+                          setReconcileActualCompletionTokens(event.target.value)
+                        }
+                        placeholder={t('Optional (0 or higher)')}
+                      />
+                    </div>
                   </div>
                 )}
 

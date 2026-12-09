@@ -106,6 +106,7 @@ type AssignableOrgRole = Exclude<OrgRole, 'owner'>
 
 const ASSIGNABLE_ORG_ROLES: AssignableOrgRole[] = ['admin', 'billing', 'member']
 const PROJECT_ROLES: ProjectRole[] = ['admin', 'developer', 'viewer']
+const MEMBERS_PAGE_SIZE = 20
 
 function getOrgRoleLabel(role: OrgRole, t: (key: string) => string): string {
   switch (role) {
@@ -216,8 +217,11 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
     React.useState<MemberStatus>('active')
   const [projectMemberToRemove, setProjectMemberToRemove] =
     React.useState<MaaSProjectMember | null>(null)
+  const [orgMembersPage, setOrgMembersPage] = React.useState(1)
+  const [projectMembersPage, setProjectMembersPage] = React.useState(1)
 
   React.useEffect(() => {
+    setOrgMembersPage(1)
     setAddOrgMemberOpen(false)
     setEditingOrgMember(null)
     setOrgMemberToRemove(null)
@@ -227,22 +231,37 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
   }, [activeOrgId])
 
   React.useEffect(() => {
+    setProjectMembersPage(1)
     setAddProjectMemberOpen(false)
     setEditingProjectMember(null)
     setProjectMemberToRemove(null)
   }, [activeProjectId])
 
   const orgMembersQuery = useQuery({
-    queryKey: maasQueryKeys.organizationMembers(activeOrgId ?? ''),
+    queryKey: maasQueryKeys.organizationMembers(activeOrgId ?? '', {
+      page: orgMembersPage,
+      size: MEMBERS_PAGE_SIZE,
+    }),
     queryFn: ({ signal }) =>
-      listOrganizationMembers(activeOrgId as string, undefined, signal),
+      listOrganizationMembers(
+        activeOrgId as string,
+        { page: orgMembersPage, size: MEMBERS_PAGE_SIZE },
+        signal
+      ),
     enabled: Boolean(activeOrgId) && props.canManageOrg,
   })
 
   const projectMembersQuery = useQuery({
-    queryKey: maasQueryKeys.projectMembers(activeOrgId, activeProjectId ?? ''),
+    queryKey: maasQueryKeys.projectMembers(activeOrgId, activeProjectId ?? '', {
+      page: projectMembersPage,
+      size: MEMBERS_PAGE_SIZE,
+    }),
     queryFn: ({ signal }) =>
-      listProjectMembers(activeProjectId as string, undefined, signal),
+      listProjectMembers(
+        activeProjectId as string,
+        { page: projectMembersPage, size: MEMBERS_PAGE_SIZE },
+        signal
+      ),
     enabled: Boolean(activeProjectId) && props.canManageProject,
   })
 
@@ -299,6 +318,10 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
       void queryClient.invalidateQueries({
         queryKey: maasQueryKeys.organizationMembers(input.organizationId),
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['maas', 'org', input.organizationId, 'project'],
+        predicate: (query) => query.queryKey.includes('members'),
+      })
     },
     onError: (error, input) => {
       if (isVersionConflictError(error)) {
@@ -341,6 +364,10 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
       toast.success(t('Organization member removed'))
       void queryClient.invalidateQueries({
         queryKey: maasQueryKeys.organizationMembers(input.organizationId),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['maas', 'org', input.organizationId, 'project'],
+        predicate: (query) => query.queryKey.includes('members'),
       })
     },
     onError: (error, input) => {
@@ -543,17 +570,18 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
         id: 'actions',
         header: t('Actions'),
         cell: (row) => {
-          const isSelfNonOwner =
-            currentUserId !== null &&
-            row.user_id === currentUserId &&
-            row.role !== 'owner'
+          const isSelfRow =
+            currentUserId !== null && row.user_id === currentUserId
+          const isSelfNonOwner = isSelfRow && row.role !== 'owner'
           return (
             <div className='flex flex-wrap gap-2'>
               <Button
                 type='button'
                 size='sm'
                 variant='outline'
-                disabled={!props.canManageOrg || row.role === 'owner'}
+                disabled={
+                  !props.canManageOrg || row.role === 'owner' || isSelfRow
+                }
                 onClick={() => {
                   setEditingOrgMember(row)
                   setEditOrgMemberRole(
@@ -687,6 +715,16 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
         />
       )
     }
+    const orgMembersItems = orgMembersQuery.data?.items ?? []
+    const orgMembersTotal = orgMembersQuery.data?.total ?? 0
+    const orgMembersPageSize = orgMembersQuery.data?.size || MEMBERS_PAGE_SIZE
+    const orgMembersTotalPages = Math.max(
+      1,
+      Math.ceil(orgMembersTotal / orgMembersPageSize)
+    )
+    const showOrgMembersPagination =
+      orgMembersTotal > orgMembersItems.length || orgMembersPage > 1
+
     return (
       <div className='flex flex-col gap-3'>
         {!isPlatformAdmin && (
@@ -704,7 +742,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
         )}
         <StaticDataTable
           columns={orgMemberColumns}
-          data={orgMembersQuery.data?.items ?? []}
+          data={orgMembersItems}
           getRowKey={(row) => String(row.user_id)}
           emptyContent={
             <EmptyState
@@ -713,6 +751,46 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
             />
           }
         />
+        {showOrgMembersPagination && (
+          <div
+            className='flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm'
+            data-testid='maas-org-members-pagination'
+          >
+            <span className='text-muted-foreground'>
+              {t('Page {{page}} of {{totalPages}} ({{total}} total)', {
+                page: formatNumber(orgMembersPage, locale),
+                totalPages: formatNumber(orgMembersTotalPages, locale),
+                total: formatNumber(orgMembersTotal, locale),
+              })}
+            </span>
+            <div className='flex items-center gap-2'>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={orgMembersPage <= 1}
+                onClick={() =>
+                  setOrgMembersPage((prev) => Math.max(1, prev - 1))
+                }
+              >
+                {t('Previous')}
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={orgMembersPage >= orgMembersTotalPages}
+                onClick={() =>
+                  setOrgMembersPage((prev) =>
+                    Math.min(orgMembersTotalPages, prev + 1)
+                  )
+                }
+              >
+                {t('Next')}
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     )
   }
@@ -742,21 +820,74 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
         />
       )
     }
+    const projectMembersItems = projectMembersQuery.data?.items ?? []
+    const projectMembersTotal = projectMembersQuery.data?.total ?? 0
+    const projectMembersPageSize =
+      projectMembersQuery.data?.size || MEMBERS_PAGE_SIZE
+    const projectMembersTotalPages = Math.max(
+      1,
+      Math.ceil(projectMembersTotal / projectMembersPageSize)
+    )
+    const showProjectMembersPagination =
+      projectMembersTotal > projectMembersItems.length || projectMembersPage > 1
+
     return (
-      <StaticDataTable
-        columns={projectMemberColumns}
-        data={projectMembersQuery.data?.items ?? []}
-        getRowKey={(row) => String(row.user_id)}
-        emptyContent={
-          <EmptyState
-            className='min-h-[120px]'
-            title={t('No project members yet')}
-            description={t(
-              'Add organization members to grant project-level access.'
-            )}
-          />
-        }
-      />
+      <div className='flex flex-col gap-3'>
+        <StaticDataTable
+          columns={projectMemberColumns}
+          data={projectMembersItems}
+          getRowKey={(row) => String(row.user_id)}
+          emptyContent={
+            <EmptyState
+              className='min-h-[120px]'
+              title={t('No project members yet')}
+              description={t(
+                'Add organization members to grant project-level access.'
+              )}
+            />
+          }
+        />
+        {showProjectMembersPagination && (
+          <div
+            className='flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-sm'
+            data-testid='maas-project-members-pagination'
+          >
+            <span className='text-muted-foreground'>
+              {t('Page {{page}} of {{totalPages}} ({{total}} total)', {
+                page: formatNumber(projectMembersPage, locale),
+                totalPages: formatNumber(projectMembersTotalPages, locale),
+                total: formatNumber(projectMembersTotal, locale),
+              })}
+            </span>
+            <div className='flex items-center gap-2'>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={projectMembersPage <= 1}
+                onClick={() =>
+                  setProjectMembersPage((prev) => Math.max(1, prev - 1))
+                }
+              >
+                {t('Previous')}
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={projectMembersPage >= projectMembersTotalPages}
+                onClick={() =>
+                  setProjectMembersPage((prev) =>
+                    Math.min(projectMembersTotalPages, prev + 1)
+                  )
+                }
+              >
+                {t('Next')}
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
     )
   }
 

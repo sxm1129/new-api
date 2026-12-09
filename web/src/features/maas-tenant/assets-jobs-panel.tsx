@@ -633,6 +633,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
       voice?: string
       format?: string
       input_asset_ids: string[]
+      input?: string
       prompt?: string
     }) =>
       createJob(input.scope, {
@@ -656,6 +657,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
         ...(input.input_asset_ids.length > 0
           ? { input_asset_ids: input.input_asset_ids }
           : {}),
+        ...(input.input !== undefined ? { input: input.input } : {}),
         ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
       }),
     onSuccess: (_job, input) => {
@@ -766,11 +768,15 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     parsedImageCount >= 1 &&
     parsedImageCount <= MAX_IMAGE_COUNT
 
-  const parsedDurationSeconds = Number.parseInt(jobDurationSeconds.trim(), 10)
+  const trimmedDurationSeconds = jobDurationSeconds.trim()
+  const parsedDurationSeconds = /^-?\d+$/.test(trimmedDurationSeconds)
+    ? Number.parseInt(trimmedDurationSeconds, 10)
+    : Number.NaN
   const isDurationSecondsValid =
-    Number.isFinite(parsedDurationSeconds) &&
-    parsedDurationSeconds >= 1 &&
-    parsedDurationSeconds <= MAX_VIDEO_DURATION_SECONDS
+    Number.isInteger(parsedDurationSeconds) &&
+    (parsedDurationSeconds === -1 ||
+      (parsedDurationSeconds >= 1 &&
+        parsedDurationSeconds <= MAX_VIDEO_DURATION_SECONDS))
 
   const trimmedPrompt = jobPrompt.trim()
   const ttsInputCharacters = [...trimmedPrompt].length
@@ -844,7 +850,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
         voice: audioVoice.trim(),
         format: ttsFormat.trim(),
         input_asset_ids: [],
-        prompt: trimmedPrompt,
+        input: trimmedPrompt,
       })
       return
     }
@@ -1283,13 +1289,19 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
             <Input
               id='maas-job-duration-seconds'
               type='number'
-              min={1}
+              min={-1}
               max={MAX_VIDEO_DURATION_SECONDS}
               step={1}
               value={jobDurationSeconds}
               onChange={(event) => setJobDurationSeconds(event.target.value)}
+              placeholder={t('1-300 or -1 (auto)')}
               required
             />
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Enter -1 to let the upstream provider choose duration automatically.'
+              )}
+            </p>
           </div>
         </>
       )

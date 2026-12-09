@@ -47,9 +47,11 @@ import {
   type AdminCapabilityVerification,
   type AdminEndpointBinding,
 } from './api'
+import { TablePagination } from './edit-dialogs'
 import {
   getEvidenceKindLabel,
   getVerificationResultLabel,
+  MAAS_ADMIN_PAGE_SIZE,
 } from './helpers'
 
 export interface BindingVerificationsPanelProps {
@@ -117,11 +119,23 @@ export function BindingVerificationsPanel(
 ) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const [verificationsPage, setVerificationsPage] = React.useState(1)
+
+  React.useEffect(() => {
+    setVerificationsPage(1)
+  }, [props.binding.public_id])
 
   const verificationsQuery = useQuery({
-    queryKey: maasQueryKeys.adminBindingVerifications(props.binding.public_id),
+    queryKey: [
+      ...maasQueryKeys.adminBindingVerifications(props.binding.public_id),
+      { page: verificationsPage, size: MAAS_ADMIN_PAGE_SIZE },
+    ] as const,
     queryFn: ({ signal }) =>
-      listAdminBindingVerifications(props.binding.public_id, signal),
+      listAdminBindingVerifications(
+        props.binding.public_id,
+        { page: verificationsPage, size: MAAS_ADMIN_PAGE_SIZE },
+        signal
+      ),
   })
 
   const columns = React.useMemo<
@@ -193,17 +207,26 @@ export function BindingVerificationsPanel(
       )
     }
     return (
-      <StaticDataTable
-        columns={columns}
-        data={verificationsQuery.data?.items ?? []}
-        getRowKey={(row) => String(row.id)}
-        emptyContent={
-          <EmptyState
-            className='min-h-[120px]'
-            title={t('No verification records yet')}
-          />
-        }
-      />
+      <>
+        <StaticDataTable
+          columns={columns}
+          data={verificationsQuery.data?.items ?? []}
+          getRowKey={(row) => String(row.id)}
+          emptyContent={
+            <EmptyState
+              className='min-h-[120px]'
+              title={t('No verification records yet')}
+            />
+          }
+        />
+        <TablePagination
+          page={verificationsPage}
+          pageSize={verificationsQuery.data?.size || MAAS_ADMIN_PAGE_SIZE}
+          total={verificationsQuery.data?.total ?? 0}
+          onPageChange={setVerificationsPage}
+          testId='maas-verifications-pagination'
+        />
+      </>
     )
   }
 

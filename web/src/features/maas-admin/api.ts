@@ -309,7 +309,8 @@ export async function listAdminCatalogModels(
 
 export async function createAdminCatalogModel(
   payload: {
-    product_id: number
+    product_id?: number
+    product_public_id?: string
     public_model_id: string
     visibility?: CatalogVisibility
   },
@@ -412,13 +413,25 @@ export async function updateAdminModelRevision(
 
 export async function listAdminRevisionBindings(
   revisionId: string,
+  paramsOrSignal?: MaaSPageParams | AbortSignal,
   signal?: AbortSignal
 ): Promise<MaaSPageResult<AdminEndpointBinding>> {
+  const isSignal =
+    paramsOrSignal !== undefined &&
+    paramsOrSignal !== null &&
+    'aborted' in paramsOrSignal
+  const resolvedParams = isSignal
+    ? undefined
+    : (paramsOrSignal as MaaSPageParams | undefined)
+  const resolvedSignal = isSignal ? (paramsOrSignal as AbortSignal) : signal
   const res = await api.get<
     MaaSApiEnvelope<MaaSPageResult<AdminEndpointBinding>>
   >(
     `${MAAS_ADMIN_BASE}/model-revisions/${encodeURIComponent(revisionId)}/bindings`,
-    { signal }
+    {
+      ...(resolvedParams ? { params: resolvedParams } : {}),
+      signal: resolvedSignal,
+    }
   )
   return unwrapEnvelope(res.data)
 }
@@ -475,13 +488,25 @@ export async function updateAdminEndpointBinding(
 
 export async function listAdminBindingVerifications(
   bindingId: string,
+  paramsOrSignal?: MaaSPageParams | AbortSignal,
   signal?: AbortSignal
 ): Promise<MaaSPageResult<AdminCapabilityVerification>> {
+  const isSignal =
+    paramsOrSignal !== undefined &&
+    paramsOrSignal !== null &&
+    'aborted' in paramsOrSignal
+  const resolvedParams = isSignal
+    ? undefined
+    : (paramsOrSignal as MaaSPageParams | undefined)
+  const resolvedSignal = isSignal ? (paramsOrSignal as AbortSignal) : signal
   const res = await api.get<
     MaaSApiEnvelope<MaaSPageResult<AdminCapabilityVerification>>
   >(
     `${MAAS_ADMIN_BASE}/endpoint-bindings/${encodeURIComponent(bindingId)}/verifications`,
-    { signal }
+    {
+      ...(resolvedParams ? { params: resolvedParams } : {}),
+      signal: resolvedSignal,
+    }
   )
   return unwrapEnvelope(res.data)
 }

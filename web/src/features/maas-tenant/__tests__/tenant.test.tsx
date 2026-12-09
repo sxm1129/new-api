@@ -1352,7 +1352,7 @@ describe('MaaSTenantWorkspace', () => {
     await waitFor(() => {
       expect(mockedApi.patch).toHaveBeenCalledWith(
         '/api/maas/v1/organizations/org_alpha',
-        { name: 'Alpha Renamed', status: 'active', expected_version: 1 },
+        { name: 'Alpha Renamed', expected_version: 1 },
         expect.any(Object)
       )
     })
@@ -3754,7 +3754,7 @@ describe('MaaSTenantWorkspace', () => {
           input_characters: 6,
           voice: 'nova',
           format: 'wav',
-          prompt: '你好世界 🌍',
+          input: '你好世界 🌍',
         },
         expect.objectContaining({
           params: { organization_id: 'org_alpha', project_id: 'proj_one' },

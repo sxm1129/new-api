@@ -94,8 +94,10 @@ export interface ListAssetsParams extends MaaSPageParams {
   validation_state?: string
 }
 
+export type AssetDownloadAudience = 'user'
+
 export interface CreateAssetDownloadUrlPayload {
-  audience?: 'user' | 'supplier'
+  audience?: AssetDownloadAudience
 }
 
 export interface MaaSAssetDownloadUrl {
@@ -152,6 +154,7 @@ export interface CreateJobPayload {
   voice?: string
   format?: string
   input_asset_ids?: string[]
+  input?: string
   prompt?: string
   idempotency_key?: string
 }

@@ -122,7 +122,11 @@ import {
   MAAS_ADMIN_PAGE_SIZE,
   validateJsonObject,
 } from './helpers'
-import { listAdminPriceRevisions, maasAdminP2QueryKeys } from './p2-api'
+import {
+  listAdminPriceRevisions,
+  maasAdminP2QueryKeys,
+  resolvePublishedPriceRevisionId,
+} from './p2-api'
 import {
   MaaSAdminPricingWatchdogPanel,
   type RequestOrgDepositProofFn,
@@ -237,6 +241,8 @@ function getReadinessReasonLabel(
       return t('Schema not validated')
     case 'delivery_not_ready':
       return t('Delivery not ready')
+    case 'price_inversion':
+      return t('Price inversion detected')
     default:
       return reason
   }
@@ -283,6 +289,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     React.useState<AdminWorkspaceTab>(defaultTab)
   const [productsPage, setProductsPage] = React.useState(1)
   const [modelsPage, setModelsPage] = React.useState(1)
+  const [revisionsPage, setRevisionsPage] = React.useState(1)
+  const [bindingsPage, setBindingsPage] = React.useState(1)
 
   const [createProductDialogOpen, setCreateProductDialogOpen] =
     React.useState(false)
@@ -297,6 +305,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     React.useState(false)
   const [newPublicModelId, setNewPublicModelId] = React.useState('')
   const [newModelProductId, setNewModelProductId] = React.useState('')
+  const [newModelProductPublicId, setNewModelProductPublicId] =
+    React.useState('')
   const [newModelVisibility, setNewModelVisibility] =
     React.useState<CatalogVisibility>('private')
   const [editingModel, setEditingModel] =
@@ -325,11 +335,34 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   >([{ operation: 'chat', scenario: 'default' }])
   const [bindingCostPriceRevisionId, setBindingCostPriceRevisionId] =
     React.useState('0')
+  const [bindingCostPricePublicId, setBindingCostPricePublicId] =
+    React.useState('')
+  const [bindingCostPriceError, setBindingCostPriceError] = React.useState<
+    string | null
+  >(null)
+  const [isResolvingBindingCostPrice, setIsResolvingBindingCostPrice] =
+    React.useState(false)
+  const bindingCostResolveControllerRef = React.useRef<AbortController | null>(
+    null
+  )
+  React.useEffect(() => {
+    if (!createBindingDialogOpen) {
+      bindingCostResolveControllerRef.current?.abort()
+      bindingCostResolveControllerRef.current = null
+      setIsResolvingBindingCostPrice(false)
+    }
+    return () => {
+      bindingCostResolveControllerRef.current?.abort()
+      bindingCostResolveControllerRef.current = null
+    }
+  }, [createBindingDialogOpen])
   const [editingBinding, setEditingBinding] =
     React.useState<AdminEndpointBinding | null>(null)
   const [selectedBindingId, setSelectedBindingId] = React.useState<
     string | null
   >(null)
+  const [selectedBindingRecord, setSelectedBindingRecord] =
+    React.useState<AdminEndpointBinding | null>(null)
 
   const [selectedModelId, setSelectedModelId] = React.useState<string | null>(
     null
@@ -458,10 +491,21 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     }
   }, [createModelDialogOpen, newModelProductId, productOptions])
 
+  React.useEffect(() => {
+    setRevisionsPage(1)
+  }, [selectedModelId])
+
   const revisionsQuery = useQuery({
-    queryKey: maasQueryKeys.adminModelRevisions(selectedModelId ?? ''),
+    queryKey: maasQueryKeys.adminModelRevisions(selectedModelId ?? '', {
+      page: revisionsPage,
+      size: MAAS_ADMIN_PAGE_SIZE,
+    }),
     queryFn: ({ signal }) =>
-      listAdminModelRevisions(selectedModelId as string, undefined, signal),
+      listAdminModelRevisions(
+        selectedModelId as string,
+        { page: revisionsPage, size: MAAS_ADMIN_PAGE_SIZE },
+        signal
+      ),
     enabled:
       canAccessCatalog && activeTab === 'catalog' && Boolean(selectedModelId),
   })
@@ -478,13 +522,22 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   }, [selectedRevisionId, revisions])
 
   React.useEffect(() => {
+    setBindingsPage(1)
     setSelectedBindingId(null)
+    setSelectedBindingRecord(null)
   }, [selectedRevisionId])
 
   const bindingsQuery = useQuery({
-    queryKey: maasQueryKeys.adminRevisionBindings(selectedRevisionId ?? ''),
+    queryKey: [
+      ...maasQueryKeys.adminRevisionBindings(selectedRevisionId ?? ''),
+      { page: bindingsPage, size: MAAS_ADMIN_PAGE_SIZE },
+    ] as const,
     queryFn: ({ signal }) =>
-      listAdminRevisionBindings(selectedRevisionId as string, signal),
+      listAdminRevisionBindings(
+        selectedRevisionId as string,
+        { page: bindingsPage, size: MAAS_ADMIN_PAGE_SIZE },
+        signal
+      ),
     enabled:
       canAccessCatalog &&
       activeTab === 'catalog' &&
@@ -496,10 +549,23 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     [bindingsQuery.data?.items]
   )
 
-  const selectedBinding = React.useMemo(
-    () => bindings.find((b) => b.public_id === selectedBindingId) ?? null,
-    [bindings, selectedBindingId]
-  )
+  const selectedBinding = React.useMemo(() => {
+    if (!selectedBindingId) return null
+    const fromPage = bindings.find((b) => b.public_id === selectedBindingId)
+    if (fromPage) return fromPage
+    if (selectedBindingRecord?.public_id === selectedBindingId) {
+      return selectedBindingRecord
+    }
+    return null
+  }, [bindings, selectedBindingId, selectedBindingRecord])
+
+  React.useEffect(() => {
+    if (!selectedBindingId) return
+    const fromPage = bindings.find((b) => b.public_id === selectedBindingId)
+    if (fromPage) {
+      setSelectedBindingRecord(fromPage)
+    }
+  }, [bindings, selectedBindingId])
 
   const readinessQuery = useQuery({
     queryKey: maasQueryKeys.adminRevisionReadiness(selectedRevisionId ?? ''),
@@ -652,13 +718,15 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const createModelMutation = useMutation({
     retry: false,
     mutationFn: (payload: {
-      product_id: number
+      product_id?: number
+      product_public_id?: string
       public_model_id: string
       visibility: CatalogVisibility
     }) => createAdminCatalogModel(payload),
     onSuccess: (created) => {
       setCreateModelDialogOpen(false)
       setNewPublicModelId('')
+      setNewModelProductPublicId('')
       setNewModelVisibility('private')
       setSelectedModelId(created.public_id)
       setSelectedModelRecord(created)
@@ -767,6 +835,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const handleOpenCreateModelDialog = () => {
     setNewPublicModelId('')
     setNewModelProductId(productOptions[0] ? String(productOptions[0].id) : '')
+    setNewModelProductPublicId('')
     setNewModelVisibility('private')
     setCreateModelDialogOpen(true)
   }
@@ -785,6 +854,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     setBindingProtocol('openai')
     setBindingScenarios([{ operation: 'chat', scenario: 'default' }])
     setBindingCostPriceRevisionId('0')
+    setBindingCostPricePublicId('')
+    setBindingCostPriceError(null)
     setCreateBindingDialogOpen(true)
   }
 
@@ -908,6 +979,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       setBindingProtocol('openai')
       setBindingScenarios([{ operation: 'chat', scenario: 'default' }])
       setBindingCostPriceRevisionId('0')
+      setBindingCostPricePublicId('')
+      setBindingCostPriceError(null)
       toast.success(t('Endpoint binding created'))
       void queryClient.invalidateQueries({
         queryKey: maasQueryKeys.adminRevisionBindings(input.revisionId),
@@ -1576,11 +1649,12 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               variant={
                 selectedBindingId === row.public_id ? 'default' : 'outline'
               }
-              onClick={() =>
-                setSelectedBindingId((prev) =>
-                  prev === row.public_id ? null : row.public_id
-                )
-              }
+              onClick={() => {
+                const next =
+                  selectedBindingId === row.public_id ? null : row.public_id
+                setSelectedBindingId(next)
+                setSelectedBindingRecord(next ? row : null)
+              }}
             >
               <History className='mr-1 size-3.5' aria-hidden='true' />
               {t('Verifications')}
@@ -1646,17 +1720,26 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       )
     }
     return (
-      <StaticDataTable
-        columns={revisionColumns}
-        data={revisions}
-        getRowKey={(row) => row.public_id}
-        emptyContent={
-          <EmptyState
-            className='min-h-[120px]'
-            title={t('No revisions found for this model')}
-          />
-        }
-      />
+      <>
+        <StaticDataTable
+          columns={revisionColumns}
+          data={revisions}
+          getRowKey={(row) => row.public_id}
+          emptyContent={
+            <EmptyState
+              className='min-h-[120px]'
+              title={t('No revisions found for this model')}
+            />
+          }
+        />
+        <TablePagination
+          page={revisionsPage}
+          pageSize={revisionsQuery.data?.size || MAAS_ADMIN_PAGE_SIZE}
+          total={revisionsQuery.data?.total ?? 0}
+          onPageChange={setRevisionsPage}
+          testId='maas-revisions-pagination'
+        />
+      </>
     )
   }
 
@@ -1789,17 +1872,26 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       )
     }
     return (
-      <StaticDataTable
-        columns={bindingColumns}
-        data={bindings}
-        getRowKey={(row) => row.public_id}
-        emptyContent={
-          <EmptyState
-            className='min-h-[120px]'
-            title={t('No endpoint bindings configured')}
-          />
-        }
-      />
+      <>
+        <StaticDataTable
+          columns={bindingColumns}
+          data={bindings}
+          getRowKey={(row) => row.public_id}
+          emptyContent={
+            <EmptyState
+              className='min-h-[120px]'
+              title={t('No endpoint bindings configured')}
+            />
+          }
+        />
+        <TablePagination
+          page={bindingsPage}
+          pageSize={bindingsQuery.data?.size || MAAS_ADMIN_PAGE_SIZE}
+          total={bindingsQuery.data?.total ?? 0}
+          onPageChange={setBindingsPage}
+          testId='maas-bindings-pagination'
+        />
+      </>
     )
   }
 
@@ -1881,7 +1973,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
             <Button
               type='button'
               size='sm'
-              disabled={!canWrite || productOptions.length === 0}
+              disabled={!canWrite}
               onClick={handleOpenCreateModelDialog}
             >
               <Plus className='mr-1.5 size-4' aria-hidden='true' />
@@ -2155,6 +2247,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
           setCreateModelDialogOpen(open)
           if (!open) {
             setNewPublicModelId('')
+            setNewModelProductPublicId('')
             setNewModelVisibility('private')
           }
         }}
@@ -2168,12 +2261,35 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
           onSubmit={(event) => {
             event.preventDefault()
             const trimmedModelId = newPublicModelId.trim()
+            if (!trimmedModelId) {
+              return
+            }
+            const trimmedProductPublicId = newModelProductPublicId.trim()
+            if (trimmedProductPublicId) {
+              if (/^\d+$/.test(trimmedProductPublicId)) {
+                const manualNumericId = Number(trimmedProductPublicId)
+                if (
+                  !Number.isSafeInteger(manualNumericId) ||
+                  manualNumericId <= 0
+                ) {
+                  return
+                }
+                createModelMutation.mutate({
+                  public_model_id: trimmedModelId,
+                  product_id: manualNumericId,
+                  visibility: newModelVisibility,
+                })
+                return
+              }
+              createModelMutation.mutate({
+                public_model_id: trimmedModelId,
+                product_public_id: trimmedProductPublicId,
+                visibility: newModelVisibility,
+              })
+              return
+            }
             const parsedProductId = Number(newModelProductId)
-            if (
-              !trimmedModelId ||
-              !Number.isInteger(parsedProductId) ||
-              parsedProductId <= 0
-            ) {
+            if (!Number.isInteger(parsedProductId) || parsedProductId <= 0) {
               return
             }
             createModelMutation.mutate({
@@ -2202,8 +2318,16 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               aria-label={t('Product')}
               className='w-full'
               value={newModelProductId}
-              onChange={(event) => setNewModelProductId(event.target.value)}
+              onChange={(event) => {
+                setNewModelProductId(event.target.value)
+                setNewModelProductPublicId('')
+              }}
             >
+              {productOptions.length === 0 && (
+                <NativeSelectOption value=''>
+                  {t('Enter Product Public ID below')}
+                </NativeSelectOption>
+              )}
               {productOptions.map((prod) => (
                 <NativeSelectOption
                   key={prod.public_id}
@@ -2213,6 +2337,19 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 </NativeSelectOption>
               ))}
             </NativeSelect>
+          </div>
+          <div className='flex flex-col gap-1.5'>
+            <Label htmlFor='maas-admin-model-product-public-id'>
+              {t('Product Public ID (Optional)')}
+            </Label>
+            <Input
+              id='maas-admin-model-product-public-id'
+              value={newModelProductPublicId}
+              onChange={(event) =>
+                setNewModelProductPublicId(event.target.value)
+              }
+              placeholder={t('e.g. prd_... for product #101+')}
+            />
           </div>
           <div className='flex flex-col gap-1.5'>
             <Label htmlFor='maas-admin-model-visibility'>
@@ -2251,7 +2388,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               disabled={
                 createModelMutation.isPending ||
                 !newPublicModelId.trim() ||
-                !newModelProductId
+                (!newModelProductId && !newModelProductPublicId.trim())
               }
             >
               {t('Create Catalog Model')}
@@ -2407,6 +2544,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
             setBindingProtocol('openai')
             setBindingScenarios([{ operation: 'chat', scenario: 'default' }])
             setBindingCostPriceRevisionId('0')
+            setBindingCostPricePublicId('')
+            setBindingCostPriceError(null)
           }
         }}
         title={t('Add Endpoint Binding')}
@@ -2419,33 +2558,79 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
           onSubmit={(event) => {
             event.preventDefault()
             if (!selectedRevisionId) return
+            const revisionIdSnapshot = selectedRevisionId
             const parsedChannelId = Number(bindingChannelId)
             const trimmedUpstream = bindingUpstreamModel.trim()
             const trimmedProtocol = bindingProtocol.trim()
-            const trimmedCostPriceId = bindingCostPriceRevisionId.trim()
-            const parsedCostPriceId =
-              trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
             if (
               !Number.isInteger(parsedChannelId) ||
               parsedChannelId <= 0 ||
               !trimmedUpstream ||
               !trimmedProtocol ||
-              bindingScenarios.length === 0 ||
-              !Number.isInteger(parsedCostPriceId) ||
-              parsedCostPriceId < 0
+              bindingScenarios.length === 0
             ) {
               return
             }
-            createBindingMutation.mutate({
-              revisionId: selectedRevisionId,
-              channel_id: parsedChannelId,
-              upstream_model: trimmedUpstream,
-              protocol: trimmedProtocol,
-              operation_scenarios: bindingScenarios,
-              ...(canWriteBilling && parsedCostPriceId > 0
-                ? { cost_price_revision_id: parsedCostPriceId }
-                : {}),
-            })
+
+            const finalizeCreateBinding = (parsedCostPriceId: number) => {
+              if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
+                return
+              }
+              setBindingCostPriceError(null)
+              createBindingMutation.mutate({
+                revisionId: revisionIdSnapshot,
+                channel_id: parsedChannelId,
+                upstream_model: trimmedUpstream,
+                protocol: trimmedProtocol,
+                operation_scenarios: bindingScenarios,
+                ...(canWriteBilling && parsedCostPriceId > 0
+                  ? { cost_price_revision_id: parsedCostPriceId }
+                  : {}),
+              })
+            }
+
+            const trimmedManualCost = bindingCostPricePublicId.trim()
+            if (canWriteBilling && trimmedManualCost !== '') {
+              bindingCostResolveControllerRef.current?.abort()
+              const controller = new AbortController()
+              bindingCostResolveControllerRef.current = controller
+              setIsResolvingBindingCostPrice(true)
+              void resolvePublishedPriceRevisionId(
+                trimmedManualCost,
+                'cost',
+                'endpoint_binding',
+                publishedCostPrices,
+                controller.signal
+              )
+                .then((resolvedId) => {
+                  if (controller.signal.aborted) return
+                  if (resolvedId === null) {
+                    setBindingCostPriceError(
+                      t('Published price revision not found')
+                    )
+                    return
+                  }
+                  finalizeCreateBinding(resolvedId)
+                })
+                .catch(() => {
+                  if (controller.signal.aborted) return
+                  setBindingCostPriceError(
+                    t('Published price revision not found')
+                  )
+                })
+                .finally(() => {
+                  if (bindingCostResolveControllerRef.current === controller) {
+                    bindingCostResolveControllerRef.current = null
+                    setIsResolvingBindingCostPrice(false)
+                  }
+                })
+              return
+            }
+
+            const trimmedCostPriceId = bindingCostPriceRevisionId.trim()
+            const parsedCostPriceId =
+              trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
+            finalizeCreateBinding(parsedCostPriceId)
           }}
         >
           {canRead && (
@@ -2531,9 +2716,11 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               className='w-full'
               value={bindingCostPriceRevisionId}
               disabled={!canWriteBilling}
-              onChange={(event) =>
+              onChange={(event) => {
                 setBindingCostPriceRevisionId(event.target.value)
-              }
+                setBindingCostPricePublicId('')
+                if (bindingCostPriceError) setBindingCostPriceError(null)
+              }}
             >
               <NativeSelectOption value='0'>{t('None (0)')}</NativeSelectOption>
               {publishedCostPrices.map((rev) => (
@@ -2542,6 +2729,26 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 </NativeSelectOption>
               ))}
             </NativeSelect>
+          </div>
+          <div className='flex flex-col gap-1.5'>
+            <Label htmlFor='maas-admin-binding-cost-price-public-id'>
+              {t('Cost Price Revision Public ID (Optional)')}
+            </Label>
+            <Input
+              id='maas-admin-binding-cost-price-public-id'
+              value={bindingCostPricePublicId}
+              disabled={!canWriteBilling}
+              onChange={(event) => {
+                setBindingCostPricePublicId(event.target.value)
+                if (bindingCostPriceError) setBindingCostPriceError(null)
+              }}
+              placeholder={t('e.g. prc_... or numeric ID for #101+')}
+            />
+            {bindingCostPriceError && (
+              <p className='text-destructive text-xs' role='alert'>
+                {bindingCostPriceError}
+              </p>
+            )}
           </div>
           <div className='flex justify-end gap-2 pt-2'>
             <Button
@@ -2555,6 +2762,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               type='submit'
               disabled={
                 createBindingMutation.isPending ||
+                isResolvingBindingCostPrice ||
                 !bindingChannelId.trim() ||
                 !bindingUpstreamModel.trim() ||
                 !bindingProtocol.trim() ||

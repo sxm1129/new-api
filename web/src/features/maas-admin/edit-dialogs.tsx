@@ -57,7 +57,10 @@ import {
   STANDARD_OPERATIONS,
   validateJsonObject,
 } from './helpers'
-import type { AdminPriceRevision } from './p2-api'
+import {
+  resolvePublishedPriceRevisionId,
+  type AdminPriceRevision,
+} from './p2-api'
 
 export interface TablePaginationProps {
   page: number
@@ -596,6 +599,12 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   const [schemaError, setSchemaError] = React.useState<string | null>(null)
   const [salePriceRevisionIdText, setSalePriceRevisionIdText] =
     React.useState('0')
+  const [manualSalePricePublicId, setManualSalePricePublicId] =
+    React.useState('')
+  const [salePriceError, setSalePriceError] = React.useState<string | null>(
+    null
+  )
+  const [isResolvingSalePrice, setIsResolvingSalePrice] = React.useState(false)
 
   const canWriteBilling = props.canWriteBilling ?? false
   const canEditSchema =
@@ -614,7 +623,19 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
           ? String(props.revision.sale_price_revision_id)
           : '0'
       )
+      setManualSalePricePublicId('')
+      setSalePriceError(null)
       setSchemaError(null)
+    }
+  }, [props.revision])
+
+  const salePriceResolveControllerRef = React.useRef<AbortController | null>(
+    null
+  )
+  React.useEffect(() => {
+    return () => {
+      salePriceResolveControllerRef.current?.abort()
+      salePriceResolveControllerRef.current = null
     }
   }, [props.revision])
 
@@ -670,47 +691,87 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
         onSubmit={(event) => {
           event.preventDefault()
           if (!props.revision || (!canEditSchema && !canEditPricing)) return
+          const revisionSnapshot = props.revision
+          const trimmedManualSale = manualSalePricePublicId.trim()
+
+          const finalizeSubmit = (parsedSalePriceId: number) => {
+            if (
+              !Number.isInteger(parsedSalePriceId) ||
+              parsedSalePriceId < 0
+            ) {
+              return
+            }
+            if (!canEditSchema) {
+              setSchemaError(null)
+              setSalePriceError(null)
+              props.onSubmit({
+                revision: revisionSnapshot,
+                sale_price_revision_id: parsedSalePriceId,
+              })
+              return
+            }
+            const trimmed = schemaText.trim()
+            if (!trimmed) return
+            const result = validateJsonObject(trimmed)
+            if (!result.ok) {
+              setSchemaError(
+                result.reason === 'not_object'
+                  ? t('Capability schema must be a valid JSON object')
+                  : t('Capability schema must be valid JSON')
+              )
+              return
+            }
+            const currentSaleId = revisionSnapshot.sale_price_revision_id ?? 0
+            const shouldSendSalePrice =
+              canEditPricing && parsedSalePriceId !== currentSaleId
+            setSchemaError(null)
+            setSalePriceError(null)
+            props.onSubmit({
+              revision: revisionSnapshot,
+              capability_schema: trimmed,
+              ...(shouldSendSalePrice
+                ? { sale_price_revision_id: parsedSalePriceId }
+                : {}),
+            })
+          }
+
+          if (canEditPricing && trimmedManualSale !== '') {
+            salePriceResolveControllerRef.current?.abort()
+            const controller = new AbortController()
+            salePriceResolveControllerRef.current = controller
+            setIsResolvingSalePrice(true)
+            void resolvePublishedPriceRevisionId(
+              trimmedManualSale,
+              'sale',
+              'model_revision',
+              saleOptions,
+              controller.signal
+            )
+              .then((resolvedId) => {
+                if (controller.signal.aborted) return
+                if (resolvedId === null) {
+                  setSalePriceError(t('Published price revision not found'))
+                  return
+                }
+                finalizeSubmit(resolvedId)
+              })
+              .catch(() => {
+                if (controller.signal.aborted) return
+                setSalePriceError(t('Published price revision not found'))
+              })
+              .finally(() => {
+                if (salePriceResolveControllerRef.current === controller) {
+                  salePriceResolveControllerRef.current = null
+                  setIsResolvingSalePrice(false)
+                }
+              })
+            return
+          }
+
           const trimmedSalePriceId = salePriceRevisionIdText.trim()
           const parsedSalePriceId =
             trimmedSalePriceId === '' ? 0 : Number(trimmedSalePriceId)
-          if (
-            !Number.isInteger(parsedSalePriceId) ||
-            parsedSalePriceId < 0
-          ) {
-            return
-          }
-
-          if (!canEditSchema) {
-            setSchemaError(null)
-            props.onSubmit({
-              revision: props.revision,
-              sale_price_revision_id: parsedSalePriceId,
-            })
-            return
-          }
-
-          const trimmed = schemaText.trim()
-          if (!trimmed) return
-          const result = validateJsonObject(trimmed)
-          if (!result.ok) {
-            setSchemaError(
-              result.reason === 'not_object'
-                ? t('Capability schema must be a valid JSON object')
-                : t('Capability schema must be valid JSON')
-            )
-            return
-          }
-          const currentSaleId = props.revision.sale_price_revision_id ?? 0
-          const shouldSendSalePrice =
-            canEditPricing && parsedSalePriceId !== currentSaleId
-          setSchemaError(null)
-          props.onSubmit({
-            revision: props.revision,
-            capability_schema: trimmed,
-            ...(shouldSendSalePrice
-              ? { sale_price_revision_id: parsedSalePriceId }
-              : {}),
-          })
+          finalizeSubmit(parsedSalePriceId)
         }}
       >
         <div className='flex flex-col gap-1.5'>
@@ -723,7 +784,11 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
             className='w-full'
             value={salePriceRevisionIdText}
             disabled={!canEditPricing}
-            onChange={(event) => setSalePriceRevisionIdText(event.target.value)}
+            onChange={(event) => {
+              setSalePriceRevisionIdText(event.target.value)
+              setManualSalePricePublicId('')
+              if (salePriceError) setSalePriceError(null)
+            }}
           >
             <NativeSelectOption value='0'>{t('None (0)')}</NativeSelectOption>
             {currentSalePriceId > 0 && !hasCurrentSaleOption && (
@@ -737,6 +802,26 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
               </NativeSelectOption>
             ))}
           </NativeSelect>
+        </div>
+        <div className='flex flex-col gap-1.5'>
+          <Label htmlFor='maas-edit-revision-sale-price-public-id'>
+            {t('Sale Price Revision Public ID (Optional)')}
+          </Label>
+          <Input
+            id='maas-edit-revision-sale-price-public-id'
+            value={manualSalePricePublicId}
+            disabled={!canEditPricing}
+            onChange={(event) => {
+              setManualSalePricePublicId(event.target.value)
+              if (salePriceError) setSalePriceError(null)
+            }}
+            placeholder={t('e.g. prc_... or numeric ID for #101+')}
+          />
+          {salePriceError && (
+            <p className='text-destructive text-xs' role='alert'>
+              {salePriceError}
+            </p>
+          )}
         </div>
         <div className='flex flex-col gap-1.5'>
           <Label htmlFor='maas-edit-revision-schema'>
@@ -765,7 +850,9 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
             <Button
               type='submit'
               disabled={
-                props.isPending || (canEditSchema && !schemaText.trim())
+                props.isPending ||
+                isResolvingSalePrice ||
+                (canEditSchema && !schemaText.trim())
               }
             >
               {canEditSchema ? t('Save Schema') : t('Save Changes')}
@@ -813,6 +900,12 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
   >(null)
   const [costPriceRevisionIdText, setCostPriceRevisionIdText] =
     React.useState('0')
+  const [manualCostPricePublicId, setManualCostPricePublicId] =
+    React.useState('')
+  const [costPriceError, setCostPriceError] = React.useState<string | null>(
+    null
+  )
+  const [isResolvingCostPrice, setIsResolvingCostPrice] = React.useState(false)
   const [maxCostPerOpText, setMaxCostPerOpText] = React.useState('')
   const [subsidyApproved, setSubsidyApproved] = React.useState(false)
   const [subsidyTouched, setSubsidyTouched] = React.useState(false)
@@ -831,6 +924,8 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           ? String(props.binding.cost_price_revision_id)
           : '0'
       )
+      setManualCostPricePublicId('')
+      setCostPriceError(null)
       setMaxCostPerOpText(
         props.binding.max_cost_per_operation &&
           props.binding.max_cost_per_operation > 0
@@ -839,6 +934,16 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
       )
       setSubsidyApproved(props.binding.subsidy_approved === 1)
       setSubsidyTouched(false)
+    }
+  }, [props.binding])
+
+  const costPriceResolveControllerRef = React.useRef<AbortController | null>(
+    null
+  )
+  React.useEffect(() => {
+    return () => {
+      costPriceResolveControllerRef.current?.abort()
+      costPriceResolveControllerRef.current = null
     }
   }, [props.binding])
 
@@ -877,6 +982,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           event.preventDefault()
           if (!props.binding) return
           if (!canWriteCatalog && !canWriteBilling && !canPublish) return
+          const bindingSnapshot = props.binding
 
           let trimmedUpstream: string | undefined
           let trimmedProtocol: string | undefined
@@ -905,24 +1011,10 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               executionConfig = result.value
             }
           }
-          let costPriceRevisionId: number | undefined
-          if (canWriteBilling) {
-            const trimmedCostPriceId = costPriceRevisionIdText.trim()
-            const parsedCostPriceId =
-              trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
-            if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
-              return
-            }
-            if (
-              parsedCostPriceId !== (props.binding.cost_price_revision_id ?? 0)
-            ) {
-              costPriceRevisionId = parsedCostPriceId
-            }
-          }
 
           let maxCostPerOp: number | undefined
           if (canWriteBilling) {
-            const currentMaxCost = props.binding.max_cost_per_operation ?? 0
+            const currentMaxCost = bindingSnapshot.max_cost_per_operation ?? 0
             const trimmedMaxCost = maxCostPerOpText.trim()
             if (trimmedMaxCost !== '') {
               const parsedMaxCost = Number(trimmedMaxCost)
@@ -936,29 +1028,91 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               maxCostPerOp = 0
             }
           }
-          const shouldSendSubsidy = canPublish && subsidyTouched
-          setExecutionConfigError(null)
-          props.onSubmit({
-            binding: props.binding,
-            ...(canWriteCatalog
-              ? {
-                  upstream_model: trimmedUpstream,
-                  protocol: trimmedProtocol,
-                  status,
-                  operation_scenarios: scenarios,
-                  execution_config: executionConfig,
+
+          const finalizeBindingSubmit = (parsedCostPriceId?: number) => {
+            let costPriceRevisionId: number | undefined
+            if (canWriteBilling && parsedCostPriceId !== undefined) {
+              if (
+                !Number.isInteger(parsedCostPriceId) ||
+                parsedCostPriceId < 0
+              ) {
+                return
+              }
+              if (
+                parsedCostPriceId !==
+                (bindingSnapshot.cost_price_revision_id ?? 0)
+              ) {
+                costPriceRevisionId = parsedCostPriceId
+              }
+            }
+            const shouldSendSubsidy = canPublish && subsidyTouched
+            setExecutionConfigError(null)
+            setCostPriceError(null)
+            props.onSubmit({
+              binding: bindingSnapshot,
+              ...(canWriteCatalog
+                ? {
+                    upstream_model: trimmedUpstream,
+                    protocol: trimmedProtocol,
+                    status,
+                    operation_scenarios: scenarios,
+                    execution_config: executionConfig,
+                  }
+                : {}),
+              ...(costPriceRevisionId !== undefined
+                ? { cost_price_revision_id: costPriceRevisionId }
+                : {}),
+              ...(maxCostPerOp !== undefined
+                ? { max_cost_per_operation: maxCostPerOp }
+                : {}),
+              ...(shouldSendSubsidy
+                ? { subsidy_approved: subsidyApproved ? 1 : 0 }
+                : {}),
+            })
+          }
+
+          const trimmedManualCost = manualCostPricePublicId.trim()
+          if (canWriteBilling && trimmedManualCost !== '') {
+            costPriceResolveControllerRef.current?.abort()
+            const controller = new AbortController()
+            costPriceResolveControllerRef.current = controller
+            setIsResolvingCostPrice(true)
+            void resolvePublishedPriceRevisionId(
+              trimmedManualCost,
+              'cost',
+              'endpoint_binding',
+              costOptions,
+              controller.signal
+            )
+              .then((resolvedId) => {
+                if (controller.signal.aborted) return
+                if (resolvedId === null) {
+                  setCostPriceError(t('Published price revision not found'))
+                  return
                 }
-              : {}),
-            ...(costPriceRevisionId !== undefined
-              ? { cost_price_revision_id: costPriceRevisionId }
-              : {}),
-            ...(maxCostPerOp !== undefined
-              ? { max_cost_per_operation: maxCostPerOp }
-              : {}),
-            ...(shouldSendSubsidy
-              ? { subsidy_approved: subsidyApproved ? 1 : 0 }
-              : {}),
-          })
+                finalizeBindingSubmit(resolvedId)
+              })
+              .catch(() => {
+                if (controller.signal.aborted) return
+                setCostPriceError(t('Published price revision not found'))
+              })
+              .finally(() => {
+                if (costPriceResolveControllerRef.current === controller) {
+                  costPriceResolveControllerRef.current = null
+                  setIsResolvingCostPrice(false)
+                }
+              })
+            return
+          }
+
+          if (canWriteBilling) {
+            const trimmedCostPriceId = costPriceRevisionIdText.trim()
+            const parsedCostPriceId =
+              trimmedCostPriceId === '' ? 0 : Number(trimmedCostPriceId)
+            finalizeBindingSubmit(parsedCostPriceId)
+            return
+          }
+          finalizeBindingSubmit()
         }}
       >
         <div className='flex flex-col gap-1.5'>
@@ -1013,9 +1167,11 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               className='w-full'
               value={costPriceRevisionIdText}
               disabled={!canWriteBilling}
-              onChange={(event) =>
+              onChange={(event) => {
                 setCostPriceRevisionIdText(event.target.value)
-              }
+                setManualCostPricePublicId('')
+                if (costPriceError) setCostPriceError(null)
+              }}
             >
               <NativeSelectOption value='0'>{t('None (0)')}</NativeSelectOption>
               {currentCostPriceId > 0 && !hasCurrentCostOption && (
@@ -1045,6 +1201,26 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
               placeholder={t('Optional per-operation quota ceiling')}
             />
           </div>
+        </div>
+        <div className='flex flex-col gap-1.5'>
+          <Label htmlFor='maas-edit-binding-cost-price-public-id'>
+            {t('Cost Price Revision Public ID (Optional)')}
+          </Label>
+          <Input
+            id='maas-edit-binding-cost-price-public-id'
+            value={manualCostPricePublicId}
+            disabled={!canWriteBilling}
+            onChange={(event) => {
+              setManualCostPricePublicId(event.target.value)
+              if (costPriceError) setCostPriceError(null)
+            }}
+            placeholder={t('e.g. prc_... or numeric ID for #101+')}
+          />
+          {costPriceError && (
+            <p className='text-destructive text-xs' role='alert'>
+              {costPriceError}
+            </p>
+          )}
         </div>
         <label
           htmlFor='maas-edit-binding-subsidy-approved'
@@ -1092,6 +1268,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             type='submit'
             disabled={
               props.isPending ||
+              isResolvingCostPrice ||
               (canWriteCatalog
                 ? !upstreamModel.trim() ||
                   !protocol.trim() ||

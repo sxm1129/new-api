@@ -128,10 +128,12 @@ type WorkspaceTab = 'overview' | 'policies' | 'billing' | 'assets' | 'members'
 
 const TABLE_PAGE_SIZE = 20
 const KEY_SCOPE_POLICIES_PAGE_SIZE = 100
+const MAX_WALLET_QUOTA = Number.MAX_SAFE_INTEGER
 
 interface CreatedKeyReveal {
   rawKey: string
   firstModelId: string
+  firstOperation: MaaSOperation
 }
 
 function isVersionConflictError(error: unknown): boolean {
@@ -143,11 +145,68 @@ function isVersionConflictError(error: unknown): boolean {
   )
 }
 
-function buildKeyQuickstartCurl(rawKey: string, modelId: string): string {
+function buildKeyQuickstartCurl(
+  rawKey: string,
+  modelId: string,
+  operation: MaaSOperation = 'chat'
+): string {
   const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : 'https://your-gateway-host'
+
+  if (operation === 'responses') {
+    return [
+      `curl -X POST ${origin}/v1/responses \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -d '{"model":"${modelId}","input":"Hello"}'`,
+    ].join('\n')
+  }
+  if (operation === 'image.generate') {
+    return [
+      `curl -X POST ${origin}/v1/images/generations \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -d '{"model":"${modelId}","prompt":"A mountain landscape","n":1}'`,
+    ].join('\n')
+  }
+  if (operation === 'image.edit') {
+    return [
+      `curl -X POST ${origin}/v1/images/edits \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -F "model=${modelId}" \\`,
+      `  -F "prompt=Update background" \\`,
+      `  -F "image=@input.png"`,
+    ].join('\n')
+  }
+  if (operation === 'video.generate') {
+    return [
+      `curl -X POST ${origin}/v1/videos \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -H "Idempotency-Key: vid-quickstart-001" \\`,
+      `  -d '{"model":"${modelId}","prompt":"Ocean waves at sunset","seconds":"5"}'`,
+    ].join('\n')
+  }
+  if (operation === 'audio.synthesize') {
+    return [
+      `curl -X POST ${origin}/v1/audio/speech \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -d '{"model":"${modelId}","input":"Hello","voice":"alloy"}' \\`,
+      `  --output speech.mp3`,
+    ].join('\n')
+  }
+  if (operation === 'audio.transcribe') {
+    return [
+      `curl -X POST ${origin}/v1/audio/transcriptions \\`,
+      `  -H "Authorization: Bearer ${rawKey}" \\`,
+      `  -F "model=${modelId}" \\`,
+      `  -F "file=@audio.mp3"`,
+    ].join('\n')
+  }
+
   return [
     `curl -X POST ${origin}/v1/chat/completions \\`,
     `  -H "Content-Type: application/json" \\`,
@@ -273,7 +332,7 @@ function parseOptionalNonNegativeInt(
     return { value: undefined, valid: false }
   }
   const parsed = Number.parseInt(trimmed, 10)
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_WALLET_QUOTA) {
     return { value: undefined, valid: false }
   }
   return { value: parsed, valid: true }
@@ -604,12 +663,12 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
     mutationFn: (input: {
       organizationId: string
       name: string
-      status: TenantStatus
+      status?: TenantStatus
       expected_version: number
     }) =>
       updateOrganization(input.organizationId, {
         name: input.name,
-        status: input.status,
+        ...(input.status !== undefined ? { status: input.status } : {}),
         expected_version: input.expected_version,
       }),
     onSuccess: (_updated, input) => {
@@ -928,10 +987,27 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
     },
     onSuccess: (result, input) => {
       if (!result) return
-      const firstScopedModelId =
-        result.key?.scopes?.[0]?.model_id ??
-        input.payload.scopes?.[0]?.model_id ??
-        ''
+      const effectiveScopes =
+        result.key?.scopes && result.key.scopes.length > 0
+          ? result.key.scopes
+          : (input.payload.scopes ?? [])
+      const chatScope = effectiveScopes.find((sc) =>
+        sc.operation_scenarios.some((item) => item.operation === 'chat')
+      )
+      const responsesScope = effectiveScopes.find((sc) =>
+        sc.operation_scenarios.some((item) => item.operation === 'responses')
+      )
+      let chosenScope = effectiveScopes[0]
+      let firstOperation: MaaSOperation =
+        chosenScope?.operation_scenarios[0]?.operation ?? 'chat'
+      if (chatScope) {
+        chosenScope = chatScope
+        firstOperation = 'chat'
+      } else if (responsesScope) {
+        chosenScope = responsesScope
+        firstOperation = 'responses'
+      }
+      const firstScopedModelId = chosenScope?.model_id ?? ''
       const matchedGroup = createKeyScopeGroups.find(
         (group) => group.model_id === firstScopedModelId
       )
@@ -944,6 +1020,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
       setCreatedKey({
         rawKey: result.raw_key,
         firstModelId,
+        firstOperation,
       })
       toast.success(t('Project key created'))
       if (activeProjectId) {
@@ -1578,7 +1655,11 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
   }
 
   const quickstartCurl = createdKey
-    ? buildKeyQuickstartCurl(createdKey.rawKey, createdKey.firstModelId)
+    ? buildKeyQuickstartCurl(
+        createdKey.rawKey,
+        createdKey.firstModelId,
+        createdKey.firstOperation
+      )
     : null
 
   return (
@@ -1852,10 +1933,12 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             if (!activeOrgId || !tenant.organization) return
             const trimmed = editOrgName.trim()
             if (!trimmed) return
+            const shouldIncludeStatus =
+              orgRole === 'owner' && editOrgStatus !== tenant.organization.status
             updateOrgMutation.mutate({
               organizationId: activeOrgId,
               name: trimmed,
-              status: editOrgStatus,
+              ...(shouldIncludeStatus ? { status: editOrgStatus } : {}),
               expected_version: tenant.organization.version,
             })
           }}
@@ -1876,6 +1959,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
               aria-label={t('Status')}
               className='w-full'
               value={editOrgStatus}
+              disabled={orgRole !== 'owner'}
               onChange={(event) =>
                 setEditOrgStatus(event.target.value as TenantStatus)
               }
@@ -1890,6 +1974,13 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                 {t('Disabled')}
               </NativeSelectOption>
             </NativeSelect>
+            {orgRole !== 'owner' && (
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Only the organization owner can change organization status.'
+                )}
+              </p>
+            )}
           </div>
           <div className='flex justify-end gap-2 pt-2'>
             <Button
@@ -1978,15 +2069,35 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
           const monthlyParsed = parseOptionalNonNegativeInt(
             editProjectMonthlyCap
           )
+          const softVal = softParsed.value ?? 0
+          const hardVal = hardParsed.value ?? 0
+          const monthlyVal = monthlyParsed.value ?? 0
+          let effectiveHardCap = 0
+          if (hardVal > 0 && monthlyVal > 0) {
+            effectiveHardCap = Math.min(hardVal, monthlyVal)
+          } else if (hardVal > 0) {
+            effectiveHardCap = hardVal
+          } else if (monthlyVal > 0) {
+            effectiveHardCap = monthlyVal
+          }
           const isCapRangeValid =
-            softParsed.value === undefined ||
-            hardParsed.value === undefined ||
-            softParsed.value <= hardParsed.value
-          const isBudgetValid =
-            softParsed.valid &&
-            hardParsed.valid &&
-            monthlyParsed.valid &&
-            isCapRangeValid
+            softVal <= 0 ||
+            effectiveHardCap <= 0 ||
+            softVal <= effectiveHardCap
+          const areParsedCapsValid =
+            softParsed.valid && hardParsed.valid && monthlyParsed.valid
+          const isBudgetValid = areParsedCapsValid && isCapRangeValid
+          let budgetErrorMessage: string | null = null
+          if (!areParsedCapsValid) {
+            budgetErrorMessage = t(
+              'Budget caps must be non-negative integers within the maximum quota limit.'
+            )
+          } else if (!isCapRangeValid) {
+            budgetErrorMessage =
+              hardVal > 0 && softVal > hardVal
+                ? t('Soft cap must be less than or equal to hard cap.')
+                : t('Soft cap must be less than or equal to monthly budget cap.')
+          }
 
           return (
             <form
@@ -2088,6 +2199,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                       id='maas-edit-project-soft-cap'
                       type='number'
                       min={0}
+                      max={MAX_WALLET_QUOTA}
                       step={1}
                       value={editProjectSoftCap}
                       onChange={(event) =>
@@ -2104,6 +2216,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                       id='maas-edit-project-hard-cap'
                       type='number'
                       min={0}
+                      max={MAX_WALLET_QUOTA}
                       step={1}
                       value={editProjectHardCap}
                       onChange={(event) =>
@@ -2121,6 +2234,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                     id='maas-edit-project-monthly-cap'
                     type='number'
                     min={0}
+                    max={MAX_WALLET_QUOTA}
                     step={1}
                     value={editProjectMonthlyCap}
                     onChange={(event) =>
@@ -2129,13 +2243,13 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                     placeholder={t('Optional')}
                   />
                 </div>
-                {!isCapRangeValid && (
+                {budgetErrorMessage && (
                   <p
                     className='text-destructive text-xs'
                     role='alert'
                     data-testid='maas-project-budget-error'
                   >
-                    {t('Soft cap must be less than or equal to hard cap.')}
+                    {budgetErrorMessage}
                   </p>
                 )}
               </div>
@@ -2196,8 +2310,19 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                     : ''
                 }
                 onChange={(event) => {
-                  if (event.target.value) {
-                    setPolicyModelId(event.target.value)
+                  const selectedId = event.target.value
+                  if (selectedId) {
+                    setPolicyModelId(selectedId)
+                    const matchedModel = catalogModels.find(
+                      (item) => item.model_id === selectedId
+                    )
+                    const firstOp = matchedModel?.operations?.[0]
+                    if (firstOp) {
+                      setPolicyScenarios([
+                        { operation: firstOp, scenario: 'default' },
+                      ])
+                      setCustomScenarioOp(firstOp)
+                    }
                   }
                 }}
               >

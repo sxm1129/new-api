@@ -65,6 +65,8 @@ export interface MaaSTenantProviderProps {
   children: React.ReactNode
 }
 
+const TENANT_LIST_MAX_PAGE_SIZE = 100
+
 export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
   const queryClient = useQueryClient()
   const [organizationId, setOrganizationId] = React.useState<string | null>(
@@ -75,12 +77,13 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
   )
 
   const organizationsQuery = useQuery({
-    queryKey: maasQueryKeys.organizations(),
-    queryFn: ({ signal }) => listOrganizations(undefined, signal),
+    queryKey: maasQueryKeys.organizations({ size: TENANT_LIST_MAX_PAGE_SIZE }),
+    queryFn: ({ signal }) =>
+      listOrganizations({ size: TENANT_LIST_MAX_PAGE_SIZE }, signal),
     staleTime: 30_000,
   })
 
-  const organizations = React.useMemo(
+  const organizationItems = React.useMemo(
     () => organizationsQuery.data?.items ?? [],
     [organizationsQuery.data?.items]
   )
@@ -88,10 +91,10 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
   // Auto-select first organization when none is explicitly selected.
   React.useEffect(() => {
     if (organizationId !== null) return
-    if (organizations.length > 0) {
-      setOrganizationId(organizations[0].public_id)
+    if (organizationItems.length > 0) {
+      setOrganizationId(organizationItems[0].public_id)
     }
-  }, [organizationId, organizations])
+  }, [organizationId, organizationItems])
 
   const organizationDetailQuery = useQuery({
     queryKey: maasQueryKeys.organization(organizationId ?? ''),
@@ -111,30 +114,36 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
     ) {
       return
     }
-    const stillExists = organizations.some(
+    const stillExists = organizationItems.some(
       (org) => org.public_id === organizationId
     )
     if (!stillExists) {
-      setOrganizationId(organizations[0]?.public_id ?? null)
+      setOrganizationId(organizationItems[0]?.public_id ?? null)
       setProjectId(null)
     }
   }, [
     organizationId,
-    organizations,
+    organizationItems,
     organizationsQuery.isSuccess,
     organizationsQuery.isFetching,
     organizationDetailQuery.isError,
   ])
 
   const projectsQuery = useQuery({
-    queryKey: maasQueryKeys.organizationProjects(organizationId ?? ''),
+    queryKey: maasQueryKeys.organizationProjects(organizationId ?? '', {
+      size: TENANT_LIST_MAX_PAGE_SIZE,
+    }),
     queryFn: ({ signal }) =>
-      listOrganizationProjects(organizationId as string, undefined, signal),
+      listOrganizationProjects(
+        organizationId as string,
+        { size: TENANT_LIST_MAX_PAGE_SIZE },
+        signal
+      ),
     enabled: Boolean(organizationId),
     staleTime: 30_000,
   })
 
-  const projects = React.useMemo(
+  const projectItems = React.useMemo(
     () => projectsQuery.data?.items ?? [],
     [projectsQuery.data?.items]
   )
@@ -142,10 +151,10 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
   // Auto-select first project in the active organization when none is selected.
   React.useEffect(() => {
     if (!organizationId || projectId !== null) return
-    if (projects.length > 0) {
-      setProjectId(projects[0].public_id)
+    if (projectItems.length > 0) {
+      setProjectId(projectItems[0].public_id)
     }
-  }, [organizationId, projectId, projects])
+  }, [organizationId, projectId, projectItems])
 
   const projectDetailQuery = useQuery({
     queryKey: maasQueryKeys.project(organizationId, projectId ?? ''),
@@ -230,6 +239,37 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
       permissions: confirmedProjectDetail.permissions,
     }
   }, [confirmedProjectDetail])
+
+  const organizations = React.useMemo(() => {
+    if (
+      confirmedOrganization &&
+      !organizationItems.some(
+        (org) => org.public_id === confirmedOrganization.public_id
+      )
+    ) {
+      return [confirmedOrganization, ...organizationItems]
+    }
+    return organizationItems
+  }, [confirmedOrganization, organizationItems])
+
+  const projects = React.useMemo(() => {
+    if (
+      confirmedProject &&
+      organizationId &&
+      (confirmedProjectDetail?.organization.public_id === organizationId ||
+        confirmedProject.organization_id === confirmedOrganization?.id) &&
+      !projectItems.some((proj) => proj.public_id === confirmedProject.public_id)
+    ) {
+      return [confirmedProject, ...projectItems]
+    }
+    return projectItems
+  }, [
+    confirmedOrganization?.id,
+    confirmedProject,
+    confirmedProjectDetail?.organization.public_id,
+    organizationId,
+    projectItems,
+  ])
 
   const refetch = React.useCallback(() => {
     void organizationsQuery.refetch()

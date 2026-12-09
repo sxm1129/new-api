@@ -176,6 +176,7 @@ export interface AdminPaymentEvent {
   provider_event_id: string
   provider_order_id: string
   organization_id: number
+  organization_public_id?: string
   event_type: string
   amount_quota: number
   currency: string
@@ -250,10 +251,14 @@ export interface CreateAdminOrgDepositPayload {
   currency?: string
   source_amount?: string
   charge_ref?: string
+  provider?: string
+  provider_event_id?: string
+  provider_order_id?: string
   metadata?: string
 }
 
 export interface AdminOrganizationItem {
+  id?: number
   public_id: string
   name: string
   status: string
@@ -271,6 +276,8 @@ export interface ReconcileAdminOutcomeUnknownPayload {
   actual_duration_seconds?: number
   actual_image_count?: number
   actual_characters?: number
+  actual_prompt_tokens?: number
+  actual_completion_tokens?: number
   output_urls?: string[]
 }
 
@@ -476,6 +483,62 @@ export async function listAdminPriceRevisions(
     MaaSApiEnvelope<MaaSPageResult<AdminPriceRevision>>
   >(`${MAAS_ADMIN_BASE}/price-revisions`, { params, signal })
   return unwrapEnvelope(res.data)
+}
+
+const MAX_PRICE_REVISION_LOOKUP_PAGES = 20
+const PRICE_REVISION_LOOKUP_PAGE_SIZE = 100
+
+export async function resolvePublishedPriceRevisionId(
+  manualInput: string,
+  kind: PriceRevisionKind,
+  targetType: PriceRevisionTargetType,
+  cachedOptions: AdminPriceRevision[],
+  signal?: AbortSignal
+): Promise<number | null> {
+  const trimmed = manualInput.trim()
+  if (!trimmed) {
+    return null
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const numericId = Number(trimmed)
+    if (Number.isSafeInteger(numericId) && numericId >= 0) {
+      return numericId
+    }
+    return null
+  }
+  const cached = cachedOptions.find((rev) => rev.public_id === trimmed)
+  if (cached) {
+    return cached.id
+  }
+  for (let page = 1; page <= MAX_PRICE_REVISION_LOOKUP_PAGES; page++) {
+    if (signal?.aborted) {
+      return null
+    }
+    const res = await listAdminPriceRevisions(
+      {
+        kind,
+        target_type: targetType,
+        status: 'published',
+        page,
+        size: PRICE_REVISION_LOOKUP_PAGE_SIZE,
+      },
+      signal
+    )
+    if (signal?.aborted) {
+      return null
+    }
+    const items = res.items ?? []
+    const matched = items.find((rev) => rev.public_id === trimmed)
+    if (matched) {
+      return matched.id
+    }
+    const pageSize = res.size || PRICE_REVISION_LOOKUP_PAGE_SIZE
+    const totalPages = Math.ceil((res.total ?? 0) / pageSize)
+    if (items.length === 0 || page >= totalPages) {
+      break
+    }
+  }
+  return null
 }
 
 // POST /api/maas/v1/admin/price-revisions

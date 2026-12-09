@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
   AlertTriangle,
@@ -46,6 +46,7 @@ import {
   maasBillingQueryKeys,
 } from '@/features/maas-tenant/billing-api'
 import { maasQueryKeys } from '@/features/maas-tenant/query-keys'
+import type { MaaSPageResult } from '@/features/maas-tenant/types'
 import { toIntlLocale } from '@/i18n/languages'
 import {
   formatBillingCurrencyFromUSD,
@@ -62,11 +63,12 @@ import {
   getCatalogModelCapabilities,
   type EstimateCatalogOperationPayload,
 } from './api'
-import type { CatalogScopeParams } from './types'
+import type { CatalogModelSummary, CatalogScopeParams } from './types'
 
 export interface MaaSModelDetailProps {
   modelId: string
   scope?: CatalogScopeParams
+  model?: CatalogModelSummary
 }
 
 const QOS_WINDOW_MINUTES = 60
@@ -108,6 +110,8 @@ function getReasonLabel(reason: string, t: (key: string) => string): string {
       return t('Schema not validated')
     case 'delivery_not_ready':
       return t('Delivery not ready')
+    case 'price_inversion':
+      return t('Price inversion detected')
     default:
       return reason
   }
@@ -155,6 +159,7 @@ function formatEstimateMonetaryAmount(
 export function MaaSModelDetail(props: MaaSModelDetailProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const queryClient = useQueryClient()
   const scopeKey = {
     organizationId: props.scope?.organization_id ?? null,
     projectId: props.scope?.project_id ?? null,
@@ -181,10 +186,77 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
   const capabilities = capabilitiesQuery.data
   const resolvedModelId = capabilities?.model_id || props.modelId
 
+  const cachedModelSummary = React.useMemo<
+    CatalogModelSummary | undefined
+  >(() => {
+    if (props.model) return props.model
+    const entries = queryClient.getQueriesData<
+      MaaSPageResult<CatalogModelSummary>
+    >({
+      queryKey: [
+        'maas',
+        'catalog',
+        scopeKey.organizationId ?? 'public',
+        scopeKey.projectId ?? 'public',
+        'models',
+      ],
+    })
+    for (const [, data] of entries) {
+      const items = data?.items
+      if (!Array.isArray(items)) continue
+      const found = items.find(
+        (item) =>
+          item.model_id === props.modelId ||
+          item.public_model_id === props.modelId ||
+          (capabilities?.model_id !== undefined &&
+            item.model_id === capabilities.model_id)
+      )
+      if (found) return found
+    }
+    return undefined
+  }, [
+    capabilities?.model_id,
+    props.model,
+    props.modelId,
+    queryClient,
+    scopeKey.organizationId,
+    scopeKey.projectId,
+  ])
+
   const availableOperations = React.useMemo<string[]>(() => {
     const scenarios = capabilities?.operation_scenarios ?? []
-    return [...new Set(scenarios.map((sc) => sc.operation))]
-  }, [capabilities?.operation_scenarios])
+    if (scenarios.length > 0) {
+      return [...new Set(scenarios.map((sc) => sc.operation))]
+    }
+    const fallbackOps = cachedModelSummary?.operations ?? []
+    if (fallbackOps.length > 0) {
+      return [...new Set(fallbackOps)]
+    }
+    const fallbackModalities = cachedModelSummary?.modalities ?? []
+    if (
+      fallbackModalities.includes('image') &&
+      !fallbackModalities.includes('text')
+    ) {
+      return ['image.generate']
+    }
+    if (
+      fallbackModalities.includes('video') &&
+      !fallbackModalities.includes('text')
+    ) {
+      return ['video.generate']
+    }
+    if (
+      fallbackModalities.includes('audio') &&
+      !fallbackModalities.includes('text')
+    ) {
+      return ['audio.synthesize', 'audio.transcribe']
+    }
+    return []
+  }, [
+    cachedModelSummary?.modalities,
+    cachedModelSummary?.operations,
+    capabilities?.operation_scenarios,
+  ])
 
   const activeOperation =
     selectedOperation && availableOperations.includes(selectedOperation)
