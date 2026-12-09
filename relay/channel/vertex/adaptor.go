@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -262,7 +263,15 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			N:      lo.ToPtr(uint(1)),
 			Size:   "1024x1024",
 		}
-		if request.N != nil && *request.N > 0 {
+		if request.N != nil {
+			if *request.N < 1 || *request.N > dto.MaxImageN {
+				return nil, types.NewError(
+					fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN),
+					types.ErrorCodeInvalidRequest,
+					types.ErrOptionWithStatusCode(http.StatusBadRequest),
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
 			imgReq.N = lo.ToPtr(uint(*request.N))
 		}
 		if request.Size != "" {
@@ -271,8 +280,26 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		if len(request.ExtraBody) > 0 {
 			var extra map[string]any
 			if err := common.Unmarshal(request.ExtraBody, &extra); err == nil {
-				if n, ok := extra["n"].(float64); ok && n > 0 {
-					imgReq.N = lo.ToPtr(uint(n))
+				if rawN, exists := extra["n"]; exists && rawN != nil {
+					nFloat, ok := rawN.(float64)
+					if !ok || math.IsNaN(nFloat) || math.IsInf(nFloat, 0) || nFloat != math.Trunc(nFloat) || nFloat < 1 || nFloat > float64(dto.MaxImageN) {
+						return nil, types.NewError(
+							fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN),
+							types.ErrorCodeInvalidRequest,
+							types.ErrOptionWithStatusCode(http.StatusBadRequest),
+							types.ErrOptionWithSkipRetry(),
+						)
+					}
+					nUint := uint(int(nFloat))
+					if service.HasMaaSAdmittedOperation(c) && nUint > *imgReq.N {
+						return nil, types.NewError(
+							errors.New("extra_body.n cannot exceed top-level n on MaaS requests"),
+							types.ErrorCodeInvalidRequest,
+							types.ErrOptionWithStatusCode(http.StatusBadRequest),
+							types.ErrOptionWithSkipRetry(),
+						)
+					}
+					imgReq.N = lo.ToPtr(nUint)
 				}
 				if size, ok := extra["size"].(string); ok {
 					imgReq.Size = size
@@ -299,6 +326,27 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		claudeReq, ok := result.Value.(*dto.ClaudeRequest)
 		if !ok {
 			return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
+		}
+		if claudeReq.MaxTokens == nil {
+			if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+				claudeReq.MaxTokens = &bounded
+			}
+		}
+		if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok && (claudeReq.MaxTokens == nil || *claudeReq.MaxTokens > perChoiceCap) {
+			if claudeReq.Thinking != nil && claudeReq.Thinking.Type == "enabled" && perChoiceCap <= 1024 {
+				return nil, types.NewError(
+					errors.New("max_tokens must be greater than 1024 when thinking is enabled"),
+					types.ErrorCodeInvalidRequest,
+					types.ErrOptionWithStatusCode(http.StatusBadRequest),
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
+			capCopy := perChoiceCap
+			claudeReq.MaxTokens = &capCopy
+			if claudeReq.Thinking != nil && claudeReq.Thinking.BudgetTokens != nil && uint(*claudeReq.Thinking.BudgetTokens) >= perChoiceCap {
+				adjusted := int(perChoiceCap) - 1
+				claudeReq.Thinking.BudgetTokens = &adjusted
+			}
 		}
 		vertexClaudeReq := copyRequest(claudeReq, anthropicVersion)
 		c.Set("request_model", claudeReq.Model)

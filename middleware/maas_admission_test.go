@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -366,9 +367,12 @@ func TestMaaSAdmissionMaxTokensShadowingAndDuplicateKeys(t *testing.T) {
 				}
 			}
 			c.JSON(http.StatusOK, gin.H{
-				"max_out":    admitted.Estimate.BoundedMaxOutTokens,
-				"max_charge": admitted.Estimate.MaxChargeQuota,
-				"body_valid": bodyValid,
+				"max_out":       admitted.Estimate.BoundedMaxOutTokens,
+				"max_charge":    admitted.Estimate.MaxChargeQuota,
+				"bounded_cap":   c.GetInt64(MaaSBoundedMaxTokensContextKey),
+				"per_choice":    c.GetInt64(MaaSPerChoiceMaxTokensContextKey),
+				"reserved_imgs": c.GetInt(MaaSReservedImageCountContextKey),
+				"body_valid":    bodyValid,
 			})
 		})
 	}
@@ -454,6 +458,56 @@ func TestMaaSAdmissionMaxTokensShadowingAndDuplicateKeys(t *testing.T) {
 			name: "foreign max_tokens_to_sample on /v1/chat/completions",
 			path: "/v1/chat/completions",
 			body: fmt.Sprintf(`{"model":%q,"max_tokens_to_sample":1024}`, fx.chatModel),
+		},
+		{
+			name: "foreign max_tokens_to_sample on >64KB /v1/chat/completions",
+			path: "/v1/chat/completions",
+			body: fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens_to_sample":1024}`, fx.chatModel, pad70K),
+		},
+		{
+			name: "foreign max_tokens_to_sample on >64KB /v1/responses",
+			path: "/v1/responses",
+			body: fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens_to_sample":1024}`, fx.chatModel, pad70K),
+		},
+		{
+			name: "language n=0 rejected",
+			path: "/v1/chat/completions",
+			body: fmt.Sprintf(`{"model":%q,"max_tokens":100,"n":0}`, fx.chatModel),
+		},
+		{
+			name: "language n=17 rejected on >64KB body",
+			path: "/v1/chat/completions",
+			body: fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens":100,"n":17}`, fx.chatModel, pad70K),
+		},
+		{
+			name: "language n*max_tokens exceeding schema ceiling 65536 rejected",
+			path: "/v1/chat/completions",
+			body: fmt.Sprintf(`{"model":%q,"max_tokens":20000,"n":4}`, fx.chatModel),
+		},
+		{
+			name: "language reasoning.max_tokens <= 0 rejected",
+			path: "/v1/chat/completions",
+			body: fmt.Sprintf(`{"model":%q,"max_tokens":100,"reasoning":{"max_tokens":0}}`, fx.chatModel),
+		},
+		{
+			name: "language thinking.budget_tokens <= 0 rejected on >64KB body",
+			path: "/v1/messages",
+			body: fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens":100,"thinking":{"type":"enabled","budget_tokens":-10}}`, fx.chatModel, pad70K),
+		},
+		{
+			name: "duplicate nested budget_tokens inside thinking rejected on <=64KB body",
+			path: "/v1/messages",
+			body: fmt.Sprintf(`{"model":%q,"max_tokens":100,"thinking":{"type":"enabled","budget_tokens":100,"budget_tokens":50000}}`, fx.chatModel),
+		},
+		{
+			name: "sync image n=11 exceeds maas.MaxImageCount(10)",
+			path: "/v1/images/generations",
+			body: fmt.Sprintf(`{"model":%q,"n":11}`, fx.imgModel),
+		},
+		{
+			name: "sync image parameters.n=11 exceeds maas.MaxImageCount(10) on >64KB body",
+			path: "/v1/images/generations",
+			body: fmt.Sprintf(`{"model":%q,"pad":%q,"parameters":{"n":11}}`, fx.imgModel, pad70K),
 		},
 		{
 			name: "malformed >64-char numeric literal with trailing garbage",
@@ -577,6 +631,98 @@ func TestMaaSAdmissionMaxTokensShadowingAndDuplicateKeys(t *testing.T) {
 		reqOK.Header.Set("Content-Type", okWriter.FormDataContentType())
 		engine.ServeHTTP(wOK, reqOK)
 		assert.Equal(t, http.StatusOK, wOK.Code, wOK.Body.String())
+
+		var overBuf bytes.Buffer
+		overWriter := multipart.NewWriter(&overBuf)
+		require.NoError(t, overWriter.WriteField("model", fx.imgModel))
+		require.NoError(t, overWriter.WriteField("n", "11"))
+		pOver, err := overWriter.CreateFormFile("image", "a.png")
+		require.NoError(t, err)
+		_, err = pOver.Write([]byte("pngdata"))
+		require.NoError(t, err)
+		require.NoError(t, overWriter.Close())
+
+		wOver := httptest.NewRecorder()
+		reqOver := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &overBuf)
+		reqOver.Header.Set("Content-Type", overWriter.FormDataContentType())
+		engine.ServeHTTP(wOver, reqOver)
+		assert.Equal(t, http.StatusBadRequest, wOver.Code, wOver.Body.String())
+	})
+
+	t.Run("language n multiplier, reasoning/thinking budget floor, >64KB max_tokens_to_sample, and omitted max_tokens cap", func(t *testing.T) {
+		// 1. >64KB /v1/messages honors max_tokens_to_sample.
+		wSample := httptest.NewRecorder()
+		reqSample := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens_to_sample":3000}`, fx.chatModel, pad70K),
+		))
+		reqSample.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wSample, reqSample)
+		require.Equal(t, http.StatusOK, wSample.Code, wSample.Body.String())
+		var sampleResp map[string]any
+		require.NoError(t, common.Unmarshal(wSample.Body.Bytes(), &sampleResp))
+		assert.EqualValues(t, 3000, sampleResp["max_out"])
+		assert.EqualValues(t, 0, sampleResp["bounded_cap"], "explicit max_tokens_to_sample must not set omitted cap")
+
+		// 2. Language n=4 multiplies reserved max_out while keeping per_choice=1000.
+		wN := httptest.NewRecorder()
+		reqN := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens":1000,"n":4}`, fx.chatModel, pad70K),
+		))
+		reqN.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wN, reqN)
+		require.Equal(t, http.StatusOK, wN.Code, wN.Body.String())
+		var nResp map[string]any
+		require.NoError(t, common.Unmarshal(wN.Body.Bytes(), &nResp))
+		assert.EqualValues(t, 4000, nResp["max_out"])
+		assert.EqualValues(t, 1000, nResp["per_choice"])
+
+		// 3. Thinking budget_tokens=5000 with tiny max_tokens=100 and n=2 reserves (5000+1)*2=10002.
+		wThink := httptest.NewRecorder()
+		reqThink := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"pad":%q,"max_tokens":100,"n":2,"reasoning":{"max_tokens":4000},"thinking":{"type":"enabled","budget_tokens":5000}}`, fx.chatModel, pad70K),
+		))
+		reqThink.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wThink, reqThink)
+		require.Equal(t, http.StatusOK, wThink.Code, wThink.Body.String())
+		var thinkResp map[string]any
+		require.NoError(t, common.Unmarshal(wThink.Body.Bytes(), &thinkResp))
+		assert.EqualValues(t, 10002, thinkResp["max_out"])
+		assert.EqualValues(t, 5001, thinkResp["per_choice"])
+
+		// 4. Omitted max_tokens with n=1 sets MaaSBoundedMaxTokensContextKey to schema ceiling (65536),
+		// and omitted max_tokens with n=3 reserves 4096*3=12288 with bounded_cap=4096.
+		wOmit1 := httptest.NewRecorder()
+		reqOmit1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"input":"hi"}`, fx.chatModel),
+		))
+		reqOmit1.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wOmit1, reqOmit1)
+		require.Equal(t, http.StatusOK, wOmit1.Code, wOmit1.Body.String())
+		var omit1Resp map[string]any
+		require.NoError(t, common.Unmarshal(wOmit1.Body.Bytes(), &omit1Resp))
+		assert.EqualValues(t, 65536, omit1Resp["max_out"])
+		assert.EqualValues(t, 65536, omit1Resp["bounded_cap"])
+
+		wOmitN := httptest.NewRecorder()
+		reqOmitN := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"n":3}`, fx.chatModel),
+		))
+		reqOmitN.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wOmitN, reqOmitN)
+		require.Equal(t, http.StatusOK, wOmitN.Code, wOmitN.Body.String())
+		var omitNResp map[string]any
+		require.NoError(t, common.Unmarshal(wOmitN.Body.Bytes(), &omitNResp))
+		assert.EqualValues(t, 12288, omitNResp["max_out"])
+		assert.EqualValues(t, 4096, omitNResp["bounded_cap"])
+
+		// 5. Image n=10 (maas.MaxImageCount) succeeds.
+		wImg10 := httptest.NewRecorder()
+		reqImg10 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"n":10}`, fx.imgModel),
+		))
+		reqImg10.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(wImg10, reqImg10)
+		require.Equal(t, http.StatusOK, wImg10.Code, wImg10.Body.String())
 	})
 }
 
@@ -607,5 +753,93 @@ func TestExtractAudioDurationSecondsBlocksWAVSpoofingAndCompressedUnderReservati
 		webmHeader := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04}
 		got := extractAudioDurationSeconds(webmHeader, 200_000)
 		assert.Equal(t, int64(100), got)
+	})
+
+	t.Run("spoofed single-header M4A container reserves conservative ceiling while honest M4A settles exact probed duration", func(t *testing.T) {
+		buildTestM4A := func(claimedSeconds uint32, totalSize int) []byte {
+			buf := make([]byte, max(totalSize, 144))
+			// ftyp box (20 bytes)
+			binary.BigEndian.PutUint32(buf[0:4], 20)
+			copy(buf[4:8], "ftyp")
+			copy(buf[8:12], "M4A ")
+			copy(buf[16:20], "M4A ")
+			// moov box (116 bytes) + mvhd box (108 bytes)
+			binary.BigEndian.PutUint32(buf[20:24], 116)
+			copy(buf[24:28], "moov")
+			binary.BigEndian.PutUint32(buf[28:32], 108)
+			copy(buf[32:36], "mvhd")
+			// version/flags=0 (36..40), creation=0 (40..44), modification=0 (44..48)
+			binary.BigEndian.PutUint32(buf[48:52], 1000)                // timescale = 1000
+			binary.BigEndian.PutUint32(buf[52:56], claimedSeconds*1000) // duration
+			binary.BigEndian.PutUint32(buf[56:60], 0x00010000)          // rate 1.0
+			binary.BigEndian.PutUint16(buf[60:62], 0x0100)              // volume 1.0
+			binary.BigEndian.PutUint32(buf[72:76], 0x00010000)          // matrix[0]
+			binary.BigEndian.PutUint32(buf[88:92], 0x00010000)          // matrix[4]
+			binary.BigEndian.PutUint32(buf[104:108], 0x40000000)        // matrix[8]
+			binary.BigEndian.PutUint32(buf[132:136], 1)                 // next_track_id
+			// trailing free box
+			if len(buf) >= 144 {
+				binary.BigEndian.PutUint32(buf[136:140], uint32(len(buf)-136))
+				copy(buf[140:144], "free")
+			}
+			return buf
+		}
+
+		// 1. Old 256kbps boundary forgery (7.2MB claiming 225s) exceeds tightened 128kbps ceiling -> rejected to 3600s for BOTH reserve & fallback.
+		m4a225 := buildTestM4A(225, 256)
+		res225, fb225 := probeAudioDurationBounds(context.Background(), bytes.NewReader(m4a225), m4a225, 7_200_000)
+		assert.Equal(t, int64(3600), res225)
+		assert.Equal(t, int64(3600), fb225)
+
+		// 2. Plausible-bitrate spoofed M4A (480KB claiming 40s @ 96kbps, actual 240s @ 16kbps):
+		// MaaSAudioAdmission reserves 240s (so upstream duration=240s settles at FULL 240s without clamping!),
+		// while an honest 480KB 40s M4A omitting upstream duration settles at exact 40s fallback.
+		fx := setupMaaSMiddlewareFixture(t)
+		m4aPlausible := buildTestM4A(40, 480_000)
+
+		runASR := func(reportUpstreamDuration float64) int64 {
+			var settledOpID int64
+			eng := gin.New()
+			eng.Use(func(c *gin.Context) {
+				c.Set(MaaSPrincipalContextKey, &fx.principal)
+				c.Next()
+			})
+			eng.POST("/v1/audio/transcriptions", MaaSAudioAdmission(maas.OperationAudioTranscribe), func(c *gin.Context) {
+				admitted, ok := MaaSAdmittedOperationFromContext(c)
+				require.True(t, ok)
+				settledOpID = admitted.Operation.ID
+				if reportUpstreamDuration > 0 {
+					c.Set(service.MaaSUpstreamAudioDurationContextKey, reportUpstreamDuration)
+				}
+				service.SettleMaaSAdmittedOperation(c, nil, nil, false)
+				c.JSON(http.StatusOK, gin.H{"ok": true})
+			})
+
+			var mpBuf bytes.Buffer
+			mw := multipart.NewWriter(&mpBuf)
+			require.NoError(t, mw.WriteField("model", fx.audModel))
+			fw, err := mw.CreateFormFile("file", "clip.m4a")
+			require.NoError(t, err)
+			_, err = fw.Write(m4aPlausible)
+			require.NoError(t, err)
+			require.NoError(t, mw.Close())
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", &mpBuf)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			eng.ServeHTTP(w, req)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			var res maas.FundReservation
+			require.NoError(t, fx.db.Where("operation_id = ?", settledOpID).First(&res).Error)
+			assert.Equal(t, maas.ReservationStateSettled, res.State)
+			return res.CapturedQuota
+		}
+
+		// Sale expr: u("audio_seconds") * 0.001 * 500,000 = 500 quota/sec.
+		// Forged 240s file where upstream reports duration=240s settles at FULL 240 * 500 = 120,000 (not clamped to 40 * 500 = 20,000!).
+		assert.Equal(t, int64(120_000), runASR(240.0))
+		// Honest 40s file where upstream omits duration settles at probed 40 * 500 = 20,000.
+		assert.Equal(t, int64(20_000), runASR(0))
 	})
 }

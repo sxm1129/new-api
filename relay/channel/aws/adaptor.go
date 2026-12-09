@@ -118,6 +118,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if !ok {
 		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
 	}
+	if err := claude.EnforceMaaSClaudeMaxTokens(c, claudeReq); err != nil {
+		return nil, err
+	}
 	info.UpstreamModelName = claudeReq.Model
 	return claudeReq, err
 }

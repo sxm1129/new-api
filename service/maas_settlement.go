@@ -32,6 +32,14 @@ const (
 	// in seconds (float64) on the Gin context so settlement prefers actual duration over
 	// header/size reservation estimates.
 	MaaSUpstreamAudioDurationContextKey = "maas_upstream_audio_duration_seconds"
+
+	// MaaSBoundedMaxTokensContextKey stores the per-choice max output token ceiling (int64)
+	// to inject when a MaaS language request omitted max_tokens/max_output_tokens/max_completion_tokens.
+	MaaSBoundedMaxTokensContextKey = "maas_bounded_max_tokens"
+
+	// MaaSPerChoiceMaxTokensContextKey stores the effective per-choice max output token
+	// ceiling (int64) reserved at MaaS language admission.
+	MaaSPerChoiceMaxTokensContextKey = "maas_per_choice_max_tokens"
 )
 
 var maasSettlementRetryDelay = 25 * time.Millisecond
@@ -128,6 +136,45 @@ func maasAdmittedOperation(c *gin.Context) (*maas.AdmittedLanguageOperation, boo
 func HasMaaSAdmittedOperation(c *gin.Context) bool {
 	_, ok := maasAdmittedOperation(c)
 	return ok
+}
+
+// MaaSBoundedMaxTokens returns the bounded per-choice max output token cap to
+// apply when the client omitted max_tokens / max_output_tokens / max_completion_tokens.
+func MaaSBoundedMaxTokens(c *gin.Context) (uint, bool) {
+	if c == nil || !HasMaaSAdmittedOperation(c) {
+		return 0, false
+	}
+	v := c.GetInt64(MaaSBoundedMaxTokensContextKey)
+	if v <= 0 {
+		return 0, false
+	}
+	const maxTok = int64(math.MaxInt32 / 2)
+	if v > maxTok {
+		v = maxTok
+	}
+	return uint(v), true
+}
+
+// MaaSPerChoiceMaxTokens returns the per-choice output token ceiling reserved
+// for an admitted MaaS language operation so protocol conversions cannot inflate
+// outbound max_tokens past the reserved operation ceiling.
+func MaaSPerChoiceMaxTokens(c *gin.Context) (uint, bool) {
+	admitted, ok := maasAdmittedOperation(c)
+	if !ok {
+		return 0, false
+	}
+	v := c.GetInt64(MaaSPerChoiceMaxTokensContextKey)
+	if v <= 0 {
+		v = admitted.Estimate.BoundedMaxOutTokens
+	}
+	if v <= 0 {
+		return 0, false
+	}
+	const maxTok = int64(math.MaxInt32 / 2)
+	if v > maxTok {
+		v = maxTok
+	}
+	return uint(v), true
 }
 
 func maasOperationTimings(c *gin.Context, relayInfo *relaycommon.RelayInfo) (latencyMs int64, ttftMs int64) {
@@ -366,6 +413,12 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 		return
 	}
 
+	zeroOutput := completionTokens == 0 && imageOutputTokens == 0 && audioOutputTokens == 0
+	if zeroOutput && relayInfo != nil && relayInfo.StreamStatus.ResponseFailed() {
+		FailAndReleaseMaaSAdmittedOperation(c, relayInfo, nil)
+		return
+	}
+
 	missingUsage := usage == nil || (promptTokens == 0 &&
 		completionTokens == 0 &&
 		cacheReadTokens == 0 &&
@@ -444,8 +497,9 @@ func SettleMaaSAdmittedOperation(c *gin.Context, relayInfo *relaycommon.RelayInf
 }
 
 // SettleMaaSAdmittedImageOperation settles an admitted P3 MaaS image operation
-// using the payload-derived actual image count without mutating legacy quota tables.
-func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.RelayInfo, actualImageCount int) {
+// using the payload-derived actual image count and any upstream token usage
+// without mutating legacy quota tables.
+func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.RelayInfo, actualImageCount int, usage ...*dto.Usage) {
 	admitted, ok := maasAdmittedOperation(c)
 	if !ok {
 		return
@@ -464,6 +518,32 @@ func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.Rel
 			} else {
 				actualImageCount = relayInfo.RequestedImageCount()
 			}
+		}
+	}
+
+	var (
+		promptTokens      int64
+		completionTokens  int64
+		imageInputTokens  int64
+		imageOutputTokens int64
+	)
+	if len(usage) > 0 && usage[0] != nil {
+		u := usage[0]
+		promptTokens = max(int64(u.PromptTokens), int64(0))
+		if promptTokens == 0 && u.InputTokens > 0 {
+			promptTokens = int64(u.InputTokens)
+		}
+		completionTokens = max(int64(u.CompletionTokens), int64(0))
+		if completionTokens == 0 && u.OutputTokens > 0 {
+			completionTokens = int64(u.OutputTokens)
+		}
+		imageInputTokens = max(int64(u.PromptTokensDetails.ImageTokens), int64(0))
+		if u.InputTokensDetails != nil {
+			imageInputTokens = max(imageInputTokens, int64(u.InputTokensDetails.ImageTokens))
+		}
+		imageOutputTokens = max(int64(u.CompletionTokenDetails.ImageTokens), int64(0))
+		if u.OutputTokensDetails != nil {
+			imageOutputTokens = max(imageOutputTokens, int64(u.OutputTokensDetails.ImageTokens))
 		}
 	}
 
@@ -491,18 +571,26 @@ func SettleMaaSAdmittedImageOperation(c *gin.Context, relayInfo *relaycommon.Rel
 	}
 
 	imageUsageMeta := map[string]any{
-		"actual_image_count": actualImageCount,
+		"actual_image_count":  actualImageCount,
+		"prompt_tokens":       promptTokens,
+		"completion_tokens":   completionTokens,
+		"image_input_tokens":  imageInputTokens,
+		"image_output_tokens": imageOutputTokens,
 	}
 	settleMaaSWithReconciliationFallback(c, admitted, latencyMs, ttftMs, "image", imageUsageMeta, func(settleCtx context.Context) error {
 		_, err := maas.NewJobService(model.DB, nil).SettleImageOperation(settleCtx, maas.SettleImageInput{
-			OrganizationID:   admitted.Operation.OrganizationID,
-			OperationID:      admitted.Operation.ID,
-			AttemptID:        admitted.Attempt.ID,
-			HTTPStatus:       httpStatus,
-			LatencyMs:        latencyMs,
-			ActualImageCount: actualImageCount,
-			Headers:          reqHeaders,
-			Body:             reqBody,
+			OrganizationID:    admitted.Operation.OrganizationID,
+			OperationID:       admitted.Operation.ID,
+			AttemptID:         admitted.Attempt.ID,
+			HTTPStatus:        httpStatus,
+			LatencyMs:         latencyMs,
+			ActualImageCount:  actualImageCount,
+			PromptTokens:      promptTokens,
+			CompletionTokens:  completionTokens,
+			ImageInputTokens:  imageInputTokens,
+			ImageOutputTokens: imageOutputTokens,
+			Headers:           reqHeaders,
+			Body:              reqBody,
 		})
 		return err
 	})

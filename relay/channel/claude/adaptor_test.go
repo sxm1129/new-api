@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/ext/maas"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -330,4 +332,87 @@ func TestConvertGeminiRequestThinkingConfigUsesReasoningIntent(t *testing.T) {
 func TestConvertGeminiRequestNilRequest(t *testing.T) {
 	_, err := (&Adaptor{}).ConvertGeminiRequest(nil, geminiToClaudeInfo(), nil)
 	require.Error(t, err)
+}
+
+func TestConvertClaudeRequestEnforcesMaaSBoundedMaxTokensAndBlocksThinkingInflation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("omitted max_tokens uses MaaSBoundedMaxTokens (<8192) instead of 8192 default", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 1},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 1500},
+		})
+		c.Set(service.MaaSBoundedMaxTokensContextKey, int64(1500))
+		c.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(1500))
+
+		req := &dto.ClaudeRequest{
+			Model:    "claude-3-7-sonnet",
+			Messages: []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "claude-3-7-sonnet",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-3-7-sonnet"},
+		}
+		out, err := (&Adaptor{}).ConvertClaudeRequest(c, info, req)
+		require.NoError(t, err)
+		converted := out.(*dto.ClaudeRequest)
+		require.NotNil(t, converted.MaxTokens)
+		assert.EqualValues(t, 1500, *converted.MaxTokens)
+	})
+
+	t.Run("OpenAI->Claude reasoning without budget_tokens cannot inflate max_tokens=100 past reserved MaaS ceiling", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 2},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 100},
+		})
+		c.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(100))
+
+		maxTok := uint(100)
+		req := &dto.GeneralOpenAIRequest{
+			Model:           "claude-3-7-sonnet",
+			MaxTokens:       &maxTok,
+			ReasoningEffort: "high",
+			Messages:        []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "claude-3-7-sonnet",
+			Request:         req,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-3-7-sonnet"},
+		}
+		_, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "max_tokens must be greater than 1024")
+	})
+
+	t.Run("OpenAI->Claude reasoning.max_tokens=1024 with reserved 1025 clamps RenderClaude 1280 down to 1025", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 3},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 1025},
+		})
+		c.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(1025))
+
+		maxTok := uint(100)
+		req := &dto.GeneralOpenAIRequest{
+			Model:     "claude-3-7-sonnet",
+			MaxTokens: &maxTok,
+			Reasoning: json.RawMessage(`{"max_tokens":1024}`),
+			Messages:  []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "claude-3-7-sonnet",
+			Request:         req,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-3-7-sonnet"},
+		}
+		out, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, req)
+		require.NoError(t, err)
+		converted := out.(*dto.ClaudeRequest)
+		require.NotNil(t, converted.MaxTokens)
+		assert.EqualValues(t, 1025, *converted.MaxTokens)
+		require.NotNil(t, converted.Thinking)
+		require.NotNil(t, converted.Thinking.BudgetTokens)
+		assert.Equal(t, 1024, *converted.Thinking.BudgetTokens)
+	})
 }

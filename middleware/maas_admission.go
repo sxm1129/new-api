@@ -25,7 +25,6 @@ import (
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -51,20 +50,27 @@ const (
 	MaaSReservedImageCountContextKey = "maas_reserved_image_count"
 	// MaaSReservedAudioCharsContextKey stores the reserved audio input character count (int64) on the Gin context.
 	MaaSReservedAudioCharsContextKey = "maas_reserved_audio_chars"
-	// MaaSReservedAudioDurationContextKey stores the reserved audio duration in seconds (int64) on the Gin context.
+	// MaaSReservedAudioDurationContextKey stores the fallback audio duration in seconds (int64) on the Gin context.
 	MaaSReservedAudioDurationContextKey = "maas_reserved_audio_duration_seconds"
+	// MaaSBoundedMaxTokensContextKey stores the per-choice output token cap (int64) when client omitted max_tokens.
+	MaaSBoundedMaxTokensContextKey = service.MaaSBoundedMaxTokensContextKey
+	// MaaSPerChoiceMaxTokensContextKey stores the per-choice output token ceiling (int64) reserved at admission.
+	MaaSPerChoiceMaxTokensContextKey = service.MaaSPerChoiceMaxTokensContextKey
 
-	maxMaaSAdmissionInspectBytes = 64 * 1024
-	maxMaaSAudioHeaderInspect    = 4096
-	maxMaaSJSONScanDepth         = 512
-	maxMaaSJSONKeyBytes          = 4096
-	maxMaaSJSONCaptureFieldBytes = 16 * 1024
+	maxMaaSAdmissionInspectBytes       = 64 * 1024
+	maxMaaSAudioHeaderInspect          = 4096
+	maxMaaSJSONScanDepth               = 512
+	maxMaaSJSONKeyBytes                = 4096
+	maxMaaSJSONCaptureFieldBytes       = 16 * 1024
+	maxMaaSLanguageN             int64 = 16
+	maxMaaSLanguageTokensLimit   int64 = math.MaxInt32 / 2
+	defaultMaaSLanguageMaxOut    int64 = 4096
 
-	maasASRConservativeBytesPerSec int64 = 2000   // 16 kbps floor for unprobed/compressed/forged audio
-	maasASROpusMaxBytesPerSec      int64 = 16000  // ~128 kbps upper bound for Opus header plausibility
-	maasASRM4AMaxBytesPerSec       int64 = 32000  // ~256 kbps upper bound for M4A/AAC header plausibility
-	maasASRLossyMaxBytesPerSec     int64 = 40000  // ~320 kbps upper bound for frame-walked MP3 sanity floor
-	maasASRLosslessMaxBytesPerSec  int64 = 192000 // ~1.5 Mbps upper bound for lossless sanity floor
+	maasASRConservativeBytesPerSec int64 = 2000  // 16 kbps floor for unprobed/compressed/forged audio
+	maasASROpusMaxBytesPerSec      int64 = 8000  // ~64 kbps upper bound for Opus speech header plausibility
+	maasASRM4AMaxBytesPerSec       int64 = 16000 // ~128 kbps upper bound for M4A/AAC header plausibility
+	maasASRLossyMaxBytesPerSec     int64 = 40000 // ~320 kbps upper bound for frame-walked MP3 sanity floor
+	maasASRLosslessMaxBytesPerSec  int64 = 96000 // ~768 kbps upper bound for speech FLAC sanity floor
 )
 
 var maasBillingDuplicateCheckKeys = map[string]struct{}{
@@ -90,6 +96,7 @@ var maasBillingDuplicateCheckKeys = map[string]struct{}{
 	"input_fidelity":        {},
 	"reasoning":             {},
 	"reasoning_effort":      {},
+	"thinking":              {},
 	"seconds":               {},
 	"duration_seconds":      {},
 	"input_asset_ids":       {},
@@ -108,6 +115,7 @@ var maasLanguageCompactBodyKeys = map[string]struct{}{
 	"service_tier":          {},
 	"reasoning":             {},
 	"reasoning_effort":      {},
+	"thinking":              {},
 	"max_tokens":            {},
 	"max_tokens_to_sample":  {},
 	"max_completion_tokens": {},
@@ -153,6 +161,12 @@ var maasImageMultipartScalarKeys = []string{
 var maasAudioTranscribeMultipartScalarKeys = []string{
 	"model",
 	"response_format",
+}
+
+var maasNestedDuplicateInspectKeys = map[string]struct{}{
+	"parameters": {},
+	"reasoning":  {},
+	"thinking":   {},
 }
 
 var maasVideoMultipartScalarKeys = []string{
@@ -285,6 +299,22 @@ func scanMaaSJSONObject(r io.Reader, duplicateKeys map[string]struct{}, captureK
 		trimmed := bytes.TrimSpace(rawParams)
 		if len(trimmed) > 0 && trimmed[0] == '{' {
 			if _, dupErr := scanMaaSJSONObject(bytes.NewReader(trimmed), map[string]struct{}{"n": {}}, nil, false); dupErr != nil {
+				return nil, dupErr
+			}
+		}
+	}
+	if rawReasoning, hasReasoning := res.Fields["reasoning"]; hasReasoning {
+		trimmed := bytes.TrimSpace(rawReasoning)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if _, dupErr := scanMaaSJSONObject(bytes.NewReader(trimmed), map[string]struct{}{"max_tokens": {}, "effort": {}, "enabled": {}}, nil, false); dupErr != nil {
+				return nil, dupErr
+			}
+		}
+	}
+	if rawThinking, hasThinking := res.Fields["thinking"]; hasThinking {
+		trimmed := bytes.TrimSpace(rawThinking)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if _, dupErr := scanMaaSJSONObject(bytes.NewReader(trimmed), map[string]struct{}{"budget_tokens": {}, "type": {}}, nil, false); dupErr != nil {
 				return nil, dupErr
 			}
 		}
@@ -1006,6 +1036,49 @@ func resolveMaaSLanguageMaxTokens(path, operationType string, payload maasLangua
 	}
 }
 
+func resolveMaaSLanguageBudgetTokens(reasoningRaw, thinkingRaw json.RawMessage) (*int64, error) {
+	var maxBudget *int64
+	if trimmed := bytes.TrimSpace(reasoningRaw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] != '{' {
+			return nil, errors.New("reasoning must be a JSON object")
+		}
+		var rObj struct {
+			MaxTokens *int64 `json:"max_tokens"`
+		}
+		if err := common.Unmarshal(trimmed, &rObj); err != nil {
+			return nil, errors.New("invalid reasoning.max_tokens field")
+		}
+		if rObj.MaxTokens != nil {
+			if *rObj.MaxTokens <= 0 || *rObj.MaxTokens >= maxMaaSLanguageTokensLimit {
+				return nil, fmt.Errorf("reasoning.max_tokens must be between 1 and %d", maxMaaSLanguageTokensLimit-1)
+			}
+			v := *rObj.MaxTokens
+			maxBudget = &v
+		}
+	}
+	if trimmed := bytes.TrimSpace(thinkingRaw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] != '{' {
+			return nil, errors.New("thinking must be a JSON object")
+		}
+		var tObj struct {
+			BudgetTokens *int64 `json:"budget_tokens"`
+		}
+		if err := common.Unmarshal(trimmed, &tObj); err != nil {
+			return nil, errors.New("invalid thinking.budget_tokens field")
+		}
+		if tObj.BudgetTokens != nil {
+			if *tObj.BudgetTokens <= 0 || *tObj.BudgetTokens >= maxMaaSLanguageTokensLimit {
+				return nil, fmt.Errorf("thinking.budget_tokens must be between 1 and %d", maxMaaSLanguageTokensLimit-1)
+			}
+			if maxBudget == nil || *tObj.BudgetTokens > *maxBudget {
+				v := *tObj.BudgetTokens
+				maxBudget = &v
+			}
+		}
+	}
+	return maxBudget, nil
+}
+
 func checkDuplicateMultipartFields(values map[string][]string, scalarKeys []string) error {
 	for _, key := range scalarKeys {
 		if len(values[key]) > 1 {
@@ -1116,11 +1189,14 @@ func MaaSAdmittedOperationFromContext(c *gin.Context) (*maas.AdmittedLanguageOpe
 }
 
 type maasLanguageAdmissionPayload struct {
-	Model               string `json:"model"`
-	MaxCompletionTokens *int64 `json:"max_completion_tokens"`
-	MaxOutputTokens     *int64 `json:"max_output_tokens"`
-	MaxTokens           *int64 `json:"max_tokens"`
-	MaxTokensToSample   *int64 `json:"max_tokens_to_sample"`
+	Model               string          `json:"model"`
+	MaxCompletionTokens *int64          `json:"max_completion_tokens"`
+	MaxOutputTokens     *int64          `json:"max_output_tokens"`
+	MaxTokens           *int64          `json:"max_tokens"`
+	MaxTokensToSample   *int64          `json:"max_tokens_to_sample"`
+	N                   *int64          `json:"n"`
+	Reasoning           json.RawMessage `json:"reasoning"`
+	Thinking            json.RawMessage `json:"thinking"`
 }
 
 type maasImageAdmissionPayload struct {
@@ -1225,7 +1301,7 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 
 			if bodySize <= maxMaaSAdmissionInspectBytes {
 				if len(bytes.TrimSpace(body)) > 0 {
-					if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, nil, false); scanErr != nil {
+					if _, scanErr := scanMaaSJSONObject(bytes.NewReader(body), maasBillingDuplicateCheckKeys, maasNestedDuplicateInspectKeys, false); scanErr != nil {
 						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", scanErr.Error())
 						return
 					}
@@ -1274,6 +1350,28 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 					}
 					payload.MaxTokens = parsedVal
 				}
+				if rawVal, ok := scanned.Fields["max_tokens_to_sample"]; ok {
+					parsedVal, parseErr := parseOptionalInt64Raw(rawVal)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", "invalid max_tokens_to_sample field")
+						return
+					}
+					payload.MaxTokensToSample = parsedVal
+				}
+				if rawVal, ok := scanned.Fields["n"]; ok {
+					parsedVal, parseErr := parseOptionalInt64Raw(rawVal)
+					if parseErr != nil {
+						abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maxMaaSLanguageN))
+						return
+					}
+					payload.N = parsedVal
+				}
+				if rawReasoning, ok := scanned.Fields["reasoning"]; ok {
+					payload.Reasoning = rawReasoning
+				}
+				if rawThinking, ok := scanned.Fields["thinking"]; ok {
+					payload.Thinking = rawThinking
+				}
 				body = marshalCompactMaaSJSON(scanned.Fields)
 			}
 		}
@@ -1290,10 +1388,43 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 		if c.Request != nil && c.Request.URL != nil {
 			reqPath = c.Request.URL.Path
 		}
-		maxTokens, maxTokensErr := resolveMaaSLanguageMaxTokens(reqPath, operationType, payload)
+		resolvedMaxTokens, maxTokensErr := resolveMaaSLanguageMaxTokens(reqPath, operationType, payload)
 		if maxTokensErr != nil {
 			abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", maxTokensErr.Error())
 			return
+		}
+		omittedMaxTokens := resolvedMaxTokens == nil
+
+		choiceCount := int64(1)
+		if payload.N != nil {
+			if *payload.N <= 0 || *payload.N > maxMaaSLanguageN {
+				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maxMaaSLanguageN))
+				return
+			}
+			choiceCount = *payload.N
+		}
+
+		budgetTokens, budgetErr := resolveMaaSLanguageBudgetTokens(payload.Reasoning, payload.Thinking)
+		if budgetErr != nil {
+			abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", budgetErr.Error())
+			return
+		}
+
+		var maxTokens *int64
+		if !omittedMaxTokens || budgetTokens != nil || choiceCount > 1 {
+			perChoiceOut := defaultMaaSLanguageMaxOut
+			if !omittedMaxTokens {
+				perChoiceOut = *resolvedMaxTokens
+			}
+			if budgetTokens != nil {
+				perChoiceOut = max(perChoiceOut, *budgetTokens+1)
+			}
+			if perChoiceOut > maxMaaSLanguageTokensLimit/choiceCount {
+				abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("effective max_tokens exceeds maximum limit %d", maxMaaSLanguageTokensLimit))
+				return
+			}
+			totalOut := perChoiceOut * choiceCount
+			maxTokens = &totalOut
 		}
 
 		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
@@ -1403,6 +1534,11 @@ func MaaSLanguageAdmission(operationType string) gin.HandlerFunc {
 		if upstreamModel := strings.TrimSpace(admitted.Binding.UpstreamModel); upstreamModel != "" {
 			c.Set(MaaSUpstreamModelContextKey, upstreamModel)
 		}
+		perChoiceMaxOut := max(admitted.Estimate.BoundedMaxOutTokens/choiceCount, int64(1))
+		c.Set(MaaSPerChoiceMaxTokensContextKey, perChoiceMaxOut)
+		if omittedMaxTokens {
+			c.Set(MaaSBoundedMaxTokensContextKey, perChoiceMaxOut)
+		}
 		c.Set(MaaSRequestHeadersContextKey, headers)
 		c.Set(MaaSRequestBodyContextKey, body)
 		c.Set(MaaSEstimatedPromptTokensKey, estimatedPromptTokens)
@@ -1486,8 +1622,8 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 				if vals := form.Value["n"]; len(vals) > 0 {
 					if rawN := strings.TrimSpace(vals[0]); rawN != "" {
 						n, parseErr := strconv.Atoi(rawN)
-						if parseErr != nil || n < 1 || n > kitdto.MaxImageN {
-							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
+						if parseErr != nil || n < 1 || n > maas.MaxImageCount {
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maas.MaxImageCount))
 							return
 						}
 						imageCount = max(imageCount, n)
@@ -1509,8 +1645,8 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 							return
 						}
 						if params.N != nil {
-							if *params.N < 1 || *params.N > kitdto.MaxImageN {
-								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", kitdto.MaxImageN))
+							if *params.N < 1 || *params.N > maas.MaxImageCount {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", maas.MaxImageCount))
 								return
 							}
 							imageCount = max(imageCount, *params.N)
@@ -1555,15 +1691,15 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 						}
 						modelID = strings.TrimSpace(payload.Model)
 						if payload.N != nil {
-							if *payload.N < 1 || *payload.N > kitdto.MaxImageN {
-								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
+							if *payload.N < 1 || *payload.N > maas.MaxImageCount {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maas.MaxImageCount))
 								return
 							}
 							imageCount = max(imageCount, *payload.N)
 						}
 						if payload.Parameters != nil && payload.Parameters.N != nil {
-							if *payload.Parameters.N < 1 || *payload.Parameters.N > kitdto.MaxImageN {
-								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", kitdto.MaxImageN))
+							if *payload.Parameters.N < 1 || *payload.Parameters.N > maas.MaxImageCount {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", maas.MaxImageCount))
 								return
 							}
 							imageCount = max(imageCount, *payload.Parameters.N)
@@ -1588,12 +1724,12 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 					if rawN, ok := scanned.Fields["n"]; ok {
 						parsedN, parseErr := parseOptionalIntRaw(rawN)
 						if parseErr != nil {
-							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
+							abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maas.MaxImageCount))
 							return
 						}
 						if parsedN != nil {
-							if *parsedN < 1 || *parsedN > kitdto.MaxImageN {
-								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", kitdto.MaxImageN))
+							if *parsedN < 1 || *parsedN > maas.MaxImageCount {
+								abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("n must be an integer between 1 and %d", maas.MaxImageCount))
 								return
 							}
 							imageCount = max(imageCount, *parsedN)
@@ -1610,8 +1746,8 @@ func MaaSImageAdmission(operationType string) gin.HandlerFunc {
 								return
 							}
 							if params.N != nil {
-								if *params.N < 1 || *params.N > kitdto.MaxImageN {
-									abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", kitdto.MaxImageN))
+								if *params.N < 1 || *params.N > maas.MaxImageCount {
+									abortMaaSJSON(c, http.StatusBadRequest, "invalid_input", fmt.Sprintf("parameters.n must be an integer between 1 and %d", maas.MaxImageCount))
 									return
 								}
 								imageCount = max(imageCount, *params.N)
@@ -2293,6 +2429,36 @@ func probeAudioDurationSeconds(ctx context.Context, r io.ReadSeeker, header []by
 	return extractAudioDurationSeconds(header, fileSize)
 }
 
+func isHeaderTrustedAudioContainer(header []byte) bool {
+	if len(header) < 4 {
+		return false
+	}
+	if bytes.Equal(header[0:4], []byte("fLaC")) {
+		return true
+	}
+	if len(header) >= 8 && bytes.Equal(header[4:8], []byte("ftyp")) {
+		return true
+	}
+	if bytes.Equal(header[0:4], []byte("OggS")) && bytes.Contains(header, []byte("OpusHead")) {
+		return true
+	}
+	return false
+}
+
+// probeAudioDurationBounds returns both the worst-case reservation duration ceiling
+// (protecting op.MaxChargeQuota from single-header spoofing in M4A/FLAC/Opus containers
+// so upstream reported duration is never clamped down) and the probed duration estimate
+// used as a settlement fallback when upstream omits duration.
+func probeAudioDurationBounds(ctx context.Context, r io.ReadSeeker, header []byte, fileSize int64) (reserveSec int64, fallbackSec int64) {
+	fallbackSec = probeAudioDurationSeconds(ctx, r, header, fileSize)
+	reserveSec = fallbackSec
+	if isHeaderTrustedAudioContainer(header) {
+		conservativeSec := extractAudioDurationSeconds(header, fileSize)
+		reserveSec = max(fallbackSec, conservativeSec)
+	}
+	return reserveSec, fallbackSec
+}
+
 // MaaSAudioAdmission returns a thin host admission middleware for P5 audio operations
 // (audio.synthesize / audio.transcribe). Supports JSON (/v1/audio/speech) and
 // multipart/form-data (/v1/audio/transcriptions) without destructively consuming
@@ -2311,14 +2477,15 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 		}
 
 		var (
-			body                 []byte
-			payloadHash          string
-			modelID              string
-			inputCharacters      int64
-			audioDurationSeconds int64
-			audioBytes           int64
-			voice                string
-			format               string
+			body                        []byte
+			payloadHash                 string
+			modelID                     string
+			inputCharacters             int64
+			audioDurationSeconds        int64
+			fallbackAudioDurationSecond int64
+			audioBytes                  int64
+			voice                       string
+			format                      string
 		)
 
 		if c.Request == nil || c.Request.Body == nil {
@@ -2493,7 +2660,7 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 				return
 			}
 			audioBytes = fh.Size
-			audioDurationSeconds = probeAudioDurationSeconds(c.Request.Context(), f, headerBuf[:n], fh.Size)
+			audioDurationSeconds, fallbackAudioDurationSecond = probeAudioDurationBounds(c.Request.Context(), f, headerBuf[:n], fh.Size)
 			_ = f.Close()
 
 			if len(form.Value) > 0 {
@@ -2625,7 +2792,11 @@ func MaaSAudioAdmission(operationType string) gin.HandlerFunc {
 		c.Set(MaaSRequestHeadersContextKey, headers)
 		c.Set(MaaSRequestBodyContextKey, body)
 		c.Set(MaaSReservedAudioCharsContextKey, inputCharacters)
-		c.Set(MaaSReservedAudioDurationContextKey, audioDurationSeconds)
+		if fallbackAudioDurationSecond > 0 {
+			c.Set(MaaSReservedAudioDurationContextKey, fallbackAudioDurationSecond)
+		} else {
+			c.Set(MaaSReservedAudioDurationContextKey, audioDurationSeconds)
+		}
 		c.Set(MaaSOperationStartedAtKey, time.Now())
 		c.Set(MaaSAdmittedOperationKey, admitted)
 

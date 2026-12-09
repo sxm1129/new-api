@@ -203,3 +203,31 @@ func requireOrderedGeminiResponsesSubstrings(t *testing.T, s string, parts ...st
 		offset += idx + len(part)
 	}
 }
+
+func TestGeminiResponsesStreamHandlerZeroOutputFailureMarksStreamFailed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := newGeminiResponsesRelayInfo(true)
+	info.SetEstimatePromptTokens(250)
+
+	usage, apiErr := GeminiResponsesStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("data: {malformed\n\n")),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Zero(t, usage.PromptTokens)
+	assert.Zero(t, usage.CompletionTokens)
+	require.NotNil(t, info.StreamStatus)
+	assert.True(t, info.StreamStatus.ResponseFailed())
+	ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	require.True(t, ok)
+	assert.True(t, ctxStatus.ResponseFailed())
+	assert.Contains(t, rec.Body.String(), "event: response.failed")
+}

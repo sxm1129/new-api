@@ -413,6 +413,35 @@ func TestMaaSSettlementRegressions(t *testing.T) {
 		assert.Zero(t, res.CapturedQuota)
 	})
 
+	t.Run("failed stream with zero output tokens releases reservation even when prompt_tokens was populated", func(t *testing.T) {
+		maxTok := int64(500)
+		admitted, err := fx.admissionSvc.AdmitLanguageOperation(ctx, maas.AdmitLanguageInput{
+			Principal:             fx.principal,
+			ModelID:               fx.langModelID,
+			Operation:             maas.OperationResponses,
+			RequestID:             "req-zero-out-prompt",
+			RootRequestID:         "req-zero-out-prompt",
+			PayloadHash:           maas.SHA256Hex("zero-out-prompt"),
+			EstimatedPromptTokens: 1500,
+			MaxTokens:             &maxTok,
+		})
+		require.NoError(t, err)
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(maasAdmittedOperationContextKey, admitted)
+
+		info := &relaycommon.RelayInfo{StreamStatus: relaycommon.NewStreamStatus()}
+		info.StreamStatus.MarkFailed("server_error", "server_error", http.StatusBadGateway)
+
+		SettleMaaSAdmittedOperation(c, info, &dto.Usage{PromptTokens: 1500, CompletionTokens: 0, TotalTokens: 1500}, false)
+
+		var op maas.Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, maas.ExecStateFailed, op.ExecutionState)
+		assert.Equal(t, maas.FundingStateReleased, op.FundingState)
+	})
+
 	t.Run("mid-stream failure AFTER delivering real output tokens still settles partial tokens", func(t *testing.T) {
 		maxTok := int64(1000)
 		admitted, err := fx.admissionSvc.AdmitLanguageOperation(ctx, maas.AdmitLanguageInput{

@@ -110,6 +110,16 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return true
 	}
 	failResponsesStream := func(err error) bool {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+			var apiErr *types.NewAPIError
+			if errors.As(err, &apiErr) && apiErr != nil {
+				info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+			}
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+		}
 		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
 		if !handled {
 			return false
@@ -153,14 +163,25 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return sendChunk(geminiResponse)
 	})
 	if streamAPIError != nil {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+			info.StreamStatus.MarkFailed(string(streamAPIError.GetErrorCode()), streamAPIError.ToOpenAIError().Type, streamAPIError.StatusCode)
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+		}
 		if failResponsesStream(streamAPIError) && streamErr == nil {
 			return usage, nil
 		}
 		return usage, streamAPIError
 	}
-	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
+	if info.StreamStatus != nil && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseFailed()) {
 		if info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
+			info.StreamStatus.MarkResponseFailed()
 			failResponsesStream(fmt.Errorf("gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+		}
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
 		return usage, nil
 	}

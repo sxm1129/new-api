@@ -16,13 +16,14 @@ import (
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info           *relaycommon.RelayInfo
-	usage          *dto.Usage
-	outputText     strings.Builder
-	imageCounter   relaycommon.ImageGenerationCallCounter
-	imageCommitted bool
-	started        bool
-	finished       bool
+	info                *relaycommon.RelayInfo
+	usage               *dto.Usage
+	outputText          strings.Builder
+	imageCounter        relaycommon.ImageGenerationCallCounter
+	imageCommitted      bool
+	hasBillableToolItem bool
+	started             bool
+	finished            bool
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -77,6 +78,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		switch event.Item.Type {
 		case dto.BuildInCallWebSearchCall, dto.BuildInCallFileSearchCall, dto.BuildInCallFunctionCall:
 			a.info.CountBillableToolCall(event.Item.Type, event.Item.Name)
+			a.hasBillableToolItem = true
 		case dto.ResponsesOutputTypeImageGenerationCall:
 			if !a.imageCommitted {
 				a.imageCounter.Observe(event.Item, event.OutputIndex)
@@ -100,6 +102,24 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		if output := a.outputText.String(); output != "" {
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
 		}
+	}
+	hasCompletedTool := a.hasBillableToolItem
+	if !hasCompletedTool && a.info != nil && a.info.ResponsesUsageInfo != nil {
+		for _, tool := range a.info.ResponsesUsageInfo.BuiltInTools {
+			if tool != nil && tool.CallCount > 0 {
+				hasCompletedTool = true
+				break
+			}
+		}
+	}
+	hasDeliveredOutput := a.usage.CompletionTokens > 0 || a.usage.OutputTokens > 0 || a.outputText.Len() > 0 || hasCompletedTool
+	if !hasDeliveredOutput && a.info != nil && a.info.StreamStatus != nil && a.info.StreamStatus.ExpectsTerminal() &&
+		(!a.info.StreamStatus.IsNormalEnd() || a.info.StreamStatus.HasErrors() || a.info.StreamStatus.MissingTerminal()) {
+		a.info.StreamStatus.MarkResponseFailed()
+	}
+	if !hasDeliveredOutput && a.info != nil && a.info.StreamStatus.ResponseFailed() {
+		a.usage = &dto.Usage{}
+		return a.usage
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
 	// that produced any event but no usage still owes its input tokens unless

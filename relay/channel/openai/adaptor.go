@@ -419,6 +419,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 
+	if request.MaxTokens == nil && request.MaxCompletionTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxTokens = &bounded
+		}
+	}
 	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
 	if capabilities.UseMaxCompletionTokens {
 		if service.HasMaaSAdmittedOperation(c) && request.MaxCompletionTokens != nil && *request.MaxCompletionTokens == 0 {
@@ -427,6 +432,16 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
+		}
+	}
+	if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok {
+		if request.MaxTokens != nil && *request.MaxTokens > perChoiceCap {
+			capCopy := perChoiceCap
+			request.MaxTokens = &capCopy
+		}
+		if request.MaxCompletionTokens != nil && *request.MaxCompletionTokens > perChoiceCap {
+			capCopy := perChoiceCap
+			request.MaxCompletionTokens = &capCopy
 		}
 	}
 	if !capabilities.SupportsTemperature {
@@ -707,6 +722,15 @@ func detectImageMimeType(filename string) string {
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
+	if request.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxOutputTokens = &bounded
+		}
+	}
+	if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok && request.MaxOutputTokens != nil && *request.MaxOutputTokens > perChoiceCap {
+		capCopy := perChoiceCap
+		request.MaxOutputTokens = &capCopy
+	}
 	//  转换模型推理力度后缀
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
 	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(request.Model) || (info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName))

@@ -174,6 +174,11 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(request.MaxOutputTokens)) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
+	if request.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxOutputTokens = common.GetPointer(bounded)
+		}
+	}
 	return request, nil
 }
 
@@ -358,6 +363,15 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxTokensToSample)) {
 		return nil, errors.New("max_tokens is invalid")
 	}
+	if textRequest.MaxTokens == nil {
+		if service.HasMaaSAdmittedOperation(c) && textRequest.MaxTokensToSample != nil && *textRequest.MaxTokensToSample > 0 {
+			textRequest.MaxTokens = common.GetPointer(*textRequest.MaxTokensToSample)
+		} else if textRequest.MaxTokensToSample == nil {
+			if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+				textRequest.MaxTokens = common.GetPointer(bounded)
+			}
+		}
+	}
 
 	//if textRequest.Stream {
 	//	relayInfo.IsStream = true
@@ -383,6 +397,15 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxCompletionTokens) ||
 		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxCompletionTokens)) {
 		return nil, errors.New("max_tokens is invalid")
+	}
+	if service.HasMaaSAdmittedOperation(c) && textRequest.N != nil && (*textRequest.N <= 0 || *textRequest.N > 16) {
+		return nil, errors.New("n must be an integer between 1 and 16")
+	}
+	if (relayMode == relayconstant.RelayModeChatCompletions || relayMode == relayconstant.RelayModeCompletions) &&
+		textRequest.MaxTokens == nil && textRequest.MaxCompletionTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			textRequest.MaxTokens = common.GetPointer(bounded)
+		}
 	}
 	if ExceedsMaxTokensLimit(textRequest.MinTokens) {
 		return nil, errors.New("min_tokens is invalid")
@@ -439,6 +462,11 @@ func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error)
 	}
 	if ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
 		return nil, errors.New("maxOutputTokens is invalid")
+	}
+	if request.GenerationConfig.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.GenerationConfig.MaxOutputTokens = common.GetPointer(bounded)
+		}
 	}
 
 	//if c.Query("alt") == "sse" {

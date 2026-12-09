@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -102,6 +103,56 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 	return helper.ObjectData(c, lastStreamResponse)
 }
 
+func inspectOpenAIStreamFrame(info *relaycommon.RelayInfo, data string) (bool, *types.NewAPIError) {
+	if data == "" {
+		return false, nil
+	}
+	if info != nil && info.RelayMode == relayconstant.RelayModeCompletions {
+		choices := ojson.Get(data, "choices")
+		if choices.IsArray() {
+			for _, ch := range choices.Array() {
+				if ch.Get("text").Str != "" {
+					return true, nil
+				}
+			}
+		}
+	} else {
+		choices := ojson.Get(data, "choices")
+		if choices.IsArray() && len(choices.Array()) > 0 {
+			for _, ch := range choices.Array() {
+				delta := ch.Get("delta")
+				if delta.Get("content").Str != "" ||
+					delta.Get("reasoning_content").Str != "" ||
+					delta.Get("reasoning").Str != "" ||
+					delta.Get("refusal").Str != "" {
+					return true, nil
+				}
+				if tcs := delta.Get("tool_calls"); tcs.IsArray() && len(tcs.Array()) > 0 {
+					return true, nil
+				}
+				if fc := delta.Get("function_call"); fc.Exists() && fc.Type != ojson.Null {
+					return true, nil
+				}
+				if aud := delta.Get("audio"); aud.Exists() && aud.Type != ojson.Null {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+	}
+
+	if errNode := ojson.Get(data, "error"); errNode.Exists() && errNode.Type != ojson.Null {
+		var errResp dto.OpenAITextResponse
+		if err := common.UnmarshalJsonStr(data, &errResp); err == nil {
+			if oaiErr := errResp.GetOpenAIError(); oaiErr != nil && (oaiErr.Message != "" || oaiErr.Type != "") {
+				return false, types.WithOpenAIError(*oaiErr, http.StatusBadGateway)
+			}
+		}
+		return false, types.NewOpenAIError(fmt.Errorf("upstream stream error"), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+	}
+	return false, nil
+}
+
 func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		logger.LogError(c, common.LogText("invalid response or response body"))
@@ -120,10 +171,30 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var usage = &dto.Usage{}
 	var lastStreamData string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
+	var hasDeliveredOutput bool
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if len(data) > 0 {
+			delivered, sseErr := inspectOpenAIStreamFrame(info, data)
+			if delivered {
+				hasDeliveredOutput = true
+			}
+			if sseErr != nil {
+				if lastStreamData != "" && hasDeliveredOutput {
+					_ = HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+				}
+				lastStreamData = ""
+				if info.RelayFormat == types.RelayFormatOpenAI {
+					_ = helper.StringData(c, data)
+				}
+				info.StreamStatus.MarkResponseFailed()
+				info.StreamStatus.MarkFailed(string(sseErr.GetErrorCode()), sseErr.ToOpenAIError().Type, sseErr.StatusCode)
+				sr.Stop(sseErr)
+				return
+			}
+		}
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
@@ -139,18 +210,25 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
-				sr.Error(err)
+				lastStreamData = ""
+				sr.Stop(err)
+				return
 			}
 		}
 	})
 
 	info.StreamStatus.RequireTerminal()
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true
-	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-		&containStreamUsage, info, &shouldSendLastResp); err != nil {
-		logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	if lastStreamData != "" {
+		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+		}
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
@@ -176,8 +254,27 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	if responseTextBuilder.Len() > 0 || toolCount > 0 || len(streamFunctionCallNames) > 0 {
+		hasDeliveredOutput = true
+	}
+	hasTerminalCompletion := info.ReceivedResponseCount > 0 &&
+		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
+			info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted))
+	streamFailedOrAborted := info.StreamStatus.ResponseFailed() ||
+		info.StreamStatus.HasErrors() ||
+		!info.StreamStatus.IsNormalEnd() ||
+		!hasTerminalCompletion
+
+	if !hasDeliveredOutput && streamFailedOrAborted {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return &dto.Usage{}, nil
+	}
+
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp {
+		if shouldSendLastResp && lastStreamData != "" {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
@@ -191,6 +288,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+	}
+
+	if info.StreamStatus.ResponseFailed() || info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return usage, nil
 	}
 
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)

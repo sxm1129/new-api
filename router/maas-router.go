@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -12,11 +13,14 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/ext/maas/httpapi"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
@@ -37,6 +41,81 @@ func init() {
 	maas.SetDefaultHostUserExistsChecker(checkHostUserExists)
 }
 
+const maasUserCacheSchemaVersion = 2
+
+var (
+	maasLegacyQuotaReserveLua = redis.NewScript(`
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
+  or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
+  return -1
+end
+local quota = tonumber(redis.call('HGET', KEYS[1], 'Quota'))
+if quota == nil or quota < tonumber(ARGV[1]) then
+  return 0
+end
+redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
+return 1`)
+
+	maasLegacyQuotaDeltaLua = redis.NewScript(`
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
+  or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
+  return -1
+end
+redis.call('HINCRBY', KEYS[1], 'Quota', ARGV[1])
+return 1`)
+)
+
+func maasOperationProbePaths(operation, protocol string) ([]string, bool) {
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	switch strings.TrimSpace(operation) {
+	case "", maas.OperationChat:
+		if strings.Contains(proto, "claude") || strings.Contains(proto, "anthropic") {
+			return []string{"/v1/messages", "/v1/chat/completions"}, false
+		}
+		return []string{"/v1/chat/completions", "/v1/messages"}, false
+	case maas.OperationResponses:
+		return []string{"/v1/responses"}, false
+	case maas.OperationImageGenerate:
+		return []string{"/v1/images/generations"}, true
+	case maas.OperationImageEdit:
+		return []string{"/v1/images/edits"}, true
+	case maas.OperationVideoGenerate:
+		return []string{"/v1/videos"}, true
+	case maas.OperationAudioSynthesize:
+		return []string{"/v1/audio/speech"}, true
+	case maas.OperationAudioTranscribe:
+		return []string{"/v1/audio/transcriptions"}, true
+	default:
+		return nil, false
+	}
+}
+
+func isChannelIncompatibleWithOpenAIAsyncExecutor(channelType int) bool {
+	switch channelType {
+	case constant.ChannelTypeAnthropic,
+		constant.ChannelTypeAws,
+		constant.ChannelTypeVertexAi,
+		constant.ChannelTypeGemini,
+		constant.ChannelTypeAzure,
+		constant.ChannelTypeTaskPlugin,
+		constant.ChannelTypeBaidu,
+		constant.ChannelTypeBaiduV2,
+		constant.ChannelTypePaLM,
+		constant.ChannelTypeXunfei,
+		constant.ChannelTypeTencent,
+		constant.ChannelTypeCohere,
+		constant.ChannelCloudflare,
+		constant.ChannelTypeDify,
+		constant.ChannelTypeCoze,
+		constant.ChannelTypeReplicate:
+		return true
+	default:
+		return false
+	}
+}
+
 func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeInput) (*maas.ContractTestProbeResult, error) {
 	startedAt := time.Now()
 	if model.DB == nil {
@@ -52,7 +131,7 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 
 	var ch model.Channel
 	err := model.DB.WithContext(ctx).
-		Select("id", "name", "type", "status", "key", "models", "setting", "model_mapping", "channel_info").
+		Select("id", "name", "type", "status", "key", "base_url", "other", "models", "other_info", "setting", "settings", "model_mapping", "channel_info").
 		Where("id = ?", in.Binding.ChannelID).
 		First(&ch).Error
 	if err != nil {
@@ -99,16 +178,48 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 		}
 		apiKey = strings.TrimSpace(nextKey)
 	}
-	if apiKey == "" && !service.ChannelSupportsPluginLogin(&ch) && ch.Type != constant.ChannelTypeOllama {
+	if apiKey == "" && ch.Type != constant.ChannelTypeOllama {
+		summary := fmt.Sprintf("channel %d has empty credentials", ch.Id)
+		if service.ChannelSupportsPluginLogin(&ch) {
+			summary = fmt.Sprintf("channel %d requires plugin login credentials", ch.Id)
+		}
 		return &maas.ContractTestProbeResult{
 			Passed:          false,
-			Summary:         fmt.Sprintf("channel %d has empty credentials", ch.Id),
+			Summary:         summary,
 			LatencyMs:       time.Since(startedAt).Milliseconds(),
 			EvidencePayload: payload,
 		}, nil
 	}
+	if ch.Type == constant.ChannelTypeTaskPlugin {
+		if cred, isCred := jsplugin.ParseCredential(apiKey); isCred {
+			if cred.NeedsLogin {
+				return &maas.ContractTestProbeResult{
+					Passed:          false,
+					Summary:         fmt.Sprintf("channel %d plugin credential requires re-login", ch.Id),
+					LatencyMs:       time.Since(startedAt).Milliseconds(),
+					EvidencePayload: payload,
+				}, nil
+			}
+			if expectedPlugin := strings.TrimSpace(ch.GetSetting().TaskPluginKey); expectedPlugin != "" && cred.Plugin != expectedPlugin {
+				return &maas.ContractTestProbeResult{
+					Passed:          false,
+					Summary:         fmt.Sprintf("channel %d credential plugin %q does not match channel plugin %q", ch.Id, cred.Plugin, expectedPlugin),
+					LatencyMs:       time.Since(startedAt).Milliseconds(),
+					EvidencePayload: payload,
+				}, nil
+			}
+		}
+	}
 
 	upstreamModel := strings.TrimSpace(in.Binding.UpstreamModel)
+	if upstreamModel == "" {
+		return &maas.ContractTestProbeResult{
+			Passed:          false,
+			Summary:         "binding upstream_model must not be empty",
+			LatencyMs:       time.Since(startedAt).Milliseconds(),
+			EvidencePayload: payload,
+		}, nil
+	}
 	if strings.TrimSpace(ch.Models) != "" {
 		supported := false
 		for part := range strings.SplitSeq(ch.Models, ",") {
@@ -118,26 +229,95 @@ func runHostBindingContractTest(ctx context.Context, in maas.ContractTestProbeIn
 			}
 		}
 		if !supported {
-			if rawMapping := strings.TrimSpace(ch.GetModelMapping()); rawMapping != "" && rawMapping != "{}" {
-				var modelMapping map[string]string
-				if err := common.UnmarshalJsonStr(rawMapping, &modelMapping); err == nil {
-					for _, target := range modelMapping {
-						if trimmed := strings.TrimSpace(target); trimmed != "" && trimmed == upstreamModel {
-							supported = true
-							break
-						}
-					}
-				}
-			}
-		}
-		if !supported {
 			return &maas.ContractTestProbeResult{
 				Passed:          false,
-				Summary:         fmt.Sprintf("channel %d does not support upstream model %q", ch.Id, upstreamModel),
+				Summary:         fmt.Sprintf("channel %d does not support upstream model %q directly in models", ch.Id, upstreamModel),
 				LatencyMs:       time.Since(startedAt).Milliseconds(),
 				EvidencePayload: payload,
 			}, nil
 		}
+	}
+	if rawMapping := strings.TrimSpace(ch.GetModelMapping()); rawMapping != "" && rawMapping != "{}" {
+		var modelMapping map[string]string
+		if err := common.UnmarshalJsonStr(rawMapping, &modelMapping); err != nil {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("channel %d has invalid model_mapping JSON", ch.Id),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+		if target, exists := modelMapping[upstreamModel]; exists {
+			if trimmedTarget := strings.TrimSpace(target); trimmedTarget != "" && trimmedTarget != upstreamModel {
+				return &maas.ContractTestProbeResult{
+					Passed:          false,
+					Summary:         fmt.Sprintf("channel %d model_mapping rewrites %q to %q, which conflicts with MaaS raw upstream_model forwarding", ch.Id, upstreamModel, trimmedTarget),
+					LatencyMs:       time.Since(startedAt).Milliseconds(),
+					EvidencePayload: payload,
+				}, nil
+			}
+		}
+	}
+
+	probePaths, usesAsyncOpenAIExecutor := maasOperationProbePaths(in.Operation, in.Binding.Protocol)
+	if len(probePaths) == 0 {
+		return &maas.ContractTestProbeResult{
+			Passed:          false,
+			Summary:         fmt.Sprintf("unsupported operation %q for contract probe", in.Operation),
+			LatencyMs:       time.Since(startedAt).Milliseconds(),
+			EvidencePayload: payload,
+		}, nil
+	}
+	if usesAsyncOpenAIExecutor {
+		if isChannelIncompatibleWithOpenAIAsyncExecutor(ch.Type) {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("channel %d (type=%d) is incompatible with MaaS OpenAI HTTP executor for %s", ch.Id, ch.Type, in.Operation),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+		proto := strings.ToLower(strings.TrimSpace(in.Binding.Protocol))
+		if strings.Contains(proto, "claude") || strings.Contains(proto, "anthropic") || strings.Contains(proto, "gemini") {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("binding protocol %q is incompatible with MaaS OpenAI HTTP executor for %s", in.Binding.Protocol, in.Operation),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+		baseURL := strings.TrimSpace(ch.GetBaseURL())
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(constant.GetChannelBaseURL(ch.Type))
+		}
+		if baseURL == "" || (!strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://")) {
+			return &maas.ContractTestProbeResult{
+				Passed:          false,
+				Summary:         fmt.Sprintf("channel %d has no valid HTTP(S) base URL configured for %s", ch.Id, in.Operation),
+				LatencyMs:       time.Since(startedAt).Milliseconds(),
+				EvidencePayload: payload,
+			}, nil
+		}
+	}
+
+	pathSatisfied := false
+	for _, reqPath := range probePaths {
+		filters := []taskdto.ChannelFilter{
+			{Kind: taskdto.FilterRequestPath, RequestPath: reqPath},
+			{Kind: taskdto.FilterTaskPluginIdentity, RequestPath: reqPath},
+		}
+		if ok, _ := model.ChannelSatisfiesFilters(&ch, upstreamModel, filters); ok {
+			pathSatisfied = true
+			break
+		}
+	}
+	if !pathSatisfied {
+		return &maas.ContractTestProbeResult{
+			Passed:          false,
+			Summary:         fmt.Sprintf("channel %d does not satisfy runtime route filters for %s (%s)", ch.Id, upstreamModel, in.Operation),
+			LatencyMs:       time.Since(startedAt).Milliseconds(),
+			EvidencePayload: payload,
+		}, nil
 	}
 
 	return &maas.ContractTestProbeResult{
@@ -165,9 +345,18 @@ func checkHostUserExists(ctx context.Context, userID int) (bool, error) {
 	return count > 0, nil
 }
 
-func flushLegacyUserQuotaBeforeMigration(_ context.Context, _ int64) error {
+// flushLegacyUserQuotaBeforeMigration flushes local pending BatchUpdate deltas and
+// hydrates Redis user:<id> before opening the DB transaction. Across multi-replica
+// deployments with BatchUpdateEnabled, peer replicas' unflushed deductions are already
+// reflected in Redis user:<id> via model.TryReserveUserQuota; debitLegacyUserQuotaTx
+// atomically gates against that Redis balance via Lua so concurrent API consumption or
+// peer-replica BatchUpdate queues can never be double-spent during migration.
+func flushLegacyUserQuotaBeforeMigration(_ context.Context, legacyUserID int64) error {
 	if common.BatchUpdateEnabled {
 		model.FlushBatchUpdate()
+	}
+	if common.RedisEnabled && common.RDB != nil && legacyUserID > 0 && legacyUserID <= int64(math.MaxInt) {
+		_, _ = model.GetUserCache(int(legacyUserID))
 	}
 	return nil
 }
@@ -179,18 +368,70 @@ func debitLegacyUserQuotaTx(ctx context.Context, tx *gorm.DB, legacyUserID, amou
 	if tx == nil {
 		return maas.ErrMaaSUnavailable
 	}
-	if legacyUserID <= 0 || amountQuota <= 0 {
+	if legacyUserID <= 0 || legacyUserID > int64(math.MaxInt) || amountQuota <= 0 || amountQuota > int64(common.MaxWalletQuota) {
 		return maas.ErrInvalidInput
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	userID := int(legacyUserID)
+	cacheKey := fmt.Sprintf("user:%d", userID)
+	reservedInRedis := false
+
+	if common.RedisEnabled && common.RDB != nil {
+		resCode, redisErr := maasLegacyQuotaReserveLua.Run(
+			ctx,
+			common.RDB,
+			[]string{cacheKey},
+			amountQuota,
+			userID,
+			maasUserCacheSchemaVersion,
+		).Int()
+		if redisErr != nil {
+			logger.LogWarn(ctx, common.LogText("legacy quota migration redis reserve unavailable user_id=%d error=%q; falling back to SQL with post-commit eviction", legacyUserID, redisErr.Error()))
+		} else {
+			switch resCode {
+			case 0:
+				return maas.ErrInsufficientFunds
+			case 1:
+				reservedInRedis = true
+			}
+		}
+	}
+
+	compensateRedis := func() {
+		if !reservedInRedis || !common.RedisEnabled || common.RDB == nil {
+			return
+		}
+		compCode, compErr := maasLegacyQuotaDeltaLua.Run(
+			context.Background(),
+			common.RDB,
+			[]string{cacheKey},
+			amountQuota,
+			userID,
+			maasUserCacheSchemaVersion,
+		).Int()
+		if compErr != nil || compCode != 1 {
+			_ = common.RedisDelKey(cacheKey)
+			common.SysError(common.LogText("failed to compensate reserved legacy user quota in Redis user_id=%d code=%d error=%v", legacyUserID, compCode, compErr))
+		}
+	}
+
 	res := tx.WithContext(ctx).
 		Model(&model.User{}).
 		Where("id = ? AND quota >= ?", legacyUserID, amountQuota).
 		Update("quota", gorm.Expr("quota - ?", amountQuota))
-	if res.Error != nil {
-		return fmt.Errorf("%w: debit legacy user quota: %v", maas.ErrMaaSUnavailable, res.Error)
-	}
-	if res.RowsAffected == 0 {
+	if res.Error != nil || res.RowsAffected == 0 {
+		compensateRedis()
+		if res.Error != nil {
+			return fmt.Errorf("%w: debit legacy user quota: %v", maas.ErrMaaSUnavailable, res.Error)
+		}
 		return maas.ErrInsufficientFunds
+	}
+	if reservedInRedis {
+		maas.SkipLegacyQuotaPostCommitEvict(ctx)
+		maas.RegisterLegacyQuotaRollback(ctx, compensateRedis)
 	}
 	return nil
 }

@@ -110,6 +110,24 @@ func (s *StreamStatus) RequireTerminal() {
 	s.expectsTerminal = true
 }
 
+func (s *StreamStatus) ExpectsTerminal() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expectsTerminal
+}
+
+func (s *StreamStatus) MissingTerminal() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expectsTerminal && s.response == ResponseOutcomeUnknown
+}
+
 // MarkCompleted, MarkIncomplete and MarkCancelled keep the first terminal seen;
 // MarkFailed always wins because an error after completion is still a failure.
 func (s *StreamStatus) MarkCompleted() {

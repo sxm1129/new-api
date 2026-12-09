@@ -1144,3 +1144,65 @@ func TestAwsStreamHandlerMidStreamErrorHandling(t *testing.T) {
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
 }
+
+func TestHandleNovaRequestEmptyContentReturnsErrorWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("empty content array returns ErrorCodeEmptyResponse cleanly", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"output":{"message":{"content":[]}},"usage":{"inputTokens":12,"outputTokens":0,"totalTokens":12}}`)),
+				Request:    request,
+			}, nil
+		}))
+		adaptor := &Adaptor{
+			AwsClient: client,
+			AwsReq: &bedrockruntime.InvokeModelInput{
+				ModelId:     aws.String("amazon.nova-pro-v1:0"),
+				ContentType: aws.String("application/json"),
+				Body:        []byte(`{}`),
+			},
+		}
+		rec := httptest.NewRecorder()
+		c := newAwsTestContext(rec, context.Background())
+		info := newAwsTestRelayInfo()
+		info.UpstreamModelName = "amazon.nova-pro-v1:0"
+
+		apiErr, usage := handleNovaRequest(c, info, adaptor)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.Equal(t, relaytypes.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+		assert.Empty(t, rec.Body.String())
+	})
+
+	t.Run("valid content unmarshals via common.Unmarshal and returns completion", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"output":{"message":{"content":[{"text":"Nova reply"}]}},"usage":{"inputTokens":10,"outputTokens":4,"totalTokens":14}}`)),
+				Request:    request,
+			}, nil
+		}))
+		adaptor := &Adaptor{
+			AwsClient: client,
+			AwsReq: &bedrockruntime.InvokeModelInput{
+				ModelId:     aws.String("amazon.nova-pro-v1:0"),
+				ContentType: aws.String("application/json"),
+				Body:        []byte(`{}`),
+			},
+		}
+		rec := httptest.NewRecorder()
+		c := newAwsTestContext(rec, context.Background())
+		info := newAwsTestRelayInfo()
+		info.UpstreamModelName = "amazon.nova-pro-v1:0"
+
+		apiErr, usage := handleNovaRequest(c, info, adaptor)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 14, usage.TotalTokens)
+		assert.Contains(t, rec.Body.String(), "Nova reply")
+	})
+}

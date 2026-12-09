@@ -18,7 +18,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -204,7 +206,7 @@ func TestRunHostBindingContractTestLoadsChannelColumnsAndChecksKeysAndMappings(t
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(loginPlugin.Meta.Key) })
 
-	// (a) Keyless plugin-login channel passes because ch.Setting is loaded.
+	// (a1) Keyless plugin-login channel MUST fail until a real plugin credential is stored.
 	pluginSetting := `{"task_plugin_key":"contract-login-plugin"}`
 	pluginChannel := model.Channel{
 		Name:    "keyless-plugin-login",
@@ -216,35 +218,110 @@ func TestRunHostBindingContractTestLoadsChannelColumnsAndChecksKeysAndMappings(t
 	}
 	require.NoError(t, model.DB.Create(&pluginChannel).Error)
 
-	resPlugin, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+	resKeylessPlugin, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
 		Binding:   maas.EndpointBinding{ChannelID: pluginChannel.Id, UpstreamModel: "plugin-chat-v1"},
 		Operation: maas.OperationChat,
 		Scenario:  maas.DefaultScenario,
 	})
 	require.NoError(t, err)
-	require.NotNil(t, resPlugin)
-	assert.True(t, resPlugin.Passed, resPlugin.Summary)
+	require.NotNil(t, resKeylessPlugin)
+	assert.False(t, resKeylessPlugin.Passed)
+	assert.Contains(t, resKeylessPlugin.Summary, "requires plugin login credentials")
 
-	// (b) Model-mapping target value passes even when ch.Models only lists the alias.
-	mappingJSON := `{"public-alias":"upstream-real-model-2026"}`
+	// (a2) Plugin-login channel WITH a valid stored credential line and matching relay route passes,
+	// but fails for incompatible async video.generate OpenAI HTTP executor.
+	credLine, err := (jsplugin.Credential{
+		Plugin:    "contract-login-plugin",
+		AccountID: "acct-1",
+	}).Line()
+	require.NoError(t, err)
+	loggedInPluginChannel := model.Channel{
+		Name:    "logged-in-plugin-channel",
+		Type:    constant.ChannelTypeTaskPlugin,
+		Status:  common.ChannelStatusEnabled,
+		Key:     credLine,
+		Models:  "plugin-chat-v1",
+		Setting: &pluginSetting,
+	}
+	require.NoError(t, model.DB.Create(&loggedInPluginChannel).Error)
+
+	resLoggedInPlugin, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: loggedInPluginChannel.Id, UpstreamModel: "plugin-chat-v1"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resLoggedInPlugin)
+	assert.True(t, resLoggedInPlugin.Passed, resLoggedInPlugin.Summary)
+
+	resPluginVideo, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: loggedInPluginChannel.Id, UpstreamModel: "plugin-chat-v1"},
+		Operation: maas.OperationVideoGenerate,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resPluginVideo)
+	assert.False(t, resPluginVideo.Passed)
+
+	// (b) Model-mapping runtime alignment: MaaS clears ContextKeyChannelModelMapping at runtime,
+	// so BOTH an unmapped target missing from ch.Models AND an alias rewritten to a different target fail,
+	// while a model directly listed in ch.Models without conflicting rewrite passes.
+	mappingJSON := `{"public-alias":"upstream-real-model-2026","direct-model":"direct-model"}`
 	mappedChannel := model.Channel{
 		Name:         "mapped-target-channel",
 		Type:         constant.ChannelTypeOpenAI,
 		Status:       common.ChannelStatusEnabled,
 		Key:          "sk-valid",
-		Models:       "public-alias",
+		Models:       "public-alias,direct-model",
 		ModelMapping: &mappingJSON,
 	}
 	require.NoError(t, model.DB.Create(&mappedChannel).Error)
 
-	resMapped, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+	resMappedTargetMissing, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
 		Binding:   maas.EndpointBinding{ChannelID: mappedChannel.Id, UpstreamModel: "upstream-real-model-2026"},
 		Operation: maas.OperationChat,
 		Scenario:  maas.DefaultScenario,
 	})
 	require.NoError(t, err)
-	require.NotNil(t, resMapped)
-	assert.True(t, resMapped.Passed, resMapped.Summary)
+	require.NotNil(t, resMappedTargetMissing)
+	assert.False(t, resMappedTargetMissing.Passed)
+
+	resMappedAliasConflict, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: mappedChannel.Id, UpstreamModel: "public-alias"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resMappedAliasConflict)
+	assert.False(t, resMappedAliasConflict.Passed)
+	assert.Contains(t, resMappedAliasConflict.Summary, "model_mapping rewrites")
+
+	resDirectModel, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: mappedChannel.Id, UpstreamModel: "direct-model"},
+		Operation: maas.OperationChat,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resDirectModel)
+	assert.True(t, resDirectModel.Passed, resDirectModel.Summary)
+
+	// (d) Custom channel without base_url fails async video.generate probe.
+	emptyBaseCustom := model.Channel{
+		Name:   "custom-no-base-url",
+		Type:   constant.ChannelTypeCustom,
+		Status: common.ChannelStatusEnabled,
+		Key:    "sk-custom",
+		Models: "sora-2",
+	}
+	require.NoError(t, model.DB.Create(&emptyBaseCustom).Error)
+	resNoBaseVideo, err := runHostBindingContractTest(context.Background(), maas.ContractTestProbeInput{
+		Binding:   maas.EndpointBinding{ChannelID: emptyBaseCustom.Id, UpstreamModel: "sora-2"},
+		Operation: maas.OperationVideoGenerate,
+		Scenario:  maas.DefaultScenario,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resNoBaseVideo)
+	assert.False(t, resNoBaseVideo.Passed)
 
 	// (c) Multi-key channel with all keys disabled fails because ch.ChannelInfo is loaded.
 	disabledMultiKey := model.Channel{
@@ -388,4 +465,153 @@ func TestMaaSModelsAndVideoRoutesEnforceRateLimitsBeforeAdmission(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestMigrateLegacyBalanceRedisAtomicReserveAndBatchUpdateIsolation(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, maas.MigrateMaaS(model.DB))
+
+	mr := miniredis.RunT(t)
+	prevRedisEnabled := common.RedisEnabled
+	prevRDB := common.RDB
+	prevSyncFreq := common.SyncFrequency
+	common.RedisEnabled = true
+	common.SyncFrequency = 60
+	common.RDB = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() {
+		_ = common.RDB.Close()
+		common.RedisEnabled = prevRedisEnabled
+		common.RDB = prevRDB
+		common.SyncFrequency = prevSyncFreq
+	})
+
+	user := model.User{
+		Username:    "legacy-migrate-redis",
+		Password:    "hashed",
+		Status:      common.UserStatusEnabled,
+		Role:        common.RoleCommonUser,
+		Group:       "default",
+		Quota:       1000,
+		AuthVersion: 1,
+	}
+	require.NoError(t, model.DB.Create(&user).Error)
+
+	ctx := context.Background()
+	tenantSvc := maas.NewTenantService(model.DB)
+	org, err := tenantSvc.CreateOrganization(ctx, user.Id, maas.CreateOrganizationInput{Name: "Migrate Redis Org"})
+	require.NoError(t, err)
+	vrecSvc := maas.NewVendorReconciliationService(model.DB, nil)
+
+	// Hydrate user cache (Quota=1000 in both SQL and Redis), then simulate a peer replica's
+	// unflushed BatchUpdate reservation of 600 quota (so Redis=400 while SQL is still 1000).
+	cached, err := model.GetUserCache(user.Id)
+	require.NoError(t, err)
+	require.Equal(t, 1000, cached.Quota)
+	cacheKey := fmt.Sprintf("user:%d", user.Id)
+	require.NoError(t, common.RDB.HIncrBy(ctx, cacheKey, "Quota", -600).Err())
+
+	// 1. Migrating 500 (> Redis 400, even though SQL still has 1000) MUST fail with ErrInsufficientFunds
+	// without double-spending peer replica's 600 reservation.
+	_, err = vrecSvc.MigrateLegacyBalance(ctx, maas.MigrateLegacyBalanceInput{
+		OrganizationID:   org.Organization.ID,
+		LegacyUserID:     int64(user.Id),
+		AmountQuota:      500,
+		FundingSource:    maas.LegacyFundingSourcePaid,
+		ResponsibleParty: "finance@example.com",
+		ActorUserID:      int64(user.Id),
+	})
+	require.ErrorIs(t, err, maas.ErrInsufficientFunds)
+
+	redisQuota, err := common.RDB.HGet(ctx, cacheKey, "Quota").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 400, redisQuota)
+	var dbUser model.User
+	require.NoError(t, model.DB.First(&dbUser, user.Id).Error)
+	assert.Equal(t, 1000, dbUser.Quota)
+
+	// 2. Migrating 300 (<= Redis 400) succeeds atomically: Redis becomes 100 (preserving peer -600!)
+	// and SQL becomes 700 (so when peer flushes -600 later, SQL becomes 100 == Redis!).
+	migRes, err := vrecSvc.MigrateLegacyBalance(ctx, maas.MigrateLegacyBalanceInput{
+		OrganizationID:   org.Organization.ID,
+		LegacyUserID:     int64(user.Id),
+		AmountQuota:      300,
+		FundingSource:    maas.LegacyFundingSourcePaid,
+		ResponsibleParty: "finance@example.com",
+		ActorUserID:      int64(user.Id),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(300), migRes.AmountQuota)
+
+	redisQuota, err = common.RDB.HGet(ctx, cacheKey, "Quota").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 100, redisQuota)
+	require.NoError(t, model.DB.First(&dbUser, user.Id).Error)
+	assert.Equal(t, 700, dbUser.Quota)
+
+	// Concurrent TryReserveUserQuota for 150 fails because Redis atomic balance is 100.
+	ok, err := model.TryReserveUserQuota(user.Id, 150)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// 3. If SQL balance is lower than stale Redis balance, SQL conditional UPDATE failure rolls back Redis reservation.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 50).Error)
+	require.NoError(t, common.RDB.HSet(ctx, cacheKey, "Quota", 200).Err())
+	_, err = vrecSvc.MigrateLegacyBalance(ctx, maas.MigrateLegacyBalanceInput{
+		OrganizationID:   org.Organization.ID,
+		LegacyUserID:     int64(user.Id),
+		AmountQuota:      150,
+		FundingSource:    maas.LegacyFundingSourceGrant,
+		ResponsibleParty: "finance@example.com",
+		ActorUserID:      int64(user.Id),
+	})
+	require.ErrorIs(t, err, maas.ErrInsufficientFunds)
+	rolledBackQuota, err := common.RDB.HGet(ctx, cacheKey, "Quota").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 200, rolledBackQuota, "failed SQL debit must roll back Redis reservation")
+}
+
+func TestExportedGlobalAPIRateLimitDynamicToggle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevEnable := common.GlobalApiRateLimitEnable
+	prevNum := common.GlobalApiRateLimitNum
+	prevDur := common.GlobalApiRateLimitDuration
+	prevRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		common.GlobalApiRateLimitEnable = prevEnable
+		common.GlobalApiRateLimitNum = prevNum
+		common.GlobalApiRateLimitDuration = prevDur
+		common.RedisEnabled = prevRedis
+	})
+
+	// Mount router while GlobalApiRateLimitEnable is FALSE (proving no eager startup capture).
+	common.GlobalApiRateLimitEnable = false
+	common.GlobalApiRateLimitNum = 1
+	common.GlobalApiRateLimitDuration = 60
+
+	eng := gin.New()
+	eng.Use(GlobalAPIRateLimit())
+	eng.GET("/ping", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	for range 3 {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+		req.RemoteAddr = "10.99.0.1:4000"
+		eng.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+
+	// Enable at runtime without recreating router -> 1st request passes, 2nd returns 429.
+	common.GlobalApiRateLimitEnable = true
+	w1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req1.RemoteAddr = "10.99.0.2:4000"
+	eng.ServeHTTP(w1, req1)
+	require.Equal(t, http.StatusOK, w1.Code)
+
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req2.RemoteAddr = "10.99.0.2:4000"
+	eng.ServeHTTP(w2, req2)
+	assert.Equal(t, http.StatusTooManyRequests, w2.Code)
 }

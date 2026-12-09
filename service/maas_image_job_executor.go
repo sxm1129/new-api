@@ -77,7 +77,9 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 
 	payload := make(map[string]any)
 	if raw := strings.TrimSpace(req.RequestBody); raw != "" {
-		_ = common.UnmarshalJsonStr(raw, &payload)
+		if err := common.UnmarshalJsonStr(raw, &payload); err != nil {
+			return nil, fmt.Errorf("%w: invalid image job request body JSON: %v", maas.ErrInvalidInput, err)
+		}
 	}
 	for _, envelopeKey := range []string{
 		"model_id",
@@ -89,6 +91,24 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 		"parent_request_id",
 	} {
 		delete(payload, envelopeKey)
+	}
+	if rawParams, hasParams := payload["parameters"]; hasParams {
+		if rawParams == nil {
+			delete(payload, "parameters")
+		} else if paramsMap, ok := rawParams.(map[string]any); ok {
+			for k := range paramsMap {
+				if strings.EqualFold(k, "n") {
+					delete(paramsMap, k)
+				}
+			}
+			if len(paramsMap) == 0 {
+				delete(payload, "parameters")
+			} else {
+				payload["parameters"] = paramsMap
+			}
+		} else {
+			return nil, fmt.Errorf("%w: parameters must be a JSON object", maas.ErrInvalidInput)
+		}
 	}
 	if upstreamModel := strings.TrimSpace(req.UpstreamModel); upstreamModel != "" {
 		payload["model"] = upstreamModel
@@ -241,6 +261,7 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 	}
 
 	actualCount, outputURLs, b64OnlyCount, b64Payloads := parseMaaSOpenAIImagePayloads(respBody)
+	promptTokens, completionTokens, imageInputTokens, imageOutputTokens := parseMaaSImageUsageTokens(respBody)
 	var outputAssets []maas.GeneratedOutputAsset
 	if len(b64Payloads) > 0 {
 		storage := maas.DefaultAssetStorage()
@@ -302,10 +323,28 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 		HTTPStatus:        resp.StatusCode,
 		LatencyMs:         latencyMs,
 		ActualImageCount:  actualCount,
+		PromptTokens:      promptTokens,
+		CompletionTokens:  completionTokens,
+		ImageInputTokens:  imageInputTokens,
+		ImageOutputTokens: imageOutputTokens,
 		OutputURLs:        outputURLs,
 		OutputBase64Count: b64OnlyCount,
 		OutputAssets:      outputAssets,
 	}, nil
+}
+
+func parseMaaSImageUsageTokens(respBody []byte) (promptTokens, completionTokens, imageInputTokens, imageOutputTokens int64) {
+	promptTokens = firstBoundedAudioTokenCount(respBody, "usage.input_tokens", "usage.prompt_tokens")
+	completionTokens = firstBoundedAudioTokenCount(respBody, "usage.output_tokens", "usage.completion_tokens")
+	imageInputTokens = firstBoundedAudioTokenCount(respBody, "usage.input_tokens_details.image_tokens", "usage.input_token_details.image_tokens", "usage.prompt_tokens_details.image_tokens")
+	imageOutputTokens = firstBoundedAudioTokenCount(respBody, "usage.output_tokens_details.image_tokens", "usage.output_token_details.image_tokens", "usage.completion_tokens_details.image_tokens")
+	if imageInputTokens > 0 && promptTokens < imageInputTokens {
+		promptTokens = imageInputTokens
+	}
+	if imageOutputTokens > 0 && completionTokens < imageOutputTokens {
+		completionTokens = imageOutputTokens
+	}
+	return promptTokens, completionTokens, imageInputTokens, imageOutputTokens
 }
 
 func randomMaaSOutputAssetSuffix() (string, error) {

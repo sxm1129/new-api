@@ -235,7 +235,11 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 
 	if service.HasMaaSAdmittedOperation(c) {
-		service.SettleMaaSAdmittedImageOperation(c, info, imageN)
+		var imgUsage *dto.Usage
+		if u, ok := usage.(*dto.Usage); ok {
+			imgUsage = u
+		}
+		service.SettleMaaSAdmittedImageOperation(c, info, imageN, imgUsage)
 		return nil
 	}
 

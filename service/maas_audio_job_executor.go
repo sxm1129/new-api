@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -81,7 +82,15 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 
 	payload := make(map[string]any)
 	if raw := strings.TrimSpace(req.RequestBody); raw != "" {
-		_ = common.UnmarshalJsonStr(raw, &payload)
+		if err := common.UnmarshalJsonStr(raw, &payload); err != nil {
+			return nil, fmt.Errorf("%w: invalid audio job request body JSON: %v", maas.ErrInvalidInput, err)
+		}
+	}
+	envelopeFormat := strings.TrimSpace(req.Format)
+	if envelopeFormat == "" {
+		if v, ok := payload["format"].(string); ok {
+			envelopeFormat = strings.TrimSpace(v)
+		}
 	}
 	for _, envelopeKey := range []string{
 		"model_id",
@@ -95,21 +104,36 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 		"input_asset_ids",
 		"idempotency_key",
 		"parent_request_id",
+		"format",
 	} {
 		delete(payload, envelopeKey)
 	}
 	if upstreamModel := strings.TrimSpace(req.UpstreamModel); upstreamModel != "" {
 		payload["model"] = upstreamModel
 	}
+	var sentTTSRunes int64
 	if req.Operation == maas.OperationAudioSynthesize {
+		rawInput, hasInput := payload["input"]
+		if !hasInput || rawInput == nil {
+			return nil, fmt.Errorf("%w: input is required for audio.synthesize", maas.ErrInvalidInput)
+		}
+		sentInput, ok := rawInput.(string)
+		if !ok || strings.TrimSpace(sentInput) == "" {
+			return nil, fmt.Errorf("%w: input must be a non-empty string for audio.synthesize", maas.ErrInvalidInput)
+		}
+		sentTTSRunes = int64(utf8.RuneCountInString(sentInput))
+		if sentTTSRunes < 1 || sentTTSRunes > maas.MaxTTSInputCharacters {
+			return nil, fmt.Errorf("%w: input length %d must be between 1 and %d characters", maas.ErrInvalidInput, sentTTSRunes, maas.MaxTTSInputCharacters)
+		}
+		delete(payload, "prompt")
 		if voice := strings.TrimSpace(req.Voice); voice != "" {
 			if _, exists := payload["voice"]; !exists {
 				payload["voice"] = voice
 			}
 		}
-		if format := strings.TrimSpace(req.Format); format != "" {
+		if envelopeFormat != "" {
 			if _, exists := payload["response_format"]; !exists {
-				payload["response_format"] = format
+				payload["response_format"] = envelopeFormat
 			}
 		}
 	}
@@ -179,8 +203,8 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 		respFmt := ""
 		if v, ok := payload["response_format"].(string); ok && strings.TrimSpace(v) != "" {
 			respFmt = strings.TrimSpace(v)
-		} else if format := strings.TrimSpace(req.Format); format != "" {
-			respFmt = format
+		} else if envelopeFormat != "" {
+			respFmt = envelopeFormat
 		}
 		if respFmt != "" {
 			_ = mw.WriteField("response_format", respFmt)
@@ -263,9 +287,7 @@ func ExecuteMaaSAudioJob(ctx context.Context, req maas.AudioJobExecutionRequest)
 	switch req.Operation {
 	case maas.OperationAudioSynthesize:
 		result.OutputAudioBytes = int64(len(respBody))
-		if req.InputCharacters > 0 {
-			result.ActualCharacters = min(req.InputCharacters, maas.MaxTTSInputCharacters)
-		}
+		result.ActualCharacters = sentTTSRunes
 		respCT := strings.TrimSpace(resp.Header.Get("Content-Type"))
 		if strings.Contains(strings.ToLower(respCT), "application/json") {
 			parseMaaSAudioUsageTokens(respBody, result)

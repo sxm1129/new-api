@@ -754,3 +754,114 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 		})
 	}
 }
+
+func TestGeminiChatEmptyCandidatesAndZeroOutputStreamFailures(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	t.Run("GeminiChatHandler returns real NewAPIError on safety block and empty candidates without direct c.JSON", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			wantStatus int
+			wantCode   types.ErrorCode
+			wantReject bool
+		}{
+			{
+				name:       "prompt safety block returns 400",
+				body:       `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":50,"totalTokenCount":50}}`,
+				wantStatus: http.StatusBadRequest,
+				wantCode:   types.ErrorCodePromptBlocked,
+				wantReject: true,
+			},
+			{
+				name:       "empty candidates without block reason returns 500 for retry/release",
+				body:       `{"candidates":[]}`,
+				wantStatus: http.StatusInternalServerError,
+				wantCode:   types.ErrorCodeEmptyResponse,
+				wantReject: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gemini-2.5-flash",
+					RelayFormat:     types.RelayFormatOpenAI,
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(120)
+
+				_, apiErr := GeminiChatHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				})
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+				assert.Equal(t, tc.wantCode, apiErr.GetErrorCode())
+				assert.Equal(t, tc.wantReject, info.PerformanceBusinessRejection)
+				assert.Empty(t, rec.Body.String(), "handler must return error to caller instead of writing c.JSON directly")
+			})
+		}
+	})
+
+	t.Run("GeminiChatStreamHandler marks stream failed and returns zero usage on zero-output failures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sse     string
+			wantErr bool
+		}{
+			{
+				name:    "corrupt JSON frame before output",
+				sse:     "data: {not-valid-json\n\n",
+				wantErr: true,
+			},
+			{
+				name:    "safety block with zero candidates",
+				sse:     "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":99,\"totalTokenCount\":99}}\n\n",
+				wantErr: false,
+			},
+			{
+				name:    "empty EOF stream without output",
+				sse:     "",
+				wantErr: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gemini-2.5-flash",
+					RelayFormat:     types.RelayFormatOpenAI,
+					IsStream:        true,
+					DisablePing:     true,
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(333)
+
+				usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.sse)),
+				})
+				if tc.wantErr {
+					require.NotNil(t, apiErr)
+				} else {
+					require.Nil(t, apiErr)
+				}
+				require.NotNil(t, usage)
+				assert.Zero(t, usage.PromptTokens)
+				assert.Zero(t, usage.CompletionTokens)
+				require.NotNil(t, info.StreamStatus)
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, ctxStatus.ResponseFailed())
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
+			})
+		}
+	})
+}

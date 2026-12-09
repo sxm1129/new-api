@@ -248,8 +248,14 @@ func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {
 	}
 }
 
-func globalAPIRateLimit() gin.HandlerFunc {
+// GlobalAPIRateLimit evaluates middleware.GlobalAPIRateLimit dynamically per request
+// so runtime option updates take effect immediately without eager startup capture.
+func GlobalAPIRateLimit() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		middleware.GlobalAPIRateLimit()(c)
 	}
+}
+
+func globalAPIRateLimit() gin.HandlerFunc {
+	return GlobalAPIRateLimit()
 }
