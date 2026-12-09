@@ -1439,10 +1439,21 @@
           },
           {
             "$ref": "#/components/parameters/KeyPathParam"
+          },
+          {
+            "name": "expected_version",
+            "in": "query",
+            "required": false,
+            "description": "CAS version of the project key when omitting the JSON request body.",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
           }
         ],
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -1736,6 +1747,15 @@
             }
           },
           {
+            "name": "developer_key",
+            "in": "query",
+            "required": false,
+            "description": "Filter by normalized developer_key (alias of developer).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/CatalogOrgScopeParam"
           },
           {
@@ -1817,6 +1837,15 @@
             "name": "developer",
             "in": "query",
             "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "developer_key",
+            "in": "query",
+            "required": false,
+            "description": "Filter by normalized developer_key (alias of developer).",
             "schema": {
               "type": "string"
             }
@@ -1941,7 +1970,7 @@
         ],
         "operationId": "C04_getCatalogModelCapabilities",
         "summary": "Get dynamic model capabilities and readiness state (anonymous published view or project preview view).",
-        "description": "Accepts anonymous requests (public published data only), SessionBearer with organization_id/project_id query scope, or ProjectKeyBearer (credential-bound scope, additionally intersected with key scopes). In P1, callable is always false.",
+        "description": "Accepts anonymous requests (public published data only), SessionBearer with organization_id/project_id query scope, or ProjectKeyBearer (credential-bound scope, additionally intersected with key scopes).",
         "security": [
           {},
           {
@@ -2219,6 +2248,15 @@
             "in": "query",
             "required": false,
             "description": "Filter by product numeric ID or opaque product public_id.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "product_public_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by opaque product public_id (prd_...).",
             "schema": {
               "type": "string"
             }
@@ -3587,15 +3625,19 @@
           "P2-Billing"
         ],
         "operationId": "B03_createOrgDeposit",
-        "summary": "Create an idempotent prepaid deposit into an organization billing account (platform admin with MaaSCatalogWrite).",
+        "summary": "Create an idempotent prepaid deposit into an organization billing account (maas.billing:write + Step-Up MFA X-Security-Proof).",
         "security": [
           {
-            "SessionBearer": []
+            "SessionBearer": [],
+            "SecurityProofHeader": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/OrgPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/XSecurityProofHeader"
           }
         ],
         "requestBody": {
@@ -3867,7 +3909,7 @@
           "P2-Admin"
         ],
         "operationId": "A08_listPriceRevisions",
-        "summary": "List sale and cost price revisions with optional filters (maas.catalog:read).",
+        "summary": "List sale and cost price revisions with optional filters (maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -3954,7 +3996,7 @@
           "P2-Admin"
         ],
         "operationId": "A09_createPriceRevision",
-        "summary": "Create a draft sale or cost price revision validated against billingexpr (maas.catalog:write).",
+        "summary": "Create a draft sale or cost price revision validated against billingexpr (maas.billing:write).",
         "security": [
           {
             "SessionBearer": []
@@ -4014,15 +4056,19 @@
           "P2-Admin"
         ],
         "operationId": "A10_publishPriceRevision",
-        "summary": "Publish a draft price revision using expected_version CAS (maas.catalog:publish).",
+        "summary": "Publish a draft price revision using expected_version CAS (maas.billing:publish + Step-Up MFA X-Security-Proof).",
         "security": [
           {
-            "SessionBearer": []
+            "SessionBearer": [],
+            "SecurityProofHeader": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/PriceRevPathParam"
+          },
+          {
+            "$ref": "#/components/parameters/XSecurityProofHeader"
           }
         ],
         "requestBody": {
@@ -4082,7 +4128,7 @@
           "P2-Admin"
         ],
         "operationId": "A11_checkAntiInversion",
-        "summary": "Evaluate sale vs. cost price revisions across boundary scenarios to detect price inversion (maas.catalog:read).",
+        "summary": "Evaluate sale vs. cost price revisions across boundary scenarios to detect price inversion (maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -4142,7 +4188,7 @@
           "P2-Admin"
         ],
         "operationId": "A12_getMarginSummary",
-        "summary": "Generate gross margin summary across organizations and models for a time window (maas.catalog:read).",
+        "summary": "Generate gross margin summary across organizations and models for a time window (maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -4213,7 +4259,7 @@
           "P2-Admin"
         ],
         "operationId": "A13_reconcileBilling",
-        "summary": "Run ledger balance reconciliation for one account or the full watchdog sweep (maas.catalog:write).",
+        "summary": "Run ledger balance reconciliation for one account or the full watchdog sweep (maas.billing:write).",
         "security": [
           {
             "SessionBearer": []
@@ -4276,7 +4322,7 @@
           "P2-Admin"
         ],
         "operationId": "A14_listStuckPayments",
-        "summary": "List payment events stuck in received or reconciliation_required states (maas.catalog:read).",
+        "summary": "List payment events stuck in received or reconciliation_required states (maas.billing:read).",
         "security": [
           {
             "SessionBearer": []
@@ -4290,7 +4336,8 @@
             "schema": {
               "type": "integer",
               "format": "int64",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 31536000
             }
           },
           {
@@ -4413,7 +4460,7 @@
           "P2-Admin"
         ],
         "operationId": "A15_replayOutboxEvent",
-        "summary": "Re-queue a dead-letter outbox event for delivery retry (maas.catalog:write).",
+        "summary": "Re-queue a dead-letter outbox event for delivery retry (maas.billing:write).",
         "security": [
           {
             "SessionBearer": []
@@ -4543,7 +4590,8 @@
         "summary": "Reconcile an outcome_unknown operation after verified upstream evidence check (maas.billing:write + Step-Up MFA X-Security-Proof).",
         "security": [
           {
-            "SessionBearer": []
+            "SessionBearer": [],
+            "SecurityProofHeader": []
           }
         ],
         "parameters": [
@@ -6457,7 +6505,8 @@
         "summary": "Approve or reject a vendor reconciliation item; approved variances write a procurement-only adjustment charge record without mutating customer sale ledgers (maas.billing:write + Step-Up MFA X-Security-Proof scope maas.billing.vendor.approve).",
         "security": [
           {
-            "SessionBearer": []
+            "SessionBearer": [],
+            "SecurityProofHeader": []
           }
         ],
         "parameters": [
@@ -6528,7 +6577,8 @@
         "summary": "Idempotently migrate a legacy user balance as an organization opening-balance entry with mandatory funding_source and responsible_party metadata (maas.billing:write + Step-Up MFA X-Security-Proof scope maas.billing.migrate).",
         "security": [
           {
-            "SessionBearer": []
+            "SessionBearer": [],
+            "SecurityProofHeader": []
           }
         ],
         "parameters": [
@@ -6629,7 +6679,7 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-Security-Proof",
-        "description": "Single-use step-up security verification proof issued strictly to verified browser sessions (PATs are explicitly denied in service/access_token_scope.go). Required for:\n- T09 (`maas.org.transfer_ownership`): exact context `{\"organization_id\": \"<org_public_id>\", \"target_user_id\": <int>}`\n- K02 (`maas.key.create`): exact context `{\"project_id\": \"<prj_public_id>\", \"name\": \"<trimmed_name>\"}`\n- P2+ A07 (`maas.catalog.publish`): exact context `{\"revision_id\": \"<rev_public_id>\"}` (not required in P1 because A07 unconditionally returns 409 pricing_not_ready)\n- P6 (`maas.billing.vendor.approve`): exact context `{\"item_id\": \"<vri_public_id>\", \"decision\": \"<approve|reject>\"}`\n- P6 (`maas.billing.migrate`): exact context `{\"organization_id\": \"<org_public_id>\", \"amount_quota\": <int>, \"legacy_user_id\": <int>, \"funding_source\": \"<legacy_paid|legacy_grant>\"}`"
+        "description": "Single-use step-up security verification proof issued strictly to verified browser sessions (PATs are explicitly denied in service/access_token_scope.go). Required for:\n- T09 (`maas.org.transfer_ownership`): exact context `{\"organization_id\": \"<org_public_id>\", \"target_user_id\": <int>}`\n- K02 (`maas.key.create`): exact context `{\"project_id\": \"<prj_public_id>\", \"name\": \"<trimmed_name>\"}`\n- A07 (`maas.catalog.publish`): exact context `{\"revision_id\": \"<rev_public_id>\"}`\n- B03 (`maas.billing.deposit`): exact context `{\"organization_id\": \"<org_public_id>\", \"amount_quota\": <int>}`\n- A10 (`maas.billing.price_publish`): exact context `{\"price_revision_id\": \"<price_rev_public_id>\"}`\n- A16 (`maas.billing.reconcile_unknown`): exact context `{\"operation_id\": \"<op_public_id>\", \"decision\": \"<confirm_failed_release|confirm_succeeded_settle>\"}`\n- P6 (`maas.billing.vendor.approve`): exact context `{\"item_id\": \"<vri_public_id>\", \"decision\": \"<approve|reject>\"}`\n- P6 (`maas.billing.migrate`): exact context `{\"organization_id\": \"<org_public_id>\", \"amount_quota\": <int>, \"legacy_user_id\": <int>, \"funding_source\": \"<legacy_paid|legacy_grant>\"}`"
       }
     },
     "parameters": {
@@ -7182,6 +7232,7 @@
           "route_not_ready",
           "evidence_not_ready",
           "pricing_not_ready",
+          "price_inversion",
           "funding_not_ready",
           "delivery_not_ready"
         ]
@@ -7289,6 +7340,7 @@
           "public_id",
           "name",
           "owner_user_id",
+          "billing_account_id",
           "status",
           "version",
           "created_at",
@@ -7312,6 +7364,11 @@
           "owner_user_id": {
             "type": "integer",
             "format": "int32"
+          },
+          "billing_account_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "status": {
             "$ref": "#/components/schemas/TenantStatus"
@@ -8164,11 +8221,8 @@
           },
           "callable": {
             "type": "boolean",
-            "enum": [
-              false
-            ],
             "example": false,
-            "description": "Always false in P1 until P2 pricing, funding, and invocation gates are satisfied."
+            "description": "True when all schema, route, evidence, pricing, funding, and delivery readiness gates are satisfied for the effective view."
           },
           "not_ready_reasons": {
             "type": "array",
@@ -8737,7 +8791,7 @@
               0,
               1
             ],
-            "description": "Explicit subsidy bypass flag for anti-inversion checks (0=disallowed, 1=approved; setting 1 requires maas.catalog:publish)."
+            "description": "Explicit subsidy bypass flag for anti-inversion checks (0=disallowed, 1=approved; setting 1 requires maas.billing:publish)."
           },
           "max_cost_per_operation": {
             "type": "integer",
@@ -9005,9 +9059,6 @@
           },
           "callable": {
             "type": "boolean",
-            "enum": [
-              false
-            ],
             "example": false
           },
           "not_ready_reasons": {
@@ -12039,6 +12090,10 @@
             "type": "integer",
             "format": "int64"
           },
+          "organization_public_id": {
+            "type": "string",
+            "maxLength": 40
+          },
           "event_type": {
             "type": "string",
             "maxLength": 48
@@ -12832,8 +12887,7 @@
       "AssetDownloadAudience": {
         "type": "string",
         "enum": [
-          "user",
-          "supplier"
+          "user"
         ],
         "default": "user"
       },
@@ -12990,7 +13044,8 @@
           "ttl_seconds": {
             "type": "integer",
             "format": "int64",
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 2592000
           }
         }
       },
@@ -13350,7 +13405,7 @@
           "operation"
         ],
         "additionalProperties": true,
-        "description": "Standardized async job creation payload supporting image.generate, image.edit, video.generate, audio.synthesize, and audio.transcribe. The total JSON request body must not exceed 56 KiB (57,344 bytes). Either model_id or model must be supplied, and idempotency_key must be supplied in either the Idempotency-Key header or request body. For video.generate jobs, duration_seconds (or seconds) bounds billable duration in seconds (1..300, or -1 for vendor-chosen duration which reserves 300s). For audio.synthesize jobs, input_characters (1..100000) bounds billable UTF-8 character count (inline text must also fit within the 56 KiB request body cap), with optional voice and format. For audio.transcribe jobs, audio_duration_seconds (or duration_seconds/seconds, 0..7200) and audio_bytes (0..26214400) bound billable audio duration/size, with optional transcript format (json, text, srt, vtt). Additional operation-specific fields are preserved in the hashed payload.",
+        "description": "Standardized async job creation payload supporting image.generate, image.edit, video.generate, audio.synthesize, and audio.transcribe. The total JSON request body must not exceed 56 KiB (57,344 bytes) and rejects duplicate billing keys under RFC 8259 / Unicode SimpleFold normalization. Either model_id or model must be supplied, and idempotency_key must be supplied in either the Idempotency-Key header or request body. For image.* jobs, image_count, n, and optional parameters.n must each be 1..10 and must not conflict when more than one is supplied. For video.generate jobs, duration_seconds (or seconds) bounds billable duration in seconds (1..300, or -1 for vendor-chosen duration which reserves 300s). For audio.synthesize jobs, non-empty input (1..100000 UTF-8 characters, fitting within the 56 KiB request body cap) is required; billable character count is derived strictly on the server from input and client-supplied input_characters is ignored. For audio.transcribe jobs, billable audio duration and byte size are derived strictly on the server from stored input_asset_ids and client-supplied audio_duration_seconds, duration_seconds, seconds, and audio_bytes are ignored. Additional operation-specific fields are preserved in the hashed payload.",
         "properties": {
           "model_id": {
             "type": "string",
@@ -13380,40 +13435,62 @@
             "maximum": 10,
             "description": "Optional alias for image_count."
           },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Optional provider-specific parameters object. For image.* jobs, optional parameters.n (1..10) is validated and must not conflict with n or image_count.",
+            "properties": {
+              "n": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 1,
+                "maximum": 10
+              }
+            }
+          },
           "duration_seconds": {
             "type": "integer",
             "format": "int32",
             "minimum": -1,
-            "maximum": 7200,
-            "description": "Requested duration in seconds: 1..300 (or -1 for vendor-chosen duration which reserves the 300s upper bound) for video.generate jobs; 0..7200 fallback alias for audio_duration_seconds on audio.transcribe jobs."
+            "maximum": 300,
+            "description": "Requested duration in seconds (1..300, or -1 for vendor-chosen duration which reserves the 300s upper bound) for video.generate jobs; ignored on audio.transcribe jobs (where metering is server-derived from stored input_asset_ids)."
           },
           "seconds": {
             "type": "integer",
             "format": "int32",
             "minimum": -1,
-            "maximum": 7200,
-            "description": "Optional alias for duration_seconds (and fallback alias for audio_duration_seconds on audio.transcribe jobs)."
+            "maximum": 300,
+            "description": "Optional alias for duration_seconds on video.generate jobs; ignored on audio.transcribe jobs."
+          },
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100000,
+            "description": "Required non-empty UTF-8 input text for audio.synthesize jobs (1..100000 UTF-8 characters; total JSON request body must not exceed 56 KiB). Billable character metering is derived strictly on the server from input."
           },
           "input_characters": {
             "type": "integer",
             "format": "int64",
             "minimum": 1,
             "maximum": 100000,
-            "description": "Billable input text length in UTF-8 characters for audio.synthesize jobs (1..100000 required for audio.synthesize; total JSON request body must not exceed 56 KiB)."
+            "deprecated": true,
+            "description": "Deprecated and ignored on POST /maas/v1/jobs: server derives billable UTF-8 character count directly from input."
           },
           "audio_duration_seconds": {
             "type": "integer",
             "format": "int64",
             "minimum": 0,
             "maximum": 7200,
-            "description": "Audio duration in seconds for audio.transcribe jobs (0..7200; when omitted or 0, estimated from audio_bytes or input_asset_ids metadata)."
+            "deprecated": true,
+            "description": "Deprecated and ignored on POST /maas/v1/jobs: server derives billable audio duration strictly from stored input_asset_ids."
           },
           "audio_bytes": {
             "type": "integer",
             "format": "int64",
             "minimum": 0,
             "maximum": 26214400,
-            "description": "Audio payload size in bytes for audio.transcribe jobs (0..26214400, i.e., 25 MiB)."
+            "deprecated": true,
+            "description": "Deprecated and ignored on POST /maas/v1/jobs: server derives billable audio size strictly from stored input_asset_ids."
           },
           "voice": {
             "type": "string",
@@ -13422,6 +13499,10 @@
           "format": {
             "type": "string",
             "description": "Optional output format identifier: audio format (for example mp3, wav, opus, flac) for audio.synthesize jobs, or transcript format (json, text, srt, vtt) for audio.transcribe jobs."
+          },
+          "response_format": {
+            "type": "string",
+            "description": "Optional alias for format."
           },
           "input_asset_ids": {
             "type": "array",

@@ -99,6 +99,8 @@ type createAssetDownloadURLRequest struct {
 	Audience string `json:"audience,omitempty"`
 }
 
+const maxAssetUploadTTLSeconds int64 = 30 * 24 * 3600
+
 // POST /maas/v1/assets/upload-intents
 func (h *assetHandler) createUploadIntent(c *gin.Context) {
 	principal, ok := h.requireAssetWritePrincipal(c)
@@ -110,7 +112,7 @@ func (h *assetHandler) createUploadIntent(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if req.TTLSeconds < 0 {
+	if req.TTLSeconds < 0 || req.TTLSeconds > maxAssetUploadTTLSeconds {
 		writeError(c, maas.ErrInvalidInput)
 		return
 	}

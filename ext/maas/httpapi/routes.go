@@ -276,6 +276,21 @@ func RegisterMaaSControlRoutes(apiRouter *gin.RouterGroup, db *gorm.DB, readyFn 
 	}
 }
 
+func dynamicGlobalAPIRateLimit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		middleware.GlobalAPIRateLimit()(c)
+	}
+}
+
+func requireProjectScopedPrincipalMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, ok := requireProjectScopedPrincipal(c); !ok {
+			return
+		}
+		c.Next()
+	}
+}
+
 // RegisterMaaSPublicRoutes mounts the MaaS public/dual-view catalog, estimate, operation, QoS,
 // asset, and job routes under /maas/v1 and installs prefix-scoped JSON 404 handling for unmatched MaaS paths.
 func RegisterMaaSPublicRoutes(router *gin.Engine, db *gorm.DB, readyFn func() bool) {
@@ -289,11 +304,11 @@ func RegisterMaaSPublicRoutes(router *gin.Engine, db *gorm.DB, readyFn func() bo
 	v1 := router.Group("/maas/v1")
 	v1.Use(RequireMaaSReady(readyFn))
 	{
-		v1.POST("/estimates", middleware.GlobalAPIRateLimit(), ResolveCatalogPrincipal(db), billingH.estimateOperation)
-		v1.GET("/operations/:operation", middleware.GlobalAPIRateLimit(), ResolveCatalogPrincipal(db), billingH.getOperation)
+		v1.POST("/estimates", dynamicGlobalAPIRateLimit(), ResolveCatalogPrincipal(db), billingH.estimateOperation)
+		v1.GET("/operations/:operation", dynamicGlobalAPIRateLimit(), ResolveCatalogPrincipal(db), billingH.getOperation)
 
 		assets := v1.Group("/assets")
-		assets.Use(middleware.GlobalAPIRateLimit())
+		assets.Use(dynamicGlobalAPIRateLimit())
 		{
 			// Signed HMAC token transfer endpoints (no Bearer required; token verifies scope/expiry/asset).
 			assets.PUT("/:asset/upload", assetH.putSignedUpload)
@@ -313,17 +328,17 @@ func RegisterMaaSPublicRoutes(router *gin.Engine, db *gorm.DB, readyFn func() bo
 		}
 
 		jobs := v1.Group("/jobs")
-		jobs.Use(middleware.GlobalAPIRateLimit(), ResolveCatalogPrincipal(db))
+		jobs.Use(dynamicGlobalAPIRateLimit(), ResolveCatalogPrincipal(db))
 		{
-			jobs.POST("", jobH.createJob)
+			jobs.POST("", requireProjectScopedPrincipalMiddleware(), middleware.ModelRequestRateLimit(), jobH.createJob)
 			jobs.GET("", jobH.listJobs)
 			jobs.GET("/:job", jobH.getJob)
 			jobs.POST("/:job/cancel", jobH.cancelJob)
-			jobs.POST("/:job/retry", jobH.retryJob)
+			jobs.POST("/:job/retry", requireProjectScopedPrincipalMiddleware(), middleware.ModelRequestRateLimit(), jobH.retryJob)
 		}
 
 		catalog := v1.Group("/catalog")
-		catalog.Use(middleware.GlobalAPIRateLimit(), ResolveCatalogPrincipal(db))
+		catalog.Use(dynamicGlobalAPIRateLimit(), ResolveCatalogPrincipal(db))
 		{
 			catalog.GET("/products", catalogH.listProducts)
 			catalog.GET("/models", catalogH.listModels)

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	contextKeyCatalogPrincipal = "maas_catalog_principal"
-	contextKeyActorUserID      = "maas_actor_user_id"
-	contextKeyActorRole        = "maas_actor_role"
+	contextKeyCatalogPrincipal       = middleware.MaaSPrincipalContextKey
+	legacyContextKeyCatalogPrincipal = "maas_catalog_principal"
+	contextKeyActorUserID            = "maas_actor_user_id"
+	contextKeyActorRole              = "maas_actor_role"
 )
 
 // RejectProjectKeyBearer rejects MaaS project keys (sk-maas_...) on control-plane routes
@@ -84,18 +85,19 @@ func RequirePlatformPermission(perm authz.Permission) gin.HandlerFunc {
 }
 
 // ResolveCatalogPrincipal resolves optional dual credentials for public catalog endpoints (C01–C04).
-// - No Authorization header -> anonymous view (principal = nil).
-// - Authorization: Bearer sk-maas_... -> real-time primary-DB project key authentication.
-// - Authorization: Bearer <dashboard_session_jwt> -> live session validation; when project_id is
-//   specified in query parameters, server-verifies org/project membership and returns a session principal.
-// - Any malformed, expired, revoked, or unsupported explicit credential (including PATs) -> 401.
+//   - No Authorization header -> anonymous view (principal = nil).
+//   - Authorization: Bearer sk-maas_... -> real-time primary-DB project key authentication.
+//   - Authorization: Bearer <dashboard_session_jwt> -> live session validation; when project_id is
+//     specified in query parameters, server-verifies org/project membership and returns a session principal.
+//   - Any malformed, expired, revoked, or unsupported explicit credential (including PATs) -> 401.
+//
 // Refresh cookies and new_api_has_session never participate in catalog authentication.
 func ResolveCatalogPrincipal(db *gorm.DB) gin.HandlerFunc {
 	keySvc := maas.NewKeyService(db)
 	return func(c *gin.Context) {
 		rawHeader := strings.TrimSpace(c.GetHeader("Authorization"))
 		if rawHeader == "" {
-			c.Set(contextKeyCatalogPrincipal, (*maas.MaaSPrincipal)(nil))
+			setCatalogPrincipalOnContext(c, nil)
 			c.Next()
 			return
 		}
@@ -115,7 +117,7 @@ func ResolveCatalogPrincipal(db *gorm.DB) gin.HandlerFunc {
 				writeError(c, err)
 				return
 			}
-			c.Set(contextKeyCatalogPrincipal, principal)
+			setCatalogPrincipalOnContext(c, principal)
 			c.Next()
 			return
 		}
@@ -134,7 +136,7 @@ func ResolveCatalogPrincipal(db *gorm.DB) gin.HandlerFunc {
 		orgPubID := strings.TrimSpace(c.Query("organization_id"))
 		projPubID := strings.TrimSpace(c.Query("project_id"))
 		if orgPubID == "" && projPubID == "" {
-			c.Set(contextKeyCatalogPrincipal, (*maas.MaaSPrincipal)(nil))
+			setCatalogPrincipalOnContext(c, nil)
 			c.Next()
 			return
 		}
@@ -198,7 +200,7 @@ func ResolveCatalogPrincipal(db *gorm.DB) gin.HandlerFunc {
 			OrganizationID: org.ID,
 			ProjectID:      proj.ID,
 		}
-		c.Set(contextKeyCatalogPrincipal, principal)
+		setCatalogPrincipalOnContext(c, principal)
 		c.Next()
 	}
 }
@@ -213,13 +215,39 @@ func actorUserIDFromContext(c *gin.Context) int {
 	return 0
 }
 
+func setCatalogPrincipalOnContext(c *gin.Context, principal *maas.MaaSPrincipal) {
+	if c == nil {
+		return
+	}
+	if principal == nil {
+		c.Set(contextKeyCatalogPrincipal, nil)
+		c.Set(legacyContextKeyCatalogPrincipal, nil)
+		return
+	}
+	c.Set(contextKeyCatalogPrincipal, principal)
+	c.Set(legacyContextKeyCatalogPrincipal, principal)
+}
+
 func catalogPrincipalFromContext(c *gin.Context) *maas.MaaSPrincipal {
-	val, exists := c.Get(contextKeyCatalogPrincipal)
+	if p, ok := middleware.MaaSPrincipalFromContext(c); ok {
+		return p
+	}
+	if c == nil {
+		return nil
+	}
+	val, exists := c.Get(legacyContextKeyCatalogPrincipal)
 	if !exists || val == nil {
 		return nil
 	}
-	p, _ := val.(*maas.MaaSPrincipal)
-	return p
+	switch p := val.(type) {
+	case *maas.MaaSPrincipal:
+		return p
+	case maas.MaaSPrincipal:
+		cp := p
+		return &cp
+	default:
+		return nil
+	}
 }
 
 func extractStrictBearerToken(header string) (string, bool) {

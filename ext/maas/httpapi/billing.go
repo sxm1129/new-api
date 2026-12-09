@@ -397,7 +397,8 @@ func (h *billingHandler) createOrgDeposit(c *gin.Context) {
 	}
 	sourceAmount := strings.TrimSpace(req.SourceAmount)
 	chargeRef := strings.TrimSpace(req.ChargeRef)
-	eventType := strings.TrimSpace(req.EventType)
+	rawEventType := strings.TrimSpace(req.EventType)
+	eventType := rawEventType
 	if eventType == "" && provider != "" {
 		eventType = maas.BillingOpTypeDeposit
 	}
@@ -479,7 +480,15 @@ func (h *billingHandler) createOrgDeposit(c *gin.Context) {
 				return
 			}
 			if peErr == nil {
-				if pe.OrganizationID != org.ID || pe.AmountQuota != req.AmountQuota || pe.EventType != eventType {
+				if rawEventType == "" && pe.EventType != "" &&
+					pe.EventType != maas.BillingOpTypeAdjustment &&
+					pe.EventType != maas.BillingOpTypeChargeback &&
+					!strings.HasPrefix(pe.EventType, "charge.refund") &&
+					!strings.HasPrefix(pe.EventType, "charge.dispute") {
+					eventType = pe.EventType
+				}
+				recoverableZeroFailed := pe.State == maas.PaymentEventStateFailed && pe.AmountQuota == 0 && req.AmountQuota > 0
+				if pe.OrganizationID != org.ID || (!recoverableZeroFailed && pe.AmountQuota != req.AmountQuota) || pe.EventType != eventType {
 					writeError(c, maas.ErrBillingIntentMismatch)
 					return
 				}
@@ -874,10 +883,11 @@ func (h *billingHandler) reconcileBilling(c *gin.Context) {
 
 // GET /api/maas/v1/admin/billing/stuck-payments
 func (h *billingHandler) listStuckPayments(c *gin.Context) {
+	const maxStuckPaymentOlderThanSeconds int64 = 365 * 24 * 3600
 	var olderThan time.Duration
 	if rawSec := strings.TrimSpace(c.Query("older_than_seconds")); rawSec != "" {
 		v, err := strconv.ParseInt(rawSec, 10, 64)
-		if err != nil || v <= 0 {
+		if err != nil || v <= 0 || v > maxStuckPaymentOlderThanSeconds {
 			writeError(c, maas.ErrInvalidInput)
 			return
 		}
@@ -899,9 +909,42 @@ func (h *billingHandler) listStuckPayments(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	type adminStuckPaymentItem struct {
+		maas.PaymentEvent
+		OrganizationPublicID string `json:"organization_public_id,omitempty"`
+	}
+	orgIDSet := make(map[int64]struct{}, len(events))
+	orgIDs := make([]int64, 0, len(events))
+	for i := range events {
+		if events[i].OrganizationID > 0 {
+			if _, seen := orgIDSet[events[i].OrganizationID]; !seen {
+				orgIDSet[events[i].OrganizationID] = struct{}{}
+				orgIDs = append(orgIDs, events[i].OrganizationID)
+			}
+		}
+	}
+	orgPublicByID := make(map[int64]string, len(orgIDs))
+	if len(orgIDs) > 0 && h.db != nil {
+		var orgs []maas.Organization
+		if err := h.db.WithContext(c.Request.Context()).
+			Select("id", "public_id").
+			Where("id IN ?", orgIDs).
+			Find(&orgs).Error; err == nil {
+			for i := range orgs {
+				orgPublicByID[orgs[i].ID] = orgs[i].PublicID
+			}
+		}
+	}
+	items := make([]adminStuckPaymentItem, len(events))
+	for i := range events {
+		items[i] = adminStuckPaymentItem{
+			PaymentEvent:         events[i],
+			OrganizationPublicID: orgPublicByID[events[i].OrganizationID],
+		}
+	}
 	writeSuccess(c, http.StatusOK, map[string]any{
-		"items": events,
-		"total": int64(len(events)),
+		"items": items,
+		"total": int64(len(items)),
 	})
 }
 

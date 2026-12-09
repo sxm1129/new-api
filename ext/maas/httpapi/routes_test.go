@@ -3,9 +3,11 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,13 +15,16 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/maas"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -44,6 +49,8 @@ type testEnvelope struct {
 func setupHTTPAPITest(t *testing.T, opts ...ControlRouteOptions) *testEnv {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
 
 	prevDB := model.DB
 	prevLogDB := model.LOG_DB
@@ -177,6 +184,43 @@ func (e *testEnv) doJSON(t *testing.T, method, path, bearer string, headers map[
 		_ = common.Unmarshal(rec.Body.Bytes(), &env)
 	}
 	return rec, env
+}
+
+func (e *testEnv) doRawJSON(t *testing.T, method, path, bearer string, headers map[string]string, rawBody string) (*httptest.ResponseRecorder, testEnvelope) {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.engine.ServeHTTP(rec, req)
+	var env testEnvelope
+	if len(rec.Body.Bytes()) > 0 {
+		_ = common.Unmarshal(rec.Body.Bytes(), &env)
+	}
+	return rec, env
+}
+
+func buildTestWAVBytes(pcmBytes int) []byte {
+	buf := make([]byte, 44+pcmBytes)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+pcmBytes))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 1)
+	binary.LittleEndian.PutUint32(buf[24:28], 16000)
+	binary.LittleEndian.PutUint32(buf[28:32], 32000)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(pcmBytes))
+	return buf
 }
 
 func TestMaaSControlPlaneAndCatalogEndToEnd(t *testing.T) {
@@ -2882,25 +2926,28 @@ func TestMaaSP5AudioJobsCreateReplayAndRetrieve(t *testing.T) {
 	key1 := createKey("p5-key-1")
 	key2 := createKey("p5-key-2")
 
-	// 1. audio.synthesize: reject out-of-bounds input_characters (400), accept valid (201), replay (200).
+	// 1. audio.synthesize: reject missing/empty input (400), ignore spoofed input_characters, accept valid input (201), replay (200).
 	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", key1.RawKey, map[string]string{
-		"Idempotency-Key": "p5-tts-bad-chars",
+		"Idempotency-Key": "p5-tts-missing-input",
 	}, map[string]any{
 		"model_id":         "p5-audio-1",
 		"operation":        maas.OperationAudioSynthesize,
-		"input_characters": maas.MaxTTSInputCharacters + 1,
+		"input_characters": 1200,
 		"voice":            "alloy",
 		"format":           "mp3",
 	})
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Equal(t, "invalid_input", envResp.Code)
 
+	ttsText := strings.Repeat("你a", 600) // 1200 UTF-8 runes (2400 bytes)
+	require.Equal(t, 1200, utf8.RuneCountInString(ttsText))
 	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", key1.RawKey, map[string]string{
 		"Idempotency-Key": "p5-tts-job-1",
 	}, map[string]any{
 		"model_id":         "p5-audio-1",
 		"operation":        maas.OperationAudioSynthesize,
-		"input_characters": 1200,
+		"input":            ttsText,
+		"input_characters": 1, // untrusted client spoof ignored
 		"voice":            "alloy",
 		"format":           "mp3",
 	})
@@ -2910,13 +2957,16 @@ func TestMaaSP5AudioJobsCreateReplayAndRetrieve(t *testing.T) {
 	require.NotEmpty(t, ttsJob.ID)
 	assert.Equal(t, maas.OperationAudioSynthesize, ttsJob.OperationType)
 	assert.False(t, ttsJob.Replayed)
+	// 1200 runes * $0.000015 * 500,000 quota/USD (ceil) >= 9,000 quota (NOT spoofed 1 rune = 8 quota).
+	assert.GreaterOrEqual(t, ttsJob.MaxChargeQuota, int64(9000))
 
 	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", key1.RawKey, map[string]string{
 		"Idempotency-Key": "p5-tts-job-1",
 	}, map[string]any{
 		"model_id":         "p5-audio-1",
 		"operation":        maas.OperationAudioSynthesize,
-		"input_characters": 1200,
+		"input":            ttsText,
+		"input_characters": 1,
 		"voice":            "alloy",
 		"format":           "mp3",
 	})
@@ -2926,25 +2976,36 @@ func TestMaaSP5AudioJobsCreateReplayAndRetrieve(t *testing.T) {
 	assert.Equal(t, ttsJob.ID, ttsReplay.ID)
 	assert.True(t, ttsReplay.Replayed)
 
-	// 2. audio.transcribe: reject out-of-bounds duration (400), accept valid (201).
-	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", key1.RawKey, map[string]string{
-		"Idempotency-Key": "p5-asr-bad-dur",
-	}, map[string]any{
-		"model_id":               "p5-audio-1",
-		"operation":              maas.OperationAudioTranscribe,
-		"audio_duration_seconds": maas.MaxASRAudioDurationSeconds + 1,
-		"format":                 "json",
+	// 2. audio.transcribe: upload a ready WAV asset (90s metadata) and verify spoofed client audio_duration_seconds=1 is ignored.
+	wavBytes := buildTestWAVBytes(64000)
+	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/assets/upload-intents", key1.RawKey, nil, map[string]any{
+		"kind":       maas.AssetKindInput,
+		"mime_type":  "audio/wav",
+		"size_bytes": len(wavBytes),
 	})
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Equal(t, "invalid_input", envResp.Code)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var asrIntent maas.UploadIntentView
+	require.NoError(t, common.Unmarshal(envResp.Data, &asrIntent))
+
+	putReq := httptest.NewRequest(http.MethodPut, asrIntent.UploadURL, bytes.NewReader(wavBytes))
+	putReq.Header.Set("Content-Type", "audio/wav")
+	putRec := httptest.NewRecorder()
+	env.engine.ServeHTTP(putRec, putReq)
+	require.Equal(t, http.StatusOK, putRec.Code)
+
+	rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/assets/"+asrIntent.Asset.PublicID+"/complete", key1.RawKey, nil, map[string]any{
+		"duration_ms": 90_000,
+	})
+	require.Equal(t, http.StatusOK, rec.Code)
 
 	rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", key1.RawKey, map[string]string{
 		"Idempotency-Key": "p5-asr-job-1",
 	}, map[string]any{
 		"model_id":               "p5-audio-1",
 		"operation":              maas.OperationAudioTranscribe,
-		"audio_duration_seconds": 90,
-		"audio_bytes":            1_440_000,
+		"input_asset_ids":        []string{asrIntent.Asset.PublicID},
+		"audio_duration_seconds": 1, // untrusted client spoof ignored
+		"audio_bytes":            1, // untrusted client spoof ignored
 		"format":                 "json",
 	})
 	require.Equal(t, http.StatusCreated, rec.Code)
@@ -2953,6 +3014,8 @@ func TestMaaSP5AudioJobsCreateReplayAndRetrieve(t *testing.T) {
 	require.NotEmpty(t, asrJob.ID)
 	assert.Equal(t, maas.OperationAudioTranscribe, asrJob.OperationType)
 	assert.False(t, asrJob.Replayed)
+	// Derived from stored asset (90s -> 4,500 quota), never 1s (50 quota).
+	assert.GreaterOrEqual(t, asrJob.MaxChargeQuota, int64(4500))
 
 	// 3. GET /maas/v1/jobs/:job succeeds for key1 (with ETag/poll headers) and returns 404 for key2.
 	for _, job := range []maas.JobView{ttsJob, asrJob} {
@@ -4958,5 +5021,426 @@ func TestGA9APISecurityAndContractRegressions(t *testing.T) {
 
 		membersDelDesc := paths["/api/maas/v1/organizations/{org}/members/{user}"].(map[string]any)["delete"].(map[string]any)["description"].(string)
 		assert.Contains(t, membersDelDesc, "self-leave")
+	})
+}
+
+func TestOpenAPISlice4ParityAndHTTPAPIRegressions(t *testing.T) {
+	t.Run("OpenAPI maas.json Slice 4 contract parity", func(t *testing.T) {
+		raw, err := os.ReadFile("../../../docs/openapi/maas.json")
+		require.NoError(t, err)
+		var doc map[string]any
+		require.NoError(t, common.Unmarshal(raw, &doc))
+
+		components := doc["components"].(map[string]any)
+		schemas := components["schemas"].(map[string]any)
+		paths := doc["paths"].(map[string]any)
+
+		// 1. ModelCapabilitiesView.callable & RevisionReadinessResult.callable: boolean with no enum:[false].
+		mcvCallable := schemas["ModelCapabilitiesView"].(map[string]any)["properties"].(map[string]any)["callable"].(map[string]any)
+		assert.Equal(t, "boolean", mcvCallable["type"])
+		assert.NotContains(t, mcvCallable, "enum")
+
+		rrrCallable := schemas["RevisionReadinessResult"].(map[string]any)["properties"].(map[string]any)["callable"].(map[string]any)
+		assert.Equal(t, "boolean", rrrCallable["type"])
+		assert.NotContains(t, rrrCallable, "enum")
+
+		// 2. ReadinessReasonCode includes price_inversion.
+		reasonEnums := schemas["ReadinessReasonCode"].(map[string]any)["enum"].([]any)
+		assert.Contains(t, reasonEnums, "price_inversion")
+
+		// 3. All 5 Step-Up endpoints include SecurityProofHeader in security and XSecurityProofHeader in parameters.
+		stepUpRoutes := []string{
+			"/api/maas/v1/admin/organizations/{org}/billing/deposits",
+			"/api/maas/v1/admin/price-revisions/{price_rev}/publish",
+			"/api/maas/v1/admin/operations/{operation}/reconcile-unknown",
+			"/api/maas/v1/admin/vendor-reconciliation/items/{item}/approve",
+			"/api/maas/v1/admin/organizations/{org}/billing/migrate-legacy-balance",
+		}
+		for _, route := range stepUpRoutes {
+			postObj := paths[route].(map[string]any)["post"].(map[string]any)
+			sec := postObj["security"].([]any)[0].(map[string]any)
+			assert.Contains(t, sec, "SessionBearer", route)
+			assert.Contains(t, sec, "SecurityProofHeader", route)
+
+			params := postObj["parameters"].([]any)
+			hasProofHeader := false
+			for _, p := range params {
+				if pMap, ok := p.(map[string]any); ok && pMap["$ref"] == "#/components/parameters/XSecurityProofHeader" {
+					hasProofHeader = true
+				}
+			}
+			assert.True(t, hasProofHeader, "missing XSecurityProofHeader parameter on %s", route)
+		}
+
+		// 4. All 9 /admin/ billing routes specify maas.billing:read/write/publish (no maas.catalog:* or MaaSCatalogWrite).
+		billingPermChecks := []struct {
+			path     string
+			method   string
+			expected string
+		}{
+			{"/api/maas/v1/admin/organizations/{org}/billing/deposits", "post", "maas.billing:write"},
+			{"/api/maas/v1/admin/price-revisions", "get", "maas.billing:read"},
+			{"/api/maas/v1/admin/price-revisions", "post", "maas.billing:write"},
+			{"/api/maas/v1/admin/price-revisions/{price_rev}/publish", "post", "maas.billing:publish"},
+			{"/api/maas/v1/admin/price-revisions/anti-inversion-check", "post", "maas.billing:read"},
+			{"/api/maas/v1/admin/billing/margin-summary", "get", "maas.billing:read"},
+			{"/api/maas/v1/admin/billing/reconcile", "post", "maas.billing:write"},
+			{"/api/maas/v1/admin/billing/stuck-payments", "get", "maas.billing:read"},
+			{"/api/maas/v1/admin/outbox/{event_id}/replay", "post", "maas.billing:write"},
+		}
+		for _, tc := range billingPermChecks {
+			summary := paths[tc.path].(map[string]any)[tc.method].(map[string]any)["summary"].(string)
+			assert.Contains(t, summary, tc.expected, "%s %s", tc.method, tc.path)
+			assert.NotContains(t, summary, "maas.catalog", "%s %s", tc.method, tc.path)
+			assert.NotContains(t, summary, "MaaSCatalog", "%s %s", tc.method, tc.path)
+		}
+
+		// 5. AssetDownloadAudience excludes "supplier", Organization includes billing_account_id.
+		audEnums := schemas["AssetDownloadAudience"].(map[string]any)["enum"].([]any)
+		assert.Equal(t, []any{"user"}, audEnums)
+
+		orgProps := schemas["Organization"].(map[string]any)["properties"].(map[string]any)
+		require.Contains(t, orgProps, "billing_account_id")
+		assert.Equal(t, "int64", orgProps["billing_account_id"].(map[string]any)["format"])
+
+		// 6. Query params product_public_id, developer_key, expected_version.
+		hasParamName := func(path, method, paramName string) bool {
+			for _, p := range paths[path].(map[string]any)[method].(map[string]any)["parameters"].([]any) {
+				if pMap, ok := p.(map[string]any); ok && pMap["name"] == paramName {
+					return true
+				}
+			}
+			return false
+		}
+		assert.True(t, hasParamName("/api/maas/v1/admin/catalog-models", "get", "product_public_id"))
+		assert.True(t, hasParamName("/maas/v1/catalog/products", "get", "developer_key"))
+		assert.True(t, hasParamName("/maas/v1/catalog/models", "get", "developer_key"))
+		assert.True(t, hasParamName("/api/maas/v1/projects/{project}/keys/{key}", "delete", "expected_version"))
+
+		// 7. CreateJobInput documents input, parameters.n, and server-derived TTS/ASR metering.
+		cji := schemas["CreateJobInput"].(map[string]any)
+		cjiProps := cji["properties"].(map[string]any)
+		require.Contains(t, cjiProps, "input")
+		require.Contains(t, cjiProps, "parameters")
+		assert.Contains(t, cji["description"].(string), "server")
+	})
+
+	t.Run("HTTPAPI duplicate-key scan, parameters.n, rate limits, context key, deposit recovery, TTL/older_than bounds, admin rename, and policy list", func(t *testing.T) {
+		env := setupHTTPAPITest(t)
+		_, rootToken, rootIdentity := env.createUserAndSession(t, "s4-root", common.RoleRootUser)
+		_, ownerToken, ownerIdentity := env.createUserAndSession(t, "s4-owner", common.RoleAdminUser)
+		adminUser, adminToken, _ := env.createUserAndSession(t, "s4-org-admin", common.RoleCommonUser)
+
+		prevGlobalEnable := common.GlobalApiRateLimitEnable
+		prevGlobalNum := common.GlobalApiRateLimitNum
+		prevGlobalDur := common.GlobalApiRateLimitDuration
+		prevModelEnable := setting.ModelRequestRateLimitEnabled
+		prevModelCount := setting.ModelRequestRateLimitCount
+		prevModelSucc := setting.ModelRequestRateLimitSuccessCount
+		prevModelDur := setting.ModelRequestRateLimitDurationMinutes
+		t.Cleanup(func() {
+			common.GlobalApiRateLimitEnable = prevGlobalEnable
+			common.GlobalApiRateLimitNum = prevGlobalNum
+			common.GlobalApiRateLimitDuration = prevGlobalDur
+			setting.ModelRequestRateLimitEnabled = prevModelEnable
+			setting.ModelRequestRateLimitCount = prevModelCount
+			setting.ModelRequestRateLimitSuccessCount = prevModelSucc
+			setting.ModelRequestRateLimitDurationMinutes = prevModelDur
+		})
+
+		// Create org + project + deposit + org admin member.
+		rec, envResp := env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations", ownerToken, nil, map[string]any{"name": "Slice4 Org"})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var org orgSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &org))
+
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/members", ownerToken, nil, map[string]any{
+			"user_id": adminUser.Id,
+			"role":    maas.OrgRoleAdmin,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Org admin rename with unchanged status ("active") succeeds (200); changing status fails (403).
+		rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/organizations/"+org.PublicID, adminToken, nil, map[string]any{
+			"name":             "Slice4 Org Renamed",
+			"status":           maas.StatusActive,
+			"expected_version": org.Version,
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NoError(t, common.Unmarshal(envResp.Data, &org))
+		assert.Equal(t, "Slice4 Org Renamed", org.Name)
+
+		rec, _ = env.doJSON(t, http.MethodPatch, "/api/maas/v1/organizations/"+org.PublicID, adminToken, nil, map[string]any{
+			"name":             "Slice4 Hijack Status",
+			"status":           maas.StatusSuspended,
+			"expected_version": org.Version,
+		})
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/organizations/"+org.PublicID+"/projects", ownerToken, nil, map[string]any{"name": "Slice4 Proj"})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var proj projectSummary
+		require.NoError(t, common.Unmarshal(envResp.Data, &proj))
+
+		depProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingDeposit, service.MaaSBillingDepositContext{
+			OrganizationID: org.PublicID,
+			AmountQuota:    2_000_000,
+		})
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, map[string]string{
+			"X-Security-Proof": depProof,
+		}, map[string]any{"business_key": "s4-seed-dep", "amount_quota": 2_000_000, "currency": "USD"})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Failed PaymentEvent with AmountQuota=0 passes createOrgDeposit pre-check (reaches SECURITY_PROOF_REQUIRED instead of 409).
+		require.NoError(t, env.db.Create(&maas.PaymentEvent{
+			Provider:        "stripe",
+			ProviderEventID: "evt_s4_failed_zero",
+			OrganizationID:  org.ID,
+			EventType:       "checkout.session.completed",
+			AmountQuota:     0,
+			Currency:        "USD",
+			State:           maas.PaymentEventStateFailed,
+			CreatedAt:       time.Now().Unix(),
+			UpdatedAt:       time.Now().Unix(),
+		}).Error)
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, nil, map[string]any{
+			"business_key":      "stripe:deposit:evt_s4_failed_zero",
+			"amount_quota":      500_000,
+			"currency":          "USD",
+			"provider":          "stripe",
+			"provider_event_id": "evt_s4_failed_zero",
+		})
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Contains(t, rec.Body.String(), "SECURITY_PROOF_REQUIRED")
+
+		// Stuck received PaymentEvent with AmountQuota > 0 recovers cleanly when event_type is omitted.
+		require.NoError(t, env.db.Create(&maas.PaymentEvent{
+			Provider:        "stripe",
+			ProviderEventID: "evt_s4_received_ok",
+			OrganizationID:  org.ID,
+			EventType:       "checkout.session.completed",
+			AmountQuota:     500_000,
+			Currency:        "USD",
+			State:           maas.PaymentEventStateReceived,
+			CreatedAt:       time.Now().Unix() - 600,
+			UpdatedAt:       time.Now().Unix() - 600,
+		}).Error)
+		recProof := issueProof(t, rootIdentity, service.VerificationScopeMaaSBillingDeposit, service.MaaSBillingDepositContext{
+			OrganizationID: org.PublicID,
+			AmountQuota:    500_000,
+		})
+		rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/admin/organizations/"+org.PublicID+"/billing/deposits", rootToken, map[string]string{
+			"X-Security-Proof": recProof,
+		}, map[string]any{
+			"business_key":      "stripe:deposit:evt_s4_received_ok",
+			"amount_quota":      500_000,
+			"currency":          "USD",
+			"provider":          "stripe",
+			"provider_event_id": "evt_s4_received_ok",
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		// Publish an image.generate model + policy + key.
+		catSvc := maas.NewCatalogService(env.db)
+		pricingSvc := maas.NewPricingService(env.db, nil)
+		prod, err := catSvc.CreateProduct(t.Context(), maas.CreateProductInput{ProductKey: "s4-img-prod", Name: "S4 Img", DeveloperKey: "openai", Status: maas.CatalogStatusActive})
+		require.NoError(t, err)
+		mdl, err := catSvc.CreateCatalogModel(t.Context(), maas.CreateCatalogModelInput{PublicModelID: "s4-image-1", ProductID: prod.ID, Visibility: maas.VisibilityPublic, Status: maas.CatalogStatusActive})
+		require.NoError(t, err)
+		imgSchema := `{"modalities":["image"],"operations":[{"operation":"image.generate","scenario":"image_generation","input_modalities":["text"],"output_modalities":["image"]}]}`
+		rev, err := catSvc.CreateRevision(t.Context(), mdl.PublicID, maas.CreateRevisionInput{Revision: "v1", CapabilitySchema: imgSchema, SchemaVersion: 1})
+		require.NoError(t, err)
+		sp, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{Kind: maas.PriceKindSale, TargetType: maas.PriceTargetModelRevision, TargetID: rev.ID, Revision: "s1", Currency: "USD", Unit: "task", RoundingMode: maas.RoundingModeCeil, Expression: `tier("base", image_count * 0.04)`})
+		require.NoError(t, err)
+		sp, err = pricingSvc.PublishPriceRevision(t.Context(), sp.PublicID, sp.Version)
+		require.NoError(t, err)
+		rev, err = catSvc.UpdateOrValidateRevision(t.Context(), rev.PublicID, maas.UpdateRevisionInput{SalePriceRevisionID: &sp.ID, Validate: true, ExpectedVersion: rev.Version})
+		require.NoError(t, err)
+		bnd, err := catSvc.CreateBinding(t.Context(), rev.PublicID, maas.CreateBindingInput{OperationScenarios: []maas.OperationScenario{{Operation: maas.OperationImageGenerate, Scenario: "image_generation"}}, ChannelID: 9, UpstreamModel: "gpt-image-1", Protocol: "openai_image", Status: maas.CatalogStatusActive})
+		require.NoError(t, err)
+		cp, err := pricingSvc.CreatePriceRevision(t.Context(), maas.CreatePriceRevisionInput{Kind: maas.PriceKindCost, TargetType: maas.PriceTargetEndpointBinding, TargetID: bnd.ID, Revision: "c1", Currency: "USD", Unit: "task", RoundingMode: maas.RoundingModeCeil, Expression: `tier("base", image_count * 0.02)`})
+		require.NoError(t, err)
+		cp, err = pricingSvc.PublishPriceRevision(t.Context(), cp.PublicID, cp.Version)
+		require.NoError(t, err)
+		bnd, err = catSvc.UpdateBinding(t.Context(), bnd.PublicID, maas.UpdateBindingInput{CostPriceRevisionID: &cp.ID, ExpectedVersion: bnd.Version})
+		require.NoError(t, err)
+		nowUnix := time.Now().Unix()
+		require.NoError(t, env.db.Create(&maas.CapabilityVerification{BindingID: bnd.ID, Operation: maas.OperationImageGenerate, Scenario: "image_generation", EvidenceKind: maas.EvidenceKindContractTest, EvidenceRef: "s4", ContractHash: rev.SchemaHash, ConfigFingerprint: bnd.ConfigFingerprint, Result: maas.VerificationResultPassed, VerifiedAt: nowUnix - 5, ExpiresAt: nowUnix + 3600, CreatedAt: nowUnix}).Error)
+		_, err = catSvc.PublishRevisionWithCAS(t.Context(), rev.PublicID, rev.Version)
+		require.NoError(t, err)
+
+		rec, _ = env.doJSON(t, http.MethodPut, "/api/maas/v1/projects/"+proj.PublicID+"/model-policies/"+mdl.PublicID, ownerToken, nil, map[string]any{
+			"status":              maas.StatusActive,
+			"operation_scenarios": []map[string]string{{"operation": maas.OperationImageGenerate, "scenario": "image_generation"}},
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		keyProof := issueProof(t, ownerIdentity, service.VerificationScopeMaaSKeyCreate, service.MaaSKeyCreateContext{ProjectID: proj.PublicID, Name: "s4-key"})
+		rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/projects/"+proj.PublicID+"/keys", ownerToken, map[string]string{"X-Security-Proof": keyProof}, map[string]any{
+			"name":   "s4-key",
+			"scopes": []map[string]any{{"model_id": mdl.PublicID, "operation_scenarios": []map[string]string{{"operation": maas.OperationImageGenerate, "scenario": "image_generation"}}}},
+		})
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var pkey maas.CreateProjectKeyResult
+		require.NoError(t, common.Unmarshal(envResp.Data, &pkey))
+
+		// ResolveCatalogPrincipal context key consistency with middleware.MaaSPrincipalFromContext.
+		probeEngine := gin.New()
+		probeEngine.GET("/probe", ResolveCatalogPrincipal(env.db), func(c *gin.Context) {
+			p, ok := middleware.MaaSPrincipalFromContext(c)
+			if !ok || p == nil {
+				c.JSON(http.StatusOK, gin.H{"has_principal": false})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"has_principal": true, "kind": p.Kind, "project_id": p.ProjectID})
+		})
+		for _, tc := range []struct {
+			path, token string
+			want        bool
+		}{
+			{"/probe", "", false},
+			{"/probe", pkey.RawKey, true},
+			{"/probe?project_id=" + proj.PublicID, ownerToken, true},
+		} {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.token != "" {
+				r.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			w := httptest.NewRecorder()
+			probeEngine.ServeHTTP(w, r)
+			require.Equal(t, http.StatusOK, w.Code)
+			if tc.want {
+				assert.Contains(t, w.Body.String(), `"has_principal":true`)
+			} else {
+				assert.Contains(t, w.Body.String(), `"has_principal":false`)
+			}
+		}
+
+		// RFC 8259 duplicate-key & parameters.n checks on POST /maas/v1/jobs.
+		badJobPayloads := []string{
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","n":1,"N":4}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","n":1,"\u006e":4}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","seconds":5,"\u017feconds":10}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","parameters":{"n":1,"N":4}}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","parameters":[1,2]}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","parameters":{"n":0}}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","parameters":{"n":11}}`,
+			`{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","n":1,"parameters":{"n":4}}`,
+		}
+		for i, payload := range badJobPayloads {
+			rec, envResp = env.doRawJSON(t, http.MethodPost, "/maas/v1/jobs", pkey.RawKey, map[string]string{
+				"Idempotency-Key": fmt.Sprintf("s4-bad-job-%d", i),
+			}, payload)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "payload #%d", i)
+			assert.Equal(t, "invalid_input", envResp.Code, "payload #%d", i)
+		}
+
+		// Valid parameters.n=4 reserves 4 images (4 * $0.04 * 500,000 = 80,000 quota).
+		rec, envResp = env.doRawJSON(t, http.MethodPost, "/maas/v1/jobs", pkey.RawKey, map[string]string{
+			"Idempotency-Key": "s4-params-n-4",
+		}, `{"model_id":"s4-image-1","operation":"image.generate","scenario":"image_generation","parameters":{"n":4}}`)
+		require.Equal(t, http.StatusCreated, rec.Code)
+		var imgJob maas.JobView
+		require.NoError(t, common.Unmarshal(envResp.Data, &imgJob))
+		assert.Equal(t, int64(80_000), imgJob.MaxChargeQuota)
+
+		// TTL bounds on POST /maas/v1/assets/upload-intents (no int64 overflow).
+		for _, badTTL := range []int64{-1, 30*24*3600 + 1, math.MaxInt64} {
+			rec, envResp = env.doJSON(t, http.MethodPost, "/maas/v1/assets/upload-intents", pkey.RawKey, nil, map[string]any{
+				"mime_type":   "image/png",
+				"size_bytes":  16,
+				"ttl_seconds": badTTL,
+			})
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "ttl=%d", badTTL)
+			assert.Equal(t, "invalid_input", envResp.Code, "ttl=%d", badTTL)
+		}
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/assets/upload-intents", pkey.RawKey, nil, map[string]any{
+			"mime_type":   "image/png",
+			"size_bytes":  16,
+			"ttl_seconds": int64(30 * 24 * 3600),
+		})
+		assert.Equal(t, http.StatusCreated, rec.Code)
+
+		// older_than_seconds bounds on GET /api/maas/v1/admin/billing/stuck-payments.
+		for _, badSec := range []string{"-1", "0", "31536001", "9223372036854775807"} {
+			rec, envResp = env.doJSON(t, http.MethodGet, "/api/maas/v1/admin/billing/stuck-payments?older_than_seconds="+badSec, rootToken, nil, nil)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "older_than_seconds=%s", badSec)
+			assert.Equal(t, "invalid_input", envResp.Code, "older_than_seconds=%s", badSec)
+		}
+		rec, _ = env.doJSON(t, http.MethodGet, "/api/maas/v1/admin/billing/stuck-payments?older_than_seconds=31536000", rootToken, nil, nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		// Dynamic GlobalAPIRateLimit + ModelRequestRateLimit on POST /maas/v1/jobs and /retry for both sk-maas_ and session callers.
+		setting.ModelRequestRateLimitEnabled = true
+		setting.ModelRequestRateLimitCount = 1
+		setting.ModelRequestRateLimitSuccessCount = 0
+		setting.ModelRequestRateLimitDurationMinutes = 1
+
+		// Anonymous request still gets 401 before rate limiter runs.
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", "", map[string]string{"Idempotency-Key": "s4-anon"}, map[string]any{"model_id": "s4-image-1", "operation": maas.OperationImageGenerate})
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+		// Project key caller: 1st request allowed (201), 2nd rate-limited (429), retry also rate-limited (429).
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", pkey.RawKey, map[string]string{"Idempotency-Key": "s4-rl-key-1"}, map[string]any{"model_id": "s4-image-1", "operation": maas.OperationImageGenerate, "scenario": "image_generation"})
+		assert.Equal(t, http.StatusCreated, rec.Code)
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs", pkey.RawKey, map[string]string{"Idempotency-Key": "s4-rl-key-2"}, map[string]any{"model_id": "s4-image-1", "operation": maas.OperationImageGenerate, "scenario": "image_generation"})
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs/"+imgJob.ID+"/retry", pkey.RawKey, map[string]string{"Idempotency-Key": "s4-rl-retry"}, nil)
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+
+		// Session caller has independent MaaS subject ("maas:<org>:<proj>:0"): 1st request allowed (201), 2nd rate-limited (429).
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs?project_id="+proj.PublicID, ownerToken, map[string]string{"Idempotency-Key": "s4-rl-sess-1"}, map[string]any{"model_id": "s4-image-1", "operation": maas.OperationImageGenerate, "scenario": "image_generation"})
+		assert.Equal(t, http.StatusCreated, rec.Code)
+		rec, _ = env.doJSON(t, http.MethodPost, "/maas/v1/jobs?project_id="+proj.PublicID, ownerToken, map[string]string{"Idempotency-Key": "s4-rl-sess-2"}, map[string]any{"model_id": "s4-image-1", "operation": maas.OperationImageGenerate, "scenario": "image_generation"})
+		assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+		setting.ModelRequestRateLimitEnabled = false
+
+		// Toggling GlobalApiRateLimitEnable AFTER router init dynamically rate-limits public MaaS routes.
+		common.GlobalApiRateLimitEnable = true
+		common.GlobalApiRateLimitNum = 1
+		common.GlobalApiRateLimitDuration = 60
+		for attempt := range 2 {
+			r := httptest.NewRequest(http.MethodGet, "/maas/v1/catalog/products", nil)
+			r.RemoteAddr = "198.51.100.77:54321"
+			w := httptest.NewRecorder()
+			env.engine.ServeHTTP(w, r)
+			if attempt == 0 {
+				assert.Equal(t, http.StatusOK, w.Code)
+			} else {
+				assert.Equal(t, http.StatusTooManyRequests, w.Code)
+			}
+		}
+		common.GlobalApiRateLimitEnable = false
+
+		// Read-only GET /api/maas/v1/projects/:project/model-policies succeeds on disabled project and suspended org, while PUT is rejected.
+		rec, envResp = env.doJSON(t, http.MethodPatch, "/api/maas/v1/projects/"+proj.PublicID, ownerToken, nil, map[string]any{
+			"status":           maas.StatusDisabled,
+			"expected_version": proj.Version,
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		rec, _ = env.doJSON(t, http.MethodGet, "/api/maas/v1/projects/"+proj.PublicID+"/model-policies", ownerToken, nil, nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		rec, envResp = env.doJSON(t, http.MethodGet, "/api/maas/v1/organizations/"+org.PublicID, ownerToken, nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var latestOrg maas.OrganizationDetail
+		require.NoError(t, common.Unmarshal(envResp.Data, &latestOrg))
+
+		rec, _ = env.doJSON(t, http.MethodPatch, "/api/maas/v1/organizations/"+org.PublicID, ownerToken, nil, map[string]any{
+			"status":           maas.StatusSuspended,
+			"expected_version": latestOrg.Organization.Version,
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		rec, _ = env.doJSON(t, http.MethodGet, "/api/maas/v1/projects/"+proj.PublicID+"/model-policies", ownerToken, nil, nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+
+		rec, _ = env.doJSON(t, http.MethodPut, "/api/maas/v1/projects/"+proj.PublicID+"/model-policies/"+mdl.PublicID, ownerToken, nil, map[string]any{
+			"status":              maas.StatusActive,
+			"operation_scenarios": []map[string]string{{"operation": maas.OperationImageGenerate, "scenario": "image_generation"}},
+			"expected_version":    1,
+		})
+		assert.Equal(t, http.StatusNotFound, rec.Code)
 	})
 }
