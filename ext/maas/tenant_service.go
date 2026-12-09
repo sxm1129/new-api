@@ -504,7 +504,7 @@ func (s *TenantService) UpdateOrganization(ctx context.Context, actorUserID int,
 		updates["name"] = name
 	}
 	if input.Status != nil {
-		if orgRole != OrgRoleOwner {
+		if *input.Status != org.Status && orgRole != OrgRoleOwner {
 			return nil, fmt.Errorf("%w: only organization owner may change organization status", ErrForbidden)
 		}
 		if !IsValidOrgStatus(*input.Status) {
@@ -528,6 +528,9 @@ func (s *TenantService) UpdateOrganization(ctx context.Context, actorUserID int,
 				return ErrNotFound
 			}
 			return fmt.Errorf("%w: load organization: %v", ErrMaaSUnavailable, err)
+		}
+		if input.Status != nil && *input.Status != currentOrg.Status && orgRole != OrgRoleOwner {
+			return fmt.Errorf("%w: only organization owner may change organization status", ErrForbidden)
 		}
 		if input.Status != nil && currentOrg.Status == CatalogStatusArchived && *input.Status == StatusActive {
 			return fmt.Errorf("%w: cannot reactivate an archived organization", ErrConflict)

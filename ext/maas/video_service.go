@@ -272,6 +272,9 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 	if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
 		return nil, fmt.Errorf("%w: sale price revision %s is not published", ErrPricingNotReady, saleRev.PublicID)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, nil); err != nil {
+		return nil, err
+	}
 
 	bindings, verifByBinding, err := loadRevisionBindingsAndVerifications(ctx, db, rev.ID)
 	if err != nil {
@@ -318,6 +321,9 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 			return nil, fmt.Errorf("%w: no active verified binding has a published cost price revision", ErrPricingNotReady)
 		}
 		return nil, fmt.Errorf("%w: no active binding with valid contract_test evidence for (%s, %s)", ErrInvocationNotReady, opName, scenario)
+	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, selectedCostRev); err != nil {
+		return nil, err
 	}
 
 	taskUsage := map[string]any{
@@ -1291,6 +1297,7 @@ func (s *JobService) MarkJobOutcomeUnknown(ctx context.Context, orgID, opID, att
 				Where("id = ? AND operation_id = ?", attemptID, op.ID).
 				Updates(map[string]any{
 					"submit_state":  AttemptSubmitUnknown,
+					"next_run_at":   int64(0),
 					"error_message": errMsg,
 					"updated_at":    nowUnix,
 				}).Error; err != nil {
@@ -1402,10 +1409,14 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				Where("id = ? AND operation_id = ?", attempt.ID, lockedOp.ID).
 				Updates(map[string]any{
 					"submit_state":  AttemptSubmitFailed,
+					"next_run_at":   int64(0),
 					"error_message": truncateText(evidenceRef, maxOperationTextBytes),
 					"updated_at":    nowUnix,
 				}).Error; err != nil {
 				return fmt.Errorf("%w: update reconciled failed attempt: %v", ErrMaaSUnavailable, err)
+			}
+			if err := markReconciliationOutboxCompletedTx(tx, lockedOp.ID, nowUnix); err != nil {
+				return err
 			}
 			return nil
 		}); err != nil {
@@ -1421,11 +1432,20 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 
 	case ReconcileDecisionConfirmSucceededSettle:
 		origBody := s.loadOriginalJobRequestBody(ctx, db, op.ID)
+		savedUsage := loadSavedReconcileCapturedUsage(db, op.ID)
 		var settled *SettledLanguageOperation
 		switch {
 		case isVideoOperation(op.OperationType):
 			if input.ActualDurationSeconds < 0 || input.ActualDurationSeconds > MaxVideoDurationSeconds {
 				return nil, fmt.Errorf("%w: actual_duration_seconds must be between 0 and %d", ErrInvalidInput, MaxVideoDurationSeconds)
+			}
+			actualDur := input.ActualDurationSeconds
+			if actualDur == 0 && savedUsage != nil && savedUsage.ActualDurationSeconds > 0 {
+				actualDur = int(min(savedUsage.ActualDurationSeconds, int64(MaxVideoDurationSeconds)))
+			}
+			outputURLs := input.OutputURLs
+			if len(outputURLs) == 0 && savedUsage != nil && len(savedUsage.OutputURLs) > 0 {
+				outputURLs = savedUsage.OutputURLs
 			}
 			settled, err = s.settleVideoOperation(ctx, SettleVideoInput{
 				OrganizationID:        op.OrganizationID,
@@ -1433,15 +1453,15 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				AttemptID:             attempt.ID,
 				ExpectedVersion:       int(op.Version),
 				HTTPStatus:            200,
-				ActualDurationSeconds: input.ActualDurationSeconds,
-				OutputURLs:            input.OutputURLs,
+				ActualDurationSeconds: actualDur,
+				OutputURLs:            outputURLs,
 				Body:                  origBody,
 			}, true, UsageSourceReconciled, evidenceRef)
 		case isImageOperation(op.OperationType):
 			if input.ActualImageCount < 0 || input.ActualImageCount > MaxImageCount {
 				return nil, fmt.Errorf("%w: actual_image_count must be between 0 and %d", ErrInvalidInput, MaxImageCount)
 			}
-			settled, err = s.settleImageOperation(ctx, SettleImageInput{
+			settleIn := SettleImageInput{
 				OrganizationID:   op.OrganizationID,
 				OperationID:      op.ID,
 				AttemptID:        attempt.ID,
@@ -1450,7 +1470,22 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				ActualImageCount: input.ActualImageCount,
 				OutputURLs:       input.OutputURLs,
 				Body:             origBody,
-			}, true, UsageSourceReconciled, evidenceRef)
+			}
+			if savedUsage != nil {
+				if settleIn.ActualImageCount == 0 && savedUsage.ActualImageCount > 0 {
+					settleIn.ActualImageCount = min(savedUsage.ActualImageCount, MaxImageCount)
+				}
+				if len(settleIn.OutputURLs) == 0 && len(savedUsage.OutputURLs) > 0 {
+					settleIn.OutputURLs = savedUsage.OutputURLs
+				}
+				settleIn.PromptTokens = max(savedUsage.PromptTokens, int64(0))
+				settleIn.CompletionTokens = max(savedUsage.CompletionTokens, int64(0))
+				settleIn.ImageInputTokens = max(savedUsage.ImageInputTokens, int64(0))
+				settleIn.ImageOutputTokens = max(savedUsage.ImageOutputTokens, int64(0))
+				settleIn.OutputBase64Count = max(savedUsage.OutputBase64Count, 0)
+				settleIn.OutputAssets = savedUsage.recoveredOutputAssets("image/png")
+			}
+			settled, err = s.settleImageOperation(ctx, settleIn, true, UsageSourceReconciled, evidenceRef)
 		case isAudioOperation(op.OperationType):
 			if op.OperationType == OperationAudioSynthesize {
 				if input.ActualCharacters < 0 || input.ActualCharacters > MaxTTSInputCharacters {
@@ -1461,7 +1496,7 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 					return nil, fmt.Errorf("%w: actual_duration_seconds must be between 0 and %d", ErrInvalidInput, MaxASRAudioDurationSeconds)
 				}
 			}
-			settled, err = s.settleAudioOperation(ctx, SettleAudioInput{
+			settleIn := SettleAudioInput{
 				OrganizationID:        op.OrganizationID,
 				OperationID:           op.ID,
 				AttemptID:             attempt.ID,
@@ -1470,7 +1505,27 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				ActualCharacters:      input.ActualCharacters,
 				ActualDurationSeconds: int64(input.ActualDurationSeconds),
 				Body:                  origBody,
-			}, true, UsageSourceReconciled, evidenceRef)
+			}
+			if savedUsage != nil {
+				if op.OperationType == OperationAudioSynthesize && settleIn.ActualCharacters == 0 && savedUsage.ActualCharacters > 0 {
+					settleIn.ActualCharacters = min(savedUsage.ActualCharacters, MaxTTSInputCharacters)
+				}
+				if op.OperationType == OperationAudioTranscribe && settleIn.ActualDurationSeconds == 0 && savedUsage.ActualDurationSeconds > 0 {
+					settleIn.ActualDurationSeconds = min(savedUsage.ActualDurationSeconds, MaxASRAudioDurationSeconds)
+				}
+				settleIn.PromptTokens = max(savedUsage.PromptTokens, int64(0))
+				settleIn.CompletionTokens = max(savedUsage.CompletionTokens, int64(0))
+				settleIn.AudioInputTokens = max(savedUsage.AudioInputTokens, int64(0))
+				settleIn.AudioOutputTokens = max(savedUsage.AudioOutputTokens, int64(0))
+				settleIn.OutputAudioBytes = max(savedUsage.OutputAudioBytes, int64(0))
+				settleIn.PartialOutput = savedUsage.PartialOutput
+				defaultMime := "audio/mpeg"
+				if op.OperationType == OperationAudioTranscribe {
+					defaultMime = "application/json"
+				}
+				settleIn.OutputAssets = savedUsage.recoveredOutputAssets(defaultMime)
+			}
+			settled, err = s.settleAudioOperation(ctx, settleIn, true, UsageSourceReconciled, evidenceRef)
 		case isLanguageOperation(op.OperationType):
 			if input.ActualPromptTokens < 0 || input.ActualCompletionTokens < 0 {
 				return nil, fmt.Errorf("%w: token counts must be non-negative", ErrInvalidInput)
@@ -1491,42 +1546,19 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 				AllowOutcomeUnknownReconcile: true,
 			}
 			// If operator did not override token counts, recover durably saved usage from the settlement_failed outbox event.
-			if settleIn.PromptTokens == 0 && settleIn.CompletionTokens == 0 {
-				var outbox OutboxEvent
-				if qErr := db.Where("aggregate_type = ? AND aggregate_id = ?", "operation", op.ID).
-					Order("id DESC").First(&outbox).Error; qErr == nil && strings.TrimSpace(outbox.Payload) != "" {
-					var env struct {
-						CapturedUsage *struct {
-							PromptTokens        int64 `json:"prompt_tokens"`
-							CompletionTokens    int64 `json:"completion_tokens"`
-							ContextLength       int64 `json:"context_length"`
-							CacheReadTokens     int64 `json:"cache_read_tokens"`
-							CacheCreationTokens int64 `json:"cache_creation_tokens"`
-							CacheCreation1h     int64 `json:"cache_creation_1h"`
-							CacheCreation12h    int64 `json:"cache_creation_12h"`
-							ImageInputTokens    int64 `json:"image_input_tokens"`
-							ImageCacheTokens    int64 `json:"image_cache_tokens"`
-							ImageOutputTokens   int64 `json:"image_output_tokens"`
-							AudioInputTokens    int64 `json:"audio_input_tokens"`
-							AudioOutputTokens   int64 `json:"audio_output_tokens"`
-						} `json:"captured_usage"`
-					}
-					if uErr := common.UnmarshalJsonStr(outbox.Payload, &env); uErr == nil && env.CapturedUsage != nil {
-						u := env.CapturedUsage
-						settleIn.PromptTokens = max(u.PromptTokens, int64(0))
-						settleIn.CompletionTokens = max(u.CompletionTokens, int64(0))
-						settleIn.ContextLength = max(u.ContextLength, int64(0))
-						settleIn.CacheReadTokens = max(u.CacheReadTokens, int64(0))
-						settleIn.CacheCreationTokens = max(u.CacheCreationTokens, int64(0))
-						settleIn.CacheCreation1h = max(u.CacheCreation1h, int64(0))
-						settleIn.CacheCreation12h = max(u.CacheCreation12h, int64(0))
-						settleIn.ImageInputTokens = max(u.ImageInputTokens, int64(0))
-						settleIn.ImageCacheTokens = max(u.ImageCacheTokens, int64(0))
-						settleIn.ImageOutputTokens = max(u.ImageOutputTokens, int64(0))
-						settleIn.AudioInputTokens = max(u.AudioInputTokens, int64(0))
-						settleIn.AudioOutputTokens = max(u.AudioOutputTokens, int64(0))
-					}
-				}
+			if settleIn.PromptTokens == 0 && settleIn.CompletionTokens == 0 && savedUsage != nil {
+				settleIn.PromptTokens = max(savedUsage.PromptTokens, int64(0))
+				settleIn.CompletionTokens = max(savedUsage.CompletionTokens, int64(0))
+				settleIn.ContextLength = max(savedUsage.ContextLength, int64(0))
+				settleIn.CacheReadTokens = max(savedUsage.CacheReadTokens, int64(0))
+				settleIn.CacheCreationTokens = max(savedUsage.CacheCreationTokens, int64(0))
+				settleIn.CacheCreation1h = max(savedUsage.CacheCreation1h, int64(0))
+				settleIn.CacheCreation12h = max(savedUsage.CacheCreation12h, int64(0))
+				settleIn.ImageInputTokens = max(savedUsage.ImageInputTokens, int64(0))
+				settleIn.ImageCacheTokens = max(savedUsage.ImageCacheTokens, int64(0))
+				settleIn.ImageOutputTokens = max(savedUsage.ImageOutputTokens, int64(0))
+				settleIn.AudioInputTokens = max(savedUsage.AudioInputTokens, int64(0))
+				settleIn.AudioOutputTokens = max(savedUsage.AudioOutputTokens, int64(0))
 			}
 			settled, err = NewAdmissionService(s.db, s.now).SettleLanguageOperation(ctx, settleIn)
 		default:
@@ -1535,6 +1567,7 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 		if err != nil {
 			return nil, err
 		}
+		_ = markReconciliationOutboxCompletedTx(db, settled.Operation.ID, s.currentTime().UTC().Unix())
 		assets, err := s.assetSvc.ListOperationAssets(ctx, settled.Operation.ID)
 		if err != nil {
 			return nil, err
@@ -1544,6 +1577,107 @@ func (s *JobService) ReconcileOutcomeUnknownJob(ctx context.Context, input Recon
 	default:
 		return nil, fmt.Errorf("%w: unsupported reconciliation decision %q", ErrInvalidInput, decision)
 	}
+}
+
+type savedReconcileCapturedUsage struct {
+	ActualDurationSeconds int64                  `json:"actual_duration_seconds"`
+	ActualImageCount      int                    `json:"actual_image_count"`
+	ActualCharacters      int64                  `json:"actual_characters"`
+	PromptTokens          int64                  `json:"prompt_tokens"`
+	CompletionTokens      int64                  `json:"completion_tokens"`
+	ContextLength         int64                  `json:"context_length"`
+	CacheReadTokens       int64                  `json:"cache_read_tokens"`
+	CacheCreationTokens   int64                  `json:"cache_creation_tokens"`
+	CacheCreation1h       int64                  `json:"cache_creation_1h"`
+	CacheCreation12h      int64                  `json:"cache_creation_12h"`
+	ImageInputTokens      int64                  `json:"image_input_tokens"`
+	ImageCacheTokens      int64                  `json:"image_cache_tokens"`
+	ImageOutputTokens     int64                  `json:"image_output_tokens"`
+	AudioInputTokens      int64                  `json:"audio_input_tokens"`
+	AudioOutputTokens     int64                  `json:"audio_output_tokens"`
+	OutputAudioBytes      int64                  `json:"output_audio_bytes"`
+	PartialOutput         bool                   `json:"partial_output"`
+	OutputBase64Count     int                    `json:"output_base64_count"`
+	OutputURLs            []string               `json:"output_urls"`
+	OutputAssets          []GeneratedOutputAsset `json:"output_assets"`
+	OutputAssetIDs        []string               `json:"output_asset_ids"`
+	StorageKeys           []string               `json:"storage_keys"`
+}
+
+func (u *savedReconcileCapturedUsage) recoveredOutputAssets(defaultMime string) []GeneratedOutputAsset {
+	if u == nil {
+		return nil
+	}
+	if len(u.OutputAssets) > 0 {
+		return u.OutputAssets
+	}
+	if len(u.StorageKeys) == 0 {
+		return nil
+	}
+	out := make([]GeneratedOutputAsset, 0, len(u.StorageKeys))
+	for _, key := range u.StorageKeys {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, GeneratedOutputAsset{
+			StorageKey: trimmed,
+			MimeType:   defaultMime,
+			Kind:       AssetKindOutput,
+		})
+	}
+	return out
+}
+
+func loadSavedReconcileCapturedUsage(db *gorm.DB, opID int64) *savedReconcileCapturedUsage {
+	if db == nil || opID <= 0 {
+		return nil
+	}
+	parsePayload := func(raw string) *savedReconcileCapturedUsage {
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		var env struct {
+			CapturedUsage *savedReconcileCapturedUsage `json:"captured_usage"`
+		}
+		if err := common.UnmarshalJsonStr(raw, &env); err != nil || env.CapturedUsage == nil {
+			return nil
+		}
+		return env.CapturedUsage
+	}
+
+	var reconOutbox OutboxEvent
+	if err := db.Where("aggregate_type = ? AND aggregate_id = ? AND event_type = ?", "operation", opID, OutboxEventTypeReconciliationRequired).
+		Order("id DESC").First(&reconOutbox).Error; err == nil {
+		if parsed := parsePayload(reconOutbox.Payload); parsed != nil {
+			return parsed
+		}
+	}
+
+	var latestOutbox OutboxEvent
+	if err := db.Where("aggregate_type = ? AND aggregate_id = ?", "operation", opID).
+		Order("id DESC").First(&latestOutbox).Error; err == nil {
+		return parsePayload(latestOutbox.Payload)
+	}
+	return nil
+}
+
+func markReconciliationOutboxCompletedTx(tx *gorm.DB, opID, now int64) error {
+	if tx == nil || opID <= 0 {
+		return nil
+	}
+	if err := tx.Model(&OutboxEvent{}).
+		Where("aggregate_type = ? AND aggregate_id = ? AND event_type = ? AND state <> ?",
+			"operation", opID, OutboxEventTypeReconciliationRequired, OutboxStateCompleted).
+		Updates(map[string]any{
+			"state":         OutboxStateCompleted,
+			"last_error":    "",
+			"lease_version": gorm.Expr("lease_version + 1"),
+			"updated_at":    now,
+		}).Error; err != nil {
+		return fmt.Errorf("%w: mark reconciliation outbox completed for operation %d: %v", ErrMaaSUnavailable, opID, err)
+	}
+	return nil
 }
 
 func (s *JobService) loadOperationInputAssetPublicIDs(ctx context.Context, db *gorm.DB, opID int64, admissionSnapshot string) ([]string, error) {

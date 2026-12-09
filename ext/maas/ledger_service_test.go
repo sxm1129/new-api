@@ -1300,3 +1300,270 @@ func TestLedgerDeposit_NonUSDCurrencyResolutionAndReconcileRepeatableRead(t *tes
 	assert.False(t, recon.Drifted)
 	assert.Equal(t, int64(2500), recon.ActualAvailable)
 }
+
+func TestLedgerGA11_ReversalCeilingFailedZeroRecoveryRefundBudgetAndOrphanExpiry(t *testing.T) {
+	db, svc, clock := newLedgerTestService(t)
+	ctx := context.Background()
+
+	org := createLedgerTestOrg(t, db, "GA11 Ledger Org", 410)
+	projPubID, err := NewPublicID(PrefixProject)
+	require.NoError(t, err)
+	proj := Project{
+		PublicID:       projPubID,
+		OrganizationID: org.ID,
+		Name:           "GA11 Project",
+		Status:         StatusActive,
+		Version:        1,
+		CreatedAt:      clock.Unix(),
+		UpdatedAt:      clock.Unix(),
+	}
+	require.NoError(t, db.Create(&proj).Error)
+	_, err = svc.EnsureAccount(ctx, org.ID)
+	require.NoError(t, err)
+
+	// 1. Recover a legacy failed PaymentEvent with AmountQuota=0 via Deposit (including omitted EventType).
+	require.NoError(t, db.Create(&PaymentEvent{
+		Provider:        "stripe",
+		ProviderEventID: "evt_legacy_zero_1",
+		ProviderOrderID: "cs_legacy_zero_1",
+		OrganizationID:  org.ID,
+		EventType:       "checkout.session.completed",
+		AmountQuota:     0,
+		Currency:        "USD",
+		State:           PaymentEventStateFailed,
+		ErrorMessage:    "organization suspended",
+		CreatedAt:       clock.Unix(),
+		UpdatedAt:       clock.Unix(),
+	}).Error)
+
+	depOp, err := svc.Deposit(ctx, DepositInput{
+		BusinessKey:     "ga11:recover:evt_legacy_zero_1",
+		OrganizationID:  org.ID,
+		AmountQuota:     10_000,
+		Currency:        "USD",
+		ChargeRef:       "pi_ga11_1",
+		Provider:        "stripe",
+		ProviderEventID: "evt_legacy_zero_1",
+		ProviderOrderID: "cs_legacy_zero_1",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(10_000), depOp.AppliedQuota)
+
+	var recoveredPE PaymentEvent
+	require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_legacy_zero_1").First(&recoveredPE).Error)
+	assert.Equal(t, PaymentEventStateApplied, recoveredPE.State)
+	assert.Equal(t, int64(10_000), recoveredPE.AmountQuota)
+	assert.Equal(t, depOp.ID, recoveredPE.BillingOperationID)
+	assert.Empty(t, recoveredPE.ErrorMessage)
+
+	// 2. RefundCharge enforces settled sale charge ceiling and decrements BudgetHold.SettledQuota & BudgetPeriod.SpentQuota.
+	scopes := []BudgetScopeInput{{
+		ScopeType:  BudgetScopeProject,
+		ScopeID:    proj.ID,
+		PeriodKey:  "2026-12",
+		LimitQuota: 1_000,
+	}}
+	_, _, err = svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "ga11:res:9001",
+		OrganizationID: org.ID,
+		OperationID:    9001,
+		AmountQuota:    1_000,
+		BudgetScopes:   scopes,
+	})
+	require.NoError(t, err)
+	_, _, saleChg, err := svc.SettleReservation(ctx, SettleReservationInput{
+		BusinessKey:    "ga11:settle:9001",
+		OrganizationID: org.ID,
+		ProjectID:      proj.ID,
+		OperationID:    9001,
+		CaptureQuota:   800,
+	})
+	require.NoError(t, err)
+
+	// Over-refund exceeding settled sale charge (800) must be rejected with ErrConflict.
+	_, err = svc.RefundCharge(ctx, RefundChargeInput{
+		BusinessKey:    "ga11:refund:over",
+		OrganizationID: org.ID,
+		OperationID:    9001,
+		ChargeRef:      saleChg.PublicID,
+		AmountQuota:    801,
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// Valid partial refund (500) decrements BudgetHold.SettledQuota (800->300) and BudgetPeriod.SpentQuota (800->300).
+	_, err = svc.RefundCharge(ctx, RefundChargeInput{
+		BusinessKey:    "ga11:refund:part1",
+		OrganizationID: org.ID,
+		OperationID:    9001,
+		ChargeRef:      saleChg.PublicID,
+		AmountQuota:    500,
+	})
+	require.NoError(t, err)
+
+	var bp BudgetPeriod
+	require.NoError(t, db.Where("scope_type = ? AND scope_id = ? AND period_key = ?", BudgetScopeProject, proj.ID, "2026-12").First(&bp).Error)
+	assert.Equal(t, int64(300), bp.SpentQuota)
+
+	var bh BudgetHold
+	require.NoError(t, db.Where("operation_id = ? AND budget_period_id = ?", 9001, bp.ID).First(&bh).Error)
+	assert.Equal(t, int64(300), bh.SettledQuota)
+
+	// Released budget cap now allows reserving 700 (300 spent + 700 <= 1000 limit).
+	_, _, err = svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "ga11:res:9002",
+		OrganizationID: org.ID,
+		OperationID:    9002,
+		AmountQuota:    700,
+		BudgetScopes:   scopes,
+	})
+	require.NoError(t, err)
+	_, _, err = svc.ReleaseReservation(ctx, ReleaseReservationInput{
+		BusinessKey:    "ga11:rel:9002",
+		OrganizationID: org.ID,
+		OperationID:    9002,
+	})
+	require.NoError(t, err)
+
+	// Cumulative second refund exceeding remaining 300 must be rejected.
+	_, err = svc.RefundCharge(ctx, RefundChargeInput{
+		BusinessKey:    "ga11:refund:part2:over",
+		OrganizationID: org.ID,
+		OperationID:    9001,
+		AmountQuota:    301,
+	})
+	require.ErrorIs(t, err, ErrConflict)
+
+	// 3. ApplyPaymentReversal cross-type ceiling + delta<=0 transitions received PaymentEvent to applied.
+	_, err = svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:     "ga11:rev:cb:1",
+		OrganizationID:  org.ID,
+		Type:            BillingOpTypeChargeback,
+		RequestedQuota:  10_000,
+		ChargeRef:       "pi_ga11_1",
+		Provider:        "stripe",
+		ProviderEventID: "evt_ga11_cb_1",
+		ProviderOrderID: "pi_ga11_1",
+		EventType:       "charge.dispute.created",
+		FreezeAccount:   false,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, db.Create(&PaymentEvent{
+		Provider:        "stripe",
+		ProviderEventID: "evt_ga11_ref_noop",
+		ProviderOrderID: "pi_ga11_1",
+		OrganizationID:  org.ID,
+		EventType:       "charge.refunded",
+		AmountQuota:     10_000,
+		Currency:        "USD",
+		State:           PaymentEventStateReceived,
+		CreatedAt:       clock.Unix() - 600,
+		UpdatedAt:       clock.Unix() - 600,
+	}).Error)
+
+	noopOp, err := svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
+		BusinessKey:            "ga11:rev:ref:noop",
+		OrganizationID:         org.ID,
+		Type:                   BillingOpTypeAdjustment,
+		RequestedQuota:         10_000,
+		CumulativeCeilingQuota: 10_000,
+		ChargeRef:              "pi_ga11_1",
+		Provider:               "stripe",
+		ProviderEventID:        "evt_ga11_ref_noop",
+		ProviderOrderID:        "pi_ga11_1",
+		EventType:              "charge.refunded",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), noopOp.AppliedQuota)
+
+	var updatedNoopPE PaymentEvent
+	require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_ga11_ref_noop").First(&updatedNoopPE).Error)
+	assert.Equal(t, PaymentEventStateApplied, updatedNoopPE.State)
+
+	outboxSvc := NewOutboxService(db)
+	stuck, err := outboxSvc.FindStuckPaymentEvents(ctx, 0, 10)
+	require.NoError(t, err)
+	assert.Empty(t, stuck, "zero-delta reversal must transition received PaymentEvent to applied")
+
+	// 4. ExpireStaleReservations converges orphaned dispatching and crashed-submitting cancel_requested ops
+	// past 1h grace window, while leaving already-submitted cancel_requested ops untouched.
+	org2 := createLedgerTestOrg(t, db, "GA11 Expiry Org", 411)
+	_, err = svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "ga11:exp:dep",
+		OrganizationID: org2.ID,
+		AmountQuota:    5_000,
+	})
+	require.NoError(t, err)
+
+	seedOrphanOp := func(pubID, execState, submitState, providerTaskID string, reserveNow bool) int64 {
+		op := Operation{
+			PublicID:       pubID,
+			RootRequestID:  pubID,
+			RequestID:      pubID,
+			OrganizationID: org2.ID,
+			ProjectID:      1,
+			OperationType:  OperationVideoGenerate,
+			Scenario:       DefaultScenario,
+			RequestedModel: "video/test",
+			PayloadHash:    SHA256Hex(pubID),
+			ExecutionState: execState,
+			FundingState:   FundingStateReserved,
+			Version:        1,
+			CreatedAt:      clock.Unix(),
+			UpdatedAt:      clock.Unix(),
+		}
+		require.NoError(t, db.Create(&op).Error)
+		require.NoError(t, db.Create(&OperationAttempt{
+			OperationID:    op.ID,
+			AttemptNo:      1,
+			BindingID:      1,
+			ChannelID:      1,
+			ProviderTaskID: providerTaskID,
+			SubmitState:    submitState,
+			LeaseVersion:   1,
+			CreatedAt:      clock.Unix(),
+			UpdatedAt:      clock.Unix(),
+		}).Error)
+		_, _, rErr := svc.ReserveFunds(ctx, ReserveFundsInput{
+			BusinessKey:    "ga11:res:" + pubID,
+			OrganizationID: org2.ID,
+			OperationID:    op.ID,
+			AmountQuota:    100,
+			ExpiresAt:      clock.Unix() + 60,
+		})
+		require.NoError(t, rErr)
+		if !reserveNow {
+			// Transition reservation to expired earlier so second sweep owns convergence.
+			*clock = clock.Add(120 * time.Second)
+			_, expErr := svc.ExpireStaleReservations(ctx, 20)
+			require.NoError(t, expErr)
+		}
+		return op.ID
+	}
+
+	crashedCancelOpID := seedOrphanOp("op_ga11_cancel_sub", ExecStateCancelRequested, AttemptSubmitSubmitting, "", false)
+	submittedCancelOpID := seedOrphanOp("op_ga11_cancel_done", ExecStateCancelRequested, AttemptSubmitSubmitted, "task_live_123", false)
+	dispatchingOpID := seedOrphanOp("op_ga11_disp", ExecStateDispatching, AttemptSubmitPending, "", true)
+
+	// Advance past the 1h orphan grace window and run ExpireStaleReservations.
+	*clock = clock.Add(2 * time.Hour)
+	expiredCount, err := svc.ExpireStaleReservations(ctx, 50)
+	require.NoError(t, err)
+	assert.Equal(t, 1, expiredCount, "first sweep expires the still-reserved dispatching op")
+
+	var dispOp, crashedOp, submittedOp Operation
+	require.NoError(t, db.First(&dispOp, dispatchingOpID).Error)
+	assert.Equal(t, ExecStateFailed, dispOp.ExecutionState)
+	assert.Equal(t, FundingStateReleased, dispOp.FundingState)
+
+	require.NoError(t, db.First(&crashedOp, crashedCancelOpID).Error)
+	assert.Equal(t, ExecStateFailed, crashedOp.ExecutionState)
+	assert.Equal(t, FundingStateReleased, crashedOp.FundingState)
+
+	var crashedAtt OperationAttempt
+	require.NoError(t, db.Where("operation_id = ?", crashedCancelOpID).First(&crashedAtt).Error)
+	assert.Equal(t, AttemptSubmitFailed, crashedAtt.SubmitState)
+
+	require.NoError(t, db.First(&submittedOp, submittedCancelOpID).Error)
+	assert.Equal(t, ExecStateCancelRequested, submittedOp.ExecutionState, "submitted cancel_requested op with provider_task_id must remain untouched")
+}

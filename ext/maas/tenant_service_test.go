@@ -137,3 +137,81 @@ func TestTenantAddOrganizationMemberHostUserValidation(t *testing.T) {
 		Count(&activeProjMembers).Error)
 	assert.Zero(t, activeProjMembers)
 }
+
+func TestTenantAdminRenameWithUnchangedStatus(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+	svc := NewTenantService(db)
+	ctx := t.Context()
+
+	prevChecker := DefaultHostUserExistsChecker()
+	t.Cleanup(func() {
+		SetDefaultHostUserExistsChecker(prevChecker)
+	})
+	SetDefaultHostUserExistsChecker(func(_ context.Context, _ int) (bool, error) {
+		return true, nil
+	})
+
+	created, err := svc.CreateOrganization(ctx, 100, CreateOrganizationInput{Name: "Original Org Name"})
+	require.NoError(t, err)
+
+	_, err = svc.AddOrganizationMember(ctx, 100, created.Organization.PublicID, AddOrganizationMemberInput{
+		UserID: 201,
+		Role:   OrgRoleAdmin,
+	})
+	require.NoError(t, err)
+
+	// Org admin can rename when sending unchanged status ("active").
+	renamed1 := "Admin Renamed With Unchanged Status"
+	unchangedStatus := StatusActive
+	updated, err := svc.UpdateOrganization(ctx, 201, created.Organization.PublicID, UpdateOrganizationInput{
+		Name:            &renamed1,
+		Status:          &unchangedStatus,
+		ExpectedVersion: created.Organization.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, renamed1, updated.Organization.Name)
+	assert.Equal(t, StatusActive, updated.Organization.Status)
+
+	// Org admin can also rename when omitting status.
+	renamed2 := "Admin Renamed Without Status"
+	updated, err = svc.UpdateOrganization(ctx, 201, created.Organization.PublicID, UpdateOrganizationInput{
+		Name:            &renamed2,
+		ExpectedVersion: updated.Organization.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, renamed2, updated.Organization.Name)
+
+	// Org admin attempting to change status to suspended is strictly rejected with ErrForbidden.
+	suspendedStatus := StatusSuspended
+	_, err = svc.UpdateOrganization(ctx, 201, created.Organization.PublicID, UpdateOrganizationInput{
+		Name:            &renamed1,
+		Status:          &suspendedStatus,
+		ExpectedVersion: updated.Organization.Version,
+	})
+	require.ErrorIs(t, err, ErrForbidden)
+
+	// Owner can suspend the organization; afterwards org admin can still rename with unchanged "suspended",
+	// and cannot reactivate back to "active".
+	ownerSuspended, err := svc.UpdateOrganization(ctx, 100, created.Organization.PublicID, UpdateOrganizationInput{
+		Status:          &suspendedStatus,
+		ExpectedVersion: updated.Organization.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, StatusSuspended, ownerSuspended.Organization.Status)
+
+	renamed3 := "Admin Renamed While Suspended"
+	updatedSuspended, err := svc.UpdateOrganization(ctx, 201, created.Organization.PublicID, UpdateOrganizationInput{
+		Name:            &renamed3,
+		Status:          &suspendedStatus,
+		ExpectedVersion: ownerSuspended.Organization.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, renamed3, updatedSuspended.Organization.Name)
+
+	_, err = svc.UpdateOrganization(ctx, 201, created.Organization.PublicID, UpdateOrganizationInput{
+		Status:          &unchangedStatus,
+		ExpectedVersion: updatedSuspended.Organization.Version,
+	})
+	require.ErrorIs(t, err, ErrForbidden)
+}

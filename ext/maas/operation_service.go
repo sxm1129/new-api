@@ -13,6 +13,13 @@ import (
 )
 
 const (
+	// OutboxEventTypeSettlementPending identifies internal outbox notifications for operations awaiting settlement.
+	OutboxEventTypeSettlementPending = "operation.settlement_pending"
+	// OutboxEventTypeReleasePending identifies internal outbox notifications for operations awaiting reservation release.
+	OutboxEventTypeReleasePending = "operation.release_pending"
+	// OutboxEventTypeReconciliationRequired identifies internal outbox alerts for operations requiring reconciliation.
+	OutboxEventTypeReconciliationRequired = "operation.reconciliation_required"
+
 	opPublicIDPrefix      = "op_"
 	opRequestIDPrefix     = "req_"
 	chargePublicIDPrefix  = "chg_"
@@ -90,27 +97,27 @@ func (s *OperationService) requireDB(ctx context.Context) (*gorm.DB, error) {
 
 // AdmitOperationInput defines inputs for persisting a newly admitted MaaS operation.
 type AdmitOperationInput struct {
-	OrganizationID     int64
-	ProjectID          int64
-	ProjectKeyID       int64
-	ActorUserID        int
-	ActorScopeHash     string
-	RootRequestID      string
-	RequestID          string
+	OrganizationID           int64
+	ProjectID                int64
+	ProjectKeyID             int64
+	ActorUserID              int
+	ActorScopeHash           string
+	RootRequestID            string
+	RequestID                string
 	ParentRequestID          string
 	ParentOperationID        int64
 	EnforceSingleActiveChild bool
 	OperationType            string
-	Scenario           string
-	RequestedModel     string
-	CatalogModelID     int64
-	ResolvedRevisionID int64
-	SalePriceRevID     int64
-	PayloadHash        string
-	MaxChargeQuota     int64
-	AdmissionSnapshot  string
-	IdempotencyKey     string
-	IdempotencyTTL     time.Duration
+	Scenario                 string
+	RequestedModel           string
+	CatalogModelID           int64
+	ResolvedRevisionID       int64
+	SalePriceRevID           int64
+	PayloadHash              string
+	MaxChargeQuota           int64
+	AdmissionSnapshot        string
+	IdempotencyKey           string
+	IdempotencyTTL           time.Duration
 }
 
 // CreateAttemptInput defines inputs for persisting an OperationAttempt before upstream dispatch.
@@ -816,11 +823,11 @@ func (s *OperationService) FinalizeOperationAndEnqueueOutbox(ctx context.Context
 	if eventType == "" {
 		switch fundingState {
 		case FundingStateSettlementPending:
-			eventType = "operation.settlement_pending"
+			eventType = OutboxEventTypeSettlementPending
 		case FundingStateReleasePending:
-			eventType = "operation.release_pending"
+			eventType = OutboxEventTypeReleasePending
 		default:
-			eventType = "operation.reconciliation_required"
+			eventType = OutboxEventTypeReconciliationRequired
 		}
 	}
 
@@ -848,6 +855,9 @@ func (s *OperationService) FinalizeOperationAndEnqueueOutbox(ctx context.Context
 		}
 		if input.ExpectedVersion > 0 && op.Version != input.ExpectedVersion {
 			return ErrVersionConflict
+		}
+		if op.ExecutionState == ExecStateSucceeded || op.ExecutionState == ExecStateFailed || op.ExecutionState == ExecStateCancelled {
+			return fmt.Errorf("%w: operation %d already in terminal state %s", ErrConflict, op.ID, op.ExecutionState)
 		}
 
 		errCode := strings.TrimSpace(input.ErrorCode)

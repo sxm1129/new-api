@@ -1557,4 +1557,35 @@ func TestPricingService_GenerateMarginSummary_CurrencyGroupingTruncationAndVendo
 	assert.Equal(t, 0, batch.UnmatchedItems)
 	assert.Equal(t, int64(400), batch.TotalInternalCostQuota)
 	assert.Equal(t, int64(0), batch.TotalVarianceQuota)
+
+	// Verify GenerateMarginSummary orders ChargeRecord scan by created_at ASC, id ASC (matching idx_maas_charge_created_at).
+	orderWinStart := ts + 10_000
+	require.NoError(t, db.Create(&ChargeRecord{
+		PublicID:       "chg_order_later_low_id",
+		BusinessKey:    "sale:order:later",
+		RecordType:     ChargeTypeSale,
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationID:    op.ID,
+		AmountQuota:    999,
+		Currency:       "USD",
+		CreatedAt:      orderWinStart + 50,
+	}).Error)
+	require.NoError(t, db.Create(&ChargeRecord{
+		PublicID:       "chg_order_earlier_high_id",
+		BusinessKey:    "sale:order:earlier",
+		RecordType:     ChargeTypeSale,
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationID:    op.ID,
+		AmountQuota:    123,
+		Currency:       "USD",
+		CreatedAt:      orderWinStart + 10,
+	}).Error)
+
+	marginSummaryRowLimit = 1
+	ordReport, err := svc.GenerateMarginSummary(ctx, orderWinStart, orderWinStart+100)
+	require.NoError(t, err)
+	assert.True(t, ordReport.Truncated)
+	assert.Equal(t, int64(123), ordReport.TotalSaleQuota, "earlier created_at row must be scanned before later created_at row")
 }

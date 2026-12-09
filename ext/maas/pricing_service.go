@@ -1199,6 +1199,25 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 		promptTokens = *in.InputCharacters
 	}
 
+	var imageExpectedOutTokens, imageWorstOutTokens int64
+	if !isTaskExpr && in.ImageCount != nil && *in.ImageCount > 0 {
+		imgMult := int64(*in.ImageCount)
+		if imgMult > 1 {
+			if maxOutTokens > tokenCeiling/imgMult {
+				maxOutTokens = tokenCeiling
+			} else {
+				maxOutTokens *= imgMult
+			}
+			if expectedOutTokens > tokenCeiling/imgMult {
+				expectedOutTokens = tokenCeiling
+			} else {
+				expectedOutTokens *= imgMult
+			}
+		}
+		imageExpectedOutTokens = expectedOutTokens
+		imageWorstOutTokens = maxOutTokens
+	}
+
 	baseUsage := UsageEstimateInput{
 		PromptTokens:     promptTokens,
 		CacheReadTokens:  in.CacheReadTokens,
@@ -1215,6 +1234,7 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 
 	expectedUsage := baseUsage
 	expectedUsage.CompletionTokens = expectedOutTokens
+	expectedUsage.ImageOutputTokens = imageExpectedOutTokens
 	expectedRes, err := s.EvaluateExpressionQuota(saleRev.Expression, expectedUsage)
 	if err != nil {
 		return nil, err
@@ -1222,6 +1242,7 @@ func (s *PricingService) EstimateOperation(ctx context.Context, in EstimateInput
 
 	worstUsage := baseUsage
 	worstUsage.CompletionTokens = maxOutTokens
+	worstUsage.ImageOutputTokens = imageWorstOutTokens
 	worstRes, err := s.EvaluateExpressionQuota(saleRev.Expression, worstUsage)
 	if err != nil {
 		return nil, err
@@ -1271,7 +1292,7 @@ func (s *PricingService) GenerateMarginSummary(ctx context.Context, fromUnix, to
 	if err := s.db.WithContext(ctx).
 		Select("id", "organization_id", "operation_id", "attempt_id", "record_type", "amount_quota", "currency").
 		Where("created_at >= ? AND created_at < ?", fromUnix, toUnix).
-		Order("id ASC").
+		Order("created_at ASC, id ASC").
 		Limit(rowLimit + 1).
 		Find(&records).Error; err != nil {
 		return nil, err

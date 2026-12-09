@@ -1,7 +1,11 @@
 package maas
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -663,18 +667,19 @@ func TestAudioService_ASRBoundsMissingUsageFallbackAndAssetLocking(t *testing.T)
 	assert.Equal(t, readyAsset.ID, opAssets[0].AssetID)
 	assert.Equal(t, OperationAssetRoleInput, opAssets[0].Role)
 
-	// 4. Byte-estimated ASR admission (160,000 bytes -> 10s -> 1,000 quota) + missing upstream usage fallback (<= 0).
+	// 4. Byte-estimated ASR admission (160,000 bytes / 2,000 B/s conservative floor -> 80s -> 8,000 quota)
+	// + missing upstream usage fallback (<= 0).
 	admittedEst, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
 		Principal:   f.principal,
 		ModelID:     f.model.PublicModelID,
 		Operation:   OperationAudioTranscribe,
 		PayloadHash: SHA256Hex("asr-bytes-est"),
-		AudioBytes:  160_000, // 160,000 / 16,000 = 10s
+		AudioBytes:  160_000, // 160,000 / 2,000 = 80s
 	})
 	require.NoError(t, err)
-	assert.Equal(t, int64(1_000), admittedEst.Operation.MaxChargeQuota)
+	assert.Equal(t, int64(8_000), admittedEst.Operation.MaxChargeQuota)
 
-	// Upstream omits duration (0) -> falls back to reserved 10s and marks UsageSourceEstimated.
+	// Upstream omits duration (0) -> falls back to reserved 80s and marks UsageSourceEstimated.
 	settledFallback, err := f.jobSvc.SettleAudioOperation(ctx, SettleAudioInput{
 		OrganizationID:        f.org.ID,
 		OperationID:           admittedEst.Operation.ID,
@@ -686,7 +691,7 @@ func TestAudioService_ASRBoundsMissingUsageFallbackAndAssetLocking(t *testing.T)
 		ActualDurationSeconds: 0,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, int64(1_000), settledFallback.CapturedQuota)
+	assert.Equal(t, int64(8_000), settledFallback.CapturedQuota)
 	assert.Equal(t, int64(0), settledFallback.ReleasedQuota)
 	assert.Equal(t, UsageSourceEstimated, settledFallback.UsageEvent.Source)
 	assert.Equal(t, ChargeConfidenceEstimated, settledFallback.SaleCharge.Confidence)
@@ -815,4 +820,215 @@ func TestAudioService_TokenBilledPriceUnitAudioAdmitAndSettle(t *testing.T) {
 	assert.Equal(t, int64(30_000), settled.CapturedQuota)
 	assert.Equal(t, int64(20_000), settled.ReleasedQuota)
 	assert.Equal(t, int64(15_000), settled.ActualCostQuota)
+}
+
+func buildTestPCMWAVBytes(sampleRate, channels, bitsPerSample, durationSec uint32) []byte {
+	byteRate := sampleRate * channels * (bitsPerSample / 8)
+	dataSize := byteRate * durationSec
+	buf := make([]byte, 44+dataSize)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], 36+dataSize)
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(buf[22:24], uint16(channels))
+	binary.LittleEndian.PutUint32(buf[24:28], sampleRate)
+	binary.LittleEndian.PutUint32(buf[28:32], byteRate)
+	binary.LittleEndian.PutUint16(buf[32:34], uint16(channels*(bitsPerSample/8)))
+	binary.LittleEndian.PutUint16(buf[34:36], uint16(bitsPerSample))
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], dataSize)
+	return buf
+}
+
+func TestMaaSAudioServiceRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("tts_async_derives_runes_from_body_input_and_rejects_missing_or_empty", func(t *testing.T) {
+		// Sale: $0.00002/char (10 quota/char); Cost: $0.00001/char (5 quota/char).
+		f := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 2_000_000)
+
+		// Missing "input" on JSON body when Async=true must be rejected even if InputCharacters is provided.
+		_, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       f.principal,
+			ModelID:         f.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("tts-missing-input"),
+			IdempotencyKey:  "idem-tts-missing-input",
+			InputCharacters: 500,
+			Body:            []byte(`{"prompt":"legacy field"}`),
+			Async:           true,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Empty "input" must be rejected.
+		_, err = f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       f.principal,
+			ModelID:         f.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("tts-empty-input"),
+			IdempotencyKey:  "idem-tts-empty-input",
+			InputCharacters: 500,
+			Body:            []byte(`{"input":"   "}`),
+			Async:           true,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Client supplies tiny InputCharacters=1 while Body contains 500 UTF-8 runes -> must reserve for 500 runes (5,000 quota).
+		text500 := strings.Repeat("你", 500)
+		body500 := fmt.Sprintf(`{"input":%q,"input_characters":1}`, text500)
+		admitted, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       f.principal,
+			ModelID:         f.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("tts-body-500"),
+			IdempotencyKey:  "idem-tts-body-500",
+			InputCharacters: 1,
+			Body:            []byte(body500),
+			Async:           true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(5_000), admitted.Operation.MaxChargeQuota)
+		assert.Equal(t, int64(5_000), admitted.Reservation.ReservedQuota)
+	})
+
+	t.Run("asr_async_probes_stored_asset_with_conservative_floor_ignoring_client_undercut", func(t *testing.T) {
+		t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
+		// Sale: $0.0002/sec (100 quota/sec); Cost: $0.0001/sec (50 quota/sec).
+		f := setupAudioJobTestFixture(t, OperationAudioTranscribe, `u("audio_seconds") * 0.0002`, `u("audio_seconds") * 0.0001`, 5_000_000)
+
+		// Store a 5-second 8kHz mono 8-bit WAV (40,044 bytes):
+		// - WAV header probed duration = 5s
+		// - Conservative 2,000 B/s floor = ceil(40,044 / 2,000) = 21s
+		// - max(5, 21) = 21s -> 2,100 quota reserved even if client lies AudioDurationSeconds=1 & AudioBytes=100!
+		wavBytes := buildTestPCMWAVBytes(8000, 1, 8, 5)
+		store := f.jobSvc.assetSvc.Storage()
+		storageKey := fmt.Sprintf("org_%d/prj_%d/test_asr.wav", f.org.ID, f.project.ID)
+		sz, sha, putErr := store.Put(ctx, storageKey, bytes.NewReader(wavBytes), MaxASRAudioBytes)
+		require.NoError(t, putErr)
+
+		ast := Asset{
+			PublicID:        "ast_asr_probed_1",
+			OrganizationID:  f.org.ID,
+			ProjectID:       f.project.ID,
+			ProjectKeyID:    f.principal.ProjectKeyID,
+			Kind:            AssetKindAudio,
+			Source:          AssetSourceUpload,
+			StorageBackend:  store.BackendName(),
+			StorageKey:      storageKey,
+			MimeType:        "audio/wav",
+			SizeBytes:       sz,
+			SHA256:          sha,
+			ValidationState: AssetValidationValidated,
+			DeliveryState:   DeliveryStateReady,
+			ExpiresAt:       f.now.Unix() + 3600,
+			CreatedAt:       f.now.Unix(),
+			UpdatedAt:       f.now.Unix(),
+		}
+		require.NoError(t, f.db.Create(&ast).Error)
+
+		admitted, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:            f.principal,
+			ModelID:              f.model.PublicModelID,
+			Operation:            OperationAudioTranscribe,
+			PayloadHash:          SHA256Hex("asr-probed-1"),
+			IdempotencyKey:       "idem-asr-probed-1",
+			AudioDurationSeconds: 1,
+			AudioBytes:           100,
+			InputAssetIDs:        []string{ast.PublicID},
+			Async:                true,
+		})
+		require.NoError(t, err)
+		expectedSec := (sz + defaultASREstimateBytesPerSec - 1) / defaultASREstimateBytesPerSec
+		assert.Equal(t, int64(21), expectedSec)
+		assert.Equal(t, expectedSec*100, admitted.Operation.MaxChargeQuota)
+
+		// Settle on upstream-reported 5s -> captures 500, releases remaining 1,600.
+		settled, err := f.jobSvc.SettleAudioOperation(ctx, SettleAudioInput{
+			OrganizationID:        f.org.ID,
+			OperationID:           admitted.Operation.ID,
+			AttemptID:             admitted.Attempt.ID,
+			HTTPStatus:            200,
+			ActualDurationSeconds: 5,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(500), settled.CapturedQuota)
+		assert.Equal(t, expectedSec*100-500, settled.ReleasedQuota)
+
+		// Async ASR with neither input assets nor duration/bytes must be rejected.
+		_, err = f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:      f.principal,
+			ModelID:        f.model.PublicModelID,
+			Operation:      OperationAudioTranscribe,
+			PayloadHash:    SHA256Hex("asr-empty"),
+			IdempotencyKey: "idem-asr-empty",
+			Async:          true,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+	})
+
+	t.Run("token_priced_asr_computes_positive_reservation_and_settles", func(t *testing.T) {
+		// Token-billed ASR: $6/1M audio input tokens + $10/1M completion tokens.
+		f := setupAudioJobTestFixture(
+			t,
+			OperationAudioTranscribe,
+			`tier("base", ai * 6 + c * 10)`,
+			`tier("base", ai * 3 + c * 5)`,
+			1_000_000,
+		)
+
+		// 60s ASR -> 3,000 audio_input_tokens + 960 completion_tokens:
+		// Sale = (3000*6 + 960*10) / 1e6 * 500,000 = 13,800 quota (positive, NOT 0!).
+		admitted, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:            f.principal,
+			ModelID:              f.model.PublicModelID,
+			Operation:            OperationAudioTranscribe,
+			PayloadHash:          SHA256Hex("asr-token-priced"),
+			IdempotencyKey:       "idem-asr-token-priced",
+			AudioDurationSeconds: 60,
+			Async:                true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(13_800), admitted.Operation.MaxChargeQuota)
+		assert.Equal(t, int64(13_800), admitted.Reservation.ReservedQuota)
+
+		// Settle with upstream reported token counts: 1500 audio input, 200 output -> (1500*6+200*10)/1e6*500000 = 5,500.
+		settled, err := f.jobSvc.SettleAudioOperation(ctx, SettleAudioInput{
+			OrganizationID:        f.org.ID,
+			OperationID:           admitted.Operation.ID,
+			AttemptID:             admitted.Attempt.ID,
+			HTTPStatus:            200,
+			ActualDurationSeconds: 60,
+			PromptTokens:          1500,
+			CompletionTokens:      200,
+			AudioInputTokens:      1500,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(5_500), settled.CapturedQuota)
+		assert.Equal(t, int64(13_800-5_500), settled.ReleasedQuota)
+	})
+
+	t.Run("audio_admission_rejects_currency_mismatch_before_reserving_funds", func(t *testing.T) {
+		f := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 1_000_000)
+		// Switch sale & cost price revisions to CNY while org BillingAccount is USD.
+		require.NoError(t, f.db.Model(&PriceRevision{}).Where("1 = 1").Update("currency", "CNY").Error)
+
+		_, err := f.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       f.principal,
+			ModelID:         f.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("audio-cny-mismatch"),
+			IdempotencyKey:  "idem-audio-cny-mismatch",
+			InputCharacters: 100,
+		})
+		require.ErrorIs(t, err, ErrPricingNotReady)
+
+		acct, err := f.ledgerSvc.GetAccountSummary(ctx, f.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+		var opCount int64
+		require.NoError(t, f.db.Model(&Operation{}).Count(&opCount).Error)
+		assert.Equal(t, int64(0), opCount)
+	})
 }

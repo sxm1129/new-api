@@ -74,6 +74,8 @@ type UpsertProjectModelPolicyInput struct {
 type ProjectModelAccessView = ModelCapabilitiesView
 
 // ListProjectModelPolicies lists all model policies scoped to (orgID, projectID) (M01).
+// Like ListProjectKeys and ListProjectMembers, read-only policy inspection is permitted even when
+// the organization or project is suspended/disabled; mutations stay strictly gated on active status.
 func (s *PolicyService) ListProjectModelPolicies(ctx context.Context, actorUserID int, orgID, projectID int64) ([]ProjectModelPolicyView, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
@@ -84,9 +86,6 @@ func (s *PolicyService) ListProjectModelPolicies(ctx context.Context, actorUserI
 	}
 	if orgID <= 0 || projectID <= 0 {
 		return nil, ErrPolicyNotFound
-	}
-	if err := verifyActiveOrgAndProject(ctx, db, orgID, projectID); err != nil {
-		return nil, err
 	}
 	orgRole, err := ResolveOrgRole(db, orgID, actorUserID)
 	if err != nil {

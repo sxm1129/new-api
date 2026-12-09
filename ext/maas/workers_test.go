@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -713,7 +714,7 @@ func TestRunOutboxTick_AsyncAudioJobExecution(t *testing.T) {
 			InputCharacters: 1_000,
 			Voice:           "alloy",
 			Format:          "mp3",
-			Body:            []byte(`{"input":"hello world"}`),
+			Body:            []byte(fmt.Sprintf(`{"input":%q}`, strings.Repeat("a", 1_000))),
 			Async:           true,
 		})
 		require.NoError(t, err)
@@ -1673,29 +1674,35 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 		assert.Equal(t, OutboxStateCompleted, audEvt.State)
 	})
 
-	t.Run("orphan_output_assets_deleted_on_non_conflict_settle_error", func(t *testing.T) {
-		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+	t.Run("post_rpc_settle_failure_preserves_assets_and_escalates_for_reconciliation", func(t *testing.T) {
 		ctx := context.Background()
 		t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
+		prevDelay := workerPostRPCSettleRetryDelay
+		workerPostRPCSettleRetryDelay = 0
+		t.Cleanup(func() { workerPostRPCSettleRetryDelay = prevDelay })
 
 		store := DefaultAssetStorage()
 		require.NotNil(t, store)
 
+		// 1. Image post-RPC settlement failure preserves output assets, escalates to outcome_unknown/reconciliation_required,
+		// marks execute outbox completed, alerts cleanly on reconciliation_required outbox, and recovers via ReconcileOutcomeUnknownJob.
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
 		prevExec := getDefaultImageJobExecutor()
 		t.Cleanup(func() { SetDefaultImageJobExecutor(prevExec) })
 
-		orphanKey := fmt.Sprintf("org_1/prj_1/orphan_img_%d.png", time.Now().UnixNano())
-		t.Cleanup(func() { _ = store.Delete(context.Background(), orphanKey) })
+		imgKey := fmt.Sprintf("org_1/prj_1/preserved_img_%d.png", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), imgKey) })
 		SetDefaultImageJobExecutor(func(callCtx context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
-			size, sha, putErr := store.Put(callCtx, orphanKey, bytes.NewReader([]byte("png-bytes")), 1024)
+			size, sha, putErr := store.Put(callCtx, imgKey, bytes.NewReader([]byte("png-bytes")), 1024)
 			require.NoError(t, putErr)
 			return &ImageJobExecutionResult{
+				ProviderRequestID: "req_img_preserve",
 				HTTPStatus:        200,
-				LatencyMs:         -1, // triggers ErrInvalidInput (non-conflict) during SettleImageOperation
-				ActualImageCount:  1,
+				LatencyMs:         -1, // triggers non-conflict failure during SettleImageOperation
+				ActualImageCount:  2,
 				OutputBase64Count: 1,
 				OutputAssets: []GeneratedOutputAsset{{
-					StorageKey: orphanKey,
+					StorageKey: imgKey,
 					MimeType:   "image/png",
 					SHA256:     sha,
 					Kind:       AssetKindOutput,
@@ -1704,23 +1711,123 @@ func TestRunOutboxTick_GA3PostRPCShutdownAndOrphanCleanup(t *testing.T) {
 			}, nil
 		})
 
-		_, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
 			Principal:      fx.principal,
 			ModelID:        fx.model.PublicModelID,
 			Operation:      OperationImageGenerate,
-			PayloadHash:    SHA256Hex("orphan-cleanup"),
-			IdempotencyKey: "img-orphan-cleanup",
-			ImageCount:     1,
+			PayloadHash:    SHA256Hex("preserve-img-on-settle-fail"),
+			IdempotencyKey: "img-preserve-on-settle-fail",
+			ImageCount:     3,
 			Async:          true,
 		})
 		require.NoError(t, err)
 
 		processed, err := RunOutboxTick(ctx, fx.db, 20)
-		require.ErrorIs(t, err, ErrInvalidInput)
-		assert.Equal(t, 0, processed)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
 
-		_, openErr := store.Open(ctx, orphanKey)
-		assert.Error(t, openErr, "orphan storage object must be deleted when settlement fails with non-conflict error")
+		// Storage object must STILL exist on disk (never destroyed!).
+		rc, openErr := store.Open(ctx, imgKey)
+		require.NoError(t, openErr, "generated image output asset must be preserved on post-RPC settlement failure")
+		_ = rc.Close()
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op.ExecutionState)
+		assert.Equal(t, FundingStateReconciliationRequired, op.FundingState)
+		assert.Equal(t, "settlement_failed", op.ErrorCode)
+
+		var execEvt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", admitted.Operation.ID, OutboxEventTypeImageJobExecute).First(&execEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, execEvt.State)
+
+		// Second outbox tick handles operation.reconciliation_required cleanly (marks completed, NOT dead_letter).
+		processed2, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed2)
+		var reconEvt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", admitted.Operation.ID, OutboxEventTypeReconciliationRequired).First(&reconEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, reconEvt.State)
+
+		// ReconcileOutcomeUnknownJob with ActualImageCount=0 recovers captured_usage (2 images = 40,000 quota) + preserved output asset!
+		reconciled, err := fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: admitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "recover preserved image output",
+			ActualImageCount:  0,
+			ActorUserID:       9,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, reconciled.FundingState)
+		require.Len(t, reconciled.Assets, 1)
+		assert.Equal(t, DeliveryStateReady, reconciled.Assets[0].DeliveryState)
+
+		acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(500_000-40_000), acct.Account.AvailableQuota)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+
+		// 2. Audio post-RPC settlement failure also preserves output assets and recovers via ReconcileOutcomeUnknownJob.
+		audFx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 500_000)
+		prevAudExec := getDefaultAudioJobExecutor()
+		t.Cleanup(func() { SetDefaultAudioJobExecutor(prevAudExec) })
+
+		audKey := fmt.Sprintf("org_1/prj_1/preserved_aud_%d.mp3", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), audKey) })
+		SetDefaultAudioJobExecutor(func(callCtx context.Context, _ AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, audKey, bytes.NewReader([]byte("mp3-bytes")), 1024)
+			require.NoError(t, putErr)
+			return &AudioJobExecutionResult{
+				ProviderRequestID: "req_aud_preserve",
+				HTTPStatus:        200,
+				LatencyMs:         -1, // triggers non-conflict failure during SettleAudioOperation
+				ActualCharacters:  400,
+				OutputAudioBytes:  size,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: audKey,
+					MimeType:   "audio/mpeg",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		audAdmitted, err := audFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       audFx.principal,
+			ModelID:         audFx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("preserve-aud-on-settle-fail"),
+			IdempotencyKey:  "aud-preserve-on-settle-fail",
+			InputCharacters: 1000,
+			Async:           true,
+		})
+		require.NoError(t, err)
+
+		audProcessed, err := RunOutboxTick(ctx, audFx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, audProcessed)
+
+		audRC, audOpenErr := store.Open(ctx, audKey)
+		require.NoError(t, audOpenErr, "generated audio output asset must be preserved on post-RPC settlement failure")
+		_ = audRC.Close()
+
+		audReconciled, err := audFx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: audAdmitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "recover preserved audio output",
+			ActualCharacters:  0,
+			ActorUserID:       9,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, audReconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, audReconciled.FundingState)
+		require.Len(t, audReconciled.Assets, 1)
+
+		audAcct, err := audFx.ledgerSvc.GetAccountSummary(ctx, audFx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(500_000-4_000), audAcct.Account.AvailableQuota) // 400 chars * 10 quota/char
 	})
 
 	t.Run("lease_constants_and_sqlite_batch_cap", func(t *testing.T) {
@@ -2243,4 +2350,126 @@ func TestRunExpiredAssetGCTick_RetryableDeleteAndScanCap(t *testing.T) {
 	var reloadedTail Asset
 	require.NoError(t, db.First(&reloadedTail, tailAsset.ID).Error)
 	assert.Equal(t, DeliveryStateReady, reloadedTail.DeliveryState)
+}
+
+func TestMaaSWorkersRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("outbox_tick_completes_reconciliation_required_without_dead_letter", func(t *testing.T) {
+		db := openTestDB(t)
+		require.NoError(t, MigrateMaaS(db))
+		now := time.Now().UTC().Unix()
+
+		evt := OutboxEvent{
+			EventKey:      "op:999:finalize:reconciliation_required",
+			AggregateType: "operation",
+			AggregateID:   999,
+			EventType:     OutboxEventTypeReconciliationRequired,
+			Destination:   outboxDestinationInternal,
+			Payload:       `{"operation_id":999,"error_code":"settlement_failed"}`,
+			State:         OutboxStatePending,
+			MaxAttempts:   10,
+			NextRunAt:     now - 1,
+			LeaseVersion:  1,
+			CreatedAt:     now - 1,
+			UpdatedAt:     now - 1,
+		}
+		require.NoError(t, db.Create(&evt).Error)
+
+		processed, err := RunOutboxTick(ctx, db, 10)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		var reloaded OutboxEvent
+		require.NoError(t, db.First(&reloaded, evt.ID).Error)
+		assert.Equal(t, OutboxStateCompleted, reloaded.State)
+		assert.Empty(t, reloaded.LastError)
+	})
+
+	t.Run("video_cancel_escalates_stale_submitting_and_exhausted_retries_to_outcome_unknown", func(t *testing.T) {
+		const (
+			saleExpr = `u("seconds") * 0.10`
+			costExpr = `u("seconds") * 0.05`
+		)
+		fx := setupVideoWorkerTestFixture(t, saleExpr, costExpr, 2_000_000)
+		t.Cleanup(func() { SetDefaultVideoJobExecutors(nil, nil, nil) })
+
+		// Case 1: Stale submitting attempt (> 180s) with empty provider_task_id escalates immediately to outcome_unknown.
+		job1, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "vid-cancel-stale-submitting",
+			DurationSeconds: 10,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OperationAttempt{}).
+			Where("operation_id = ?", job1.OperationID).
+			Updates(map[string]any{
+				"submit_state": AttemptSubmitSubmitting,
+				"updated_at":   time.Now().UTC().Unix() - int64(workerOutboxLease.Seconds()) - 10,
+			}).Error)
+		_, err = fx.jobSvc.CancelJob(ctx, CancelJobInput{
+			OrganizationID: fx.org.ID,
+			ProjectID:      fx.project.ID,
+			ProjectKeyID:   fx.principal.ProjectKeyID,
+			JobPublicID:    job1.ID,
+			Reason:         "cancel_stale_submitting",
+		})
+		require.NoError(t, err)
+		// Defer submit event so cancel event runs directly.
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).
+			Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeVideoJobSubmit, job1.OperationID).
+			Update("next_run_at", time.Now().UTC().Unix()+3600).Error)
+
+		processed1, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed1)
+
+		var op1 Operation
+		require.NoError(t, fx.db.First(&op1, job1.OperationID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op1.ExecutionState)
+		var cancelEvt1 OutboxEvent
+		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeVideoJobCancel, job1.OperationID).First(&cancelEvt1).Error)
+		assert.Equal(t, OutboxStateCompleted, cancelEvt1.State)
+
+		// Case 2: Cancel retries exhausted on fresh submitting attempt escalates to outcome_unknown instead of stranding in cancel_requested.
+		job2, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "vid-cancel-exhausted-retries",
+			DurationSeconds: 10,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OperationAttempt{}).
+			Where("operation_id = ?", job2.OperationID).
+			Update("submit_state", AttemptSubmitSubmitting).Error)
+		_, err = fx.jobSvc.CancelJob(ctx, CancelJobInput{
+			OrganizationID: fx.org.ID,
+			ProjectID:      fx.project.ID,
+			ProjectKeyID:   fx.principal.ProjectKeyID,
+			JobPublicID:    job2.ID,
+			Reason:         "cancel_exhausted_retries",
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).
+			Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeVideoJobSubmit, job2.OperationID).
+			Update("next_run_at", time.Now().UTC().Unix()+3600).Error)
+		// Fast-forward cancel outbox attempts to MaxAttempts-1 so next claim hits MaxAttempts.
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).
+			Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeVideoJobCancel, job2.OperationID).
+			Update("attempts", defaultVideoJobMaxTries-1).Error)
+
+		processed2, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed2)
+
+		var op2 Operation
+		require.NoError(t, fx.db.First(&op2, job2.OperationID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op2.ExecutionState)
+		var cancelEvt2 OutboxEvent
+		require.NoError(t, fx.db.Where("event_type = ? AND aggregate_id = ?", OutboxEventTypeVideoJobCancel, job2.OperationID).First(&cancelEvt2).Error)
+		assert.Equal(t, OutboxStateCompleted, cancelEvt2.State)
+	})
 }

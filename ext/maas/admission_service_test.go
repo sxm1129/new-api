@@ -245,11 +245,11 @@ func TestAdmissionSettleAtomicRollbackOnVersionConflict(t *testing.T) {
 
 	// Stale ExpectedVersion must fail and roll back every table in the single settlement tx.
 	_, err = fx.admissionSvc.SettleLanguageOperation(ctx, SettleLanguageInput{
-		OrganizationID:  fx.org.ID,
-		OperationID:     admitted.Operation.ID,
-		AttemptID:       admitted.Attempt.ID,
-		ExpectedVersion: admitted.Operation.Version + 99,
-		PromptTokens:    500,
+		OrganizationID:   fx.org.ID,
+		OperationID:      admitted.Operation.ID,
+		AttemptID:        admitted.Attempt.ID,
+		ExpectedVersion:  admitted.Operation.Version + 99,
+		PromptTokens:     500,
 		CompletionTokens: 200,
 	})
 	require.ErrorIs(t, err, ErrVersionConflict)
@@ -365,4 +365,32 @@ func TestAdmissionSettleExpiredReservationFullAndShortfall(t *testing.T) {
 	recon, err := fx.ledgerSvc.ReconcileAccount(ctx, fx.acct.ID)
 	require.NoError(t, err)
 	assert.False(t, recon.Drifted)
+}
+
+func TestMaaSAdmissionCurrencyMismatch(t *testing.T) {
+	ctx := context.Background()
+	fx := setupAdmissionTestFixture(t, `p * 4 + c * 16`, `p * 2 + c * 8`, 50_000)
+
+	// Switch published sale/cost price revisions to CNY while org BillingAccount is USD.
+	require.NoError(t, fx.db.Model(&PriceRevision{}).Where("1 = 1").Update("currency", "CNY").Error)
+
+	maxTokens := int64(500)
+	_, err := fx.admissionSvc.AdmitLanguageOperation(ctx, AdmitLanguageInput{
+		Principal:             fx.principal,
+		ModelID:               fx.model.PublicModelID,
+		Operation:             "chat",
+		Scenario:              DefaultScenario,
+		PayloadHash:           SHA256Hex("lang-cny-mismatch"),
+		IdempotencyKey:        "idem-lang-cny-mismatch",
+		EstimatedPromptTokens: 1000,
+		MaxTokens:             &maxTokens,
+	})
+	require.ErrorIs(t, err, ErrPricingNotReady)
+
+	acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+	var opCount int64
+	require.NoError(t, fx.db.Model(&Operation{}).Count(&opCount).Error)
+	assert.Equal(t, int64(0), opCount)
 }

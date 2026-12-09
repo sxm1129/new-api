@@ -1,10 +1,13 @@
 package maas
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +17,8 @@ import (
 )
 
 const (
-	// MaxImageCount matches dto.MaxImageN and strictly bounds billable image quantities.
+	// MaxImageCount caps MaaS image generation and edit quantities at 10 per request
+	// (matching the MaaS OpenAPI maximum: 10 contract).
 	MaxImageCount = 10
 
 	defaultImageReservationTTL   = 15 * time.Minute
@@ -107,6 +111,10 @@ type SettleImageInput struct {
 	HTTPStatus        int
 	LatencyMs         int64
 	ActualImageCount  int
+	PromptTokens      int64
+	CompletionTokens  int64
+	ImageInputTokens  int64
+	ImageOutputTokens int64
 	OutputURLs        []string
 	OutputBase64Count int
 	OutputAssets      []GeneratedOutputAsset
@@ -260,8 +268,9 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 	if input.Async && len(input.Body) > maxAsyncImageJobBodyBytes {
 		return nil, fmt.Errorf("%w: async image job request body exceeds %d bytes", ErrInvalidInput, maxAsyncImageJobBodyBytes)
 	}
-	if input.ImageCount < 1 || input.ImageCount > MaxImageCount {
-		return nil, fmt.Errorf("%w: image_count %d must be between 1 and %d", ErrInvalidInput, input.ImageCount, MaxImageCount)
+	imgCount, err := resolveAdmittedImageCount(input.ImageCount, input.Body, input.Async)
+	if err != nil {
+		return nil, err
 	}
 
 	nowUnix := s.currentTime().UTC().Unix()
@@ -348,6 +357,9 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 	if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
 		return nil, fmt.Errorf("%w: sale price revision %s is not published", ErrPricingNotReady, saleRev.PublicID)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, nil); err != nil {
+		return nil, err
+	}
 
 	bindings, verifByBinding, err := loadRevisionBindingsAndVerifications(ctx, db, rev.ID)
 	if err != nil {
@@ -395,8 +407,10 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 		}
 		return nil, fmt.Errorf("%w: no active binding with valid contract_test evidence for (%s, %s)", ErrInvocationNotReady, opName, scenario)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, selectedCostRev); err != nil {
+		return nil, err
+	}
 
-	imgCount := input.ImageCount
 	taskUsage := map[string]any{"image_count": imgCount}
 	estimate, err := s.pricingSvc.EstimateOperation(ctx, EstimateInput{
 		RevisionPublicID: rev.PublicID,
@@ -416,15 +430,23 @@ func (s *JobService) AdmitImageOperation(ctx context.Context, input AdmitImageIn
 	}
 
 	costIsTaskExpr := selectedCostRev.Unit == "task" || len(billingexpr.UsedUsageKeys(selectedCostRev.Expression)) > 0
+	var worstCostImgOut int64
+	if !costIsTaskExpr {
+		worstCostImgOut = estimate.BoundedMaxOutTokens
+	}
 	worstCostRes, err := s.pricingSvc.EvaluateExpressionQuota(selectedCostRev.Expression, UsageEstimateInput{
-		ImageCount:       &imgCount,
-		Headers:          input.Headers,
-		Body:             input.Body,
-		TaskUsage:        taskUsage,
-		TaskUsageBilling: costIsTaskExpr,
-		QuotaPerUnit:     effectiveQuotaPerUnit(selectedCostRev.QuotaPerUnit),
-		RoundingMode:     selectedCostRev.RoundingMode,
-		MinChargeQuota:   selectedCostRev.MinChargeQuota,
+		PromptTokens:      estimate.BoundedPromptTokens,
+		CompletionTokens:  estimate.BoundedMaxOutTokens,
+		ImageOutputTokens: worstCostImgOut,
+		ContextLength:     estimate.BoundedPromptTokens,
+		ImageCount:        &imgCount,
+		Headers:           input.Headers,
+		Body:              input.Body,
+		TaskUsage:         taskUsage,
+		TaskUsageBilling:  costIsTaskExpr,
+		QuotaPerUnit:      effectiveQuotaPerUnit(selectedCostRev.QuotaPerUnit),
+		RoundingMode:      selectedCostRev.RoundingMode,
+		MinChargeQuota:    selectedCostRev.MinChargeQuota,
 	})
 	if err != nil {
 		return nil, err
@@ -661,8 +683,13 @@ func (s *JobService) settleImageOperation(
 	if input.OrganizationID <= 0 || input.OperationID <= 0 || input.AttemptID <= 0 {
 		return nil, fmt.Errorf("%w: organization_id, operation_id, and attempt_id are required", ErrInvalidInput)
 	}
-	if input.LatencyMs < 0 || input.OutputBase64Count < 0 {
-		return nil, fmt.Errorf("%w: latency_ms and output_base64_count must be non-negative", ErrInvalidInput)
+	if input.LatencyMs < 0 ||
+		input.OutputBase64Count < 0 ||
+		input.PromptTokens < 0 ||
+		input.CompletionTokens < 0 ||
+		input.ImageInputTokens < 0 ||
+		input.ImageOutputTokens < 0 {
+		return nil, fmt.Errorf("%w: latency_ms, output_base64_count, and token counts must be non-negative", ErrInvalidInput)
 	}
 
 	var op Operation
@@ -721,12 +748,19 @@ func (s *JobService) settleImageOperation(
 		}
 	}
 
-	usagePayloadBytes, err := common.Marshal(map[string]any{
+	usageMap := map[string]any{
 		"image_count":          billableImageCount,
 		"reserved_image_count": reservedImageCount,
 		"output_url_count":     len(cleanOutputURLs),
 		"output_base64_count":  input.OutputBase64Count,
-	})
+	}
+	if input.PromptTokens > 0 || input.CompletionTokens > 0 || input.ImageInputTokens > 0 || input.ImageOutputTokens > 0 {
+		usageMap["prompt_tokens"] = input.PromptTokens
+		usageMap["completion_tokens"] = input.CompletionTokens
+		usageMap["image_input_tokens"] = input.ImageInputTokens
+		usageMap["image_output_tokens"] = input.ImageOutputTokens
+	}
+	usagePayloadBytes, err := common.Marshal(usageMap)
 	if err != nil {
 		return nil, fmt.Errorf("%w: marshal usage snapshot: %v", ErrMaaSUnavailable, err)
 	}
@@ -734,31 +768,59 @@ func (s *JobService) settleImageOperation(
 
 	taskUsage := map[string]any{"image_count": billableImageCount}
 	costIsTaskExpr := costRev.Unit == "task" || len(billingexpr.UsedUsageKeys(costRev.Expression)) > 0
-	costEval, err := s.pricingSvc.EvaluateExpressionQuota(costRev.Expression, UsageEstimateInput{
-		ImageCount:       &billableImageCount,
-		Headers:          input.Headers,
-		Body:             input.Body,
-		TaskUsage:        taskUsage,
-		TaskUsageBilling: costIsTaskExpr,
-		QuotaPerUnit:     effectiveQuotaPerUnit(costRev.QuotaPerUnit),
-		RoundingMode:     costRev.RoundingMode,
-		MinChargeQuota:   costRev.MinChargeQuota,
-	})
+	saleIsTaskExpr := saleRev.Unit == "task" || len(billingexpr.UsedUsageKeys(saleRev.Expression)) > 0
+	missingImageTokens := input.PromptTokens == 0 &&
+		input.CompletionTokens == 0 &&
+		input.ImageInputTokens == 0 &&
+		input.ImageOutputTokens == 0
+	fallbackImageOutTokens := int64(billableImageCount) * defaultEstimateMaxOutputTokens
+
+	if missingImageTokens && billableImageCount > 0 && !saleIsTaskExpr {
+		usageMap["usage_source"] = UsageSourceEstimated
+		usageMap["estimated_image_output_tokens"] = fallbackImageOutTokens
+		usagePayloadBytes, err = common.Marshal(usageMap)
+		if err != nil {
+			return nil, fmt.Errorf("%w: marshal usage snapshot: %v", ErrMaaSUnavailable, err)
+		}
+		usageSnapshot = string(usagePayloadBytes)
+	}
+
+	baseUsage := UsageEstimateInput{
+		PromptTokens:      input.PromptTokens,
+		CompletionTokens:  input.CompletionTokens,
+		ContextLength:     input.PromptTokens,
+		ImageInputTokens:  input.ImageInputTokens,
+		ImageOutputTokens: input.ImageOutputTokens,
+		ImageCount:        &billableImageCount,
+		Headers:           input.Headers,
+		Body:              input.Body,
+		TaskUsage:         taskUsage,
+	}
+
+	costUsage := baseUsage
+	costUsage.TaskUsageBilling = costIsTaskExpr
+	if missingImageTokens && billableImageCount > 0 && !costIsTaskExpr {
+		costUsage.CompletionTokens = fallbackImageOutTokens
+		costUsage.ImageOutputTokens = fallbackImageOutTokens
+	}
+	costUsage.QuotaPerUnit = effectiveQuotaPerUnit(costRev.QuotaPerUnit)
+	costUsage.RoundingMode = costRev.RoundingMode
+	costUsage.MinChargeQuota = costRev.MinChargeQuota
+	costEval, err := s.pricingSvc.EvaluateExpressionQuota(costRev.Expression, costUsage)
 	if err != nil {
 		return nil, err
 	}
 
-	saleIsTaskExpr := saleRev.Unit == "task" || len(billingexpr.UsedUsageKeys(saleRev.Expression)) > 0
-	saleEval, err := s.pricingSvc.EvaluateExpressionQuota(saleRev.Expression, UsageEstimateInput{
-		ImageCount:       &billableImageCount,
-		Headers:          input.Headers,
-		Body:             input.Body,
-		TaskUsage:        taskUsage,
-		TaskUsageBilling: saleIsTaskExpr,
-		QuotaPerUnit:     effectiveQuotaPerUnit(saleRev.QuotaPerUnit),
-		RoundingMode:     saleRev.RoundingMode,
-		MinChargeQuota:   saleRev.MinChargeQuota,
-	})
+	saleUsage := baseUsage
+	saleUsage.TaskUsageBilling = saleIsTaskExpr
+	if missingImageTokens && billableImageCount > 0 && !saleIsTaskExpr {
+		saleUsage.CompletionTokens = fallbackImageOutTokens
+		saleUsage.ImageOutputTokens = fallbackImageOutTokens
+	}
+	saleUsage.QuotaPerUnit = effectiveQuotaPerUnit(saleRev.QuotaPerUnit)
+	saleUsage.RoundingMode = saleRev.RoundingMode
+	saleUsage.MinChargeQuota = saleRev.MinChargeQuota
+	saleEval, err := s.pricingSvc.EvaluateExpressionQuota(saleRev.Expression, saleUsage)
 	if err != nil {
 		return nil, err
 	}
@@ -1436,6 +1498,110 @@ func loadAndValidateInputAssets(db *gorm.DB, orgID, projectID, projectKeyID int6
 		result = append(result, asset)
 	}
 	return result, nil
+}
+
+func resolveAdmittedImageCount(inputCount int, body []byte, async bool) (int, error) {
+	if inputCount < 1 || inputCount > MaxImageCount {
+		return 0, fmt.Errorf("%w: image_count %d must be between 1 and %d", ErrInvalidInput, inputCount, MaxImageCount)
+	}
+	resolved := inputCount
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return resolved, nil
+	}
+
+	var bodyFields map[string]json.RawMessage
+	if err := common.Unmarshal(trimmed, &bodyFields); err != nil {
+		return 0, fmt.Errorf("%w: invalid JSON request body for image operation", ErrInvalidInput)
+	}
+
+	var (
+		hasTopN bool
+		topN    int
+	)
+	if rawN, ok := bodyFields["n"]; ok && !isJSONNullOrEmpty(rawN) {
+		parsedN, err := parseBoundedImageCountRaw("n", rawN, !async)
+		if err != nil {
+			return 0, err
+		}
+		hasTopN = true
+		topN = parsedN
+		resolved = max(resolved, topN)
+	}
+	if rawImgCount, ok := bodyFields["image_count"]; ok && !isJSONNullOrEmpty(rawImgCount) {
+		parsedCount, err := parseBoundedImageCountRaw("image_count", rawImgCount, !async)
+		if err != nil {
+			return 0, err
+		}
+		if hasTopN && parsedCount != topN {
+			return 0, fmt.Errorf("%w: conflicting image_count (%d) and n (%d)", ErrInvalidInput, parsedCount, topN)
+		}
+		hasTopN = true
+		topN = parsedCount
+		resolved = max(resolved, parsedCount)
+	}
+	if rawParams, ok := bodyFields["parameters"]; ok && !isJSONNullOrEmpty(rawParams) {
+		trimmedParams := bytes.TrimSpace(rawParams)
+		// Sync multipart form maps may carry parameters as a JSON-encoded string; unwrap if object.
+		if !async && len(trimmedParams) > 0 && trimmedParams[0] == '"' {
+			var paramsStr string
+			if err := common.Unmarshal(trimmedParams, &paramsStr); err == nil {
+				trimmedParams = bytes.TrimSpace([]byte(paramsStr))
+			}
+		}
+		if len(trimmedParams) > 0 {
+			if trimmedParams[0] != '{' {
+				return 0, fmt.Errorf("%w: parameters must be a JSON object", ErrInvalidInput)
+			}
+			var paramsMap map[string]json.RawMessage
+			if err := common.Unmarshal(trimmedParams, &paramsMap); err != nil {
+				return 0, fmt.Errorf("%w: invalid parameters object", ErrInvalidInput)
+			}
+			for key, rawVal := range paramsMap {
+				if !strings.EqualFold(key, "n") || isJSONNullOrEmpty(rawVal) {
+					continue
+				}
+				paramsN, err := parseBoundedImageCountRaw("parameters.n", rawVal, false)
+				if err != nil {
+					return 0, err
+				}
+				if async && hasTopN && paramsN != topN {
+					return 0, fmt.Errorf("%w: conflicting n (%d) and parameters.n (%d)", ErrInvalidInput, topN, paramsN)
+				}
+				resolved = max(resolved, paramsN)
+			}
+		}
+	}
+	return resolved, nil
+}
+
+func isJSONNullOrEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseBoundedImageCountRaw(fieldName string, raw json.RawMessage, allowQuotedInt bool) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if allowQuotedInt && len(trimmed) >= 2 && trimmed[0] == '"' {
+		var s string
+		if err := common.Unmarshal(trimmed, &s); err != nil {
+			return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d", ErrInvalidInput, fieldName, MaxImageCount)
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || v < 1 || v > MaxImageCount {
+			return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d", ErrInvalidInput, fieldName, MaxImageCount)
+		}
+		return v, nil
+	}
+	var num json.Number
+	if err := common.Unmarshal(trimmed, &num); err != nil {
+		return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d", ErrInvalidInput, fieldName, MaxImageCount)
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(num.String()))
+	if err != nil || v < 1 || v > MaxImageCount {
+		return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d", ErrInvalidInput, fieldName, MaxImageCount)
+	}
+	return v, nil
 }
 
 func extractReservedImageCount(admissionSnapshot string) int {

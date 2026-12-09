@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -748,24 +749,33 @@ func TestAssetStorageSymlinkContainmentSecretChainAndOutOfTxUploadDelete(t *test
 	_, _, err = storage.Put(ctx, "org_1/proj_1/sym_asset", strings.NewReader("overwrite"), 1024)
 	require.ErrorIs(t, err, ErrInvalidInput)
 
-	// 2. Signing secret resolution chain: MAAS_ASSET_SIGNING_SECRET > SESSION_SECRET > CRYPTO_SECRET > common.CryptoSecret.
+	// 2. Signing secret resolution chain: MAAS_ASSET_SIGNING_SECRET > CRYPTO_SECRET > common.CryptoSecret > SESSION_SECRET > ephemeral.
 	origCrypto := common.CryptoSecret
-	t.Cleanup(func() { common.CryptoSecret = origCrypto })
-	common.CryptoSecret = "common-crypto-fallback"
+	origSession := common.SessionSecret
+	t.Cleanup(func() {
+		common.CryptoSecret = origCrypto
+		common.SessionSecret = origSession
+	})
+	common.CryptoSecret = ""
+	common.SessionSecret = ""
 
 	t.Setenv("MAAS_ASSET_SIGNING_SECRET", "")
-	t.Setenv("SESSION_SECRET", "")
+	t.Setenv("SESSION_SECRET", "env-session-secret")
 	t.Setenv("CRYPTO_SECRET", "")
+	wantSession := sha256.Sum256([]byte(assetSigningSecretDomain + "env-session-secret"))
+	assert.Equal(t, wantSession[:], resolveAssetSigningSecret(nil))
+
+	common.CryptoSecret = "common-crypto-fallback"
 	wantCommon := sha256.Sum256([]byte(assetSigningSecretDomain + "common-crypto-fallback"))
-	assert.Equal(t, wantCommon[:], resolveAssetSigningSecret(nil))
+	assert.Equal(t, wantCommon[:], resolveAssetSigningSecret(nil), "common.CryptoSecret must take precedence over SESSION_SECRET")
 
 	t.Setenv("CRYPTO_SECRET", "env-crypto-secret")
 	wantCrypto := sha256.Sum256([]byte(assetSigningSecretDomain + "env-crypto-secret"))
 	assert.Equal(t, wantCrypto[:], resolveAssetSigningSecret(nil))
 
-	t.Setenv("SESSION_SECRET", "env-session-secret")
-	wantSession := sha256.Sum256([]byte(assetSigningSecretDomain + "env-session-secret"))
-	assert.Equal(t, wantSession[:], resolveAssetSigningSecret(nil))
+	// Rotating SESSION_SECRET must not change the derived secret when CRYPTO_SECRET is configured.
+	t.Setenv("SESSION_SECRET", "rotated-session-secret")
+	assert.Equal(t, wantCrypto[:], resolveAssetSigningSecret(nil))
 
 	t.Setenv("MAAS_ASSET_SIGNING_SECRET", "env-maas-secret")
 	wantMaaS := sha256.Sum256([]byte(assetSigningSecretDomain + "env-maas-secret"))
@@ -847,4 +857,114 @@ func TestAssetStorageSymlinkContainmentSecretChainAndOutOfTxUploadDelete(t *test
 	assert.Equal(t, DeliveryStateDeleted, finalizedRow.DeliveryState)
 	_, openErr := storage.Open(ctx, finalizedRow.StorageKey)
 	assert.ErrorIs(t, openErr, ErrNotFound)
+}
+
+func TestAssetGA11_TTLBoundsStaleRetryTmpCleanupStorageCacheAndDualStackDial(t *testing.T) {
+	ctx := context.Background()
+	svc, storage, now := setupAssetServiceTest(t)
+
+	// 1. CreateUploadIntent enforces 0 <= TTL <= MaxAssetRetentionTTL (30d).
+	_, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+		OrganizationID: 1,
+		ProjectID:      2,
+		MimeType:       "image/png",
+		TTL:            -time.Second,
+	})
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+		OrganizationID: 1,
+		ProjectID:      2,
+		MimeType:       "image/png",
+		TTL:            MaxAssetRetentionTTL + time.Second,
+	})
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	intent, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+		OrganizationID: 1,
+		ProjectID:      2,
+		MimeType:       "image/png",
+		TTL:            MaxAssetRetentionTTL,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, now.Unix()+int64(MaxAssetRetentionTTL.Seconds()), intent.Asset.ExpiresAt)
+
+	// 2. PutSignedUpload reclaims crashed transferring slot after 120s (< 600s upload token TTL).
+	require.NoError(t, svc.db.Model(&Asset{}).
+		Where("id = ?", intent.Asset.ID).
+		Updates(map[string]any{
+			"delivery_state": DeliveryStateTransferring,
+			"updated_at":     now.Unix(),
+		}).Error)
+
+	// At +60s it is still active -> ErrConflict.
+	*now = now.Add(60 * time.Second)
+	_, err = svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, strings.NewReader("retry-early"), "image/png")
+	require.ErrorIs(t, err, ErrConflict)
+
+	// At +125s (>= 120s, well within 600s token TTL) retry with same upload token succeeds.
+	*now = now.Add(65 * time.Second)
+	uploaded, err := svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, strings.NewReader("retry-ok"), "image/png")
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryStateReady, uploaded.DeliveryState)
+
+	// 3. DeleteAsset removes orphaned .tmp.<hex> and .staging sibling files.
+	var assetRow Asset
+	require.NoError(t, svc.db.First(&assetRow, uploaded.ID).Error)
+	_, _, err = storage.Put(ctx, assetRow.StorageKey+".tmp.deadbeef", strings.NewReader("orphan-tmp"), 1024)
+	require.NoError(t, err)
+	_, _, err = storage.Put(ctx, assetRow.StorageKey+".staging", strings.NewReader("orphan-staging"), 1024)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.DeleteAsset(ctx, 1, 2, uploaded.PublicID))
+	_, openErr := storage.Open(ctx, assetRow.StorageKey+".tmp.deadbeef")
+	assert.ErrorIs(t, openErr, ErrNotFound)
+	_, openErr = storage.Open(ctx, assetRow.StorageKey+".staging")
+	assert.ErrorIs(t, openErr, ErrNotFound)
+
+	// 4. DefaultAssetStorage caches instance when env dir is unchanged and refreshes on env change.
+	dirA := t.TempDir()
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", dirA)
+	t.Setenv("MAAS_ASSET_LOCAL_DIR", "")
+	s1 := DefaultAssetStorage()
+	s2 := DefaultAssetStorage()
+	assert.Same(t, s1, s2, "DefaultAssetStorage should return cached instance when env is unchanged")
+
+	dirB := t.TempDir()
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", dirB)
+	s3, ok := DefaultAssetStorage().(*LocalPrivateAssetStorage)
+	require.True(t, ok)
+	assert.Equal(t, dirB, s3.baseDir)
+
+	// 5. dialValidatedExternalIPs tries IPv4 fallback immediately when initial IPv6 fails with ENETUNREACH.
+	var dialed []string
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ips := []net.IPAddr{
+		{IP: net.ParseIP("2606:4700:4700::1111")},
+		{IP: net.ParseIP("2606:4700:4700::1001")},
+		{IP: net.ParseIP("93.184.216.34")},
+	}
+	conn, err := dialValidatedExternalIPs(ctx, "tcp", "443", ips, func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if strings.HasPrefix(addr, "[") {
+			return nil, syscall.ENETUNREACH
+		}
+		return c1, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, c1, conn)
+	assert.Equal(t, []string{"[2606:4700:4700::1111]:443", "93.184.216.34:443"}, dialed)
+
+	// Blocked IP in resolved set still fails with ErrForbidden before dialing.
+	_, err = dialValidatedExternalIPs(ctx, "tcp", "443", []net.IPAddr{
+		{IP: net.ParseIP("93.184.216.34")},
+		{IP: net.ParseIP("127.0.0.1")},
+	}, func(_ context.Context, _, _ string) (net.Conn, error) {
+		t.Fatal("must not dial when any resolved IP is blocked")
+		return nil, nil
+	})
+	require.ErrorIs(t, err, ErrForbidden)
 }

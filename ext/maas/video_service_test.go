@@ -893,3 +893,85 @@ func TestVideoService_Hardening_ExpiredReleaseNonVideoGuardsRetryAndUTF8(t *test
 	require.NoError(t, fx.db.Where("operation_id = ? AND record_type = ?", hdJob.OperationID, ChargeTypeSale).First(&hdCharge).Error)
 	assert.Equal(t, int64(400_000), hdCharge.AmountQuota) // 4s * $0.20 * 500,000 (not 720p $0.10/s = 200,000)
 }
+
+func TestMaaSVideoServiceRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("video_admission_rejects_currency_mismatch_before_reserving_funds", func(t *testing.T) {
+		fx := setupVideoJobTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 1_000_000)
+		require.NoError(t, fx.db.Model(&PriceRevision{}).Where("1 = 1").Update("currency", "CNY").Error)
+
+		_, err := fx.jobSvc.AdmitVideoOperation(ctx, AdmitVideoInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			PayloadHash:     SHA256Hex("vid-cny-mismatch"),
+			IdempotencyKey:  "idem-vid-cny-mismatch",
+			DurationSeconds: 5,
+			Async:           true,
+		})
+		require.ErrorIs(t, err, ErrPricingNotReady)
+
+		acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+		var opCount int64
+		require.NoError(t, fx.db.Model(&Operation{}).Count(&opCount).Error)
+		assert.Equal(t, int64(0), opCount)
+	})
+
+	t.Run("reconcile_recovers_captured_usage_for_video_and_completes_reconciliation_outbox", func(t *testing.T) {
+		fx := setupVideoJobTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 2_000_000)
+
+		job, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "idem-vid-recover-captured",
+			DurationSeconds: 10,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(500_000), job.MaxChargeQuota) // 10s * $0.10 * 500,000
+
+		// Transition via FinalizeOperationAndEnqueueOutbox with captured_usage (6s) and dead_letter state.
+		payloadBytes, err := common.Marshal(map[string]any{
+			"operation_id": job.OperationID,
+			"captured_usage": map[string]any{
+				"actual_duration_seconds": 6,
+			},
+		})
+		require.NoError(t, err)
+		_, reconEvt, err := NewOperationService(fx.db).FinalizeOperationAndEnqueueOutbox(ctx, FinalizeOperationInput{
+			OperationID:    job.OperationID,
+			ExecutionState: ExecStateOutcomeUnknown,
+			DeliveryState:  DeliveryStatePending,
+			FundingState:   FundingStateReconciliationRequired,
+			ErrorCode:      "settlement_failed",
+			OutboxPayload:  string(payloadBytes),
+		})
+		require.NoError(t, err)
+		require.Equal(t, OutboxEventTypeReconciliationRequired, reconEvt.EventType)
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("id = ?", reconEvt.ID).Update("state", OutboxStateDeadLetter).Error)
+
+		// Operator passes ActualDurationSeconds=0 -> must recover 6s (300,000 quota) from captured_usage!
+		reconciled, err := fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID:     job.ID,
+			Decision:              ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:          "recover saved video usage",
+			ActualDurationSeconds: 0,
+			ActorUserID:           7,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reconciled.ExecutionState)
+		assert.Equal(t, FundingStateSettled, reconciled.FundingState)
+
+		var saleCharge ChargeRecord
+		require.NoError(t, fx.db.Where("operation_id = ? AND record_type = ?", job.OperationID, ChargeTypeSale).First(&saleCharge).Error)
+		assert.Equal(t, int64(300_000), saleCharge.AmountQuota) // 6s * $0.10 * 500,000
+
+		// Dead-letter reconciliation_required outbox row must now be marked OutboxStateCompleted.
+		var reloadedEvt OutboxEvent
+		require.NoError(t, fx.db.First(&reloadedEvt, reconEvt.ID).Error)
+		assert.Equal(t, OutboxStateCompleted, reloadedEvt.State)
+	})
+}

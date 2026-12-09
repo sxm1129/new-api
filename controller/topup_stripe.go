@@ -419,6 +419,25 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		return nil
 	}
 
+	var (
+		parsedQuota     int64
+		sourceAmountStr = amountTotalRaw
+		quotaConvErr    error
+		hasValidQuota   bool
+	)
+	amountTotalCents, amountParseErr := decimal.NewFromString(amountTotalRaw)
+	if amountParseErr == nil && amountTotalCents.IsPositive() {
+		sourceAmountDec := amountTotalCents.Div(decimal.NewFromInt(100))
+		sourceAmountStr = sourceAmountDec.StringFixed(2)
+		quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+		var q int
+		q, quotaConvErr = common.WalletQuotaFromDecimalStrict(quotaDec)
+		if quotaConvErr == nil && q > 0 {
+			parsedQuota = int64(q)
+			hasValidQuota = true
+		}
+	}
+
 	var org maas.Organization
 	if err := model.DB.WithContext(ctx).
 		Where("public_id = ?", maasOrgPublicID).
@@ -426,7 +445,7 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			reason := fmt.Sprintf("organization %s not found", maasOrgPublicID)
 			logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: active organization not found org_public_id=%s event_id=%s client_ip=%s", maasOrgPublicID, eventID, callerIp))
-			return recordRejected(0, 0, amountTotalRaw, reason)
+			return recordRejected(0, parsedQuota, sourceAmountStr, reason)
 		}
 		logger.LogError(ctx, common.LogText("Stripe MaaS org lookup failed org_public_id=%s event_id=%s client_ip=%s error=%q", maasOrgPublicID, eventID, callerIp, err.Error()))
 		return err
@@ -434,31 +453,26 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 	if org.Status != maas.StatusActive {
 		reason := fmt.Sprintf("organization %s is not active (status=%s)", maasOrgPublicID, org.Status)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: organization inactive org_public_id=%s org_id=%d status=%s event_id=%s client_ip=%s", maasOrgPublicID, org.ID, org.Status, eventID, callerIp))
-		return recordRejected(org.ID, 0, amountTotalRaw, reason)
+		return recordRejected(org.ID, parsedQuota, sourceAmountStr, reason)
 	}
 
 	if currency != "USD" {
 		reason := fmt.Sprintf("unsupported currency %q: only USD is supported", currency)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: unsupported currency=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", currency, maasOrgPublicID, org.ID, eventID, callerIp))
-		return recordRejected(org.ID, 0, amountTotalRaw, reason)
+		return recordRejected(org.ID, parsedQuota, sourceAmountStr, reason)
 	}
 
-	amountTotalCents, err := decimal.NewFromString(amountTotalRaw)
-	if err != nil || !amountTotalCents.IsPositive() {
+	if amountParseErr != nil || !amountTotalCents.IsPositive() {
 		reason := fmt.Sprintf("invalid amount_total %q", amountTotalRaw)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: invalid amount_total=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountTotalRaw, maasOrgPublicID, org.ID, eventID, callerIp))
 		return recordRejected(org.ID, 0, amountTotalRaw, reason)
 	}
-
-	sourceAmountDec := amountTotalCents.Div(decimal.NewFromInt(100))
-	sourceAmountStr := sourceAmountDec.StringFixed(2)
-	quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
-	quota, err := common.WalletQuotaFromDecimalStrict(quotaDec)
-	if err != nil || quota <= 0 {
-		reason := fmt.Sprintf("quota conversion failed for amount_total=%s: %v", amountTotalRaw, err)
-		logger.LogError(ctx, common.LogText("Stripe MaaS org deposit quota conversion failed org_public_id=%s org_id=%d event_id=%s amount_total=%s error=%v", maasOrgPublicID, org.ID, eventID, amountTotalRaw, err))
+	if !hasValidQuota {
+		reason := fmt.Sprintf("quota conversion failed for amount_total=%s: %v", amountTotalRaw, quotaConvErr)
+		logger.LogError(ctx, common.LogText("Stripe MaaS org deposit quota conversion failed org_public_id=%s org_id=%d event_id=%s amount_total=%s error=%v", maasOrgPublicID, org.ID, eventID, amountTotalRaw, quotaConvErr))
 		return recordRejected(org.ID, 0, sourceAmountStr, reason)
 	}
+	quota := int(parsedQuota)
 
 	var acct maas.BillingAccount
 	if acctErr := model.DB.WithContext(ctx).
@@ -474,7 +488,7 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		return recordRejected(org.ID, int64(quota), sourceAmountStr, reason)
 	}
 
-	_, err = ledgerSvc.Deposit(ctx, maas.DepositInput{
+	_, err := ledgerSvc.Deposit(ctx, maas.DepositInput{
 		OrganizationID:  org.ID,
 		BusinessKey:     businessKey,
 		AmountQuota:     int64(quota),
@@ -571,11 +585,12 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	}
 
 	var (
-		reversalType   string
-		amountCentsRaw string
-		chargeRef      string
-		freezeAccount  bool
-		freezeReason   string
+		reversalType        string
+		amountCentsRaw      string
+		chargeTotalCentsRaw string
+		chargeRef           string
+		freezeAccount       bool
+		freezeReason        string
 	)
 	switch event.Type {
 	case stripe.EventTypeChargeRefunded:
@@ -585,12 +600,19 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 			logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund ignored (zero amount_refunded) org_public_id=%s event_id=%s charge_id=%s client_ip=%s", maasOrgPublicID, eventID, objectID, callerIp))
 			return nil
 		}
+		chargeTotalCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
 		chargeRef = objectID
+		if chargeRef == "" {
+			chargeRef = paymentIntentID
+		}
 		freezeAccount = false
 	case stripe.EventTypeChargeDisputeCreated:
 		reversalType = maas.BillingOpTypeChargeback
 		amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
 		chargeRef = chargeID
+		if chargeRef == "" {
+			chargeRef = paymentIntentID
+		}
 		if chargeRef == "" {
 			chargeRef = objectID
 		}
@@ -600,13 +622,27 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		return nil
 	}
 
-	providerOrderID := chargeRef
+	providerOrderID := paymentIntentID
+	if providerOrderID == "" {
+		providerOrderID = chargeRef
+	}
 	if providerOrderID == "" {
 		providerOrderID = eventID
 	}
 	businessKey := "stripe:reversal:" + eventID
 	currency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
-	auditPayload := common.GetJsonString(map[string]any{
+
+	var chargeTotalQuota int64
+	if chargeTotalCentsRaw != "" {
+		if totalCents, totalErr := decimal.NewFromString(chargeTotalCentsRaw); totalErr == nil && totalCents.IsPositive() {
+			totalQuotaDec := totalCents.Div(decimal.NewFromInt(100)).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+			if tq, tqErr := common.WalletQuotaFromDecimalStrict(totalQuotaDec); tqErr == nil && tq > 0 {
+				chargeTotalQuota = int64(tq)
+			}
+		}
+	}
+
+	auditFields := map[string]any{
 		"maas_org_id":    maasOrgPublicID,
 		"object_id":      objectID,
 		"charge_ref":     chargeRef,
@@ -614,7 +650,34 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		"amount_cents":   amountCentsRaw,
 		"currency":       currency,
 		"event_type":     string(event.Type),
-	})
+	}
+	if chargeTotalQuota > 0 {
+		auditFields["charge_total_quota"] = chargeTotalQuota
+	}
+	auditPayload := common.GetJsonString(auditFields)
+
+	var (
+		parsedQuota     int64
+		sourceAmountStr = amountCentsRaw
+		quotaConvErr    error
+		hasValidQuota   bool
+	)
+	amountCents, amountParseErr := decimal.NewFromString(amountCentsRaw)
+	if event.Type == stripe.EventTypeChargeRefunded && amountParseErr == nil && !amountCents.IsPositive() {
+		logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund ignored (non-positive amount_refunded=%q) org_public_id=%s event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, eventID, callerIp))
+		return nil
+	}
+	if amountParseErr == nil && amountCents.IsPositive() {
+		sourceAmountDec := amountCents.Div(decimal.NewFromInt(100))
+		sourceAmountStr = sourceAmountDec.StringFixed(2)
+		quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+		var q int
+		q, quotaConvErr = common.WalletQuotaFromDecimalStrict(quotaDec)
+		if quotaConvErr == nil && q > 0 {
+			parsedQuota = int64(q)
+			hasValidQuota = true
+		}
+	}
 
 	ledgerSvc := maas.NewLedgerService(model.DB, nil)
 	recordRejected := func(orgID, amountQuota int64, sourceAmount, reason string) error {
@@ -644,7 +707,7 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				reason := fmt.Sprintf("organization %s not found", maasOrgPublicID)
 				logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: organization not found org_public_id=%s event_id=%s client_ip=%s", maasOrgPublicID, eventID, callerIp))
-				return recordRejected(0, 0, amountCentsRaw, reason)
+				return recordRejected(0, parsedQuota, sourceAmountStr, reason)
 			}
 			logger.LogError(ctx, common.LogText("Stripe MaaS org lookup failed for reversal org_public_id=%s event_id=%s client_ip=%s error=%q", maasOrgPublicID, eventID, callerIp, err.Error()))
 			return err
@@ -654,34 +717,27 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	if currency != "USD" {
 		reason := fmt.Sprintf("unsupported currency %q: only USD is supported", currency)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: unsupported currency=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", currency, maasOrgPublicID, org.ID, eventID, callerIp))
-		return recordRejected(org.ID, 0, amountCentsRaw, reason)
+		return recordRejected(org.ID, parsedQuota, sourceAmountStr, reason)
 	}
 
-	amountCents, err := decimal.NewFromString(amountCentsRaw)
-	if err != nil || !amountCents.IsPositive() {
-		if event.Type == stripe.EventTypeChargeRefunded && err == nil && !amountCents.IsPositive() {
-			logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund ignored (non-positive amount_refunded=%q) org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, org.ID, eventID, callerIp))
-			return nil
-		}
+	if amountParseErr != nil || !amountCents.IsPositive() {
 		reason := fmt.Sprintf("invalid reversal amount %q", amountCentsRaw)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: invalid amount=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, org.ID, eventID, callerIp))
 		return recordRejected(org.ID, 0, amountCentsRaw, reason)
 	}
-
-	sourceAmountDec := amountCents.Div(decimal.NewFromInt(100))
-	sourceAmountStr := sourceAmountDec.StringFixed(2)
-	quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
-	quota, err := common.WalletQuotaFromDecimalStrict(quotaDec)
-	if err != nil || quota <= 0 {
-		reason := fmt.Sprintf("quota conversion failed for reversal amount=%s: %v", amountCentsRaw, err)
-		logger.LogError(ctx, common.LogText("Stripe MaaS org reversal quota conversion failed org_public_id=%s org_id=%d event_id=%s amount=%s error=%v", maasOrgPublicID, org.ID, eventID, amountCentsRaw, err))
+	if !hasValidQuota {
+		reason := fmt.Sprintf("quota conversion failed for reversal amount=%s: %v", amountCentsRaw, quotaConvErr)
+		logger.LogError(ctx, common.LogText("Stripe MaaS org reversal quota conversion failed org_public_id=%s org_id=%d event_id=%s amount=%s error=%v", maasOrgPublicID, org.ID, eventID, amountCentsRaw, quotaConvErr))
 		return recordRejected(org.ID, 0, sourceAmountStr, reason)
 	}
 
-	requestedQuota := int64(quota)
+	requestedQuota := parsedQuota
 	var cumulativeCeilingQuota int64
 	if event.Type == stripe.EventTypeChargeRefunded {
-		cumulativeCeilingQuota = int64(quota)
+		cumulativeCeilingQuota = parsedQuota
+		if chargeTotalQuota > 0 && chargeTotalQuota < cumulativeCeilingQuota {
+			cumulativeCeilingQuota = chargeTotalQuota
+		}
 	}
 
 	bop, err := ledgerSvc.ApplyPaymentReversal(ctx, maas.PaymentReversalInput{
@@ -695,6 +751,7 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		FreezeReason:           freezeReason,
 		Currency:               currency,
 		SourceAmount:           sourceAmountStr,
+		Metadata:               auditPayload,
 		Provider:               "stripe",
 		ProviderEventID:        eventID,
 		ProviderOrderID:        providerOrderID,

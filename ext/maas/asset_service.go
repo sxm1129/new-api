@@ -22,6 +22,9 @@ const (
 	// AssetDownloadAudienceSupplier issues supplier-fetch download tokens (15m default).
 	AssetDownloadAudienceSupplier = "supplier"
 
+	// MaxAssetRetentionTTL is the maximum allowed retention TTL for uploaded assets (30 days).
+	MaxAssetRetentionTTL = 30 * 24 * time.Hour
+
 	defaultAssetRetentionTTL   = 7 * 24 * time.Hour
 	defaultAssetURLBase        = "/maas/v1/assets"
 	maxAssetMimeTypeLen        = 128
@@ -244,6 +247,10 @@ func (s *AssetService) CreateUploadIntent(ctx context.Context, in CreateUploadIn
 		return nil, fmt.Errorf("%w: size_bytes must be between 0 and %d", ErrInvalidInput, maxBytes)
 	}
 
+	if in.TTL < 0 || in.TTL > MaxAssetRetentionTTL {
+		return nil, fmt.Errorf("%w: ttl must be between 0 and %s", ErrInvalidInput, MaxAssetRetentionTTL)
+	}
+
 	pubID, err := NewPublicID(PrefixAsset)
 	if err != nil {
 		return nil, fmt.Errorf("generate asset public id: %w", err)
@@ -251,7 +258,7 @@ func (s *AssetService) CreateUploadIntent(ctx context.Context, in CreateUploadIn
 
 	now := s.nowUnix()
 	retention := in.TTL
-	if retention <= 0 {
+	if retention == 0 {
 		retention = defaultAssetRetentionTTL
 	}
 	assetExpiresAt := now + int64(retention.Seconds())
@@ -305,6 +312,10 @@ type assetStorageRenamer interface {
 	Rename(ctx context.Context, srcKey, dstKey string) error
 }
 
+type assetStoragePrefixDeleter interface {
+	DeletePrefix(ctx context.Context, prefix string) error
+}
+
 // PutSignedUpload verifies an upload token, streams body into private storage, and records size/SHA-256.
 func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token string, body io.Reader, contentType string) (*AssetView, error) {
 	db, err := s.requireDB(ctx)
@@ -340,7 +351,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 	if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
 		return nil, fmt.Errorf("%w: asset upload intent expired", ErrConflict)
 	}
-	const staleUploadTransferSeconds = int64(900)
+	const staleUploadTransferSeconds = int64(120)
 	if asset.DeliveryState != DeliveryStatePending &&
 		!(asset.DeliveryState == DeliveryStateTransferring && asset.UpdatedAt > 0 && now-asset.UpdatedAt >= staleUploadTransferSeconds) {
 		return nil, fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
@@ -380,7 +391,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 	}
 
 	// Phase 1 (short DB tx, zero storage I/O): atomically claim the pending upload slot
-	// (or reclaim a crashed upload stuck in transferring >= 15m) so concurrent racing PUTs
+	// (or reclaim a crashed upload stuck in transferring >= 2m) so concurrent racing PUTs
 	// fail fast with ErrConflict without blocking fast retries behind slow readers.
 	var (
 		claimed        Asset
@@ -893,9 +904,17 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(delParent), 5*time.Second)
 		delErr := s.Storage().Delete(delCtx, storageKey)
 		stagingDelErr := s.Storage().Delete(delCtx, storageKey+".staging")
+		var tmpPrefixErr error
+		if delErr == nil && stagingDelErr == nil {
+			if pd, ok := s.Storage().(assetStoragePrefixDeleter); ok {
+				tmpPrefixErr = pd.DeletePrefix(delCtx, storageKey+".tmp.")
+			}
+		}
 		cancel()
-		if (delErr != nil && !errors.Is(delErr, os.ErrNotExist)) || (stagingDelErr != nil && !errors.Is(stagingDelErr, os.ErrNotExist)) {
-			common.SysError(common.LogText("maas asset %d storage delete failed (will retry via asset_gc): %v / %v", assetID, delErr, stagingDelErr))
+		if (delErr != nil && !errors.Is(delErr, os.ErrNotExist)) ||
+			(stagingDelErr != nil && !errors.Is(stagingDelErr, os.ErrNotExist)) ||
+			(tmpPrefixErr != nil && !errors.Is(tmpPrefixErr, os.ErrNotExist)) {
+			common.SysError(common.LogText("maas asset %d storage delete failed (will retry via asset_gc): %v / %v / %v", assetID, delErr, stagingDelErr, tmpPrefixErr))
 			return nil
 		}
 	}

@@ -18,8 +18,10 @@ import (
 var errStatementVersionRace = errors.New("monthly statement version changed concurrently")
 
 const (
-	maxStatementTimezoneLen = 64
-	maxStatementCurrencyLen = 12
+	maxStatementTimezoneLen     = 64
+	maxStatementCurrencyLen     = 12
+	statementScanChunkSize      = 1000
+	statementLineItemPreviewCap = 1000
 )
 
 // StatementService seals, lists, retrieves, and downloads immutable monthly customer statements
@@ -250,9 +252,12 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 	}
 
 	now := s.nowUnix()
+	if input.CutoffWatermarkAt < 0 {
+		return nil, fmt.Errorf("%w: cutoff_watermark_at must be non-negative", ErrInvalidInput)
+	}
 	cutoffWatermark := input.CutoffWatermarkAt
-	if cutoffWatermark <= 0 {
-		cutoffWatermark = now
+	if cutoffWatermark == 0 {
+		cutoffWatermark = min(periodEndAt, now-1)
 	}
 	if cutoffWatermark < periodStartAt {
 		return nil, fmt.Errorf("%w: cutoff_watermark_at must be >= period_start_at", ErrInvalidInput)
@@ -262,15 +267,21 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 	var result MonthlyStatementView
 	for attempt := range maxSealAttempts {
 		var (
-			org                 Organization
-			currency            string
-			expectedVersion     int
-			earlyReplay         bool
-			saleCharges         []ChargeRecord
-			billingOps          []BillingOperation
-			uncoveredQuota      int64
-			openingBalanceQuota int64
-			closingBalanceQuota int64
+			org                        Organization
+			currency                   string
+			expectedVersion            int
+			earlyReplay                bool
+			grossSalesQuota            int64
+			totalOperations            int64
+			depositsQuota              int64
+			refundsAndAdjustmentsQuota int64
+			uncoveredQuota             int64
+			openingBalanceQuota        int64
+			closingBalanceQuota        int64
+			totalLineItems             int
+			projectGross               map[int64]int64
+			projectOpCounts            map[int64]int64
+			lineItems                  []canonicalStatementLineItem
 		)
 
 		// Phase 1: Lock-free REPEATABLE READ read-only snapshot transaction so concurrent ledger
@@ -314,41 +325,164 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 			}
 
 			expectedVersion = 1
+			var latestSealed *MonthlyStatement
 			for i := range existingStatements {
 				st := &existingStatements[i]
 				if st.StatementVersion >= expectedVersion {
 					expectedVersion = st.StatementVersion + 1
 				}
-				if st.Status == StatementStatusSealed && st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
-					result = toMonthlyStatementView(st, true)
-					earlyReplay = true
-					return nil
+				if st.Status == StatementStatusSealed {
+					if latestSealed == nil || st.StatementVersion > latestSealed.StatementVersion {
+						latestSealed = st
+					}
+					if st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
+						result = toMonthlyStatementView(st, true)
+						earlyReplay = true
+						return nil
+					}
+				}
+			}
+			if latestSealed != nil && cutoffWatermark < latestSealed.CutoffWatermarkAt {
+				return fmt.Errorf("%w: cutoff_watermark_at %d precedes latest sealed watermark %d", ErrConflict, cutoffWatermark, latestSealed.CutoffWatermarkAt)
+			}
+
+			grossSalesQuota = 0
+			totalOperations = 0
+			depositsQuota = 0
+			refundsAndAdjustmentsQuota = 0
+			totalLineItems = 0
+			seenOps := make(map[int64]struct{})
+			seenProjectOps := make(map[[2]int64]struct{})
+			projectOpCounts = make(map[int64]int64)
+			projectGross = make(map[int64]int64)
+			lineItems = make([]canonicalStatementLineItem, 0, statementLineItemPreviewCap)
+
+			compactLineItems := func() {
+				if len(lineItems) <= statementLineItemPreviewCap {
+					return
+				}
+				slices.SortFunc(lineItems, compareCanonicalStatementLineItem)
+				lineItems = lineItems[:statementLineItemPreviewCap]
+			}
+
+			// Stream primary customer sale ChargeRecords in 1000-row keyset chunks within
+			// [periodStartAt, periodEndAt) and <= cutoffWatermark.
+			// Procurement cost/adjustment ChargeRecords are strictly excluded from customer statements.
+			var lastChargeID int64
+			for {
+				var chunk []ChargeRecord
+				if err := tx.Select("id", "public_id", "operation_id", "project_id", "amount_quota", "created_at").
+					Where(
+						"id > ? AND organization_id = ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD')) AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
+						lastChargeID, org.ID, currency, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
+					).Order("id ASC").Limit(statementScanChunkSize).Find(&chunk).Error; err != nil {
+					return fmt.Errorf("%w: load sale charge records: %v", ErrMaaSUnavailable, err)
+				}
+				if len(chunk) == 0 {
+					break
+				}
+				for _, ch := range chunk {
+					lastChargeID = ch.ID
+					grossSalesQuota += ch.AmountQuota
+					if ch.OperationID > 0 {
+						if _, exists := seenOps[ch.OperationID]; !exists {
+							seenOps[ch.OperationID] = struct{}{}
+							totalOperations++
+						}
+						projKey := [2]int64{ch.ProjectID, ch.OperationID}
+						if _, exists := seenProjectOps[projKey]; !exists {
+							seenProjectOps[projKey] = struct{}{}
+							projectOpCounts[ch.ProjectID]++
+						}
+					} else {
+						totalOperations++
+						projectOpCounts[ch.ProjectID]++
+					}
+					projectGross[ch.ProjectID] += ch.AmountQuota
+					totalLineItems++
+					lineItems = append(lineItems, canonicalStatementLineItem{
+						Kind:        "sale",
+						RecordID:    ch.PublicID,
+						OperationID: ch.OperationID,
+						ProjectID:   ch.ProjectID,
+						AmountQuota: ch.AmountQuota,
+						CreatedAt:   ch.CreatedAt,
+					})
+				}
+				compactLineItems()
+				if len(chunk) < statementScanChunkSize {
+					break
 				}
 			}
 
-			// Aggregate primary customer sale ChargeRecords within [periodStartAt, periodEndAt) and <= cutoffWatermark.
-			// Procurement cost/adjustment ChargeRecords are strictly excluded from customer statements.
-			if err := tx.Select("id", "public_id", "operation_id", "project_id", "amount_quota", "created_at").
-				Where(
-					"organization_id = ? AND (UPPER(currency) = ? OR (currency = '' AND ? = 'USD')) AND record_type = ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
-					org.ID, currency, currency, ChargeTypeSale, periodStartAt, periodEndAt, cutoffWatermark,
-				).Order("created_at ASC, id ASC").Find(&saleCharges).Error; err != nil {
-				return fmt.Errorf("%w: load sale charge records: %v", ErrMaaSUnavailable, err)
-			}
-
-			// Aggregate applied and partially applied (reconciliation_required) customer BillingOperations
-			// (deposits, service refunds, and payment reversals) in the period up to watermark.
-			if err := tx.Select("id", "public_id", "operation_id", "type", "applied_quota", "currency", "created_at").
-				Where(
-					"organization_id = ? AND state IN ? AND type IN ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
-					org.ID,
-					[]string{BillingOpStateApplied, BillingOpStateReconcile},
-					[]string{BillingOpTypeDeposit, BillingOpTypeRefund, BillingOpTypeAdjustment, BillingOpTypeChargeback},
-					periodStartAt,
-					periodEndAt,
-					cutoffWatermark,
-				).Order("created_at ASC, id ASC").Find(&billingOps).Error; err != nil {
-				return fmt.Errorf("%w: load billing operations: %v", ErrMaaSUnavailable, err)
+			// Stream applied and partially applied (reconciliation_required) customer BillingOperations
+			// (deposits, service refunds, and payment reversals) in 1000-row keyset chunks up to watermark.
+			var lastBopID int64
+			for {
+				var chunk []BillingOperation
+				if err := tx.Select("id", "public_id", "operation_id", "type", "applied_quota", "currency", "created_at").
+					Where(
+						"id > ? AND organization_id = ? AND state IN ? AND type IN ? AND created_at >= ? AND created_at < ? AND created_at <= ?",
+						lastBopID,
+						org.ID,
+						[]string{BillingOpStateApplied, BillingOpStateReconcile},
+						[]string{BillingOpTypeDeposit, BillingOpTypeRefund, BillingOpTypeAdjustment, BillingOpTypeChargeback},
+						periodStartAt,
+						periodEndAt,
+						cutoffWatermark,
+					).Order("id ASC").Limit(statementScanChunkSize).Find(&chunk).Error; err != nil {
+					return fmt.Errorf("%w: load billing operations: %v", ErrMaaSUnavailable, err)
+				}
+				if len(chunk) == 0 {
+					break
+				}
+				for _, bop := range chunk {
+					lastBopID = bop.ID
+					opCurr := strings.ToUpper(strings.TrimSpace(bop.Currency))
+					if opCurr == "" {
+						opCurr = "USD"
+					}
+					if opCurr != currency {
+						continue
+					}
+					switch bop.Type {
+					case BillingOpTypeDeposit:
+						depositsQuota += bop.AppliedQuota
+						totalLineItems++
+						lineItems = append(lineItems, canonicalStatementLineItem{
+							Kind:        "deposit",
+							RecordID:    bop.PublicID,
+							AmountQuota: bop.AppliedQuota,
+							CreatedAt:   bop.CreatedAt,
+						})
+					case BillingOpTypeAdjustment, BillingOpTypeChargeback:
+						// Payment reversals debit the wallet (AvailableDelta = -AppliedQuota),
+						// reducing net deposits rather than net sales.
+						depositsQuota -= bop.AppliedQuota
+						totalLineItems++
+						lineItems = append(lineItems, canonicalStatementLineItem{
+							Kind:        bop.Type,
+							RecordID:    bop.PublicID,
+							OperationID: bop.OperationID,
+							AmountQuota: -bop.AppliedQuota,
+							CreatedAt:   bop.CreatedAt,
+						})
+					case BillingOpTypeRefund:
+						refundsAndAdjustmentsQuota += bop.AppliedQuota
+						totalLineItems++
+						lineItems = append(lineItems, canonicalStatementLineItem{
+							Kind:        bop.Type,
+							RecordID:    bop.PublicID,
+							OperationID: bop.OperationID,
+							AmountQuota: -bop.AppliedQuota,
+							CreatedAt:   bop.CreatedAt,
+						})
+					}
+				}
+				compactLineItems()
+				if len(chunk) < statementScanChunkSize {
+					break
+				}
 			}
 
 			// Query uncovered shortfall quota from settled capture BillingOperations in the period
@@ -412,85 +546,7 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 			return &result, nil
 		}
 
-		// Phase 2: Pure in-memory aggregation and bounded canonical JSON marshaling outside any DB transaction.
-		var (
-			grossSalesQuota int64
-			totalOperations int64
-		)
-		seenOps := make(map[int64]struct{}, len(saleCharges))
-		projectOps := make(map[int64]map[int64]struct{})
-		projectGross := make(map[int64]int64)
-		lineItems := make([]canonicalStatementLineItem, 0, len(saleCharges)+len(billingOps))
-
-		for _, ch := range saleCharges {
-			grossSalesQuota += ch.AmountQuota
-			if ch.OperationID > 0 {
-				if _, exists := seenOps[ch.OperationID]; !exists {
-					seenOps[ch.OperationID] = struct{}{}
-					totalOperations++
-				}
-				if projectOps[ch.ProjectID] == nil {
-					projectOps[ch.ProjectID] = make(map[int64]struct{})
-				}
-				projectOps[ch.ProjectID][ch.OperationID] = struct{}{}
-			} else {
-				totalOperations++
-			}
-			projectGross[ch.ProjectID] += ch.AmountQuota
-			lineItems = append(lineItems, canonicalStatementLineItem{
-				Kind:        "sale",
-				RecordID:    ch.PublicID,
-				OperationID: ch.OperationID,
-				ProjectID:   ch.ProjectID,
-				AmountQuota: ch.AmountQuota,
-				CreatedAt:   ch.CreatedAt,
-			})
-		}
-
-		var (
-			depositsQuota              int64
-			refundsAndAdjustmentsQuota int64
-		)
-		for _, bop := range billingOps {
-			opCurr := strings.ToUpper(strings.TrimSpace(bop.Currency))
-			if opCurr == "" {
-				opCurr = "USD"
-			}
-			if opCurr != currency {
-				continue
-			}
-			switch bop.Type {
-			case BillingOpTypeDeposit:
-				depositsQuota += bop.AppliedQuota
-				lineItems = append(lineItems, canonicalStatementLineItem{
-					Kind:        "deposit",
-					RecordID:    bop.PublicID,
-					AmountQuota: bop.AppliedQuota,
-					CreatedAt:   bop.CreatedAt,
-				})
-			case BillingOpTypeAdjustment, BillingOpTypeChargeback:
-				// Payment reversals debit the wallet (AvailableDelta = -AppliedQuota),
-				// reducing net deposits rather than net sales.
-				depositsQuota -= bop.AppliedQuota
-				lineItems = append(lineItems, canonicalStatementLineItem{
-					Kind:        bop.Type,
-					RecordID:    bop.PublicID,
-					OperationID: bop.OperationID,
-					AmountQuota: -bop.AppliedQuota,
-					CreatedAt:   bop.CreatedAt,
-				})
-			case BillingOpTypeRefund:
-				refundsAndAdjustmentsQuota += bop.AppliedQuota
-				lineItems = append(lineItems, canonicalStatementLineItem{
-					Kind:        bop.Type,
-					RecordID:    bop.PublicID,
-					OperationID: bop.OperationID,
-					AmountQuota: -bop.AppliedQuota,
-					CreatedAt:   bop.CreatedAt,
-				})
-			}
-		}
-
+		// Phase 2: Pure in-memory finalization and bounded canonical JSON marshaling outside any DB transaction.
 		netSalesQuota := grossSalesQuota - refundsAndAdjustmentsQuota - uncoveredQuota
 
 		// Build deterministic project breakdown sorted by ProjectID ASC.
@@ -498,7 +554,7 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 		for pid, gross := range projectGross {
 			projectBreakdown = append(projectBreakdown, canonicalStatementProjectBreakdown{
 				ProjectID:       pid,
-				OperationCount:  int64(len(projectOps[pid])),
+				OperationCount:  projectOpCounts[pid],
 				GrossSalesQuota: gross,
 			})
 		}
@@ -506,16 +562,11 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 			return cmp.Compare(a.ProjectID, b.ProjectID)
 		})
 
-		// Sort line items deterministically by CreatedAt ASC, Kind ASC, RecordID ASC.
-		slices.SortFunc(lineItems, func(a, b canonicalStatementLineItem) int {
-			if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.RecordID, b.RecordID)
-		})
+		// Sort bounded line items preview deterministically by CreatedAt ASC, Kind ASC, RecordID ASC.
+		slices.SortFunc(lineItems, compareCanonicalStatementLineItem)
+		if len(lineItems) > statementLineItemPreviewCap {
+			lineItems = lineItems[:statementLineItemPreviewCap]
+		}
 
 		doc := canonicalStatementDocument{
 			SchemaVersion:     "v1",
@@ -538,9 +589,10 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 				OpeningBalanceQuota:        openingBalanceQuota,
 				ClosingBalanceQuota:        closingBalanceQuota,
 			},
-			ProjectBreakdown: projectBreakdown,
-			LineItems:        lineItems,
-			TotalLineItems:   len(lineItems),
+			ProjectBreakdown:   projectBreakdown,
+			LineItems:          lineItems,
+			TotalLineItems:     totalLineItems,
+			LineItemsTruncated: totalLineItems > len(lineItems),
 		}
 
 		canonicalPayload, err := marshalBoundedStatementPayload(&doc)
@@ -566,15 +618,24 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 			}
 
 			actualNextVersion := 1
+			var latestSealed *MonthlyStatement
 			for i := range lockedStatements {
 				st := &lockedStatements[i]
 				if st.StatementVersion >= actualNextVersion {
 					actualNextVersion = st.StatementVersion + 1
 				}
-				if st.Status == StatementStatusSealed && st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
-					result = toMonthlyStatementView(st, true)
-					return nil
+				if st.Status == StatementStatusSealed {
+					if latestSealed == nil || st.StatementVersion > latestSealed.StatementVersion {
+						latestSealed = st
+					}
+					if st.CutoffWatermarkAt == cutoffWatermark && st.BusinessTimezone == tzName {
+						result = toMonthlyStatementView(st, true)
+						return nil
+					}
 				}
+			}
+			if latestSealed != nil && cutoffWatermark < latestSealed.CutoffWatermarkAt {
+				return fmt.Errorf("%w: cutoff_watermark_at %d precedes latest sealed watermark %d", ErrConflict, cutoffWatermark, latestSealed.CutoffWatermarkAt)
 			}
 			if actualNextVersion != expectedVersion {
 				return errStatementVersionRace
@@ -628,6 +689,16 @@ func (s *StatementService) SealMonthlyStatement(ctx context.Context, input SealM
 		return nil, err
 	}
 	return &result, nil
+}
+
+func compareCanonicalStatementLineItem(a, b canonicalStatementLineItem) int {
+	if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.RecordID, b.RecordID)
 }
 
 // marshalBoundedStatementPayload encodes doc into deterministic JSON strictly <= MaxP6TextBytes (65,535 bytes).

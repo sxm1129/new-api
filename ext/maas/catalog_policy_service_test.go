@@ -1527,3 +1527,108 @@ func TestPublishedRevisionAllowsPolicyUpsertAndReportsCallableWhenFundedAndPrice
 	assert.True(t, fundedAccess.Callable)
 	assert.Empty(t, fundedAccess.NotReadyReasons)
 }
+
+func TestPolicyListAllowedOnSuspendedOrgAndDisabledProject(t *testing.T) {
+	ctx := t.Context()
+	db, catalogSvc, policySvc, env := setupCatalogPolicyTestEnv(t)
+	tenantSvc := NewTenantService(db)
+
+	prod, err := catalogSvc.CreateProduct(ctx, CreateProductInput{
+		ProductKey:   "pol-readonly-prod",
+		Name:         "Policy Readonly Product",
+		DeveloperKey: "acme",
+	})
+	require.NoError(t, err)
+	mdl, err := catalogSvc.CreateCatalogModel(ctx, CreateCatalogModelInput{
+		PublicModelID: "acme/pol-readonly-model",
+		ProductID:     prod.ID,
+		Visibility:    VisibilityPublic,
+	})
+	require.NoError(t, err)
+	rev, err := catalogSvc.CreateRevision(ctx, mdl.PublicID, CreateRevisionInput{
+		Revision:         "v1",
+		CapabilitySchema: videoSingleScenarioSchema,
+		SchemaVersion:    1,
+	})
+	require.NoError(t, err)
+	rev, err = catalogSvc.UpdateOrValidateRevision(ctx, rev.PublicID, UpdateRevisionInput{
+		Validate:        true,
+		ExpectedVersion: rev.Version,
+	})
+	require.NoError(t, err)
+	_, err = catalogSvc.UpdateCatalogModel(ctx, mdl.PublicID, UpdateCatalogModelInput{
+		PreviewRevisionPublicID: &rev.PublicID,
+		ExpectedVersion:         mdl.Version,
+	})
+	require.NoError(t, err)
+
+	upserted, err := policySvc.UpsertProjectModelPolicy(ctx, env.ownerUser, UpsertProjectModelPolicyInput{
+		OrganizationID:     env.org.ID,
+		ProjectID:          env.projectA.ID,
+		ModelPublicID:      mdl.PublicID,
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+	})
+	require.NoError(t, err)
+
+	// 1. Disable the project: ListProjectModelPolicies remains accessible read-only to owner and viewer,
+	// while outsider still gets ErrNotFound and UpsertProjectModelPolicy remains gated.
+	disabledStatus := StatusDisabled
+	projDetail, err := tenantSvc.UpdateProject(ctx, env.ownerUser, env.projectA.PublicID, UpdateProjectInput{
+		Status:          &disabledStatus,
+		ExpectedVersion: env.projectA.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, StatusDisabled, projDetail.Project.Status)
+
+	ownerList, err := policySvc.ListProjectModelPolicies(ctx, env.ownerUser, env.org.ID, env.projectA.ID)
+	require.NoError(t, err)
+	require.Len(t, ownerList, 1)
+	assert.Equal(t, mdl.PublicID, ownerList[0].ModelID)
+
+	viewerList, err := policySvc.ListProjectModelPolicies(ctx, env.viewerUser, env.org.ID, env.projectA.ID)
+	require.NoError(t, err)
+	require.Len(t, viewerList, 1)
+
+	_, err = policySvc.ListProjectModelPolicies(ctx, env.otherUser, env.org.ID, env.projectA.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	_, err = policySvc.UpsertProjectModelPolicy(ctx, env.ownerUser, UpsertProjectModelPolicyInput{
+		OrganizationID:     env.org.ID,
+		ProjectID:          env.projectA.ID,
+		ModelPublicID:      mdl.PublicID,
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		ExpectedVersion:    upserted.Version,
+	})
+	require.ErrorIs(t, err, ErrPolicyNotFound)
+
+	// 2. Re-enable the project and suspend the organization: ListProjectModelPolicies remains accessible read-only,
+	// while UpsertProjectModelPolicy remains gated.
+	activeStatus := StatusActive
+	_, err = tenantSvc.UpdateProject(ctx, env.ownerUser, env.projectA.PublicID, UpdateProjectInput{
+		Status:          &activeStatus,
+		ExpectedVersion: projDetail.Project.Version,
+	})
+	require.NoError(t, err)
+
+	suspendedStatus := StatusSuspended
+	orgDetail, err := tenantSvc.UpdateOrganization(ctx, env.ownerUser, env.org.PublicID, UpdateOrganizationInput{
+		Status:          &suspendedStatus,
+		ExpectedVersion: env.org.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, StatusSuspended, orgDetail.Organization.Status)
+
+	suspendedList, err := policySvc.ListProjectModelPolicies(ctx, env.ownerUser, env.org.ID, env.projectA.ID)
+	require.NoError(t, err)
+	require.Len(t, suspendedList, 1)
+	assert.Equal(t, mdl.PublicID, suspendedList[0].ModelID)
+
+	_, err = policySvc.UpsertProjectModelPolicy(ctx, env.ownerUser, UpsertProjectModelPolicyInput{
+		OrganizationID:     env.org.ID,
+		ProjectID:          env.projectA.ID,
+		ModelPublicID:      mdl.PublicID,
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		ExpectedVersion:    upserted.Version,
+	})
+	require.ErrorIs(t, err, ErrPolicyNotFound)
+}

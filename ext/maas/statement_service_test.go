@@ -827,3 +827,79 @@ func TestStatementService_NonUSDResolutionAndConcurrentSealIdempotency(t *testin
 	require.NoError(t, db.Model(&MonthlyStatement{}).Where("organization_id = ? AND period_key = ?", org.ID, "2026-10").Count(&stmtCount).Error)
 	assert.Equal(t, int64(1), stmtCount)
 }
+
+func TestStatementService_GA11MonotonicWatermarkSafeCutoffAndChunkedStreaming(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	baseTs := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC).Unix()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	stmtSvc := NewStatementService(db, func() time.Time { return now })
+
+	org := Organization{
+		PublicID:    "org_stmt_ga11",
+		Name:        "GA11 Streaming Org",
+		OwnerUserID: 910,
+		CreatedAt:   baseTs,
+		UpdatedAt:   baseTs,
+	}
+	require.NoError(t, db.Create(&org).Error)
+
+	// Seed 1250 sale charges (> 1000 chunk size) + 1 same-second charge at exact now.Unix().
+	const totalSeed = 1250
+	charges := make([]ChargeRecord, 0, totalSeed+1)
+	for i := range totalSeed {
+		charges = append(charges, ChargeRecord{
+			PublicID:       fmt.Sprintf("chg_ga11_stream_%04d", i),
+			BusinessKey:    fmt.Sprintf("sale:ga11:stream:%d", i),
+			RecordType:     ChargeTypeSale,
+			OrganizationID: org.ID,
+			ProjectID:      1,
+			OperationID:    int64(i + 1),
+			AmountQuota:    100,
+			Currency:       "USD",
+			CreatedAt:      baseTs + int64(i),
+		})
+	}
+	// Same-second settlement at now.Unix() must be excluded when default safe cutoff (now-1) is used.
+	charges = append(charges, ChargeRecord{
+		PublicID:       "chg_ga11_same_sec",
+		BusinessKey:    "sale:ga11:same_sec",
+		RecordType:     ChargeTypeSale,
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationID:    999999,
+		AmountQuota:    50_000,
+		Currency:       "USD",
+		CreatedAt:      now.Unix(),
+	})
+	require.NoError(t, db.CreateInBatches(&charges, 250).Error)
+
+	// 1. Default cutoff uses min(periodEnd, now-1) and streams all 1250 rows across 2 chunks.
+	v1, err := stmtSvc.SealMonthlyStatement(ctx, SealMonthlyStatementInput{
+		OrganizationID: org.ID,
+		PeriodKey:      "2026-11",
+		ActorUserID:    910,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, now.Unix()-1, v1.CutoffWatermarkAt, "default cutoff must be now-1 when period is still open")
+	assert.Equal(t, int64(totalSeed), v1.TotalOperations)
+	assert.Equal(t, int64(totalSeed*100), v1.GrossSalesQuota)
+	assert.LessOrEqual(t, len(v1.CanonicalPayload), MaxP6TextBytes)
+
+	var decoded canonicalStatementDocument
+	require.NoError(t, common.UnmarshalJsonStr(v1.CanonicalPayload, &decoded))
+	assert.True(t, decoded.LineItemsTruncated)
+	assert.Equal(t, totalSeed, decoded.TotalLineItems)
+	assert.LessOrEqual(t, len(decoded.LineItems), statementLineItemPreviewCap)
+
+	// 2. Monotonic watermark: retrograde CutoffWatermarkAt < v1.CutoffWatermarkAt must fail with ErrConflict.
+	_, err = stmtSvc.SealMonthlyStatement(ctx, SealMonthlyStatementInput{
+		OrganizationID:    org.ID,
+		PeriodKey:         "2026-11",
+		CutoffWatermarkAt: v1.CutoffWatermarkAt - 60,
+		ActorUserID:       910,
+	})
+	require.ErrorIs(t, err, ErrConflict)
+}

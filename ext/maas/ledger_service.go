@@ -557,8 +557,12 @@ func (s *LedgerService) depositWithPreApplyHook(
 		result   BillingOperation
 		replayed bool
 	)
+	hookState := legacyQuotaTxStateFromContext(ctx)
 	for attempt := range maxDepositAttempts {
 		replayed = false
+		if hookState != nil {
+			hookState.resetAttempt()
+		}
 		err = db.Transaction(func(tx *gorm.DB) error {
 			existing, found, err := ledgerFindBillingOpByKeyTx(tx, businessKey)
 			if err != nil {
@@ -591,7 +595,17 @@ func (s *LedgerService) depositWithPreApplyHook(
 					return fmt.Errorf("%w: load payment event: %v", ErrMaaSUnavailable, peErr)
 				}
 				if peErr == nil {
-					if pe.OrganizationID != input.OrganizationID || pe.AmountQuota != input.AmountQuota || pe.EventType != eventType {
+					canRecoverFailedZero := pe.State == PaymentEventStateFailed && pe.AmountQuota == 0 && input.AmountQuota > 0
+					canInheritUnappliedEventType := strings.TrimSpace(input.EventType) == "" &&
+						(pe.State == PaymentEventStateReceived || pe.State == PaymentEventStateFailed) &&
+						pe.BillingOperationID == 0 &&
+						pe.EventType != BillingOpTypeChargeback &&
+						pe.EventType != BillingOpTypeAdjustment &&
+						!strings.HasPrefix(pe.EventType, "charge.refund") &&
+						!strings.HasPrefix(pe.EventType, "charge.dispute")
+					if pe.OrganizationID != input.OrganizationID ||
+						(!canRecoverFailedZero && pe.AmountQuota != input.AmountQuota) ||
+						(!canInheritUnappliedEventType && pe.EventType != eventType) {
 						return ErrBillingIntentMismatch
 					}
 					if pe.BillingOperationID > 0 {
@@ -704,13 +718,26 @@ func (s *LedgerService) depositWithPreApplyHook(
 
 			if provider != "" {
 				if existingPayEvent != nil {
+					peUpdates := map[string]any{
+						"amount_quota":         input.AmountQuota,
+						"currency":             effectiveCurrency,
+						"state":                PaymentEventStateApplied,
+						"billing_operation_id": op.ID,
+						"error_message":        "",
+						"updated_at":           now,
+					}
+					if providerOrderID != "" {
+						peUpdates["provider_order_id"] = providerOrderID
+					}
+					if sourceAmount != "" {
+						peUpdates["source_amount"] = sourceAmount
+					}
+					if input.Payload != "" {
+						peUpdates["payload"] = input.Payload
+					}
 					if err := tx.Model(&PaymentEvent{}).
 						Where("id = ?", existingPayEvent.ID).
-						Updates(map[string]any{
-							"state":                PaymentEventStateApplied,
-							"billing_operation_id": op.ID,
-							"updated_at":           now,
-						}).Error; err != nil {
+						Updates(peUpdates).Error; err != nil {
 						return fmt.Errorf("%w: update payment event: %v", ErrMaaSUnavailable, err)
 					}
 				} else {
@@ -740,6 +767,9 @@ func (s *LedgerService) depositWithPreApplyHook(
 		})
 		if err == nil {
 			return &result, replayed, nil
+		}
+		if hookState != nil {
+			hookState.runRollback()
 		}
 		if isRetryableDeadlockError(err) {
 			if attempt < maxDepositAttempts-1 {
@@ -773,7 +803,17 @@ func (s *LedgerService) depositWithPreApplyHook(
 		if provider != "" {
 			var pe PaymentEvent
 			if peErr := db.Where("provider = ? AND provider_event_id = ?", provider, providerEventID).First(&pe).Error; peErr == nil {
-				if pe.OrganizationID != input.OrganizationID || pe.AmountQuota != input.AmountQuota || pe.EventType != eventType {
+				canRecoverFailedZero := pe.State == PaymentEventStateFailed && pe.AmountQuota == 0 && input.AmountQuota > 0
+				canInheritUnappliedEventType := strings.TrimSpace(input.EventType) == "" &&
+					(pe.State == PaymentEventStateReceived || pe.State == PaymentEventStateFailed) &&
+					pe.BillingOperationID == 0 &&
+					pe.EventType != BillingOpTypeChargeback &&
+					pe.EventType != BillingOpTypeAdjustment &&
+					!strings.HasPrefix(pe.EventType, "charge.refund") &&
+					!strings.HasPrefix(pe.EventType, "charge.dispute")
+				if pe.OrganizationID != input.OrganizationID ||
+					(!canRecoverFailedZero && pe.AmountQuota != input.AmountQuota) ||
+					(!canInheritUnappliedEventType && pe.EventType != eventType) {
 					return nil, false, ErrBillingIntentMismatch
 				}
 				if pe.State == PaymentEventStateApplied && pe.BillingOperationID > 0 {
@@ -853,9 +893,28 @@ func (s *LedgerService) RecordRejectedPaymentEvent(ctx context.Context, input Re
 			Where("provider = ? AND provider_event_id = ?", provider, providerEventID).
 			First(&existing).Error
 		if peErr == nil {
-			if existing.State == PaymentEventStateApplied ||
-				existing.State == PaymentEventStateFailed ||
-				existing.State == PaymentEventStateReconcile {
+			if existing.State == PaymentEventStateApplied || existing.State == PaymentEventStateReconcile {
+				result = existing
+				return nil
+			}
+			if existing.State == PaymentEventStateFailed {
+				if existing.AmountQuota == 0 && input.AmountQuota > 0 {
+					peUpdates := map[string]any{
+						"amount_quota": input.AmountQuota,
+						"updated_at":   now,
+					}
+					if sourceAmount != "" {
+						peUpdates["source_amount"] = sourceAmount
+					}
+					if updErr := tx.Model(&PaymentEvent{}).Where("id = ?", existing.ID).Updates(peUpdates).Error; updErr != nil {
+						return fmt.Errorf("%w: backfill failed payment event quota: %v", ErrMaaSUnavailable, updErr)
+					}
+					existing.AmountQuota = input.AmountQuota
+					if sourceAmount != "" {
+						existing.SourceAmount = sourceAmount
+					}
+					existing.UpdatedAt = now
+				}
 				result = existing
 				return nil
 			}
@@ -2119,9 +2178,14 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				continue
 			}
 
-			expired := false
+			var (
+				expired           bool
+				convergedOpOrgID  int64
+				convergedOpProjID int64
+				convergedOpPubID  string
+			)
 			txErr := db.Transaction(func(tx *gorm.DB) error {
-				// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod -> Operation.
+				// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod -> Operation -> OperationAttempt.
 				var acct BillingAccount
 				if err := lockForUpdate(tx).Where("organization_id = ?", acctRef.OrganizationID).First(&acct).Error; err != nil {
 					if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -2168,7 +2232,7 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				)
 				if res.OperationID > 0 {
 					opErr := lockForUpdate(tx).
-						Select("id", "execution_state", "funding_state", "version").
+						Select("id", "public_id", "organization_id", "project_id", "execution_state", "funding_state", "version").
 						Where("id = ?", res.OperationID).
 						First(&lockedOp).Error
 					if opErr != nil && !errors.Is(opErr, gorm.ErrRecordNotFound) {
@@ -2235,20 +2299,18 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 					return fmt.Errorf("%w: expire fund reservation: %v", ErrMaaSUnavailable, err)
 				}
 
-				// Only auto-fail truly orphaned admitted operations (>1h past reservation expiry)
+				// Only auto-fail truly orphaned operations (>1h past reservation expiry)
 				// so slow in-flight requests whose reservation recently expired can still late-settle
 				// via SettleLanguageOperation + settleReservationTx(ReservationStateExpired).
-				if hasOp && lockedOp.ExecutionState == ExecStateAdmitted && res.ExpiresAt > 0 && res.ExpiresAt <= now-orphanAdmittedGraceSeconds {
-					if err := tx.Model(&Operation{}).
-						Where("id = ? AND execution_state = ? AND version = ?", lockedOp.ID, ExecStateAdmitted, lockedOp.Version).
-						Updates(map[string]any{
-							"execution_state": ExecStateFailed,
-							"funding_state":   FundingStateReleased,
-							"error_code":      "reservation_expired",
-							"version":         lockedOp.Version + 1,
-							"updated_at":      now,
-						}).Error; err != nil {
-						return fmt.Errorf("%w: converge expired operation %d: %v", ErrMaaSUnavailable, res.OperationID, err)
+				if hasOp && lockedOp.FundingState != FundingStateReconciliationRequired && res.ExpiresAt > 0 && res.ExpiresAt <= now-orphanAdmittedGraceSeconds {
+					opConverged, convOpErr := convergeExpiredOrphanOperationTx(tx, &lockedOp, now)
+					if convOpErr != nil {
+						return convOpErr
+					}
+					if opConverged {
+						convergedOpOrgID = lockedOp.OrganizationID
+						convergedOpProjID = lockedOp.ProjectID
+						convergedOpPubID = lockedOp.PublicID
 					}
 				}
 
@@ -2302,6 +2364,9 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 			}
 			if expired {
 				expiredCount++
+				if convergedOpPubID != "" {
+					InvalidateJobStatusCache(ctx, convergedOpOrgID, convergedOpProjID, convergedOpPubID)
+				}
 			}
 		}
 
@@ -2310,18 +2375,23 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 		}
 	}
 
-	// Second bounded sweep: converge orphaned admitted operations whose reservations already
+	// Second bounded sweep: converge orphaned operations whose reservations already
 	// transitioned to expired in an earlier tick and are now past the 1h late-settle grace window.
 	orphanCutoff := now - orphanAdmittedGraceSeconds
 	if orphanCutoff > 0 && (ctx == nil || ctx.Err() == nil) {
 		resTable := FundReservation{}.TableName()
 		opTable := Operation{}.TableName()
+		attTable := OperationAttempt{}.TableName()
 		var (
 			orphanLastID    int64
 			orphanConverged int
 			orphanScanned   int
 			orphanErrors    int
 		)
+		orphanExecPredicate := "(" + opTable + ".execution_state IN ? OR (" + opTable + ".execution_state = ? AND EXISTS (" +
+			"SELECT 1 FROM " + attTable + " a WHERE a.operation_id = " + opTable + ".id AND a.submit_state IN ? AND a.provider_task_id = '' AND NOT EXISTS (" +
+			"SELECT 1 FROM " + attTable + " a2 WHERE a2.operation_id = " + opTable + ".id AND (a2.attempt_no > a.attempt_no OR (a2.attempt_no = a.attempt_no AND a2.id > a.id))" +
+			"))))"
 		for orphanConverged < limit && orphanScanned < maxScanned && orphanErrors < maxErrors {
 			if ctx != nil && ctx.Err() != nil {
 				errs = append(errs, ctx.Err())
@@ -2335,8 +2405,14 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				Select(resTable+".id AS reservation_id, "+resTable+".operation_id AS operation_id").
 				Joins("JOIN "+opTable+" ON "+opTable+".id = "+resTable+".operation_id").
 				Where(
-					resTable+".state = ? AND "+resTable+".expires_at > 0 AND "+resTable+".expires_at <= ? AND "+resTable+".id > ? AND "+opTable+".execution_state = ? AND "+opTable+".funding_state <> ?",
-					ReservationStateExpired, orphanCutoff, orphanLastID, ExecStateAdmitted, FundingStateReconciliationRequired,
+					resTable+".state = ? AND "+resTable+".expires_at > 0 AND "+resTable+".expires_at <= ? AND "+resTable+".id > ? AND "+opTable+".funding_state <> ? AND "+orphanExecPredicate,
+					ReservationStateExpired,
+					orphanCutoff,
+					orphanLastID,
+					FundingStateReconciliationRequired,
+					[]string{ExecStateAdmitted, ExecStateDispatching},
+					ExecStateCancelRequested,
+					[]string{AttemptSubmitPending, AttemptSubmitSubmitting},
 				).
 				Order(resTable + ".id ASC").
 				Limit(batchSize).
@@ -2366,7 +2442,7 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 					opPublicID string
 				)
 				convErr := db.Transaction(func(tx *gorm.DB) error {
-					// Global lock order: FundReservation -> Operation.
+					// Global lock order: FundReservation -> Operation -> OperationAttempt.
 					var res FundReservation
 					if err := lockForUpdate(tx).Where("id = ?", cand.ReservationID).First(&res).Error; err != nil {
 						if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -2388,23 +2464,15 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 						}
 						return fmt.Errorf("%w: lock orphan operation %d: %v", ErrMaaSUnavailable, res.OperationID, err)
 					}
-					if op.ExecutionState != ExecStateAdmitted || op.FundingState == FundingStateReconciliationRequired {
+					if op.FundingState == FundingStateReconciliationRequired {
 						return nil
 					}
 
-					upd := tx.Model(&Operation{}).
-						Where("id = ? AND execution_state = ? AND version = ?", op.ID, ExecStateAdmitted, op.Version).
-						Updates(map[string]any{
-							"execution_state": ExecStateFailed,
-							"funding_state":   FundingStateReleased,
-							"error_code":      "reservation_expired",
-							"version":         op.Version + 1,
-							"updated_at":      now,
-						})
-					if upd.Error != nil {
-						return fmt.Errorf("%w: converge orphan operation %d: %v", ErrMaaSUnavailable, op.ID, upd.Error)
+					opConverged, convOpErr := convergeExpiredOrphanOperationTx(tx, &op, now)
+					if convOpErr != nil {
+						return convOpErr
 					}
-					if upd.RowsAffected > 0 {
+					if opConverged {
 						converged = true
 						opOrgID = op.OrganizationID
 						opProjID = op.ProjectID
@@ -2434,6 +2502,81 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 	return expiredCount, errors.Join(errs...)
 }
 
+// convergeExpiredOrphanOperationTx converges an orphaned operation past the 1h reservation-expiry grace
+// window to ExecStateFailed / FundingStateReleased. Global lock order: Operation is already locked by
+// caller; any OperationAttempt lock is acquired strictly after Operation.
+func convergeExpiredOrphanOperationTx(tx *gorm.DB, op *Operation, now int64) (bool, error) {
+	if op == nil || op.FundingState == FundingStateReconciliationRequired {
+		return false, nil
+	}
+
+	var latestAttempt *OperationAttempt
+	switch op.ExecutionState {
+	case ExecStateAdmitted, ExecStateDispatching:
+		var att OperationAttempt
+		attErr := lockForUpdate(tx).
+			Select("id", "submit_state", "provider_task_id", "lease_version").
+			Where("operation_id = ?", op.ID).
+			Order("attempt_no DESC, id DESC").
+			First(&att).Error
+		if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
+			return false, fmt.Errorf("%w: lock latest attempt for orphan op %d: %v", ErrMaaSUnavailable, op.ID, attErr)
+		}
+		if attErr == nil && (att.SubmitState == AttemptSubmitPending || att.SubmitState == AttemptSubmitSubmitting) && strings.TrimSpace(att.ProviderTaskID) == "" {
+			latestAttempt = &att
+		}
+	case ExecStateCancelRequested:
+		var att OperationAttempt
+		attErr := lockForUpdate(tx).
+			Select("id", "submit_state", "provider_task_id", "lease_version").
+			Where("operation_id = ?", op.ID).
+			Order("attempt_no DESC, id DESC").
+			First(&att).Error
+		if attErr != nil {
+			if errors.Is(attErr, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("%w: lock latest attempt for cancel_requested op %d: %v", ErrMaaSUnavailable, op.ID, attErr)
+		}
+		if (att.SubmitState != AttemptSubmitPending && att.SubmitState != AttemptSubmitSubmitting) || strings.TrimSpace(att.ProviderTaskID) != "" {
+			return false, nil
+		}
+		latestAttempt = &att
+	default:
+		return false, nil
+	}
+
+	upd := tx.Model(&Operation{}).
+		Where("id = ? AND execution_state = ? AND version = ?", op.ID, op.ExecutionState, op.Version).
+		Updates(map[string]any{
+			"execution_state": ExecStateFailed,
+			"funding_state":   FundingStateReleased,
+			"error_code":      "reservation_expired",
+			"version":         op.Version + 1,
+			"updated_at":      now,
+		})
+	if upd.Error != nil {
+		return false, fmt.Errorf("%w: converge orphan operation %d: %v", ErrMaaSUnavailable, op.ID, upd.Error)
+	}
+	if upd.RowsAffected == 0 {
+		return false, nil
+	}
+
+	if latestAttempt != nil {
+		if attUpdErr := tx.Model(&OperationAttempt{}).
+			Where("id = ? AND lease_version = ?", latestAttempt.ID, latestAttempt.LeaseVersion).
+			Updates(map[string]any{
+				"submit_state":  AttemptSubmitFailed,
+				"next_run_at":   int64(0),
+				"lease_version": latestAttempt.LeaseVersion + 1,
+				"updated_at":    now,
+			}).Error; attUpdErr != nil {
+			return false, fmt.Errorf("%w: fail attempt %d for orphan operation %d: %v", ErrMaaSUnavailable, latestAttempt.ID, op.ID, attUpdErr)
+		}
+	}
+	return true, nil
+}
+
 // RefundCharge idempotently credits a settled charge refund back to AvailableQuota.
 func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInput) (*BillingOperation, error) {
 	db, err := s.requireDB(ctx)
@@ -2447,6 +2590,9 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 	}
 	if input.OrganizationID <= 0 {
 		return nil, fmt.Errorf("%w: organization_id must be positive", ErrInvalidInput)
+	}
+	if input.OperationID < 0 {
+		return nil, fmt.Errorf("%w: operation_id must be non-negative", ErrInvalidInput)
 	}
 	if input.AmountQuota <= 0 || input.AmountQuota > int64(common.MaxWalletQuota) {
 		return nil, fmt.Errorf("%w: amount_quota must be between 1 and %d", ErrInvalidInput, int64(common.MaxWalletQuota))
@@ -2490,6 +2636,7 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 			return nil
 		}
 
+		// Global lock order: BillingAccount -> FundReservation -> BudgetHold -> BudgetPeriod (canonical scope order).
 		var acct BillingAccount
 		if err := lockForUpdate(tx).Where("organization_id = ?", input.OrganizationID).First(&acct).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -2500,6 +2647,149 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 		now, err := s.monotonicAccountNowTx(tx, &acct)
 		if err != nil {
 			return err
+		}
+
+		targetOpID := input.OperationID
+		var (
+			refCharge    ChargeRecord
+			hasRefCharge bool
+		)
+		if chargeRef != "" {
+			refErr := tx.Select("id", "public_id", "organization_id", "operation_id", "record_type", "amount_quota").
+				Where("public_id = ?", chargeRef).
+				First(&refCharge).Error
+			if refErr != nil && !errors.Is(refErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: load charge record %s: %v", ErrMaaSUnavailable, chargeRef, refErr)
+			}
+			if refErr == nil {
+				if refCharge.OrganizationID != acct.OrganizationID {
+					return ErrForbidden
+				}
+				if refCharge.RecordType != ChargeTypeSale {
+					return fmt.Errorf("%w: charge_ref %s is not a sale charge", ErrInvalidInput, chargeRef)
+				}
+				if targetOpID > 0 && refCharge.OperationID != targetOpID {
+					return fmt.Errorf("%w: charge_ref %s does not belong to operation %d", ErrInvalidInput, chargeRef, targetOpID)
+				}
+				if targetOpID == 0 && refCharge.OperationID > 0 {
+					targetOpID = refCharge.OperationID
+				}
+				hasRefCharge = true
+			} else if strings.HasPrefix(chargeRef, ledgerPrefixCharge) {
+				return fmt.Errorf("%w: settled sale charge %s not found", ErrInvalidInput, chargeRef)
+			}
+		}
+
+		if targetOpID > 0 {
+			var (
+				res       FundReservation
+				resLoaded bool
+			)
+			resErr := lockForUpdate(tx).Where("operation_id = ?", targetOpID).First(&res).Error
+			if resErr != nil && !errors.Is(resErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: load fund reservation: %v", ErrMaaSUnavailable, resErr)
+			}
+			if resErr == nil {
+				if res.AccountID != acct.ID {
+					return ErrForbidden
+				}
+				if res.State != ReservationStateSettled {
+					return fmt.Errorf("%w: reservation for operation %d is in state %s", ErrConflict, targetOpID, res.State)
+				}
+				resLoaded = true
+			}
+
+			var saleAgg struct {
+				TotalSaleQuota int64 `gorm:"column:total_sale_quota"`
+			}
+			if err := tx.Table(ChargeRecord{}.TableName()).
+				Select("COALESCE(SUM(amount_quota), 0) AS total_sale_quota").
+				Where("organization_id = ? AND operation_id = ? AND record_type = ?", acct.OrganizationID, targetOpID, ChargeTypeSale).
+				Scan(&saleAgg).Error; err != nil {
+				return fmt.Errorf("%w: aggregate settled sale charges: %v", ErrMaaSUnavailable, err)
+			}
+			saleCeiling := saleAgg.TotalSaleQuota
+			if resLoaded && res.CapturedQuota >= 0 && res.CapturedQuota < saleCeiling {
+				saleCeiling = res.CapturedQuota
+			}
+			if saleCeiling <= 0 {
+				return fmt.Errorf("%w: operation %d has no settled sale charge to refund", ErrConflict, targetOpID)
+			}
+
+			var priorRefundAgg struct {
+				AlreadyRefundedQuota int64 `gorm:"column:already_refunded_quota"`
+			}
+			if err := tx.Table(BillingOperation{}.TableName()).
+				Select("COALESCE(SUM(applied_quota), 0) AS already_refunded_quota").
+				Where("organization_id = ? AND operation_id = ? AND type = ? AND state = ?", acct.OrganizationID, targetOpID, BillingOpTypeRefund, BillingOpStateApplied).
+				Scan(&priorRefundAgg).Error; err != nil {
+				return fmt.Errorf("%w: aggregate prior refunds: %v", ErrMaaSUnavailable, err)
+			}
+			nextRefunded, addErr := ledgerSafeAddInt64(priorRefundAgg.AlreadyRefundedQuota, input.AmountQuota)
+			if addErr != nil || nextRefunded > saleCeiling {
+				return fmt.Errorf("%w: cumulative refund %d exceeds settled sale charge %d for operation %d", ErrConflict, nextRefunded, saleCeiling, targetOpID)
+			}
+
+			if hasRefCharge {
+				var refPriorAgg struct {
+					AlreadyRefundedQuota int64 `gorm:"column:already_refunded_quota"`
+				}
+				if err := tx.Table(BillingOperation{}.TableName()).
+					Select("COALESCE(SUM(applied_quota), 0) AS already_refunded_quota").
+					Where("organization_id = ? AND charge_ref = ? AND type = ? AND state = ?", acct.OrganizationID, chargeRef, BillingOpTypeRefund, BillingOpStateApplied).
+					Scan(&refPriorAgg).Error; err != nil {
+					return fmt.Errorf("%w: aggregate prior charge refunds: %v", ErrMaaSUnavailable, err)
+				}
+				refCeiling := min(refCharge.AmountQuota, saleCeiling)
+				nextRefRefunded, refAddErr := ledgerSafeAddInt64(refPriorAgg.AlreadyRefundedQuota, input.AmountQuota)
+				if refAddErr != nil || nextRefRefunded > refCeiling {
+					return fmt.Errorf("%w: cumulative refund %d exceeds settled charge %s quota %d", ErrConflict, nextRefRefunded, chargeRef, refCeiling)
+				}
+			}
+
+			// Lock settled BudgetHold and BudgetPeriod rows in canonical (scope_type, scope_id, period_key) order
+			// and decrement SettledQuota / SpentQuota (floored at 0) so refunds release budget caps.
+			settledPeriods, err := ledgerLockBudgetPeriodsByStateTx(tx, targetOpID, BudgetHoldStateSettled)
+			if err != nil {
+				return err
+			}
+			for _, hp := range settledPeriods {
+				hold := hp.hold
+				period := hp.period
+				newHoldSettled := max(hold.SettledQuota-input.AmountQuota, 0)
+				newPeriodSpent := max(period.SpentQuota-input.AmountQuota, 0)
+				if err := tx.Model(&BudgetPeriod{}).
+					Where("id = ?", period.ID).
+					Updates(map[string]any{
+						"spent_quota": newPeriodSpent,
+						"version":     period.Version + 1,
+						"updated_at":  now,
+					}).Error; err != nil {
+					return fmt.Errorf("%w: decrement budget period spent_quota: %v", ErrMaaSUnavailable, err)
+				}
+				if err := tx.Model(&BudgetHold{}).
+					Where("id = ?", hold.ID).
+					Updates(map[string]any{
+						"settled_quota": newHoldSettled,
+						"updated_at":    now,
+					}).Error; err != nil {
+					return fmt.Errorf("%w: decrement budget hold settled_quota: %v", ErrMaaSUnavailable, err)
+				}
+			}
+		} else if hasRefCharge {
+			var refPriorAgg struct {
+				AlreadyRefundedQuota int64 `gorm:"column:already_refunded_quota"`
+			}
+			if err := tx.Table(BillingOperation{}.TableName()).
+				Select("COALESCE(SUM(applied_quota), 0) AS already_refunded_quota").
+				Where("organization_id = ? AND charge_ref = ? AND type = ? AND state = ?", acct.OrganizationID, chargeRef, BillingOpTypeRefund, BillingOpStateApplied).
+				Scan(&refPriorAgg).Error; err != nil {
+				return fmt.Errorf("%w: aggregate prior charge refunds: %v", ErrMaaSUnavailable, err)
+			}
+			nextRefRefunded, refAddErr := ledgerSafeAddInt64(refPriorAgg.AlreadyRefundedQuota, input.AmountQuota)
+			if refAddErr != nil || nextRefRefunded > refCharge.AmountQuota {
+				return fmt.Errorf("%w: cumulative refund %d exceeds settled charge %s quota %d", ErrConflict, nextRefRefunded, chargeRef, refCharge.AmountQuota)
+			}
 		}
 
 		newAvail, err := ledgerSafeAddQuota(acct.AvailableQuota, input.AmountQuota)
@@ -2531,7 +2821,7 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 			BusinessKey:    businessKey,
 			OrganizationID: acct.OrganizationID,
 			AccountID:      acct.ID,
-			OperationID:    input.OperationID,
+			OperationID:    targetOpID,
 			Type:           BillingOpTypeRefund,
 			IntentHash:     intentHash,
 			ChargeRef:      chargeRef,
@@ -2701,7 +2991,11 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 				return fmt.Errorf("%w: load payment event: %v", ErrMaaSUnavailable, peErr)
 			}
 			if peErr == nil {
-				amountMismatch := pe.AmountQuota != input.RequestedQuota && !(input.CumulativeCeilingQuota > 0 && pe.AmountQuota >= 0 && pe.AmountQuota <= input.CumulativeCeilingQuota)
+				canRecoverFailedZero := pe.State == PaymentEventStateFailed && pe.AmountQuota == 0 && input.RequestedQuota > 0
+				hasCeilingRef := input.CumulativeCeilingQuota > 0 || chargeRef != "" || (providerOrderID != "" && providerOrderID != providerEventID)
+				canMatchCappedApplied := (pe.State == PaymentEventStateApplied || pe.State == PaymentEventStateReconcile) &&
+					hasCeilingRef && pe.AmountQuota >= 0 && pe.AmountQuota <= input.RequestedQuota
+				amountMismatch := pe.AmountQuota != input.RequestedQuota && !canRecoverFailedZero && !canMatchCappedApplied
 				if pe.OrganizationID != input.OrganizationID || amountMismatch || pe.EventType != eventType {
 					return ErrBillingIntentMismatch
 				}
@@ -2717,6 +3011,28 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 						result = linkedOp
 						return nil
 					}
+				} else if pe.State == PaymentEventStateApplied {
+					curr := pe.Currency
+					if curr == "" {
+						curr = currencyInput
+					}
+					if curr == "" {
+						curr = "USD"
+					}
+					result = BillingOperation{
+						BusinessKey:    businessKey,
+						OrganizationID: input.OrganizationID,
+						Type:           opType,
+						IntentHash:     intentHash,
+						ChargeRef:      chargeRef,
+						RequestedQuota: 0,
+						AppliedQuota:   0,
+						UncoveredQuota: 0,
+						Currency:       curr,
+						SourceAmount:   sourceAmount,
+						State:          BillingOpStateApplied,
+					}
+					return nil
 				}
 				existingPayEvent = &pe
 			}
@@ -2742,66 +3058,230 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 		}
 
 		effectiveRequested := input.RequestedQuota
-		if input.CumulativeCeilingQuota > 0 && chargeRef != "" {
+		lookupRefs := make([]string, 0, 4)
+		if chargeRef != "" {
+			lookupRefs = append(lookupRefs, chargeRef)
+		}
+		if providerOrderID != "" && providerOrderID != providerEventID && !slices.Contains(lookupRefs, providerOrderID) {
+			lookupRefs = append(lookupRefs, providerOrderID)
+		}
+
+		if len(lookupRefs) > 0 {
+			// Bridge linked PaymentEvent.provider_order_id <-> BillingOperation.charge_ref in BOTH directions
+			// for this org so charge IDs (ch_...) and payment_intent IDs (pi_...) share one ceiling.
+			bopTable := BillingOperation{}.TableName()
+			peTable := PaymentEvent{}.TableName()
+			var bridgedOrders []string
+			if err := tx.Table(peTable).
+				Select(peTable+".provider_order_id").
+				Joins("JOIN "+bopTable+" ON "+bopTable+".id = "+peTable+".billing_operation_id").
+				Where(
+					bopTable+".organization_id = ? AND "+bopTable+".charge_ref IN ? AND "+peTable+".provider_order_id <> '' AND "+peTable+".provider_order_id <> "+peTable+".provider_event_id",
+					acct.OrganizationID, lookupRefs,
+				).
+				Pluck(peTable+".provider_order_id", &bridgedOrders).Error; err != nil {
+				return fmt.Errorf("%w: load bridged payment order refs: %v", ErrMaaSUnavailable, err)
+			}
+			var bridgedChargeRefs []string
+			if err := tx.Table(bopTable).
+				Select(bopTable+".charge_ref").
+				Joins("JOIN "+peTable+" ON "+peTable+".billing_operation_id = "+bopTable+".id").
+				Where(
+					bopTable+".organization_id = ? AND "+peTable+".provider_order_id IN ? AND "+bopTable+".charge_ref <> ''",
+					acct.OrganizationID, lookupRefs,
+				).
+				Pluck(bopTable+".charge_ref", &bridgedChargeRefs).Error; err != nil {
+				return fmt.Errorf("%w: load bridged charge refs: %v", ErrMaaSUnavailable, err)
+			}
+			for _, ref := range append(bridgedOrders, bridgedChargeRefs...) {
+				ref = strings.TrimSpace(ref)
+				if ref != "" && !slices.Contains(lookupRefs, ref) {
+					lookupRefs = append(lookupRefs, ref)
+				}
+			}
+
 			var priorAgg struct {
 				AlreadyReversedQuota int64 `gorm:"column:already_reversed_quota"`
 			}
-			if err := tx.Table(BillingOperation{}.TableName()).
+			if err := tx.Table(bopTable).
 				Select("COALESCE(SUM(requested_quota), 0) AS already_reversed_quota").
 				Where(
-					"organization_id = ? AND type = ? AND charge_ref = ? AND state IN ?",
+					"organization_id = ? AND type IN ? AND charge_ref IN ? AND state IN ?",
 					acct.OrganizationID,
-					opType,
-					chargeRef,
+					[]string{BillingOpTypeAdjustment, BillingOpTypeChargeback},
+					lookupRefs,
 					[]string{BillingOpStateApplied, BillingOpStateReconcile},
 				).
 				Scan(&priorAgg).Error; err != nil {
 				return fmt.Errorf("%w: aggregate prior payment reversals: %v", ErrMaaSUnavailable, err)
 			}
-			delta := input.CumulativeCeilingQuota - priorAgg.AlreadyReversedQuota
-			if delta <= 0 {
-				if input.FreezeAccount {
-					targetReason := freezeReason
-					if targetReason == "" {
-						targetReason = ledgerFreezeReasonReversal
+
+			var depAgg struct {
+				OriginalDepositQuota int64 `gorm:"column:original_deposit_quota"`
+			}
+			if err := tx.Table(bopTable).
+				Select("COALESCE(SUM(applied_quota), 0) AS original_deposit_quota").
+				Where(
+					"organization_id = ? AND type = ? AND charge_ref IN ? AND state = ?",
+					acct.OrganizationID,
+					BillingOpTypeDeposit,
+					lookupRefs,
+					BillingOpStateApplied,
+				).
+				Scan(&depAgg).Error; err != nil {
+				return fmt.Errorf("%w: lookup original deposit ceiling: %v", ErrMaaSUnavailable, err)
+			}
+			originalDepositQuota := depAgg.OriginalDepositQuota
+			if originalDepositQuota == 0 {
+				var peDepAgg struct {
+					OriginalDepositQuota int64 `gorm:"column:original_deposit_quota"`
+				}
+				if err := tx.Table(peTable).
+					Select("COALESCE(SUM("+bopTable+".applied_quota), 0) AS original_deposit_quota").
+					Joins("JOIN "+bopTable+" ON "+bopTable+".id = "+peTable+".billing_operation_id").
+					Where(
+						peTable+".organization_id = ? AND "+peTable+".provider_order_id IN ? AND "+peTable+".state = ? AND "+bopTable+".type = ? AND "+bopTable+".state = ?",
+						acct.OrganizationID,
+						lookupRefs,
+						PaymentEventStateApplied,
+						BillingOpTypeDeposit,
+						BillingOpStateApplied,
+					).
+					Scan(&peDepAgg).Error; err != nil {
+					return fmt.Errorf("%w: lookup original deposit ceiling via payment event: %v", ErrMaaSUnavailable, err)
+				}
+				originalDepositQuota = peDepAgg.OriginalDepositQuota
+			}
+			if originalDepositQuota == 0 {
+				originalDepositQuota = extractChargeTotalQuotaFromJSON(input.Metadata)
+			}
+			if originalDepositQuota == 0 {
+				originalDepositQuota = extractChargeTotalQuotaFromJSON(input.Payload)
+			}
+			if originalDepositQuota == 0 {
+				var priorMetaRows []string
+				if err := tx.Table(bopTable).
+					Where(
+						"organization_id = ? AND type IN ? AND charge_ref IN ? AND state IN ? AND metadata <> ''",
+						acct.OrganizationID,
+						[]string{BillingOpTypeAdjustment, BillingOpTypeChargeback},
+						lookupRefs,
+						[]string{BillingOpStateApplied, BillingOpStateReconcile},
+					).
+					Order("id DESC").
+					Limit(5).
+					Pluck("metadata", &priorMetaRows).Error; err != nil {
+					return fmt.Errorf("%w: load prior reversal metadata for charge ceiling: %v", ErrMaaSUnavailable, err)
+				}
+				for _, m := range priorMetaRows {
+					if q := extractChargeTotalQuotaFromJSON(m); q > 0 {
+						originalDepositQuota = q
+						break
 					}
-					if acct.FreezeReason == ledgerFreezeReasonDrift {
-						targetReason = ledgerFreezeReasonDrift
-					}
-					if acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != targetReason {
-						if err := tx.Model(&BillingAccount{}).
-							Where("id = ?", acct.ID).
-							Updates(map[string]any{
-								"status":        BillingAccountStatusFrozen,
-								"freeze_reason": targetReason,
-								"version":       acct.Version + 1,
-								"updated_at":    now,
-							}).Error; err != nil {
-							return fmt.Errorf("%w: freeze billing account on zero-delta reversal: %v", ErrMaaSUnavailable, err)
+				}
+			}
+
+			var effectiveCeiling int64
+			switch {
+			case input.CumulativeCeilingQuota > 0 && originalDepositQuota > 0:
+				effectiveCeiling = min(input.CumulativeCeilingQuota, originalDepositQuota)
+			case input.CumulativeCeilingQuota > 0:
+				effectiveCeiling = input.CumulativeCeilingQuota
+			case originalDepositQuota > 0:
+				effectiveCeiling = originalDepositQuota
+			}
+
+			if effectiveCeiling > 0 {
+				delta := effectiveCeiling - priorAgg.AlreadyReversedQuota
+				if delta <= 0 {
+					if input.FreezeAccount {
+						targetReason := freezeReason
+						if targetReason == "" {
+							targetReason = ledgerFreezeReasonReversal
+						}
+						if acct.FreezeReason == ledgerFreezeReasonDrift {
+							targetReason = ledgerFreezeReasonDrift
+						}
+						if acct.Status != BillingAccountStatusFrozen || acct.FreezeReason != targetReason {
+							if err := tx.Model(&BillingAccount{}).
+								Where("id = ?", acct.ID).
+								Updates(map[string]any{
+									"status":        BillingAccountStatusFrozen,
+									"freeze_reason": targetReason,
+									"version":       acct.Version + 1,
+									"updated_at":    now,
+								}).Error; err != nil {
+								return fmt.Errorf("%w: freeze billing account on zero-delta reversal: %v", ErrMaaSUnavailable, err)
+							}
 						}
 					}
+					currency := currencyInput
+					if currency == "" {
+						currency = acctCurrency
+					}
+					if provider != "" {
+						if existingPayEvent != nil {
+							peUpdates := map[string]any{
+								"amount_quota":  int64(0),
+								"currency":      currency,
+								"state":         PaymentEventStateApplied,
+								"error_message": "",
+								"updated_at":    now,
+							}
+							if providerOrderID != "" {
+								peUpdates["provider_order_id"] = providerOrderID
+							}
+							if sourceAmount != "" {
+								peUpdates["source_amount"] = sourceAmount
+							}
+							if input.Payload != "" {
+								peUpdates["payload"] = input.Payload
+							}
+							if err := tx.Model(&PaymentEvent{}).
+								Where("id = ?", existingPayEvent.ID).
+								Updates(peUpdates).Error; err != nil {
+								return fmt.Errorf("%w: update noop reversal payment event: %v", ErrMaaSUnavailable, err)
+							}
+						} else {
+							pe := PaymentEvent{
+								Provider:           provider,
+								ProviderEventID:    providerEventID,
+								ProviderOrderID:    providerOrderID,
+								OrganizationID:     acct.OrganizationID,
+								EventType:          eventType,
+								AmountQuota:        0,
+								Currency:           currency,
+								SourceAmount:       sourceAmount,
+								Payload:            input.Payload,
+								State:              PaymentEventStateApplied,
+								BillingOperationID: 0,
+								ErrorMessage:       "",
+								CreatedAt:          now,
+								UpdatedAt:          now,
+							}
+							if err := tx.Create(&pe).Error; err != nil {
+								return fmt.Errorf("%w: create noop reversal payment event: %w", ErrMaaSUnavailable, err)
+							}
+						}
+					}
+					result = BillingOperation{
+						BusinessKey:    businessKey,
+						OrganizationID: acct.OrganizationID,
+						AccountID:      acct.ID,
+						Type:           opType,
+						IntentHash:     intentHash,
+						ChargeRef:      chargeRef,
+						RequestedQuota: 0,
+						AppliedQuota:   0,
+						UncoveredQuota: 0,
+						Currency:       currency,
+						SourceAmount:   sourceAmount,
+						State:          BillingOpStateApplied,
+					}
+					return nil
 				}
-				currency := currencyInput
-				if currency == "" {
-					currency = acctCurrency
-				}
-				result = BillingOperation{
-					BusinessKey:    businessKey,
-					OrganizationID: acct.OrganizationID,
-					AccountID:      acct.ID,
-					Type:           opType,
-					IntentHash:     intentHash,
-					ChargeRef:      chargeRef,
-					RequestedQuota: 0,
-					AppliedQuota:   0,
-					UncoveredQuota: 0,
-					Currency:       currency,
-					SourceAmount:   sourceAmount,
-					State:          BillingOpStateApplied,
-				}
-				return nil
+				effectiveRequested = min(input.RequestedQuota, delta)
 			}
-			effectiveRequested = delta
 		}
 
 		applied := min(acct.AvailableQuota, effectiveRequested)
@@ -2904,13 +3384,26 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 
 		if provider != "" {
 			if existingPayEvent != nil {
+				peUpdates := map[string]any{
+					"amount_quota":         effectiveRequested,
+					"currency":             currency,
+					"state":                payEventState,
+					"billing_operation_id": op.ID,
+					"error_message":        "",
+					"updated_at":           now,
+				}
+				if providerOrderID != "" {
+					peUpdates["provider_order_id"] = providerOrderID
+				}
+				if sourceAmount != "" {
+					peUpdates["source_amount"] = sourceAmount
+				}
+				if input.Payload != "" {
+					peUpdates["payload"] = input.Payload
+				}
 				if err := tx.Model(&PaymentEvent{}).
 					Where("id = ?", existingPayEvent.ID).
-					Updates(map[string]any{
-						"state":                payEventState,
-						"billing_operation_id": op.ID,
-						"updated_at":           now,
-					}).Error; err != nil {
+					Updates(peUpdates).Error; err != nil {
 					return fmt.Errorf("%w: update payment event: %v", ErrMaaSUnavailable, err)
 				}
 			} else {
@@ -2953,7 +3446,11 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 			if provider != "" {
 				var pe PaymentEvent
 				if peErr := db.Where("provider = ? AND provider_event_id = ?", provider, providerEventID).First(&pe).Error; peErr == nil {
-					amountMismatch := pe.AmountQuota != input.RequestedQuota && !(input.CumulativeCeilingQuota > 0 && pe.AmountQuota >= 0 && pe.AmountQuota <= input.CumulativeCeilingQuota)
+					canRecoverFailedZero := pe.State == PaymentEventStateFailed && pe.AmountQuota == 0 && input.RequestedQuota > 0
+					hasCeilingRef := input.CumulativeCeilingQuota > 0 || chargeRef != "" || (providerOrderID != "" && providerOrderID != providerEventID)
+					canMatchCappedApplied := (pe.State == PaymentEventStateApplied || pe.State == PaymentEventStateReconcile) &&
+						hasCeilingRef && pe.AmountQuota >= 0 && pe.AmountQuota <= input.RequestedQuota
+					amountMismatch := pe.AmountQuota != input.RequestedQuota && !canRecoverFailedZero && !canMatchCappedApplied
 					if pe.OrganizationID != input.OrganizationID || amountMismatch || pe.EventType != eventType {
 						return nil, ErrBillingIntentMismatch
 					}
@@ -2967,6 +3464,28 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 						}
 						return &linkedOp, nil
 					}
+					if pe.State == PaymentEventStateApplied && pe.BillingOperationID == 0 {
+						curr := pe.Currency
+						if curr == "" {
+							curr = currencyInput
+						}
+						if curr == "" {
+							curr = "USD"
+						}
+						return &BillingOperation{
+							BusinessKey:    businessKey,
+							OrganizationID: input.OrganizationID,
+							Type:           opType,
+							IntentHash:     intentHash,
+							ChargeRef:      chargeRef,
+							RequestedQuota: 0,
+							AppliedQuota:   0,
+							UncoveredQuota: 0,
+							Currency:       curr,
+							SourceAmount:   sourceAmount,
+							State:          BillingOpStateApplied,
+						}, nil
+					}
 				} else if !errors.Is(peErr, gorm.ErrRecordNotFound) {
 					return nil, fmt.Errorf("%w: reload payment event: %v", ErrMaaSUnavailable, peErr)
 				}
@@ -2975,6 +3494,20 @@ func (s *LedgerService) ApplyPaymentReversal(ctx context.Context, input PaymentR
 		return nil, err
 	}
 	return &result, nil
+}
+
+func extractChargeTotalQuotaFromJSON(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed[0] != '{' {
+		return 0
+	}
+	var doc struct {
+		ChargeTotalQuota int64 `json:"charge_total_quota"`
+	}
+	if err := common.UnmarshalJsonStr(trimmed, &doc); err != nil || doc.ChargeTotalQuota <= 0 {
+		return 0
+	}
+	return doc.ChargeTotalQuota
 }
 
 func computeAccountReconciliation(q *gorm.DB, acct *BillingAccount) (ReconciliationResult, error) {

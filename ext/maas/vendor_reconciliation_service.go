@@ -96,6 +96,69 @@ func getDefaultLegacyUserQuotaPostCommit() LegacyUserQuotaPostCommit {
 	return fn
 }
 
+type legacyQuotaTxHookContextKey struct{}
+
+type legacyQuotaTxHookState struct {
+	mu         sync.Mutex
+	rollbackFn func()
+	skipEvict  bool
+}
+
+func (s *legacyQuotaTxHookState) resetAttempt() {
+	s.mu.Lock()
+	s.rollbackFn = nil
+	s.skipEvict = false
+	s.mu.Unlock()
+}
+
+func (s *legacyQuotaTxHookState) runRollback() {
+	s.mu.Lock()
+	fn := s.rollbackFn
+	s.rollbackFn = nil
+	s.skipEvict = false
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *legacyQuotaTxHookState) shouldEvictPostCommit() bool {
+	s.mu.Lock()
+	evict := !s.skipEvict
+	s.mu.Unlock()
+	return evict
+}
+
+func legacyQuotaTxStateFromContext(ctx context.Context) *legacyQuotaTxHookState {
+	if ctx == nil {
+		return nil
+	}
+	st, _ := ctx.Value(legacyQuotaTxHookContextKey{}).(*legacyQuotaTxHookState)
+	return st
+}
+
+// RegisterLegacyQuotaRollback registers a per-attempt compensation callback
+// invoked if the enclosing MigrateLegacyBalance DB transaction rolls back or
+// fails to commit (including deadlock retries and concurrent duplicate races).
+func RegisterLegacyQuotaRollback(ctx context.Context, fn func()) {
+	if st := legacyQuotaTxStateFromContext(ctx); st != nil {
+		st.mu.Lock()
+		st.rollbackFn = fn
+		st.mu.Unlock()
+	}
+}
+
+// SkipLegacyQuotaPostCommitEvict marks the current MigrateLegacyBalance attempt
+// as having already synchronized Redis atomically, so post-commit cache deletion
+// is unnecessary on commit.
+func SkipLegacyQuotaPostCommitEvict(ctx context.Context) {
+	if st := legacyQuotaTxStateFromContext(ctx); st != nil {
+		st.mu.Lock()
+		st.skipEvict = true
+		st.mu.Unlock()
+	}
+}
+
 const (
 	maxVendorAccountLen   = 96
 	maxImportBatchKeyLen  = 76
@@ -401,6 +464,9 @@ func (s *VendorReconciliationService) ImportVendorBillBatch(ctx context.Context,
 		if len(modelName) > maxVendorModelNameLen {
 			return nil, fmt.Errorf("%w: items[%d].model_name exceeds %d characters", ErrInvalidInput, idx, maxVendorModelNameLen)
 		}
+		if mode == VendorMatchModeSummary && modelName == "" {
+			return nil, fmt.Errorf("%w: items[%d].model_name is required for summary match_mode", ErrInvalidInput, idx)
+		}
 		vCurr := strings.ToUpper(strings.TrimSpace(raw.VendorCurrency))
 		if vCurr == "" {
 			vCurr = sourceCurrency
@@ -599,8 +665,13 @@ func matchVendorLineTx(
 	periodStartAt, periodEndAt int64,
 ) (operationID int64, attemptID int64, internalCostQuota int64, matched bool, err error) {
 	if line.MatchMode == VendorMatchModeSummary {
+		if strings.TrimSpace(line.ModelName) == "" {
+			return 0, 0, 0, false, fmt.Errorf("%w: model_name is required for summary match_mode", ErrInvalidInput)
+		}
 		chargeTable := ChargeRecord{}.TableName()
 		opTable := Operation{}.TableName()
+		attTable := OperationAttempt{}.TableName()
+		bindingTable := EndpointBinding{}.TableName()
 		var agg struct {
 			SumCost    int64 `gorm:"column:sum_cost"`
 			MatchCount int64 `gorm:"column:match_count"`
@@ -608,14 +679,14 @@ func matchVendorLineTx(
 		q := tx.Table(chargeTable).
 			Select("COALESCE(SUM("+chargeTable+".amount_quota), 0) AS sum_cost, COUNT(*) AS match_count").
 			Joins("JOIN "+opTable+" ON "+opTable+".id = "+chargeTable+".operation_id").
+			Joins("LEFT JOIN "+attTable+" ON "+attTable+".id = "+chargeTable+".attempt_id").
+			Joins("LEFT JOIN "+bindingTable+" ON "+bindingTable+".id = "+attTable+".binding_id").
 			Where(
 				chargeTable+".record_type = ? AND (UPPER("+chargeTable+".currency) = ? OR ("+chargeTable+".currency = '' AND ? = 'USD')) AND "+
-					opTable+".created_at >= ? AND "+opTable+".created_at < ?",
-				ChargeTypeCost, batchCurrency, batchCurrency, periodStartAt, periodEndAt,
+					chargeTable+".created_at >= ? AND "+chargeTable+".created_at < ? AND ("+
+					opTable+".requested_model = ? OR "+bindingTable+".upstream_model = ?)",
+				ChargeTypeCost, batchCurrency, batchCurrency, periodStartAt, periodEndAt, line.ModelName, line.ModelName,
 			)
-		if line.ModelName != "" {
-			q = q.Where(opTable+".requested_model = ?", line.ModelName)
-		}
 		if qErr := q.Scan(&agg).Error; qErr != nil {
 			return 0, 0, 0, false, fmt.Errorf("%w: aggregate cost charge records for summary match: %v", ErrMaaSUnavailable, qErr)
 		}
@@ -629,7 +700,7 @@ func matchVendorLineTx(
 	var attempt OperationAttempt
 	found := false
 	if line.ProviderRequestID != "" {
-		qErr := tx.Select("id", "operation_id", "actual_cost_quota").
+		qErr := tx.Select("id", "operation_id", "binding_id", "cost_price_rev_id", "actual_cost_quota").
 			Where("provider_request_id = ?", line.ProviderRequestID).
 			Order("id ASC").
 			First(&attempt).Error
@@ -641,7 +712,7 @@ func matchVendorLineTx(
 		}
 	}
 	if !found && line.ProviderTaskID != "" {
-		qErr := tx.Select("id", "operation_id", "actual_cost_quota").
+		qErr := tx.Select("id", "operation_id", "binding_id", "cost_price_rev_id", "actual_cost_quota").
 			Where("provider_task_id = ?", line.ProviderTaskID).
 			Order("id ASC").
 			First(&attempt).Error
@@ -687,6 +758,33 @@ func matchVendorLineTx(
 			return 0, 0, 0, false, nil
 		}
 		return attempt.OperationID, attempt.ID, sumCost, true, nil
+	}
+
+	// Fallback to attempt.ActualCostQuota only when its cost price revision currency matches batchCurrency.
+	costRevID := attempt.CostPriceRevID
+	if costRevID <= 0 && attempt.BindingID > 0 {
+		var binding EndpointBinding
+		if bErr := tx.Select("cost_price_revision_id").Where("id = ?", attempt.BindingID).First(&binding).Error; bErr != nil && !errors.Is(bErr, gorm.ErrRecordNotFound) {
+			return 0, 0, 0, false, fmt.Errorf("%w: load endpoint binding cost revision: %v", ErrMaaSUnavailable, bErr)
+		} else if bErr == nil {
+			costRevID = binding.CostPriceRevisionID
+		}
+	}
+	attemptCurrency := "USD"
+	if costRevID > 0 {
+		var costRev PriceRevision
+		if rErr := tx.Select("currency").Where("id = ?", costRevID).First(&costRev).Error; rErr != nil {
+			if errors.Is(rErr, gorm.ErrRecordNotFound) {
+				return 0, 0, 0, false, nil
+			}
+			return 0, 0, 0, false, fmt.Errorf("%w: load cost price revision currency: %v", ErrMaaSUnavailable, rErr)
+		}
+		if c := strings.ToUpper(strings.TrimSpace(costRev.Currency)); c != "" {
+			attemptCurrency = c
+		}
+	}
+	if attemptCurrency != batchCurrency {
+		return 0, 0, 0, false, nil
 	}
 	return attempt.OperationID, attempt.ID, attempt.ActualCostQuota, true, nil
 }
@@ -780,113 +878,122 @@ func (s *VendorReconciliationService) ApproveVendorReconciliationItem(ctx contex
 				item.Version++
 				item.UpdatedAt = now
 			} else {
-				// Approve path: append exactly ONE idempotent procurement adjustment ChargeRecord.
-				bizKey := "vrec:adj:" + item.PublicID
-				var adjCharge ChargeRecord
-				adjErr := tx.Where("business_key = ?", bizKey).First(&adjCharge).Error
-				if adjErr != nil && !errors.Is(adjErr, gorm.ErrRecordNotFound) {
-					return fmt.Errorf("%w: load existing procurement adjustment: %v", ErrMaaSUnavailable, adjErr)
-				}
-				if errors.Is(adjErr, gorm.ErrRecordNotFound) {
-					var (
-						orgID          int64
-						projID         int64
-						correctionOfID int64
-					)
-					if item.OperationID > 0 {
-						var op Operation
-						if opErr := tx.Select("id, organization_id, project_id").Where("id = ?", item.OperationID).First(&op).Error; opErr == nil {
-							orgID = op.OrganizationID
-							projID = op.ProjectID
-						}
-						if item.AttemptID > 0 {
-							var origCost ChargeRecord
-							if cErr := tx.Select("id").
-								Where("operation_id = ? AND attempt_id = ? AND record_type = ?", item.OperationID, item.AttemptID, ChargeTypeCost).
-								Order("id ASC").First(&origCost).Error; cErr == nil {
-								correctionOfID = origCost.ID
+				// Approve path: append AT MOST ONE idempotent procurement adjustment ChargeRecord
+				// when VarianceQuota != 0; zero-variance approvals skip inserting a no-op row.
+				var adjChargeID int64
+				if item.VarianceQuota != 0 {
+					bizKey := "vrec:adj:" + item.PublicID
+					var adjCharge ChargeRecord
+					adjErr := tx.Where("business_key = ?", bizKey).First(&adjCharge).Error
+					if adjErr != nil && !errors.Is(adjErr, gorm.ErrRecordNotFound) {
+						return fmt.Errorf("%w: load existing procurement adjustment: %v", ErrMaaSUnavailable, adjErr)
+					}
+					if errors.Is(adjErr, gorm.ErrRecordNotFound) {
+						var (
+							orgID          int64
+							projID         int64
+							correctionOfID int64
+						)
+						if item.OperationID > 0 {
+							var op Operation
+							if opErr := tx.Select("id, organization_id, project_id").Where("id = ?", item.OperationID).First(&op).Error; opErr == nil {
+								orgID = op.OrganizationID
+								projID = op.ProjectID
+							}
+							if item.AttemptID > 0 {
+								var origCost ChargeRecord
+								if cErr := tx.Select("id").
+									Where("operation_id = ? AND attempt_id = ? AND record_type = ?", item.OperationID, item.AttemptID, ChargeTypeCost).
+									Order("id ASC").First(&origCost).Error; cErr == nil {
+									correctionOfID = origCost.ID
+								}
 							}
 						}
-					}
 
-					usageMetaBytes, mErr := common.Marshal(struct {
-						Direction     string `json:"direction"`
-						Scope         string `json:"scope"`
-						BatchPublicID string `json:"batch_public_id"`
-						ItemPublicID  string `json:"item_public_id"`
-						LineKey       string `json:"line_key"`
-						ActorUserID   int64  `json:"actor_user_id"`
-						EvidenceNote  string `json:"evidence_note,omitempty"`
-					}{
-						Direction:     "procurement_adjustment",
-						Scope:         "vendor_reconciliation",
-						BatchPublicID: batch.PublicID,
-						ItemPublicID:  item.PublicID,
-						LineKey:       item.LineKey,
-						ActorUserID:   input.ActorUserID,
-						EvidenceNote:  note,
-					})
-					if mErr != nil {
-						return fmt.Errorf("%w: marshal procurement adjustment metadata: %v", ErrMaaSUnavailable, mErr)
-					}
-					if len(usageMetaBytes) > MaxP6TextBytes {
-						return fmt.Errorf("%w: procurement adjustment metadata exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
-					}
+						usageMetaBytes, mErr := common.Marshal(struct {
+							Direction     string `json:"direction"`
+							Scope         string `json:"scope"`
+							BatchPublicID string `json:"batch_public_id"`
+							ItemPublicID  string `json:"item_public_id"`
+							LineKey       string `json:"line_key"`
+							ActorUserID   int64  `json:"actor_user_id"`
+							EvidenceNote  string `json:"evidence_note,omitempty"`
+						}{
+							Direction:     "procurement_adjustment",
+							Scope:         "vendor_reconciliation",
+							BatchPublicID: batch.PublicID,
+							ItemPublicID:  item.PublicID,
+							LineKey:       item.LineKey,
+							ActorUserID:   input.ActorUserID,
+							EvidenceNote:  note,
+						})
+						if mErr != nil {
+							return fmt.Errorf("%w: marshal procurement adjustment metadata: %v", ErrMaaSUnavailable, mErr)
+						}
+						if len(usageMetaBytes) > MaxP6TextBytes {
+							return fmt.Errorf("%w: procurement adjustment metadata exceeds %d bytes", ErrInvalidInput, MaxP6TextBytes)
+						}
 
-					priceMetaBytes, mErr := common.Marshal(struct {
-						Direction         string `json:"direction"`
-						VendorAccount     string `json:"vendor_account"`
-						PeriodKey         string `json:"period_key"`
-						VendorCurrency    string `json:"vendor_currency"`
-						VendorAmountStr   string `json:"vendor_amount_str"`
-						VendorCostQuota   int64  `json:"vendor_cost_quota"`
-						InternalCostQuota int64  `json:"internal_cost_quota"`
-						VarianceQuota     int64  `json:"variance_quota"`
-					}{
-						Direction:         "procurement_adjustment",
-						VendorAccount:     batch.VendorAccount,
-						PeriodKey:         batch.PeriodKey,
-						VendorCurrency:    item.VendorCurrency,
-						VendorAmountStr:   item.VendorAmountStr,
-						VendorCostQuota:   item.VendorCostQuota,
-						InternalCostQuota: item.InternalCostQuota,
-						VarianceQuota:     item.VarianceQuota,
-					})
-					if mErr != nil {
-						return fmt.Errorf("%w: marshal procurement price snapshot: %v", ErrMaaSUnavailable, mErr)
-					}
+						priceMetaBytes, mErr := common.Marshal(struct {
+							Direction         string `json:"direction"`
+							VendorAccount     string `json:"vendor_account"`
+							PeriodKey         string `json:"period_key"`
+							VendorCurrency    string `json:"vendor_currency"`
+							VendorAmountStr   string `json:"vendor_amount_str"`
+							VendorCostQuota   int64  `json:"vendor_cost_quota"`
+							InternalCostQuota int64  `json:"internal_cost_quota"`
+							VarianceQuota     int64  `json:"variance_quota"`
+						}{
+							Direction:         "procurement_adjustment",
+							VendorAccount:     batch.VendorAccount,
+							PeriodKey:         batch.PeriodKey,
+							VendorCurrency:    item.VendorCurrency,
+							VendorAmountStr:   item.VendorAmountStr,
+							VendorCostQuota:   item.VendorCostQuota,
+							InternalCostQuota: item.InternalCostQuota,
+							VarianceQuota:     item.VarianceQuota,
+						})
+						if mErr != nil {
+							return fmt.Errorf("%w: marshal procurement price snapshot: %v", ErrMaaSUnavailable, mErr)
+						}
 
-					chargePubID, idErr := NewPublicID(ledgerPrefixCharge)
-					if idErr != nil {
-						return fmt.Errorf("%w: generate adjustment charge id: %v", ErrMaaSUnavailable, idErr)
+						chargePubID, idErr := NewPublicID(ledgerPrefixCharge)
+						if idErr != nil {
+							return fmt.Errorf("%w: generate adjustment charge id: %v", ErrMaaSUnavailable, idErr)
+						}
+						adjCreatedAt := now
+						if _, periodEndAt, _, pErr := parsePeriodKeyBounds(batch.PeriodKey, "UTC"); pErr == nil && periodEndAt > 0 {
+							adjCreatedAt = periodEndAt - 1
+						}
+						adjCharge = ChargeRecord{
+							PublicID:        chargePubID,
+							BusinessKey:     bizKey,
+							RecordType:      ChargeRecordTypeAdjustment,
+							OrganizationID:  orgID,
+							ProjectID:       projID,
+							OperationID:     item.OperationID,
+							AttemptID:       item.AttemptID,
+							PriceRevisionID: 0,
+							UsageSnapshot:   string(usageMetaBytes),
+							PriceSnapshot:   string(priceMetaBytes),
+							AmountQuota:     item.VarianceQuota,
+							Currency:        batch.Currency,
+							Confidence:      ChargeConfidenceConfirmed,
+							CorrectionOfID:  correctionOfID,
+							CreatedAt:       adjCreatedAt,
+						}
+						if createErr := tx.Create(&adjCharge).Error; createErr != nil {
+							return fmt.Errorf("%w: create procurement adjustment charge record: %w", ErrMaaSUnavailable, createErr)
+						}
 					}
-					adjCharge = ChargeRecord{
-						PublicID:        chargePubID,
-						BusinessKey:     bizKey,
-						RecordType:      ChargeRecordTypeAdjustment,
-						OrganizationID:  orgID,
-						ProjectID:       projID,
-						OperationID:     item.OperationID,
-						AttemptID:       item.AttemptID,
-						PriceRevisionID: 0,
-						UsageSnapshot:   string(usageMetaBytes),
-						PriceSnapshot:   string(priceMetaBytes),
-						AmountQuota:     item.VarianceQuota,
-						Currency:        batch.Currency,
-						Confidence:      ChargeConfidenceConfirmed,
-						CorrectionOfID:  correctionOfID,
-						CreatedAt:       now,
-					}
-					if createErr := tx.Create(&adjCharge).Error; createErr != nil {
-						return fmt.Errorf("%w: create procurement adjustment charge record: %w", ErrMaaSUnavailable, createErr)
-					}
+					adjChargeID = adjCharge.ID
 				}
 
 				res := tx.Model(&VendorReconciliationItem{}).
 					Where("id = ? AND version = ?", item.ID, item.Version).
 					Updates(map[string]any{
 						"approval_status":             VendorApprovalStatusApproved,
-						"adjustment_charge_record_id": adjCharge.ID,
+						"adjustment_charge_record_id": adjChargeID,
 						"evidence_note":               note,
 						"version":                     item.Version + 1,
 						"updated_at":                  now,
@@ -899,7 +1006,7 @@ func (s *VendorReconciliationService) ApproveVendorReconciliationItem(ctx contex
 				}
 
 				item.ApprovalStatus = VendorApprovalStatusApproved
-				item.AdjustmentChargeRecordID = adjCharge.ID
+				item.AdjustmentChargeRecordID = adjChargeID
 				item.EvidenceNote = note
 				item.Version++
 				item.UpdatedAt = now
@@ -1125,19 +1232,22 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		}
 	}
 
+	hookState := &legacyQuotaTxHookState{}
+	txCtx := context.WithValue(ctx, legacyQuotaTxHookContextKey{}, hookState)
+
 	var preApplyTx func(tx *gorm.DB) error
 	if txDebiter := getDefaultLegacyUserQuotaTxDebiter(); txDebiter != nil {
 		preApplyTx = func(tx *gorm.DB) error {
-			return txDebiter(ctx, tx, input.LegacyUserID, input.AmountQuota)
+			return txDebiter(txCtx, tx, input.LegacyUserID, input.AmountQuota)
 		}
 	} else if legacyDebiter := getDefaultLegacyUserQuotaDebiter(); legacyDebiter != nil {
 		preApplyTx = func(_ *gorm.DB) error {
-			return legacyDebiter(ctx, input.LegacyUserID, input.AmountQuota)
+			return legacyDebiter(txCtx, input.LegacyUserID, input.AmountQuota)
 		}
 	}
 
 	ledgerSvc := NewLedgerService(s.db, s.clock)
-	bop, replayed, err := ledgerSvc.depositWithPreApplyHook(ctx, DepositInput{
+	bop, replayed, err := ledgerSvc.depositWithPreApplyHook(txCtx, DepositInput{
 		BusinessKey:    bizKey,
 		OrganizationID: input.OrganizationID,
 		AmountQuota:    input.AmountQuota,
@@ -1149,7 +1259,7 @@ func (s *VendorReconciliationService) MigrateLegacyBalance(ctx context.Context, 
 		return nil, err
 	}
 
-	if !replayed {
+	if !replayed && hookState.shouldEvictPostCommit() {
 		if postCommit := getDefaultLegacyUserQuotaPostCommit(); postCommit != nil {
 			postCommit(ctx, input.LegacyUserID, input.AmountQuota)
 		}

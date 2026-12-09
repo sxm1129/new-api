@@ -640,3 +640,112 @@ func TestJobService_AsyncOutboxEnqueue_ExpiryAndBounds(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrInvalidInput)
 }
+
+func TestMaaSJobServiceRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("admit_image_validates_parameters_n_bounds_and_conflicts", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 1_000_000)
+
+		// parameters.n exceeding MaxImageCount rejected.
+		_, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-params-n-over"),
+			IdempotencyKey: "idem-img-params-n-over",
+			ImageCount:     1,
+			Body:           []byte(`{"prompt":"cat","parameters":{"n":11}}`),
+			Async:          true,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Conflicting top-level n and parameters.n on async job rejected.
+		_, err = fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-params-n-conflict"),
+			IdempotencyKey: "idem-img-params-n-conflict",
+			ImageCount:     1,
+			Body:           []byte(`{"prompt":"cat","n":1,"parameters":{"n":4}}`),
+			Async:          true,
+		})
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Valid parameters.n=4 without top-level n raises reserved image count to max(1, 4) = 4 (80,000 quota).
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-params-n-4"),
+			IdempotencyKey: "idem-img-params-n-4",
+			ImageCount:     1,
+			Body:           []byte(`{"prompt":"cat","parameters":{"n":4}}`),
+			Async:          true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(80_000), admitted.Operation.MaxChargeQuota)
+		assert.Equal(t, int64(80_000), admitted.Reservation.ReservedQuota)
+	})
+
+	t.Run("settle_image_evaluates_upstream_token_usage_fields", func(t *testing.T) {
+		// Token-billed image model: $5/1M text prompt + $10/1M image input + $40/1M image output.
+		fx := setupImageJobTestFixture(
+			t,
+			`tier("base", p * 5 + img * 10 + img_o * 40 + c * 40)`,
+			`tier("base", p * 2 + img * 5 + img_o * 20 + c * 20)`,
+			2_000_000,
+		)
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-token-settle"),
+			IdempotencyKey: "idem-img-token-settle",
+			ImageCount:     1,
+		})
+		require.NoError(t, err)
+		require.Greater(t, admitted.Operation.MaxChargeQuota, int64(0))
+
+		// Settle with PromptTokens=1000 (inclusive of 400 ImageInputTokens -> 600 text p + 400 img)
+		// and CompletionTokens=2000 (inclusive of 2000 ImageOutputTokens -> 0 text c + 2000 img_o):
+		// Sale = (600*5 + 400*10 + 2000*40) / 1e6 * 500,000 = 43,500 quota.
+		settled, err := fx.jobSvc.SettleImageOperation(ctx, SettleImageInput{
+			OrganizationID:    fx.org.ID,
+			OperationID:       admitted.Operation.ID,
+			AttemptID:         admitted.Attempt.ID,
+			HTTPStatus:        200,
+			ActualImageCount:  1,
+			PromptTokens:      1000,
+			CompletionTokens:  2000,
+			ImageInputTokens:  400,
+			ImageOutputTokens: 2000,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(43_500), settled.CapturedQuota)
+	})
+
+	t.Run("image_admission_rejects_currency_mismatch_before_reserving_funds", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 1_000_000)
+		require.NoError(t, fx.db.Model(&PriceRevision{}).Where("1 = 1").Update("currency", "CNY").Error)
+
+		_, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("img-cny-mismatch"),
+			IdempotencyKey: "idem-img-cny-mismatch",
+			ImageCount:     1,
+		})
+		require.ErrorIs(t, err, ErrPricingNotReady)
+
+		acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+		var opCount int64
+		require.NoError(t, fx.db.Model(&Operation{}).Count(&opCount).Error)
+		assert.Equal(t, int64(0), opCount)
+	})
+}

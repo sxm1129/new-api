@@ -3,11 +3,17 @@ package maas
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"os"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -21,10 +27,14 @@ const (
 	// MaxASRAudioDurationSeconds strictly bounds billable ASR audio duration (2 hours).
 	MaxASRAudioDurationSeconds int64 = 7200
 
-	defaultAudioReservationTTL    = 15 * time.Minute
-	defaultASREstimateBytesPerSec = int64(16_000)
-	defaultAudioJobMaxTries       = 5
-	maxAsyncAudioJobBodyBytes     = 56 * 1024
+	defaultAudioReservationTTL        = 15 * time.Minute
+	defaultASREstimateBytesPerSec     = int64(2_000) // Conservative 16 kbps floor matching sync ASR
+	asrEstimateAudioTokensPerSec      = int64(50)
+	asrEstimateCompletionTokensPerSec = int64(16)
+	asrEstimateMinCompletionTokens    = int64(64)
+	maxASRAudioHeaderInspectBytes     = 4096
+	defaultAudioJobMaxTries           = 5
+	maxAsyncAudioJobBodyBytes         = 56 * 1024
 )
 
 // ValidateAudioHeaderSanity verifies that an audio payload is non-empty, does not carry
@@ -327,18 +337,22 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 	}
 
 	var (
-		reservedChars    int64
-		reservedDuration int64
-		promptTokens     int64
-		taskUsage        map[string]any
-		assumption       string
+		reservedChars       int64
+		reservedDuration    int64
+		effectiveAudioBytes = input.AudioBytes
+		promptTokens        int64
+		completionTokens    int64
+		audioInputTokens    int64
+		taskUsage           map[string]any
+		assumption          string
 	)
 	switch opName {
 	case OperationAudioSynthesize:
-		if input.InputCharacters < 1 || input.InputCharacters > MaxTTSInputCharacters {
-			return nil, fmt.Errorf("%w: input_characters %d must be between 1 and %d", ErrInvalidInput, input.InputCharacters, MaxTTSInputCharacters)
+		resolvedChars, err := resolveTTSInputCharacters(input.InputCharacters, input.Body, input.Async)
+		if err != nil {
+			return nil, err
 		}
-		reservedChars = input.InputCharacters
+		reservedChars = resolvedChars
 		promptTokens = reservedChars
 		taskUsage = map[string]any{
 			"characters":             float64(reservedChars),
@@ -360,10 +374,30 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		if input.AudioDurationSeconds > MaxASRAudioDurationSeconds {
 			return nil, fmt.Errorf("%w: audio_duration_seconds %d exceeds limit %d", ErrInvalidInput, input.AudioDurationSeconds, MaxASRAudioDurationSeconds)
 		}
-		if input.AudioDurationSeconds > 0 {
+		if len(preloadedAssets) > 0 {
+			assetDuration, totalAssetBytes, probeErr := s.estimateASRDurationFromAssets(ctx, preloadedAssets)
+			if probeErr != nil {
+				return nil, probeErr
+			}
+			reservedDuration = min(max(assetDuration, input.AudioDurationSeconds), MaxASRAudioDurationSeconds)
+			effectiveAudioBytes = max(totalAssetBytes, input.AudioBytes)
+		} else if input.Async {
+			if input.AudioDurationSeconds <= 0 && input.AudioBytes <= 0 {
+				return nil, fmt.Errorf("%w: input_asset_ids is required for async audio.transcribe", ErrInvalidInput)
+			}
+			var bytesDuration int64
+			if input.AudioBytes > 0 {
+				bytesDuration = estimateASRDurationFromBytes(input.AudioBytes)
+			}
+			reservedDuration = min(max(input.AudioDurationSeconds, bytesDuration, int64(1)), MaxASRAudioDurationSeconds)
+		} else if input.AudioDurationSeconds > 0 {
 			reservedDuration = input.AudioDurationSeconds
 		} else {
-			reservedDuration = estimateASRDurationSeconds(input.AudioBytes, preloadedAssets)
+			reservedDuration = estimateASRDurationFromBytes(input.AudioBytes)
+		}
+		if reservedDuration > 0 {
+			audioInputTokens, completionTokens = estimateASRTokenUsage(reservedDuration)
+			promptTokens = audioInputTokens
 		}
 		taskUsage = map[string]any{
 			"characters":             float64(0),
@@ -449,6 +483,9 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 	if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
 		return nil, fmt.Errorf("%w: sale price revision %s is not published", ErrPricingNotReady, saleRev.PublicID)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, nil); err != nil {
+		return nil, err
+	}
 
 	bindings, verifByBinding, err := loadRevisionBindingsAndVerifications(ctx, db, rev.ID)
 	if err != nil {
@@ -496,11 +533,16 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		}
 		return nil, fmt.Errorf("%w: no active binding with valid contract_test evidence for (%s, %s)", ErrInvocationNotReady, opName, scenario)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, selectedCostRev); err != nil {
+		return nil, err
+	}
 
 	saleIsTaskExpr := isTaskUsageExpression(saleRev.Unit, saleRev.Expression)
 	saleEval, err := s.pricingSvc.EvaluateExpressionQuota(saleRev.Expression, UsageEstimateInput{
 		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
 		ContextLength:    promptTokens,
+		AudioInputTokens: audioInputTokens,
 		Headers:          input.Headers,
 		Body:             input.Body,
 		TaskUsage:        taskUsage,
@@ -531,13 +573,16 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		EstimatedTier:          saleEval.TierName,
 		MaxChargeTier:          saleEval.TierName,
 		BoundedPromptTokens:    promptTokens,
+		BoundedMaxOutTokens:    completionTokens,
 		Assumptions:            []string{assumption},
 	}
 
 	costIsTaskExpr := isTaskUsageExpression(selectedCostRev.Unit, selectedCostRev.Expression)
 	worstCostRes, err := s.pricingSvc.EvaluateExpressionQuota(selectedCostRev.Expression, UsageEstimateInput{
 		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
 		ContextLength:    promptTokens,
+		AudioInputTokens: audioInputTokens,
 		Headers:          input.Headers,
 		Body:             input.Body,
 		TaskUsage:        taskUsage,
@@ -571,7 +616,7 @@ func (s *JobService) AdmitAudioOperation(ctx context.Context, input AdmitAudioIn
 		"estimated_quota":           estimate.EstimatedQuota,
 		"reserved_characters":       reservedChars,
 		"reserved_duration_seconds": reservedDuration,
-		"audio_bytes":               input.AudioBytes,
+		"audio_bytes":               effectiveAudioBytes,
 		"voice":                     strings.TrimSpace(input.Voice),
 		"format":                    strings.TrimSpace(input.Format),
 		"input_asset_ids":           orderedInputAssetIDs,
@@ -845,10 +890,15 @@ func (s *JobService) settleAudioOperation(
 		return nil, fmt.Errorf("%w: load cost price revision: %v", ErrMaaSUnavailable, err)
 	}
 
+	costIsTaskExpr := isTaskUsageExpression(costRev.Unit, costRev.Expression)
+	saleIsTaskExpr := isTaskUsageExpression(saleRev.Unit, saleRev.Expression)
+
 	var (
 		billableChars    int64
 		billableDuration int64
 		promptTokens     = input.PromptTokens
+		completionTokens = input.CompletionTokens
+		audioInputTokens = input.AudioInputTokens
 		taskUsage        map[string]any
 		usageSource      = UsageSourceUpstream
 		usageMap         map[string]any
@@ -880,8 +930,8 @@ func (s *JobService) settleAudioOperation(
 			"tts_characters":      billableChars,
 			"reserved_characters": reservedChars,
 			"prompt_tokens":       promptTokens,
-			"completion_tokens":   input.CompletionTokens,
-			"audio_input_tokens":  input.AudioInputTokens,
+			"completion_tokens":   completionTokens,
+			"audio_input_tokens":  audioInputTokens,
 			"audio_output_tokens": input.AudioOutputTokens,
 			"output_audio_bytes":  input.OutputAudioBytes,
 			"partial_output":      input.PartialOutput,
@@ -895,6 +945,13 @@ func (s *JobService) settleAudioOperation(
 			if input.ActualDurationSeconds <= 0 {
 				usageSource = UsageSourceEstimated
 			}
+		}
+		if (!saleIsTaskExpr || !costIsTaskExpr) &&
+			promptTokens == 0 && completionTokens == 0 && audioInputTokens == 0 && input.AudioOutputTokens == 0 &&
+			billableDuration > 0 {
+			audioInputTokens, completionTokens = estimateASRTokenUsage(billableDuration)
+			promptTokens = audioInputTokens
+			usageSource = UsageSourceEstimated
 		}
 		taskUsage = map[string]any{
 			"characters":             float64(0),
@@ -911,8 +968,8 @@ func (s *JobService) settleAudioOperation(
 			"minutes":                   float64(billableDuration) / 60.0,
 			"reserved_duration_seconds": reservedDuration,
 			"prompt_tokens":             promptTokens,
-			"completion_tokens":         input.CompletionTokens,
-			"audio_input_tokens":        input.AudioInputTokens,
+			"completion_tokens":         completionTokens,
+			"audio_input_tokens":        audioInputTokens,
 			"audio_output_tokens":       input.AudioOutputTokens,
 			"output_audio_bytes":        input.OutputAudioBytes,
 			"partial_output":            input.PartialOutput,
@@ -925,12 +982,11 @@ func (s *JobService) settleAudioOperation(
 	}
 	usageSnapshot := string(usagePayloadBytes)
 
-	costIsTaskExpr := isTaskUsageExpression(costRev.Unit, costRev.Expression)
 	costEval, err := s.pricingSvc.EvaluateExpressionQuota(costRev.Expression, UsageEstimateInput{
 		PromptTokens:      promptTokens,
-		CompletionTokens:  input.CompletionTokens,
+		CompletionTokens:  completionTokens,
 		ContextLength:     promptTokens,
-		AudioInputTokens:  input.AudioInputTokens,
+		AudioInputTokens:  audioInputTokens,
 		AudioOutputTokens: input.AudioOutputTokens,
 		Headers:           input.Headers,
 		Body:              input.Body,
@@ -944,12 +1000,11 @@ func (s *JobService) settleAudioOperation(
 		return nil, err
 	}
 
-	saleIsTaskExpr := isTaskUsageExpression(saleRev.Unit, saleRev.Expression)
 	saleEval, err := s.pricingSvc.EvaluateExpressionQuota(saleRev.Expression, UsageEstimateInput{
 		PromptTokens:      promptTokens,
-		CompletionTokens:  input.CompletionTokens,
+		CompletionTokens:  completionTokens,
 		ContextLength:     promptTokens,
-		AudioInputTokens:  input.AudioInputTokens,
+		AudioInputTokens:  audioInputTokens,
 		AudioOutputTokens: input.AudioOutputTokens,
 		Headers:           input.Headers,
 		Body:              input.Body,
@@ -1162,36 +1217,239 @@ func (s *JobService) settleAudioOperation(
 	return &settledResult, nil
 }
 
-// estimateASRDurationSeconds derives a bounded duration estimate (in seconds) from audio byte size
-// or preloaded input asset metadata, saturating header-derived values at MaxASRAudioDurationSeconds
-// per .agents/rules/billing.md.
-func estimateASRDurationSeconds(audioBytes int64, preloadedAssets []Asset) int64 {
-	if audioBytes > 0 {
-		estimated := max(audioBytes/defaultASREstimateBytesPerSec, int64(1))
-		return min(estimated, MaxASRAudioDurationSeconds)
-	}
-	var totalSec int64
-	for _, asset := range preloadedAssets {
-		if asset.DurationMs > 0 {
-			sec := (asset.DurationMs + 999) / 1000
-			if sec > MaxASRAudioDurationSeconds-totalSec {
-				return MaxASRAudioDurationSeconds
-			}
-			totalSec += sec
-			continue
+func resolveTTSInputCharacters(clientInputChars int64, body []byte, async bool) (int64, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 {
+		var bodyFields map[string]json.RawMessage
+		if err := common.Unmarshal(trimmed, &bodyFields); err != nil {
+			return 0, fmt.Errorf("%w: invalid JSON request body for audio.synthesize", ErrInvalidInput)
 		}
-		if asset.SizeBytes > 0 {
-			sec := max(asset.SizeBytes/defaultASREstimateBytesPerSec, int64(1))
-			if sec > MaxASRAudioDurationSeconds-totalSec {
-				return MaxASRAudioDurationSeconds
+		rawInput, hasInput := bodyFields["input"]
+		if hasInput {
+			var inputText *string
+			if err := common.Unmarshal(rawInput, &inputText); err != nil || inputText == nil || strings.TrimSpace(*inputText) == "" {
+				return 0, fmt.Errorf("%w: input must be a non-empty string for audio.synthesize", ErrInvalidInput)
 			}
-			totalSec += sec
+			runeCount := int64(utf8.RuneCountInString(*inputText))
+			if runeCount < 1 || runeCount > MaxTTSInputCharacters {
+				return 0, fmt.Errorf("%w: input_characters %d must be between 1 and %d", ErrInvalidInput, runeCount, MaxTTSInputCharacters)
+			}
+			return runeCount, nil
+		}
+		if async {
+			return 0, fmt.Errorf("%w: input is required for async audio.synthesize", ErrInvalidInput)
+		}
+	}
+	if clientInputChars < 1 || clientInputChars > MaxTTSInputCharacters {
+		return 0, fmt.Errorf("%w: input_characters %d must be between 1 and %d", ErrInvalidInput, clientInputChars, MaxTTSInputCharacters)
+	}
+	return clientInputChars, nil
+}
+
+func estimateASRTokenUsage(durationSeconds int64) (audioInputTokens, completionTokens int64) {
+	if durationSeconds <= 0 {
+		return 0, 0
+	}
+	boundedDur := min(durationSeconds, MaxASRAudioDurationSeconds)
+	audioInputTokens = boundedDur * asrEstimateAudioTokensPerSec
+	completionTokens = max(boundedDur*asrEstimateCompletionTokensPerSec, asrEstimateMinCompletionTokens)
+	return audioInputTokens, completionTokens
+}
+
+func estimateASRDurationFromBytes(audioBytes int64) int64 {
+	if audioBytes <= 0 {
+		return 1
+	}
+	estimated := max((audioBytes+defaultASREstimateBytesPerSec-1)/defaultASREstimateBytesPerSec, int64(1))
+	return min(estimated, MaxASRAudioDurationSeconds)
+}
+
+func (s *JobService) estimateASRDurationFromAssets(ctx context.Context, preloadedAssets []Asset) (int64, int64, error) {
+	var (
+		totalSec   int64
+		totalBytes int64
+		storage    AssetStorage
+	)
+	if s.assetSvc != nil {
+		storage = s.assetSvc.Storage()
+	}
+	for _, asset := range preloadedAssets {
+		assetSec, assetBytes, err := probeStoredAudioAssetDuration(ctx, storage, asset)
+		if err != nil {
+			return 0, 0, err
+		}
+		if assetBytes > 0 {
+			if assetBytes > MaxASRAudioBytes-totalBytes {
+				totalBytes = MaxASRAudioBytes
+			} else {
+				totalBytes += assetBytes
+			}
+		}
+		if assetSec >= MaxASRAudioDurationSeconds-totalSec {
+			totalSec = MaxASRAudioDurationSeconds
+		} else {
+			totalSec += assetSec
 		}
 	}
 	if totalSec <= 0 {
-		return 1
+		totalSec = 1
 	}
-	return min(totalSec, MaxASRAudioDurationSeconds)
+	return min(totalSec, MaxASRAudioDurationSeconds), totalBytes, nil
+}
+
+func probeStoredAudioAssetDuration(ctx context.Context, storage AssetStorage, asset Asset) (int64, int64, error) {
+	effectiveBytes := max(asset.SizeBytes, int64(0))
+	var probedSec int64
+	if asset.DurationMs > 0 {
+		probedSec = min((asset.DurationMs+999)/1000, MaxASRAudioDurationSeconds)
+	}
+
+	if storage != nil && strings.TrimSpace(asset.StorageKey) != "" {
+		rc, openErr := storage.Open(ctx, asset.StorageKey)
+		if openErr == nil {
+			defer rc.Close()
+			if statter, ok := rc.(interface{ Stat() (os.FileInfo, error) }); ok {
+				if fi, statErr := statter.Stat(); statErr == nil && fi.Size() > 0 {
+					effectiveBytes = max(effectiveBytes, fi.Size())
+				}
+			} else if rs, ok := rc.(io.ReadSeeker); ok {
+				if sz, seekErr := rs.Seek(0, io.SeekEnd); seekErr == nil && sz > 0 {
+					effectiveBytes = max(effectiveBytes, sz)
+				}
+				_, _ = rs.Seek(0, io.SeekStart)
+			}
+			if effectiveBytes > MaxASRAudioBytes {
+				return 0, 0, fmt.Errorf("%w: input audio asset %q size %d exceeds limit %d", ErrInvalidInput, asset.PublicID, effectiveBytes, MaxASRAudioBytes)
+			}
+
+			var headerBuf [maxASRAudioHeaderInspectBytes]byte
+			n, readErr := io.ReadFull(rc, headerBuf[:])
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return 0, 0, fmt.Errorf("%w: read input audio asset %q: %v", ErrMaaSUnavailable, asset.PublicID, readErr)
+			}
+			header := headerBuf[:n]
+			if len(header) > 0 {
+				var rs io.ReadSeeker
+				if seeker, ok := rc.(io.ReadSeeker); ok {
+					_, _ = seeker.Seek(0, io.SeekStart)
+					rs = seeker
+				}
+				fileProbed := probeStoredAudioHeaderDuration(ctx, rs, header, effectiveBytes)
+				probedSec = max(probedSec, fileProbed)
+			}
+		}
+	}
+
+	if effectiveBytes > MaxASRAudioBytes {
+		return 0, 0, fmt.Errorf("%w: input audio asset %q size %d exceeds limit %d", ErrInvalidInput, asset.PublicID, effectiveBytes, MaxASRAudioBytes)
+	}
+	var conservativeSec int64
+	if effectiveBytes > 0 {
+		conservativeSec = estimateASRDurationFromBytes(effectiveBytes)
+	}
+	return min(max(probedSec, conservativeSec, int64(1)), MaxASRAudioDurationSeconds), effectiveBytes, nil
+}
+
+func probeStoredAudioHeaderDuration(ctx context.Context, r io.ReadSeeker, header []byte, fileSize int64) int64 {
+	if len(header) >= 44 && bytes.Equal(header[0:4], []byte("RIFF")) && bytes.Equal(header[8:12], []byte("WAVE")) {
+		if wavSec := extractStoredWAVDurationSeconds(header, fileSize); wavSec > 0 {
+			return wavSec
+		}
+	}
+	if r != nil && len(header) >= 4 {
+		var ext string
+		switch {
+		case bytes.Equal(header[0:4], []byte("fLaC")):
+			ext = ".flac"
+		case len(header) >= 8 && bytes.Equal(header[4:8], []byte("ftyp")):
+			ext = ".m4a"
+		case bytes.Equal(header[0:4], []byte("OggS")):
+			ext = ".opus"
+		default:
+			trimmed := bytes.TrimLeft(header, "\x00")
+			if (len(trimmed) >= 3 && bytes.Equal(trimmed[0:3], []byte("ID3"))) ||
+				(len(trimmed) >= 2 && trimmed[0] == 0xFF && (trimmed[1]&0xE0) == 0xE0 && (trimmed[1]&0x18) != 0x08 && (trimmed[1]&0x06) != 0x00) {
+				ext = ".mp3"
+			}
+		}
+		if ext != "" {
+			if _, seekErr := r.Seek(0, io.SeekStart); seekErr == nil {
+				if dur, durErr := common.GetAudioDuration(ctx, r, ext); durErr == nil && !math.IsNaN(dur) && !math.IsInf(dur, 0) && dur > 0 {
+					if dur >= float64(MaxASRAudioDurationSeconds) {
+						return MaxASRAudioDurationSeconds
+					}
+					return max(int64(math.Ceil(dur)), int64(1))
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func extractStoredWAVDurationSeconds(header []byte, fileSize int64) int64 {
+	var (
+		effectiveByteRate uint64
+		dataSize          uint64
+		dataOffset        int64
+		foundData         bool
+	)
+	offset := 12
+	for offset+8 <= len(header) {
+		chunkID := header[offset : offset+4]
+		chunkSize := uint64(binary.LittleEndian.Uint32(header[offset+4 : offset+8]))
+		dataStart := offset + 8
+		if bytes.Equal(chunkID, []byte("fmt ")) && chunkSize >= 16 && dataStart+16 <= len(header) {
+			audioFormat := binary.LittleEndian.Uint16(header[dataStart : dataStart+2])
+			channels := uint64(binary.LittleEndian.Uint16(header[dataStart+2 : dataStart+4]))
+			sampleRate := uint64(binary.LittleEndian.Uint32(header[dataStart+4 : dataStart+8]))
+			hdrByteRate := uint64(binary.LittleEndian.Uint32(header[dataStart+8 : dataStart+12]))
+			bitsPerSample := uint64(binary.LittleEndian.Uint16(header[dataStart+14 : dataStart+16]))
+			if (audioFormat == 1 || audioFormat == 3 || audioFormat == 0xFFFE) &&
+				channels >= 1 && channels <= 16 &&
+				sampleRate >= 1000 && sampleRate <= 384000 &&
+				bitsPerSample >= 8 && bitsPerSample <= 64 && bitsPerSample%8 == 0 {
+				computedByteRate := sampleRate * channels * (bitsPerSample / 8)
+				if hdrByteRate >= 1000 && hdrByteRate < computedByteRate {
+					effectiveByteRate = hdrByteRate
+				} else {
+					effectiveByteRate = computedByteRate
+				}
+			}
+		} else if bytes.Equal(chunkID, []byte("data")) {
+			foundData = true
+			dataSize = chunkSize
+			dataOffset = int64(dataStart)
+			if effectiveByteRate > 0 {
+				break
+			}
+		}
+		padded := chunkSize + (chunkSize & 1)
+		if padded > uint64(len(header)-dataStart) {
+			break
+		}
+		offset = dataStart + int(padded)
+	}
+	if effectiveByteRate == 0 {
+		return 0
+	}
+	var actualPayloadBytes uint64
+	if foundData && fileSize > dataOffset {
+		actualPayloadBytes = uint64(fileSize - dataOffset)
+	} else if !foundData && fileSize > 44 {
+		actualPayloadBytes = uint64(fileSize - 44)
+	}
+	effectiveDataSize := max(dataSize, actualPayloadBytes)
+	if effectiveDataSize == 0 {
+		return 0
+	}
+	sec := effectiveDataSize / effectiveByteRate
+	if effectiveDataSize%effectiveByteRate != 0 {
+		sec++
+	}
+	if sec >= uint64(MaxASRAudioDurationSeconds) {
+		return MaxASRAudioDurationSeconds
+	}
+	return max(int64(sec), int64(1))
 }
 
 func extractReservedAudioChars(admissionSnapshot string) int64 {

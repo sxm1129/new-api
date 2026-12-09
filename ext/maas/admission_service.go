@@ -263,6 +263,9 @@ func (s *AdmissionService) AdmitLanguageOperation(ctx context.Context, input Adm
 	if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
 		return nil, fmt.Errorf("%w: sale price revision %s is not published", ErrPricingNotReady, saleRev.PublicID)
 	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, nil); err != nil {
+		return nil, err
+	}
 
 	nowUnix := s.currentTime().UTC().Unix()
 	bindings, verifByBinding, err := loadRevisionBindingsAndVerifications(ctx, db, rev.ID)
@@ -310,6 +313,9 @@ func (s *AdmissionService) AdmitLanguageOperation(ctx context.Context, input Adm
 			return nil, fmt.Errorf("%w: no active verified binding has a published cost price revision", ErrPricingNotReady)
 		}
 		return nil, fmt.Errorf("%w: no active binding with valid contract_test evidence for (%s, %s)", ErrInvocationNotReady, opName, scenario)
+	}
+	if err := verifyAdmissionBillingCurrency(ctx, db, input.Principal.OrganizationID, &saleRev, selectedCostRev); err != nil {
+		return nil, err
 	}
 
 	estimate, err := s.pricingSvc.EstimateOperation(ctx, EstimateInput{
@@ -490,6 +496,40 @@ func (s *AdmissionService) AdmitLanguageOperation(ctx context.Context, input Adm
 		Estimate:    *estimate,
 		Replayed:    false,
 	}, nil
+}
+
+func verifyAdmissionBillingCurrency(ctx context.Context, db *gorm.DB, orgID int64, saleRev *PriceRevision, costRev *PriceRevision) error {
+	if saleRev == nil {
+		return fmt.Errorf("%w: sale price revision is required", ErrPricingNotReady)
+	}
+	saleCurrency := strings.ToUpper(strings.TrimSpace(saleRev.Currency))
+	if saleCurrency == "" {
+		saleCurrency = "USD"
+	}
+	if costRev != nil {
+		costCurrency := strings.ToUpper(strings.TrimSpace(costRev.Currency))
+		if costCurrency == "" {
+			costCurrency = "USD"
+		}
+		if saleCurrency != costCurrency {
+			return fmt.Errorf("%w: sale price revision currency %s does not match cost price revision currency %s", ErrPricingNotReady, saleCurrency, costCurrency)
+		}
+	}
+
+	acctCurrency := "USD"
+	var acct BillingAccount
+	if err := db.WithContext(ctx).Select("id", "currency").Where("organization_id = ?", orgID).First(&acct).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w: load organization billing account: %v", ErrMaaSUnavailable, err)
+		}
+	} else if trimmed := strings.ToUpper(strings.TrimSpace(acct.Currency)); trimmed != "" {
+		acctCurrency = trimmed
+	}
+
+	if saleCurrency != acctCurrency {
+		return fmt.Errorf("%w: price revision currency %s does not match organization billing currency %s", ErrPricingNotReady, saleCurrency, acctCurrency)
+	}
+	return nil
 }
 
 func (s *AdmissionService) loadReplayedAdmission(

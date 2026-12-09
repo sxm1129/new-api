@@ -276,6 +276,8 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_eur_1").First(&pe).Error)
 		assert.Equal(t, maas.PaymentEventStateFailed, pe.State)
 		assert.Equal(t, activeOrg.ID, pe.OrganizationID)
+		assert.Equal(t, int64(5_000_000), pe.AmountQuota, "rejected EUR webhook must persist parsed AmountQuota")
+		assert.Equal(t, "10.00", pe.SourceAmount)
 		assert.Equal(t, "EUR", pe.Currency)
 		assert.Equal(t, "cs_maas_eur_1", pe.ProviderOrderID)
 		assert.Contains(t, pe.ErrorMessage, "only USD is supported")
@@ -294,6 +296,8 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_inactive_1").First(&peInactive).Error)
 		assert.Equal(t, maas.PaymentEventStateFailed, peInactive.State)
 		assert.Equal(t, suspendedOrg.ID, peInactive.OrganizationID)
+		assert.Equal(t, int64(5_000_000), peInactive.AmountQuota, "rejected inactive-org webhook must persist real AmountQuota for recovery")
+		assert.Equal(t, "10.00", peInactive.SourceAmount)
 		assert.Equal(t, "cs_maas_inactive_1", peInactive.ProviderOrderID)
 
 		missingPayload := `{"id":"evt_maas_missing_1","type":"checkout.session.completed","data":{"object":{"id":"cs_maas_missing_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd","metadata":{"maas_org_id":"org_does_not_exist"}}}}`
@@ -304,6 +308,7 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_missing_1").First(&peMissing).Error)
 		assert.Equal(t, maas.PaymentEventStateFailed, peMissing.State)
 		assert.Equal(t, int64(0), peMissing.OrganizationID)
+		assert.Equal(t, int64(5_000_000), peMissing.AmountQuota)
 		assert.Equal(t, "cs_maas_missing_1", peMissing.ProviderOrderID)
 	})
 
@@ -358,7 +363,7 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		assert.Equal(t, int64(3_000_000), acct.AvailableQuota)
 	})
 
-	t.Run("charge.dispute.created debits MaaS org balance, records shortfall, and freezes account", func(t *testing.T) {
+	t.Run("charge.dispute.created caps cumulative reversals at original charge total and freezes account", func(t *testing.T) {
 		disputePayload := `{"id":"evt_maas_dispute_1","type":"charge.dispute.created","data":{"object":{"id":"dp_maas_1","charge":"ch_maas_1","amount":800,"currency":"usd","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
 		rec := sendWebhook(disputePayload)
 		assert.Equal(t, http.StatusOK, rec.Code)
@@ -371,18 +376,20 @@ func TestStripeWebhookMaaSDepositCurrencyAndAudit(t *testing.T) {
 		var bop maas.BillingOperation
 		require.NoError(t, db.Where("business_key = ?", "stripe:reversal:evt_maas_dispute_1").First(&bop).Error)
 		assert.Equal(t, maas.BillingOpTypeChargeback, bop.Type)
-		assert.Equal(t, int64(4_000_000), bop.RequestedQuota)
+		// $10 charge with prior $4 refund leaves $6 (3,000,000) remaining ceiling — $8 dispute caps cleanly at $6 ($10 total).
+		assert.Equal(t, int64(3_000_000), bop.RequestedQuota)
 		assert.Equal(t, int64(3_000_000), bop.AppliedQuota)
-		assert.Equal(t, int64(1_000_000), bop.UncoveredQuota)
-		assert.Equal(t, maas.BillingOpStateReconcile, bop.State)
+		assert.Equal(t, int64(0), bop.UncoveredQuota)
+		assert.Equal(t, maas.BillingOpStateApplied, bop.State)
 
-		// Non-USD reversal is rejected and audited.
+		// Non-USD reversal is rejected and audited with parsed AmountQuota.
 		eurDispute := `{"id":"evt_maas_dispute_eur","type":"charge.dispute.created","data":{"object":{"id":"dp_maas_eur","charge":"ch_maas_eur","amount":500,"currency":"eur","metadata":{"maas_org_id":"org_stripe_active_1"}}}}`
 		rec = sendWebhook(eurDispute)
 		assert.Equal(t, http.StatusOK, rec.Code)
 		var pe maas.PaymentEvent
 		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_maas_dispute_eur").First(&pe).Error)
 		assert.Equal(t, maas.PaymentEventStateFailed, pe.State)
+		assert.Equal(t, int64(2_500_000), pe.AmountQuota)
 
 		// Reversal without maas_org_id metadata is cleanly ignored.
 		nonMaaSRefund := `{"id":"evt_legacy_refund_1","type":"charge.refunded","data":{"object":{"id":"ch_legacy_1","amount_refunded":500,"currency":"usd","metadata":{}}}}`
@@ -652,5 +659,53 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 		disputeNoMeta := `{"id":"evt_delta_fallback_err","type":"charge.dispute.created","data":{"object":{"id":"dp_err_1","charge":"ch_delta_1","payment_intent":"pi_maas_delta_1","amount":1000,"currency":"usd","metadata":{}}}}`
 		rec := sendWebhook(disputeNoMeta)
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+
+	t.Run("cross-type refund+dispute cap at original deposit and zero-delta persists applied PaymentEvent", func(t *testing.T) {
+		capOrg := maas.Organization{
+			PublicID:    "org_stripe_cap_1",
+			Name:        "Cross-Type Cap Org",
+			OwnerUserID: 304,
+			Status:      maas.StatusActive,
+			Version:     1,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		require.NoError(t, db.Create(&capOrg).Error)
+
+		// $100 deposit (50,000,000 quota) with payment_intent pi_cap_1.
+		dep := `{"id":"evt_cap_dep_1","type":"checkout.session.completed","data":{"object":{"id":"cs_cap_1","payment_intent":"pi_cap_1","status":"complete","payment_status":"paid","amount_total":10000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_cap_1"}}}}`
+		require.Equal(t, http.StatusOK, sendWebhook(dep).Code)
+
+		// $60 partial refund -> debits 30,000,000 (20,000,000 remaining).
+		ref := `{"id":"evt_cap_ref_1","type":"charge.refunded","data":{"object":{"id":"ch_cap_1","payment_intent":"pi_cap_1","amount":10000,"amount_refunded":6000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_cap_1"}}}}`
+		require.Equal(t, http.StatusOK, sendWebhook(ref).Code)
+
+		// $100 full dispute on the same charge -> caps at remaining $40 (20,000,000), never $160 total.
+		disp := `{"id":"evt_cap_disp_1","type":"charge.dispute.created","data":{"object":{"id":"dp_cap_1","charge":"ch_cap_1","payment_intent":"pi_cap_1","amount":10000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_cap_1"}}}}`
+		require.Equal(t, http.StatusOK, sendWebhook(disp).Code)
+
+		var acct maas.BillingAccount
+		require.NoError(t, db.Where("organization_id = ?", capOrg.ID).First(&acct).Error)
+		assert.Equal(t, int64(0), acct.AvailableQuota)
+		assert.Equal(t, maas.BillingAccountStatusFrozen, acct.Status)
+
+		var dispOp maas.BillingOperation
+		require.NoError(t, db.Where("business_key = ?", "stripe:reversal:evt_cap_disp_1").First(&dispOp).Error)
+		assert.Equal(t, int64(20_000_000), dispOp.RequestedQuota)
+		assert.Equal(t, int64(20_000_000), dispOp.AppliedQuota)
+		assert.Equal(t, int64(0), dispOp.UncoveredQuota)
+
+		// Follow-up $100 charge.refunded after full $100 reversed -> delta<=0 no-op that persists applied PaymentEvent.
+		refNoop := `{"id":"evt_cap_ref_noop","type":"charge.refunded","data":{"object":{"id":"ch_cap_1","payment_intent":"pi_cap_1","amount":10000,"amount_refunded":10000,"currency":"usd","metadata":{"maas_org_id":"org_stripe_cap_1"}}}}`
+		require.Equal(t, http.StatusOK, sendWebhook(refNoop).Code)
+
+		var noopPE maas.PaymentEvent
+		require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_cap_ref_noop").First(&noopPE).Error)
+		assert.Equal(t, maas.PaymentEventStateApplied, noopPE.State)
+		assert.Equal(t, int64(0), noopPE.AmountQuota)
+
+		// Replaying the zero-delta event stays 200 idempotently with no error.
+		require.Equal(t, http.StatusOK, sendWebhook(refNoop).Code)
 	})
 }

@@ -75,6 +75,10 @@ var (
 	assetSecretFallbackWarnOnce sync.Once
 	assetTmpFallbackWarnOnce    sync.Once
 
+	defaultAssetStorageMu    sync.Mutex
+	defaultAssetStorageKey   string
+	defaultAssetStorageCache *LocalPrivateAssetStorage
+
 	blockedExternalIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("100.64.0.0/10"),
@@ -162,16 +166,41 @@ func NewLocalPrivateAssetStorage(baseDir string) (*LocalPrivateAssetStorage, err
 	return &LocalPrivateAssetStorage{baseDir: absDir}, nil
 }
 
-// DefaultAssetStorage returns the default private LocalPrivateAssetStorage instance.
+// DefaultAssetStorage returns the default private LocalPrivateAssetStorage instance,
+// caching the resolved storage while environment directories and working directory remain unchanged.
 func DefaultAssetStorage() AssetStorage {
-	if storage, err := NewLocalPrivateAssetStorage(""); err == nil {
+	wd, _ := os.Getwd()
+	cacheKey := strings.TrimSpace(os.Getenv("MAAS_ASSET_STORAGE_DIR")) + "\x00" +
+		strings.TrimSpace(os.Getenv("MAAS_ASSET_LOCAL_DIR")) + "\x00" + wd
+
+	defaultAssetStorageMu.Lock()
+	defer defaultAssetStorageMu.Unlock()
+	if defaultAssetStorageCache != nil && defaultAssetStorageKey == cacheKey {
+		return defaultAssetStorageCache
+	}
+
+	storage, err := NewLocalPrivateAssetStorage("")
+	if err == nil {
+		defaultAssetStorageKey = cacheKey
+		defaultAssetStorageCache = storage
 		return storage
 	}
+
 	fallbackDir := filepath.Join(os.TempDir(), "new-api-maas-assets")
-	if absDir, err := filepath.Abs(fallbackDir); err == nil {
+	if absDir, absErr := filepath.Abs(fallbackDir); absErr == nil {
 		fallbackDir = absDir
 	}
-	return &LocalPrivateAssetStorage{baseDir: fallbackDir}
+	_ = os.MkdirAll(fallbackDir, 0o700)
+	assetTmpFallbackWarnOnce.Do(func() {
+		common.SysError(common.LogText(
+			"WARNING: default MaaS asset storage dir is unwritable (%v); falling back to temporary dir %s. Configure MAAS_ASSET_STORAGE_DIR for persistent storage.",
+			err, fallbackDir,
+		))
+	})
+	fb := &LocalPrivateAssetStorage{baseDir: fallbackDir}
+	defaultAssetStorageKey = cacheKey
+	defaultAssetStorageCache = fb
+	return fb
 }
 
 // BackendName returns the storage backend identifier.
@@ -357,7 +386,8 @@ func (s *LocalPrivateAssetStorage) Open(ctx context.Context, key string) (io.Rea
 	return f, nil
 }
 
-// Delete removes a stored asset idempotently within s.baseDir (missing files do not return an error).
+// Delete removes a stored asset idempotently within s.baseDir (missing files do not return an error),
+// and cleans up any orphaned upload staging siblings (key+".staging" and key+".tmp.*").
 func (s *LocalPrivateAssetStorage) Delete(ctx context.Context, key string) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -381,6 +411,68 @@ func (s *LocalPrivateAssetStorage) Delete(ctx context.Context, key string) error
 
 	if err := root.Remove(relPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return wrapAssetRootErr("delete asset file", err)
+	}
+	if err := removeSiblingPrefixesInRoot(root, path.Dir(relPath), path.Base(relPath)+".tmp.", path.Base(relPath)+".staging"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// DeletePrefix removes all non-directory files within s.baseDir sharing the given slash-separated key prefix.
+func (s *LocalPrivateAssetStorage) DeletePrefix(ctx context.Context, prefix string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	relPrefix, err := s.normalizeRelKey(prefix)
+	if err != nil {
+		return err
+	}
+	absBase, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return fmt.Errorf("resolve asset base dir: %w", err)
+	}
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open asset storage root: %w", err)
+	}
+	defer root.Close()
+
+	return removeSiblingPrefixesInRoot(root, path.Dir(relPrefix), path.Base(relPrefix), "")
+}
+
+func removeSiblingPrefixesInRoot(root *os.Root, parentRel, namePrefix, exactName string) error {
+	dirFile, err := root.Open(parentRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return wrapAssetRootErr("open asset parent directory", err)
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read asset parent directory: %w", readErr)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if (namePrefix != "" && strings.HasPrefix(name, namePrefix)) || (exactName != "" && name == exactName) {
+			siblingRel := name
+			if parentRel != "." {
+				siblingRel = path.Join(parentRel, name)
+			}
+			if rmErr := root.Remove(siblingRel); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return wrapAssetRootErr("delete temporary asset file", rmErr)
+			}
+		}
 	}
 	return nil
 }
@@ -457,28 +549,28 @@ func resolveAssetSigningSecret(override []byte) []byte {
 		raw = override
 	case strings.TrimSpace(os.Getenv("MAAS_ASSET_SIGNING_SECRET")) != "":
 		raw = []byte(strings.TrimSpace(os.Getenv("MAAS_ASSET_SIGNING_SECRET")))
-	case strings.TrimSpace(os.Getenv("SESSION_SECRET")) != "":
-		raw = []byte(strings.TrimSpace(os.Getenv("SESSION_SECRET")))
 	case strings.TrimSpace(os.Getenv("CRYPTO_SECRET")) != "":
 		raw = []byte(strings.TrimSpace(os.Getenv("CRYPTO_SECRET")))
+	case strings.TrimSpace(common.CryptoSecret) != "":
+		raw = []byte(strings.TrimSpace(common.CryptoSecret))
+	case strings.TrimSpace(os.Getenv("SESSION_SECRET")) != "":
+		raw = []byte(strings.TrimSpace(os.Getenv("SESSION_SECRET")))
+	case strings.TrimSpace(common.SessionSecret) != "":
+		raw = []byte(strings.TrimSpace(common.SessionSecret))
 	default:
 		assetSecretFallbackWarnOnce.Do(func() {
 			common.SysError(common.LogText(
-				"WARNING: MAAS_ASSET_SIGNING_SECRET, SESSION_SECRET, and CRYPTO_SECRET are unset; using process-local asset signing secret. Multi-replica deployments and restarts require configuring MAAS_ASSET_SIGNING_SECRET, SESSION_SECRET, or CRYPTO_SECRET.",
+				"WARNING: MAAS_ASSET_SIGNING_SECRET, CRYPTO_SECRET, and SESSION_SECRET are unset; using process-local asset signing secret. Multi-replica deployments and restarts require configuring MAAS_ASSET_SIGNING_SECRET, CRYPTO_SECRET, or SESSION_SECRET.",
 			))
 		})
-		if secret := strings.TrimSpace(common.CryptoSecret); secret != "" {
-			raw = []byte(secret)
-		} else {
-			ephemeralAssetSecretOnce.Do(func() {
-				buf := make([]byte, 32)
-				if _, err := rand.Read(buf); err != nil {
-					panic("failed to generate ephemeral maas asset signing secret: " + err.Error())
-				}
-				ephemeralAssetSecret = buf
-			})
-			raw = ephemeralAssetSecret
-		}
+		ephemeralAssetSecretOnce.Do(func() {
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				panic("failed to generate ephemeral maas asset signing secret: " + err.Error())
+			}
+			ephemeralAssetSecret = buf
+		})
+		raw = ephemeralAssetSecret
 	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(assetSigningSecretDomain))
@@ -626,6 +718,57 @@ func isBlockedExternalIP(ip net.IP) bool {
 	return false
 }
 
+// dialValidatedExternalIPs validates every resolved IP against SSRF blocks and dials them in
+// dual-stack order (falling back to IPv4 immediately if an initial IPv6 dial fails, e.g. ENETUNREACH).
+func dialValidatedExternalIPs(
+	dialCtx context.Context,
+	network, port string,
+	ips []net.IPAddr,
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%w: external asset host resolved to no addresses", ErrInvalidInput)
+	}
+	for _, ipAddr := range ips {
+		if isBlockedExternalIP(ipAddr.IP) {
+			return nil, fmt.Errorf("%w: external asset host resolves to blocked IP", ErrForbidden)
+		}
+	}
+
+	ordered := make([]net.IPAddr, 0, len(ips))
+	ordered = append(ordered, ips[0])
+	if ips[0].IP.To4() == nil {
+		for _, ipAddr := range ips[1:] {
+			if ipAddr.IP.To4() != nil {
+				ordered = append(ordered, ipAddr)
+			}
+		}
+		for _, ipAddr := range ips[1:] {
+			if ipAddr.IP.To4() == nil {
+				ordered = append(ordered, ipAddr)
+			}
+		}
+	} else {
+		ordered = append(ordered, ips[1:]...)
+	}
+
+	var lastErr error
+	for _, ipAddr := range ordered {
+		if dialCtx != nil && dialCtx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dialCtx.Err()
+		}
+		conn, err := dialFn(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // TransferExternalURL downloads an external http/https asset into storage under storageKey.
 // Enabled by default unless MAAS_ALLOW_EXTERNAL_ASSET_FETCH=false (or 0).
 // Enforces http/https, blocks loopback/private/link-local IPs (including on redirects),
@@ -663,13 +806,7 @@ func TransferExternalURL(ctx context.Context, storage AssetStorage, storageKey, 
 			if len(ips) == 0 {
 				return nil, fmt.Errorf("%w: external asset host resolved to no addresses", ErrInvalidInput)
 			}
-			for _, ipAddr := range ips {
-				if isBlockedExternalIP(ipAddr.IP) {
-					return nil, fmt.Errorf("%w: external asset host resolves to blocked IP", ErrForbidden)
-				}
-			}
-			// Dial the first validated IP directly to prevent DNS rebinding.
-			return dialer.DialContext(dialCtx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			return dialValidatedExternalIPs(dialCtx, network, port, ips, dialer.DialContext)
 		},
 	}
 	defer transport.CloseIdleConnections()

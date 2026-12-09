@@ -198,6 +198,10 @@ type ImageJobExecutionResult struct {
 	HTTPStatus        int                    `json:"http_status"`
 	LatencyMs         int64                  `json:"latency_ms"`
 	ActualImageCount  int                    `json:"actual_image_count"`
+	PromptTokens      int64                  `json:"prompt_tokens,omitempty"`
+	CompletionTokens  int64                  `json:"completion_tokens,omitempty"`
+	ImageInputTokens  int64                  `json:"image_input_tokens,omitempty"`
+	ImageOutputTokens int64                  `json:"image_output_tokens,omitempty"`
 	OutputURLs        []string               `json:"output_urls,omitempty"`
 	OutputBase64Count int                    `json:"output_base64_count"`
 	OutputAssets      []GeneratedOutputAsset `json:"output_assets,omitempty"`
@@ -347,6 +351,8 @@ type WatchdogTickReport struct {
 	StuckPaymentEvents  []PaymentEvent
 }
 
+var workerPostRPCSettleRetryDelay = 25 * time.Millisecond
+
 func newPostRPCSettleContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -465,6 +471,18 @@ func RunOutboxTick(ctx context.Context, db *gorm.DB, limit int) (int, error) {
 		if evt.Destination == outboxDestinationInternal && evt.EventType == outboxEventTypeBillingSettled {
 			if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
 				errs = append(errs, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr))
+				continue
+			}
+			processed++
+			continue
+		}
+		if evt.Destination == outboxDestinationInternal && evt.EventType == OutboxEventTypeReconciliationRequired {
+			common.SysError(common.LogText(
+				"maas operation reconciliation required alert: outbox_id=%d aggregate_type=%s aggregate_id=%d event_key=%s payload=%s",
+				evt.ID, evt.AggregateType, evt.AggregateID, evt.EventKey, truncateText(evt.Payload, 1024),
+			))
+			if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+				errs = append(errs, fmt.Errorf("complete reconciliation_required outbox event %d: %w", evt.ID, completeErr))
 				continue
 			}
 			processed++
@@ -613,7 +631,7 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 	}
 	if execErr == nil {
 		jobSvc := NewJobService(db, nil)
-		_, settleErr := jobSvc.SettleImageOperation(settleCtx, SettleImageInput{
+		settleIn := SettleImageInput{
 			OrganizationID:    req.OrganizationID,
 			OperationID:       req.OperationID,
 			AttemptID:         req.AttemptID,
@@ -621,17 +639,61 @@ func handleImageJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			HTTPStatus:        res.HTTPStatus,
 			LatencyMs:         res.LatencyMs,
 			ActualImageCount:  res.ActualImageCount,
+			PromptTokens:      res.PromptTokens,
+			CompletionTokens:  res.CompletionTokens,
+			ImageInputTokens:  res.ImageInputTokens,
+			ImageOutputTokens: res.ImageOutputTokens,
 			OutputURLs:        res.OutputURLs,
 			OutputBase64Count: res.OutputBase64Count,
 			OutputAssets:      res.OutputAssets,
 			Body:              []byte(req.RequestBody),
-		})
+		}
+		_, settleErr := jobSvc.SettleImageOperation(settleCtx, settleIn)
 		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
-			cleanupGeneratedOutputAssets(settleCtx, res.OutputAssets)
-			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			if workerPostRPCSettleRetryDelay > 0 {
+				time.Sleep(workerPostRPCSettleRetryDelay)
 			}
-			return false, fmt.Errorf("settle image operation %d: %w", req.OperationID, settleErr)
+			retryCtx, retryCancel := newPostRPCSettleContext(ctx)
+			_, settleErr = jobSvc.SettleImageOperation(retryCtx, settleIn)
+			retryCancel()
+		}
+		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
+			// Preserve generated output assets on disk and escalate to outcome_unknown / reconciliation_required
+			// instead of deleting assets or retrying a fenced submitting attempt.
+			capturedUsage := map[string]any{
+				"actual_image_count":  res.ActualImageCount,
+				"prompt_tokens":       res.PromptTokens,
+				"completion_tokens":   res.CompletionTokens,
+				"image_input_tokens":  res.ImageInputTokens,
+				"image_output_tokens": res.ImageOutputTokens,
+				"output_urls":         res.OutputURLs,
+				"output_base64_count": res.OutputBase64Count,
+				"output_assets":       res.OutputAssets,
+				"output_asset_ids":    loadExistingOutputAssetPublicIDs(settleCtx, db, req.OperationID),
+				"storage_keys":        extractOutputAssetStorageKeys(res.OutputAssets),
+			}
+			if finErr := finalizePostRPCSettlementFailure(
+				settleCtx,
+				db,
+				op,
+				req.AttemptID,
+				res.ProviderRequestID,
+				res.HTTPStatus,
+				max(res.LatencyMs, int64(0)),
+				"image",
+				capturedUsage,
+				settleErr,
+			); finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+				if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
+					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+				}
+				return false, fmt.Errorf("settle image operation %d: %w", req.OperationID, settleErr)
+			}
+			InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+			if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
+				return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+			}
+			return true, nil
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -778,7 +840,7 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 	}
 	if execErr == nil {
 		jobSvc := NewJobService(db, nil)
-		_, settleErr := jobSvc.SettleAudioOperation(settleCtx, SettleAudioInput{
+		settleIn := SettleAudioInput{
 			OrganizationID:        req.OrganizationID,
 			OperationID:           req.OperationID,
 			AttemptID:             req.AttemptID,
@@ -795,13 +857,54 @@ func handleAudioJobExecuteOutboxEvent(ctx context.Context, db *gorm.DB, outboxSv
 			PartialOutput:         res.PartialOutput,
 			OutputAssets:          res.OutputAssets,
 			Body:                  []byte(req.RequestBody),
-		})
+		}
+		_, settleErr := jobSvc.SettleAudioOperation(settleCtx, settleIn)
 		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
-			cleanupGeneratedOutputAssets(settleCtx, res.OutputAssets)
-			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			if workerPostRPCSettleRetryDelay > 0 {
+				time.Sleep(workerPostRPCSettleRetryDelay)
 			}
-			return false, fmt.Errorf("settle audio operation %d: %w", req.OperationID, settleErr)
+			retryCtx, retryCancel := newPostRPCSettleContext(ctx)
+			_, settleErr = jobSvc.SettleAudioOperation(retryCtx, settleIn)
+			retryCancel()
+		}
+		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
+			// Preserve generated output assets on disk and escalate to outcome_unknown / reconciliation_required
+			// instead of deleting assets or retrying a fenced submitting attempt.
+			capturedUsage := map[string]any{
+				"actual_characters":       res.ActualCharacters,
+				"actual_duration_seconds": res.ActualDurationSeconds,
+				"prompt_tokens":           res.PromptTokens,
+				"completion_tokens":       res.CompletionTokens,
+				"audio_input_tokens":      res.AudioInputTokens,
+				"audio_output_tokens":     res.AudioOutputTokens,
+				"output_audio_bytes":      res.OutputAudioBytes,
+				"partial_output":          res.PartialOutput,
+				"output_assets":           res.OutputAssets,
+				"output_asset_ids":        loadExistingOutputAssetPublicIDs(settleCtx, db, req.OperationID),
+				"storage_keys":            extractOutputAssetStorageKeys(res.OutputAssets),
+			}
+			if finErr := finalizePostRPCSettlementFailure(
+				settleCtx,
+				db,
+				op,
+				req.AttemptID,
+				res.ProviderRequestID,
+				res.HTTPStatus,
+				max(res.LatencyMs, int64(0)),
+				"audio",
+				capturedUsage,
+				settleErr,
+			); finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+				if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
+					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+				}
+				return false, fmt.Errorf("settle audio operation %d: %w", req.OperationID, settleErr)
+			}
+			InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+			if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
+				return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+			}
+			return true, nil
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -1249,10 +1352,36 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		}
 	}
 
+	effectiveMaxTries := evt.MaxAttempts
+	if effectiveMaxTries <= 0 {
+		effectiveMaxTries = defaultOutboxMaxTries
+	}
+	retriesExhausted := evt.Attempts >= effectiveMaxTries || evt.Attempts >= defaultOutboxMaxTries
+
+	escalateCancelToOutcomeUnknown := func(escCtx context.Context, reason string) (bool, error) {
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(escCtx, op.OrganizationID, op.ID, req.AttemptID, truncateText(reason, workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(escCtx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark video operation %d outcome_unknown on cancel escalation: %w", op.ID, markErr)
+		}
+		InvalidateJobStatusCache(escCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+		if completeErr := outboxSvc.MarkOutboxCompleted(escCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
+			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+		}
+		return true, nil
+	}
+
 	// Only cancel-and-release immediately when provider_task_id is empty AND submit_state is strictly pending.
-	// If submit_state is submitting, a submit RPC is in flight — return retryable backoff instead of refunding.
+	// If submit_state is submitting, a submit RPC is in flight — defer while fresh, or escalate to
+	// outcome_unknown once submitting is stale past workerOutboxLease (180s) or cancel retries are exhausted.
 	if strings.TrimSpace(req.ProviderTaskID) == "" {
 		if attemptLoaded && attempt.SubmitState == AttemptSubmitSubmitting {
+			staleSubmitting := attempt.UpdatedAt > 0 && time.Now().UTC().Unix()-attempt.UpdatedAt >= int64(workerOutboxLease.Seconds())
+			if staleSubmitting || retriesExhausted {
+				return escalateCancelToOutcomeUnknown(ctx, "video job submit remained in submitting state without provider_task_id past lease or cancel retry limit")
+			}
 			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, "video job submit RPC is in flight; retrying cancellation after submit settles", 0); failErr != nil {
 				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
@@ -1271,22 +1400,14 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			}
 			return true, nil
 		}
-		jobSvc := NewJobService(db, nil)
-		if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, op.OrganizationID, op.ID, req.AttemptID, "cannot cancel video job without provider_task_id in non-pending submit state"); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
-			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
-				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
-			}
-			return false, fmt.Errorf("mark video operation %d outcome_unknown on cancel without task id: %w", op.ID, markErr)
-		}
-		InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
-		if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
-			return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
-		}
-		return true, nil
+		return escalateCancelToOutcomeUnknown(ctx, "cannot cancel video job without provider_task_id in non-pending submit state")
 	}
 
 	canceller := getDefaultVideoJobCanceller()
 	if canceller == nil {
+		if retriesExhausted {
+			return escalateCancelToOutcomeUnknown(ctx, "video job canceller is not configured and cancel retries exhausted")
+		}
 		if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, "video job canceller is not configured", 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 		}
@@ -1301,12 +1422,18 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 	defer settleCancel()
 
 	if cancelErr != nil {
+		if retriesExhausted {
+			return escalateCancelToOutcomeUnknown(settleCtx, fmt.Sprintf("video job cancel retries exhausted: %v", cancelErr))
+		}
 		if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, cancelErr.Error(), 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 		}
 		return false, nil
 	}
 	if res == nil {
+		if retriesExhausted {
+			return escalateCancelToOutcomeUnknown(settleCtx, "video job canceller returned nil result and cancel retries exhausted")
+		}
 		if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, "video job canceller returned nil result", 0); failErr != nil {
 			return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 		}
@@ -1352,11 +1479,120 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		return true, nil
 	}
 
-	// Cancellation was not yet confirmed by the provider; retry with backoff.
+	// Cancellation was not yet confirmed by the provider; escalate once retries are exhausted, otherwise retry with backoff.
+	if retriesExhausted {
+		return escalateCancelToOutcomeUnknown(settleCtx, "provider did not confirm cancellation before retry limit")
+	}
 	if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, "provider has not confirmed cancellation yet", 0); failErr != nil {
 		return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 	}
 	return false, nil
+}
+
+func extractOutputAssetStorageKeys(assets []GeneratedOutputAsset) []string {
+	if len(assets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(assets))
+	for _, a := range assets {
+		if key := strings.TrimSpace(a.StorageKey); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func loadExistingOutputAssetPublicIDs(ctx context.Context, db *gorm.DB, opID int64) []string {
+	if db == nil || opID <= 0 {
+		return nil
+	}
+	var links []OperationAsset
+	if err := db.WithContext(ctx).
+		Where("operation_id = ? AND role = ?", opID, OperationAssetRoleOutput).
+		Order("position ASC, id ASC").
+		Find(&links).Error; err != nil || len(links) == 0 {
+		return nil
+	}
+	assetIDs := make([]int64, 0, len(links))
+	for _, l := range links {
+		assetIDs = append(assetIDs, l.AssetID)
+	}
+	var assets []Asset
+	if err := db.WithContext(ctx).Select("id", "public_id").Where("id IN ?", assetIDs).Find(&assets).Error; err != nil {
+		return nil
+	}
+	pubIDs := make([]string, 0, len(assets))
+	for _, a := range assets {
+		if id := strings.TrimSpace(a.PublicID); id != "" {
+			pubIDs = append(pubIDs, id)
+		}
+	}
+	return pubIDs
+}
+
+func finalizePostRPCSettlementFailure(
+	ctx context.Context,
+	db *gorm.DB,
+	op Operation,
+	attemptID int64,
+	providerReqID string,
+	httpStatus int,
+	latencyMs int64,
+	kind string,
+	capturedUsage map[string]any,
+	settleErr error,
+) error {
+	deliveryState := strings.TrimSpace(op.DeliveryState)
+	if deliveryState == "" {
+		deliveryState = DeliveryStatePending
+	}
+	payloadMap := map[string]any{
+		"operation_id":    op.ID,
+		"public_id":       op.PublicID,
+		"organization_id": op.OrganizationID,
+		"project_id":      op.ProjectID,
+		"execution_state": ExecStateOutcomeUnknown,
+		"delivery_state":  deliveryState,
+		"funding_state":   FundingStateReconciliationRequired,
+		"error_code":      "settlement_failed",
+		"error_message":   truncateText(settleErr.Error(), 512),
+	}
+	if len(capturedUsage) > 0 {
+		payloadMap["captured_usage"] = capturedUsage
+	}
+	payloadBytes, _ := common.Marshal(payloadMap)
+
+	_, _, finErr := NewOperationService(db).FinalizeOperationAndEnqueueOutbox(ctx, FinalizeOperationInput{
+		OperationID:     op.ID,
+		ExecutionState:  ExecStateOutcomeUnknown,
+		DeliveryState:   deliveryState,
+		FundingState:    FundingStateReconciliationRequired,
+		LatencyMs:       max(latencyMs, int64(0)),
+		ErrorCode:       "settlement_failed",
+		OutboxEventType: OutboxEventTypeReconciliationRequired,
+		OutboxPayload:   string(payloadBytes),
+	})
+	if finErr != nil {
+		return finErr
+	}
+	if attemptID > 0 {
+		updates := map[string]any{
+			"submit_state":  AttemptSubmitUnknown,
+			"error_message": truncateText(fmt.Sprintf("post-RPC %s settlement failed: %v", kind, settleErr), workerErrorMessageMaxBytes),
+			"updated_at":    time.Now().UTC().Unix(),
+		}
+		if reqID := strings.TrimSpace(providerReqID); reqID != "" {
+			updates["provider_request_id"] = reqID
+		}
+		if httpStatus > 0 {
+			updates["http_status"] = httpStatus
+		}
+		_ = db.WithContext(ctx).Model(&OperationAttempt{}).
+			Where("id = ? AND operation_id = ?", attemptID, op.ID).
+			Updates(updates).Error
+	}
+	common.SysError(common.LogText("maas %s post-RPC settlement failed for operation %d; preserved output assets and escalated to reconciliation_required: %v", kind, op.ID, settleErr))
+	return nil
 }
 
 func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operation, attemptID int64, reason string) error {

@@ -904,3 +904,210 @@ func TestVendorReconciliation_SummarySQLAggregateLargeSetColumnBoundsAndNonUSDMi
 	assert.Equal(t, "EUR", migRes.Currency)
 	assert.Equal(t, int64(4200), migRes.AvailableAfter)
 }
+
+func TestVendorReconciliation_GA11ScopingUpstreamModelCurrencyFallbackAndZeroVariance(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	ctx := context.Background()
+	novMid := time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC)
+	decApprove := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	now := novMid
+	vrecSvc := NewVendorReconciliationService(db, func() time.Time { return now })
+
+	// 1. Summary mode must reject empty model_name with ErrInvalidInput.
+	_, err := vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:  "openai-prod",
+		PeriodKey:      "2026-11",
+		ImportBatchKey: "batch-empty-model",
+		Items: []VendorBillLineInput{{
+			LineKey:         "sum-no-model",
+			MatchMode:       VendorMatchModeSummary,
+			ModelName:       "   ",
+			VendorCostQuota: 100,
+		}},
+	})
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 2. Summary mode matches by EndpointBinding.UpstreamModel AND filters by ChargeRecord.CreatedAt.
+	eurRev := PriceRevision{
+		PublicID:          "pr_vrec_eur_cost",
+		Kind:              PriceKindCost,
+		TargetType:        PriceTargetEndpointBinding,
+		TargetID:          99,
+		Revision:          "v1",
+		Expression:        "1",
+		ExpressionVersion: "v1",
+		Unit:              "tokens",
+		Currency:          "EUR",
+		QuotaPerUnit:      500_000,
+		RoundingMode:      RoundingModeHalfUp,
+		Status:            PriceStatusPublished,
+		CreatedAt:         novMid.Unix(),
+		UpdatedAt:         novMid.Unix(),
+	}
+	require.NoError(t, db.Create(&eurRev).Error)
+
+	binding := EndpointBinding{
+		PublicID:              "bnd_vrec_upstream",
+		RevisionID:            1,
+		ChannelID:             1,
+		UpstreamModel:         "gpt-4o-2026-11-upstream",
+		Protocol:              "openai",
+		ProviderNamespaceHash: SHA256Hex("openai"),
+		ConfigFingerprint:     SHA256Hex("cfg"),
+		CostPriceRevisionID:   eurRev.ID,
+		Status:                BindingStatusActive,
+		CreatedAt:             novMid.Unix(),
+		UpdatedAt:             novMid.Unix(),
+	}
+	require.NoError(t, db.Create(&binding).Error)
+
+	op := Operation{
+		PublicID:       "op_vrec_upstream",
+		RootRequestID:  "req_vrec_up",
+		RequestID:      "req_vrec_up",
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationType:  OperationChat,
+		Scenario:       DefaultScenario,
+		RequestedModel: "acme/gpt-4o-alias",
+		PayloadHash:    SHA256Hex("up"),
+		CreatedAt:      novMid.Unix(),
+		UpdatedAt:      novMid.Unix(),
+	}
+	require.NoError(t, db.Create(&op).Error)
+
+	att := OperationAttempt{
+		OperationID:       op.ID,
+		AttemptNo:         1,
+		BindingID:         binding.ID,
+		ChannelID:         1,
+		CostPriceRevID:    eurRev.ID,
+		ProviderRequestID: "prov_req_eur_fallback",
+		SubmitState:       AttemptSubmitSucceeded,
+		ActualCostQuota:   777,
+		CreatedAt:         novMid.Unix(),
+		UpdatedAt:         novMid.Unix(),
+	}
+	require.NoError(t, db.Create(&att).Error)
+
+	// In-period USD cost charge (1000) vs out-of-period USD cost charge (9999 in Dec) on the same Nov operation.
+	require.NoError(t, db.Create(&ChargeRecord{
+		PublicID:       "chg_vrec_up_nov",
+		BusinessKey:    "cost:up:nov",
+		RecordType:     ChargeTypeCost,
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationID:    op.ID,
+		AttemptID:      att.ID,
+		AmountQuota:    1000,
+		Currency:       "USD",
+		CreatedAt:      novMid.Unix(),
+	}).Error)
+	require.NoError(t, db.Create(&ChargeRecord{
+		PublicID:       "chg_vrec_up_dec",
+		BusinessKey:    "cost:up:dec",
+		RecordType:     ChargeTypeCost,
+		OrganizationID: 1,
+		ProjectID:      1,
+		OperationID:    op.ID,
+		AttemptID:      att.ID,
+		AmountQuota:    9999,
+		Currency:       "USD",
+		CreatedAt:      decApprove.Unix(),
+	}).Error)
+
+	// Attempt with NO ChargeRecord, only ActualCostQuota in EUR via CostPriceRevID.
+	attFallbackOnly := OperationAttempt{
+		OperationID:       op.ID,
+		AttemptNo:         2,
+		BindingID:         binding.ID,
+		ChannelID:         1,
+		CostPriceRevID:    eurRev.ID,
+		ProviderRequestID: "prov_req_eur_only",
+		SubmitState:       AttemptSubmitSucceeded,
+		ActualCostQuota:   555,
+		CreatedAt:         novMid.Unix(),
+		UpdatedAt:         novMid.Unix(),
+	}
+	require.NoError(t, db.Create(&attFallbackOnly).Error)
+
+	batch, err := vrecSvc.ImportVendorBillBatch(ctx, ImportVendorBillInput{
+		VendorAccount:    "openai-prod",
+		PeriodKey:        "2026-11",
+		ImportBatchKey:   "batch-ga11-scoping",
+		Currency:         "USD",
+		ImportedByUserID: 9001,
+		Items: []VendorBillLineInput{
+			{
+				LineKey:         "line-upstream-zero-var",
+				MatchMode:       VendorMatchModeSummary,
+				ModelName:       "gpt-4o-2026-11-upstream",
+				VendorCostQuota: 1000, // matches only Nov ChargeRecord (1000), excluding Dec (9999)
+			},
+			{
+				LineKey:         "line-upstream-pos-var",
+				MatchMode:       VendorMatchModeSummary,
+				ModelName:       "gpt-4o-2026-11-upstream",
+				VendorCostQuota: 1250, // variance = +250
+			},
+			{
+				LineKey:           "line-eur-attempt-in-usd-batch",
+				MatchMode:         VendorMatchModeAttempt,
+				ProviderRequestID: "prov_req_eur_only",
+				VendorCostQuota:   555, // must NOT match EUR ActualCostQuota in USD batch
+			},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, batch.MatchedItems)
+	assert.Equal(t, 1, batch.DiscrepancyItems)
+	assert.Equal(t, 1, batch.UnmatchedItems, "EUR attempt fallback must not match USD batch")
+
+	itemsPage, err := vrecSvc.ListVendorBatchItems(ctx, ListVendorBatchItemsInput{
+		BatchPublicID: batch.PublicID,
+		Page:          PageRequest{Page: 1, Size: 10},
+	})
+	require.NoError(t, err)
+
+	var zeroItem, varItem VendorReconciliationItemView
+	for _, it := range itemsPage.Items {
+		switch it.LineKey {
+		case "line-upstream-zero-var":
+			zeroItem = it
+		case "line-upstream-pos-var":
+			varItem = it
+		}
+	}
+
+	// 3. Approve in Dec: zero-variance item must NOT insert a ChargeRecord; non-zero stamps CreatedAt = periodEnd - 1.
+	now = decApprove
+	approvedZero, err := vrecSvc.ApproveVendorReconciliationItem(ctx, ApproveVendorItemInput{
+		ItemPublicID:    zeroItem.PublicID,
+		Decision:        VendorApprovalDecisionApprove,
+		ExpectedVersion: zeroItem.Version,
+		ActorUserID:     9002,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), approvedZero.AdjustmentChargeRecordID, "zero-variance approval must not insert adjustment ChargeRecord")
+
+	approvedVar, err := vrecSvc.ApproveVendorReconciliationItem(ctx, ApproveVendorItemInput{
+		ItemPublicID:    varItem.PublicID,
+		Decision:        VendorApprovalDecisionApprove,
+		ExpectedVersion: varItem.Version,
+		ActorUserID:     9002,
+	})
+	require.NoError(t, err)
+	require.Greater(t, approvedVar.AdjustmentChargeRecordID, int64(0))
+
+	var adjCount int64
+	require.NoError(t, db.Model(&ChargeRecord{}).Where("record_type = ?", ChargeRecordTypeAdjustment).Count(&adjCount).Error)
+	assert.Equal(t, int64(1), adjCount)
+
+	var adj ChargeRecord
+	require.NoError(t, db.First(&adj, approvedVar.AdjustmentChargeRecordID).Error)
+	_, novEnd, _, err := parsePeriodKeyBounds("2026-11", "UTC")
+	require.NoError(t, err)
+	assert.Equal(t, novEnd-1, adj.CreatedAt, "procurement adjustment must be stamped to periodEnd - 1")
+}
