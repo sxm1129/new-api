@@ -9,6 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/ext/scale/batchsql"
 	scaleconfig "github.com/QuantumNous/new-api/ext/scale/config"
+	"github.com/QuantumNous/new-api/ext/scale/doris"
+	"github.com/QuantumNous/new-api/ext/scale/kafkalog"
 	"github.com/QuantumNous/new-api/ext/scale/rediscluster"
 	"github.com/QuantumNous/new-api/ext/scale/replica"
 	"github.com/QuantumNous/new-api/model"
@@ -17,9 +19,18 @@ import (
 var (
 	mu            sync.Mutex
 	activeConfig  scaleconfig.Config
+	activeDoris   *doris.Client
 	initialized   bool
 	shutdownHooks []func(context.Context) error
 )
+
+// DorisClient returns the initialized Apache Doris query client, or nil if
+// DORIS_DSN is not configured or SCALE_MODE is disabled.
+func DorisClient() *doris.Client {
+	mu.Lock()
+	defer mu.Unlock()
+	return activeDoris
+}
 
 // Init wires optional high-scale extensions (Redis Cluster + reflection-free
 // hash codecs, 64-shard batched SQL updater, PostgreSQL/MySQL read replicas)
@@ -91,11 +102,48 @@ func Init() error {
 		}
 	}
 
+	// 5. Optional Kafka async log sink (dual or kafka_only).
+	kafkaActive := false
+	if cfg.LogSinkMode == scaleconfig.LogSinkModeDual || cfg.LogSinkMode == scaleconfig.LogSinkModeKafkaOnly {
+		producer, err := kafkalog.NewProducer(cfg.KafkaBrokers, cfg.KafkaLogTopic)
+		if err != nil {
+			return err
+		}
+		prevLogSink := model.LogSink
+		model.LogSink = kafkalog.NewLogSink(
+			cfg.LogSinkMode,
+			producer.Publish,
+			func(log *model.Log) error {
+				return model.LOG_DB.Create(log).Error
+			},
+		)
+		kafkaActive = true
+		shutdownHooks = append(shutdownHooks, func(ctx context.Context) error {
+			model.LogSink = prevLogSink
+			return producer.Shutdown(ctx)
+		})
+	}
+
+	// 6. Optional Apache Doris query client.
+	dorisActive := false
+	if cfg.DorisDSN != "" {
+		dorisClient, err := doris.Open(cfg.DorisDSN)
+		if err != nil {
+			return err
+		}
+		activeDoris = dorisClient
+		dorisActive = true
+		shutdownHooks = append(shutdownHooks, func(context.Context) error {
+			activeDoris = nil
+			return dorisClient.Close()
+		})
+	}
+
 	activeConfig = cfg
 	initialized = true
 	common.SysLog(common.LogText(
-		"scale extension enabled: log_sink_mode=%s doris_retention=%dd/%dd ranking_retention=%dd redis_cluster=%v read_replicas=%d",
-		cfg.LogSinkMode, cfg.DorisLogHotDays, cfg.DorisLogTotalDays, cfg.DorisRankingDays,
+		"scale extension enabled: log_sink_mode=%s kafka_sink=%v doris_connected=%v doris_retention=%dd/%dd ranking_retention=%dd redis_cluster=%v read_replicas=%d",
+		cfg.LogSinkMode, kafkaActive, dorisActive, cfg.DorisLogHotDays, cfg.DorisLogTotalDays, cfg.DorisRankingDays,
 		len(cfg.RedisClusterAddrs) > 0, len(cfg.SQLReadReplicaDSNs),
 	))
 	return nil

@@ -21,14 +21,14 @@ type Config struct {
 	Enabled bool
 
 	// Logging & Apache Doris settings.
-	LogSinkMode        string
-	DorisDSN           string
-	DorisLogHotDays    int
-	DorisLogTotalDays  int
-	DorisRankingDays   int
-	DorisBuckets       int
-	DorisReplicas      int
-	DorisColdResource  string
+	LogSinkMode       string
+	DorisDSN          string
+	DorisLogHotDays   int
+	DorisLogTotalDays int
+	DorisRankingDays  int
+	DorisBuckets      int
+	DorisReplicas     int
+	DorisColdResource string
 
 	// Kafka settings.
 	KafkaBrokers     []string

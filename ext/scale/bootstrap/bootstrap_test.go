@@ -2,6 +2,7 @@ package bootstrap_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/ext/scale/bootstrap"
 	scaleconfig "github.com/QuantumNous/new-api/ext/scale/config"
 	"github.com/QuantumNous/new-api/ext/scale/doris"
+	"github.com/QuantumNous/new-api/ext/scale/kafkalog"
 	"github.com/QuantumNous/new-api/ext/scale/rediscluster"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/alicebob/miniredis/v2"
@@ -188,4 +190,84 @@ func TestBatchSQLShardedAccumulationAndOverflowSaturation(t *testing.T) {
 
 	model.FlushBatchUpdate()
 	assert.Empty(t, flushed)
+}
+
+func TestKafkaLogEventAndSinkModes(t *testing.T) {
+	in := &model.Log{
+		UserId:            42,
+		Type:              model.LogTypeConsume,
+		CreatedAt:         1765363200,
+		RequestId:         "req-123",
+		UpstreamRequestId: "up-456",
+		Username:          "alice",
+		ModelName:         "gpt-4o",
+		TokenId:           9,
+		TokenName:         "prod",
+		ChannelId:         3,
+		Group:             "vip",
+		Quota:             500,
+		PromptTokens:      100,
+		CompletionTokens:  50,
+		UseTime:           1200,
+		IsStream:          true,
+		Ip:                "10.0.0.1",
+		Content:           "ok",
+		Other:             `{"node_name":"bigdata-ywh-14","cache_tokens":20,"cache_creation_tokens":10}`,
+	}
+	ev := kafkalog.FromModelLog(in)
+	assert.Equal(t, 42, ev.UserID)
+	assert.Equal(t, 1, ev.IsStream)
+	assert.Equal(t, "bigdata-ywh-14", ev.NodeName)
+	assert.Equal(t, 20, ev.CacheReadTokens)
+	assert.Equal(t, 10, ev.CacheCreationTokens)
+	assert.Equal(t, "req-123", ev.RequestID)
+
+	assert.Nil(t, kafkalog.NewLogSink(scaleconfig.LogSinkModeSQL, nil, nil))
+
+	var sqlCalls, kafkaCalls int
+	dualSink := kafkalog.NewLogSink(
+		scaleconfig.LogSinkModeDual,
+		func(*model.Log) error {
+			kafkaCalls++
+			return errors.New("broker unavailable")
+		},
+		func(*model.Log) error {
+			sqlCalls++
+			return nil
+		},
+	)
+	require.NotNil(t, dualSink)
+	require.NoError(t, dualSink(in))
+	assert.Equal(t, 1, sqlCalls)
+	assert.Equal(t, 1, kafkaCalls)
+
+	kafkaOnlySink := kafkalog.NewLogSink(
+		scaleconfig.LogSinkModeKafkaOnly,
+		func(*model.Log) error {
+			kafkaCalls++
+			return nil
+		},
+		func(*model.Log) error {
+			sqlCalls++
+			return nil
+		},
+	)
+	require.NotNil(t, kafkaOnlySink)
+	require.NoError(t, kafkaOnlySink(in))
+	assert.Equal(t, 1, sqlCalls)
+	assert.Equal(t, 2, kafkaCalls)
+}
+
+func TestDorisParseDSN(t *testing.T) {
+	dsn, err := doris.ParseDSN("doris://leapfast:lf%40a1b2c3d4e5@172.27.216.249:9030/newapi")
+	require.NoError(t, err)
+	assert.Contains(t, dsn, "leapfast:lf@a1b2c3d4e5@tcp(172.27.216.249:9030)/newapi?")
+	assert.Contains(t, dsn, "parseTime=true")
+	assert.Contains(t, dsn, "loc=UTC")
+	assert.Contains(t, dsn, "interpolateParams=true")
+
+	_, err = doris.ParseDSN("")
+	require.Error(t, err)
+	_, err = doris.ParseDSN("doris://172.27.216.249:9030")
+	require.Error(t, err)
 }
