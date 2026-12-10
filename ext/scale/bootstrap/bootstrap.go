@@ -124,8 +124,9 @@ func Init() error {
 		})
 	}
 
-	// 6. Optional Apache Doris query client.
+	// 6. Optional Apache Doris query client & dashboard/log read hooks.
 	dorisActive := false
+	dorisReadActive := false
 	if cfg.DorisDSN != "" {
 		dorisClient, err := doris.Open(cfg.DorisDSN)
 		if err != nil {
@@ -137,13 +138,74 @@ func Init() error {
 			activeDoris = nil
 			return dorisClient.Close()
 		})
+
+		if cfg.DorisReadEnabled {
+			prevLogAll := model.LogQueryAllHook
+			prevLogUser := model.LogQueryUserHook
+			prevLogStat := model.LogStatHook
+			prevQuotaByUser := model.QuotaDataByUserHook
+			prevQuotaAll := model.QuotaDataAllHook
+
+			toDorisFilter := func(userID int, f model.LogFilter, startIdx, num int) doris.LogQueryFilter {
+				return doris.LogQueryFilter{
+					StartUnix:         f.StartTimestamp,
+					EndUnix:           f.EndTimestamp,
+					UserID:            userID,
+					Type:              f.Type,
+					Username:          f.Username,
+					ModelName:         f.ModelName,
+					TokenName:         f.TokenName,
+					ChannelID:         f.Channel,
+					Group:             f.Group,
+					RequestID:         f.RequestId,
+					UpstreamRequestID: f.UpstreamRequestId,
+					Offset:            startIdx,
+					Limit:             num,
+				}
+			}
+
+			model.LogQueryAllHook = func(filter model.LogFilter, startIdx int, num int) ([]*model.Log, int64, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return dorisClient.QueryLogs(ctx, toDorisFilter(0, filter, startIdx, num))
+			}
+			model.LogQueryUserHook = func(userId int, filter model.LogFilter, startIdx int, num int) ([]*model.Log, int64, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return dorisClient.QueryLogs(ctx, toDorisFilter(userId, filter, startIdx, num))
+			}
+			model.LogStatHook = func(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (model.Stat, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return dorisClient.SumUsedQuota(ctx, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+			}
+			model.QuotaDataByUserHook = func(userId int, username string, startTime int64, endTime int64) ([]*model.QuotaData, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return dorisClient.QueryQuotaDataForDashboard(ctx, userId, username, startTime, endTime)
+			}
+			model.QuotaDataAllHook = func(startTime int64, endTime int64) ([]*model.QuotaData, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return dorisClient.QueryQuotaDataForDashboard(ctx, 0, "", startTime, endTime)
+			}
+			dorisReadActive = true
+			shutdownHooks = append(shutdownHooks, func(context.Context) error {
+				model.LogQueryAllHook = prevLogAll
+				model.LogQueryUserHook = prevLogUser
+				model.LogStatHook = prevLogStat
+				model.QuotaDataByUserHook = prevQuotaByUser
+				model.QuotaDataAllHook = prevQuotaAll
+				return nil
+			})
+		}
 	}
 
 	activeConfig = cfg
 	initialized = true
 	common.SysLog(common.LogText(
-		"scale extension enabled: log_sink_mode=%s kafka_sink=%v doris_connected=%v doris_retention=%dd/%dd ranking_retention=%dd redis_cluster=%v read_replicas=%d",
-		cfg.LogSinkMode, kafkaActive, dorisActive, cfg.DorisLogHotDays, cfg.DorisLogTotalDays, cfg.DorisRankingDays,
+		"scale extension enabled: log_sink_mode=%s kafka_sink=%v doris_connected=%v doris_read=%v doris_retention=%dd/%dd ranking_retention=%dd redis_cluster=%v read_replicas=%d",
+		cfg.LogSinkMode, kafkaActive, dorisActive, dorisReadActive, cfg.DorisLogHotDays, cfg.DorisLogTotalDays, cfg.DorisRankingDays,
 		len(cfg.RedisClusterAddrs) > 0, len(cfg.SQLReadReplicaDSNs),
 	))
 	return nil

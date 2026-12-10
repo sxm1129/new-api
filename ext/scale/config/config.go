@@ -23,6 +23,7 @@ type Config struct {
 	// Logging & Apache Doris settings.
 	LogSinkMode       string
 	DorisDSN          string
+	DorisReadEnabled  bool
 	DorisLogHotDays   int
 	DorisLogTotalDays int
 	DorisRankingDays  int
@@ -62,6 +63,7 @@ func Load() Config {
 		Enabled:            common.GetEnvOrDefaultBool("SCALE_MODE", false),
 		LogSinkMode:        sinkMode,
 		DorisDSN:           strings.TrimSpace(os.Getenv("DORIS_DSN")),
+		DorisReadEnabled:   common.GetEnvOrDefaultBool("DORIS_READ_ENABLED", false),
 		DorisLogHotDays:    common.GetEnvOrDefault("DORIS_LOG_HOT_DAYS", 30),
 		DorisLogTotalDays:  common.GetEnvOrDefault("DORIS_LOG_TOTAL_DAYS", 90),
 		DorisRankingDays:   common.GetEnvOrDefault("DORIS_RANKING_DAYS", 400),
@@ -88,6 +90,9 @@ func (c Config) Validate() error {
 	}
 	if (c.LogSinkMode == LogSinkModeDual || c.LogSinkMode == LogSinkModeKafkaOnly) && len(c.KafkaBrokers) == 0 {
 		return errors.New("KAFKA_BROKERS is required when LOG_SINK_MODE is dual or kafka_only")
+	}
+	if c.DorisReadEnabled && c.DorisDSN == "" {
+		return errors.New("DORIS_DSN is required when DORIS_READ_ENABLED is true")
 	}
 	if c.DorisLogHotDays <= 0 || c.DorisLogTotalDays <= 0 {
 		return errors.New("DORIS_LOG_HOT_DAYS and DORIS_LOG_TOTAL_DAYS must be positive")

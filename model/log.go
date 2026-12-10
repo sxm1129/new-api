@@ -101,6 +101,14 @@ func ensureLogRequestId(log *Log) {
 // asynchronously (e.g., Kafka -> Apache Doris) without blocking relay traffic.
 var LogSink func(*Log) error
 
+// Optional read extension seams (ext/scale) to serve log queries and stats from
+// Apache Doris when DORIS_READ_ENABLED=true.
+var (
+	LogQueryAllHook  func(filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
+	LogQueryUserHook func(userId int, filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
+	LogStatHook      func(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error)
+)
+
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
 	if LogSink != nil {
@@ -535,24 +543,32 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
-	if err != nil {
-		return nil, 0, err
-	}
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	order := "logs.created_at desc, logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
-	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if LogQueryAllHook != nil {
+		logs, total, err = LogQueryAllHook(filter, startIdx, num)
+		if err != nil {
+			return nil, 0, err
+		}
 		assignDisplayLogIds(logs, startIdx)
+	} else {
+		tx, err := filter.apply(LOG_DB)
+		if err != nil {
+			return nil, 0, err
+		}
+		err = tx.Model(&Log{}).Count(&total).Error
+		if err != nil {
+			return nil, 0, err
+		}
+		order := "logs.created_at desc, logs.id desc"
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			order = clickHouseLogOrder("logs.")
+		}
+		err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+		if err != nil {
+			return nil, 0, err
+		}
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			assignDisplayLogIds(logs, startIdx)
+		}
 	}
 
 	channelIds := types.NewSet[int]()
@@ -601,6 +617,15 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	if LogQueryUserHook != nil {
+		logs, total, err = LogQueryUserHook(userId, filter, startIdx, num)
+		if err != nil {
+			common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
+			return nil, 0, common.NewMessage("Failed to query logs")
+		}
+		formatUserLogs(logs, startIdx)
+		return logs, total, nil
+	}
 	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
 	if err != nil {
 		return nil, 0, err
@@ -698,6 +723,9 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+	if LogStatHook != nil {
+		return LogStatHook(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	}
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询

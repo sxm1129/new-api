@@ -15,7 +15,7 @@ import (
 
 // ParseDSN converts a doris:// or mysql:// URL (e.g.
 // doris://user:pass@172.27.216.249:9030/newapi) into a go-sql-driver/mysql
-// DSN. Already-formatted go-sql-driver DSNs are returned with default params.
+// DSN. Already-formatted go-sql-driver DSNs are returned as-is.
 func ParseDSN(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -102,18 +102,31 @@ func (c *Client) Close() error {
 // LogQueryFilter specifies partition-pruning and indexed predicates for
 // querying newapi.logs in Apache Doris.
 type LogQueryFilter struct {
-	StartUnix int64
-	EndUnix   int64
-	UserID    int
-	Type      int
-	Username  string
-	ModelName string
-	TokenName string
-	ChannelID int
-	Group     string
-	RequestID string
-	Offset    int
-	Limit     int
+	StartUnix         int64
+	EndUnix           int64
+	UserID            int
+	Type              int
+	Username          string
+	ModelName         string
+	TokenName         string
+	ChannelID         int
+	Group             string
+	RequestID         string
+	UpstreamRequestID string
+	Offset            int
+	Limit             int
+}
+
+func appendDorisTextFilter(whereParts *[]string, args *[]any, column, value string) {
+	if value == "" {
+		return
+	}
+	if strings.Contains(value, "%") {
+		*whereParts = append(*whereParts, column+" LIKE ?")
+	} else {
+		*whereParts = append(*whereParts, column+" = ?")
+	}
+	*args = append(*args, value)
 }
 
 // QueryLogs reads usage logs from Doris with explicit event_time partition
@@ -122,8 +135,8 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 	if c == nil || c.db == nil {
 		return nil, 0, errors.New("doris client is not initialized")
 	}
-	whereParts := make([]string, 0, 10)
-	args := make([]any, 0, 12)
+	whereParts := make([]string, 0, 11)
+	args := make([]any, 0, 13)
 
 	if f.StartUnix > 0 {
 		whereParts = append(whereParts, "event_time >= FROM_UNIXTIME(?)")
@@ -141,14 +154,8 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 		whereParts = append(whereParts, "type = ?")
 		args = append(args, f.Type)
 	}
-	if f.Username != "" {
-		whereParts = append(whereParts, "username = ?")
-		args = append(args, f.Username)
-	}
-	if f.ModelName != "" {
-		whereParts = append(whereParts, "model_name = ?")
-		args = append(args, f.ModelName)
-	}
+	appendDorisTextFilter(&whereParts, &args, "username", f.Username)
+	appendDorisTextFilter(&whereParts, &args, "model_name", f.ModelName)
 	if f.TokenName != "" {
 		whereParts = append(whereParts, "token_name = ?")
 		args = append(args, f.TokenName)
@@ -164,6 +171,10 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 	if f.RequestID != "" {
 		whereParts = append(whereParts, "request_id = ?")
 		args = append(args, f.RequestID)
+	}
+	if f.UpstreamRequestID != "" {
+		whereParts = append(whereParts, "upstream_request_id = ?")
+		args = append(args, f.UpstreamRequestID)
 	}
 
 	whereClause := ""
@@ -235,6 +246,56 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 	return logs, total, nil
 }
 
+// SumUsedQuota computes total consume quota for the requested window plus
+// trailing 60-second RPM/TPM directly from Doris newapi.logs.
+func (c *Client) SumUsedQuota(ctx context.Context, _ int, startUnix, endUnix int64, modelName, username, tokenName string, channelID int, group string) (model.Stat, error) {
+	if c == nil || c.db == nil {
+		return model.Stat{}, errors.New("doris client is not initialized")
+	}
+	baseWhere := []string{"type = ?"}
+	baseArgs := []any{model.LogTypeConsume}
+	appendDorisTextFilter(&baseWhere, &baseArgs, "username", username)
+	if tokenName != "" {
+		baseWhere = append(baseWhere, "token_name = ?")
+		baseArgs = append(baseArgs, tokenName)
+	}
+	appendDorisTextFilter(&baseWhere, &baseArgs, "model_name", modelName)
+	if channelID != 0 {
+		baseWhere = append(baseWhere, "channel_id = ?")
+		baseArgs = append(baseArgs, channelID)
+	}
+	if group != "" {
+		baseWhere = append(baseWhere, "`group` = ?")
+		baseArgs = append(baseArgs, group)
+	}
+
+	quotaWhere := append([]string{}, baseWhere...)
+	quotaArgs := append([]any{}, baseArgs...)
+	if startUnix != 0 {
+		quotaWhere = append(quotaWhere, "event_time >= FROM_UNIXTIME(?)")
+		quotaArgs = append(quotaArgs, startUnix)
+	}
+	if endUnix != 0 {
+		quotaWhere = append(quotaWhere, "event_time <= FROM_UNIXTIME(?)")
+		quotaArgs = append(quotaArgs, endUnix)
+	}
+
+	var stat model.Stat
+	quotaSQL := "SELECT COALESCE(SUM(quota), 0) FROM logs WHERE " + strings.Join(quotaWhere, " AND ")
+	if err := c.db.QueryRowContext(ctx, quotaSQL, quotaArgs...).Scan(&stat.Quota); err != nil {
+		return stat, fmt.Errorf("doris sum quota: %w", err)
+	}
+
+	recentUnix := time.Now().Add(-60 * time.Second).Unix()
+	rpmWhere := append(append([]string{}, baseWhere...), "event_time >= FROM_UNIXTIME(?)")
+	rpmArgs := append(append([]any{}, baseArgs...), recentUnix)
+	rpmSQL := "SELECT COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM logs WHERE " + strings.Join(rpmWhere, " AND ")
+	if err := c.db.QueryRowContext(ctx, rpmSQL, rpmArgs...).Scan(&stat.Rpm, &stat.Tpm); err != nil {
+		return stat, fmt.Errorf("doris rpm/tpm: %w", err)
+	}
+	return stat, nil
+}
+
 // QuotaHourlyRow represents one hourly aggregation bucket from mv_quota_hourly.
 type QuotaHourlyRow struct {
 	CreatedAt           int64
@@ -296,6 +357,71 @@ func (c *Client) QueryQuotaHourly(ctx context.Context, userID int, startUnix, en
 			return nil, fmt.Errorf("doris scan mv_quota_hourly: %w", err)
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// QueryQuotaDataForDashboard queries mv_quota_hourly and returns []*model.QuotaData
+// matching the host dashboard API shape for /api/data/* and /api/data/self.
+func (c *Client) QueryQuotaDataForDashboard(ctx context.Context, userID int, username string, startUnix, endUnix int64) ([]*model.QuotaData, error) {
+	if c == nil || c.db == nil {
+		return nil, errors.New("doris client is not initialized")
+	}
+	whereParts := make([]string, 0, 4)
+	args := make([]any, 0, 4)
+	perUser := userID > 0 || username != ""
+	if userID > 0 {
+		whereParts = append(whereParts, "user_id = ?")
+		args = append(args, userID)
+	}
+	if username != "" {
+		whereParts = append(whereParts, "username = ?")
+		args = append(args, username)
+	}
+	if startUnix > 0 {
+		whereParts = append(whereParts, "created_at >= ?")
+		args = append(args, startUnix)
+	}
+	if endUnix > 0 {
+		whereParts = append(whereParts, "created_at <= ?")
+		args = append(args, endUnix)
+	}
+	whereClause := ""
+	if len(whereParts) > 0 {
+		whereClause = " WHERE " + strings.Join(whereParts, " AND ")
+	}
+
+	var q string
+	if perUser {
+		q = `SELECT user_id, username, model_name, created_at,
+			COALESCE(SUM(` + "`count`" + `), 0), COALESCE(SUM(quota), 0),
+			COALESCE(SUM(token_used), 0), COALESCE(SUM(cache_read_tokens), 0),
+			COALESCE(SUM(cache_creation_tokens), 0)
+			FROM mv_quota_hourly` + whereClause + ` GROUP BY user_id, username, model_name, created_at`
+	} else {
+		q = `SELECT 0, '', model_name, created_at,
+			COALESCE(SUM(` + "`count`" + `), 0), COALESCE(SUM(quota), 0),
+			COALESCE(SUM(token_used), 0), COALESCE(SUM(cache_read_tokens), 0),
+			COALESCE(SUM(cache_creation_tokens), 0)
+			FROM mv_quota_hourly` + whereClause + ` GROUP BY model_name, created_at`
+	}
+
+	rows, err := c.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("doris query dashboard quota_data: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]*model.QuotaData, 0)
+	for rows.Next() {
+		var d model.QuotaData
+		if err := rows.Scan(
+			&d.UserID, &d.Username, &d.ModelName, &d.CreatedAt,
+			&d.Count, &d.Quota, &d.TokenUsed, &d.CacheReadTokens, &d.CacheCreationTokens,
+		); err != nil {
+			return nil, fmt.Errorf("doris scan dashboard quota_data: %w", err)
+		}
+		out = append(out, &d)
 	}
 	return out, rows.Err()
 }

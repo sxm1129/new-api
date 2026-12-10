@@ -59,6 +59,13 @@ var CacheQuotaDataLock = sync.Mutex{}
 // bypass primary-DB quota_data writes when Doris MTMVs serve analytics.
 var QuotaStatsSink func(QuotaDataLogParams)
 
+// Optional read extension seams (ext/scale) to serve quota dashboard queries
+// from Apache Doris mv_quota_hourly when DORIS_READ_ENABLED=true.
+var (
+	QuotaDataByUserHook func(userId int, username string, startTime int64, endTime int64) ([]*QuotaData, error)
+	QuotaDataAllHook    func(startTime int64, endTime int64) ([]*QuotaData, error)
+)
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -162,6 +169,9 @@ func increaseQuotaData(quotaData *QuotaData) {
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(0, username, startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -173,6 +183,9 @@ func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (qu
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(userId, "", startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -196,6 +209,9 @@ func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*Quota
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
 		return GetQuotaDataByUsername(username, startTime, endTime)
+	}
+	if QuotaDataAllHook != nil {
+		return QuotaDataAllHook(startTime, endTime)
 	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据

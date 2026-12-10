@@ -52,6 +52,11 @@ func TestScaleConfigDefaultsAndValidation(t *testing.T) {
 	badSink.KafkaBrokers = nil
 	require.Error(t, badSink.Validate())
 
+	badDorisRead := cfg
+	badDorisRead.DorisReadEnabled = true
+	badDorisRead.DorisDSN = ""
+	require.Error(t, badDorisRead.Validate())
+
 	badHot := cfg
 	badHot.DorisLogHotDays = 100
 	badHot.DorisLogTotalDays = 90
