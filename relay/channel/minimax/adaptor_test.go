@@ -1,8 +1,12 @@
 package minimax
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +17,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -188,4 +193,380 @@ func TestConvertAudioRequestProtectsTextAndModelFromMetadata(t *testing.T) {
 			assert.Contains(t, err.Error(), "protected")
 		})
 	}
+}
+
+func TestMiniMaxGetRequestURLRouting(t *testing.T) {
+	tests := []struct {
+		name string
+		info *relaycommon.RelayInfo
+		want string
+	}{
+		{
+			name: "claude falls back to default MiniMax base URL",
+			info: &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatClaude,
+				ChannelMeta: &relaycommon.ChannelMeta{},
+			},
+			want: "https://api.minimax.chat/anthropic/v1/messages",
+		},
+		{
+			name: "H3-Image generations routes to OpenAI-compatible path",
+			info: &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesGenerations,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelBaseUrl:    "https://api.minimaxi.com",
+					UpstreamModelName: "MiniMax-H3-Image-Highspeed",
+				},
+			},
+			want: "https://api.minimaxi.com/v1/images/generations",
+		},
+		{
+			name: "H3-Image edits routes to OpenAI-compatible edits path",
+			info: &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesEdits,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelBaseUrl:    "https://api.minimaxi.com",
+					UpstreamModelName: "minimax-h3-image",
+				},
+			},
+			want: "https://api.minimaxi.com/v1/images/edits",
+		},
+		{
+			name: "legacy image-01 stays on /v1/image_generation",
+			info: &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesGenerations,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelBaseUrl:    "https://api.minimaxi.com",
+					UpstreamModelName: "image-01",
+				},
+			},
+			want: "https://api.minimaxi.com/v1/image_generation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := GetRequestURL(tt.info)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMiniMaxH3ImageConvertAndValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+
+	t.Run("preserves whitelisted Extra including explicit false and zero seed", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		c.Request.Header.Set("Content-Type", "application/json")
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: "minimax-h3-image",
+			},
+		}
+		req := dto.ImageRequest{
+			Model:  "minimax-h3-image",
+			Prompt: "a cat",
+			N:      uintPtr(2),
+			Extra: map[string]json.RawMessage{
+				"aspect_ratio":     json.RawMessage(`"16:9"`),
+				"prompt_optimizer": json.RawMessage(`false`),
+				"aigc_watermark":   json.RawMessage(`false`),
+				"seed":             json.RawMessage(`0`),
+				"area":             json.RawMessage(`{"x":1}`),
+				"unknown_field":    json.RawMessage(`"drop-me"`),
+			},
+		}
+
+		converted, err := adaptor.ConvertImageRequest(c, info, req)
+		require.NoError(t, err)
+		raw, err := common.Marshal(converted)
+		require.NoError(t, err)
+		var out map[string]any
+		require.NoError(t, common.Unmarshal(raw, &out))
+		assert.Equal(t, "minimax-h3-image", out["model"])
+		assert.Equal(t, float64(2), out["n"])
+		assert.Equal(t, "16:9", out["aspect_ratio"])
+		assert.Equal(t, false, out["prompt_optimizer"])
+		assert.Equal(t, false, out["aigc_watermark"])
+		assert.Equal(t, float64(0), out["seed"])
+		assert.Contains(t, out, "area")
+		assert.NotContains(t, out, "unknown_field")
+	})
+
+	t.Run("rejects n exceeding MaxImageN and ref images exceeding 16", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		c.Request.Header.Set("Content-Type", "application/json")
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "minimax-h3-image"},
+		}
+
+		_, err := adaptor.ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "minimax-h3-image",
+			Prompt: "a cat",
+			N:      uintPtr(dto.MaxImageN + 1),
+		})
+		require.Error(t, err)
+
+		refs := make([]string, 17)
+		for i := range refs {
+			refs[i] = fmt.Sprintf("https://example.com/%d.png", i)
+		}
+		refsJSON, err := common.Marshal(refs)
+		require.NoError(t, err)
+		_, err = adaptor.ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "minimax-h3-image",
+			Prompt: "a cat",
+			Images: json.RawMessage(refsJSON),
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "16")
+	})
+
+	t.Run("rejects stream=true on both H3 and legacy image models", func(t *testing.T) {
+		streamTrue := true
+		for _, modelName := range []string{"minimax-h3-image", "image-01"} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+			info := &relaycommon.RelayInfo{
+				RelayMode:   relayconstant.RelayModeImagesGenerations,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: modelName},
+			}
+			_, err := adaptor.ConvertImageRequest(c, info, dto.ImageRequest{
+				Model:  modelName,
+				Prompt: "a cat",
+				Stream: &streamTrue,
+			})
+			require.Error(t, err)
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+		}
+	})
+
+	t.Run("multipart edits parses and validates n and image count without mutating client Content-Type and escapes disposition", func(t *testing.T) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		require.NoError(t, writer.WriteField("model", "client-alias"))
+		require.NoError(t, writer.WriteField("prompt", "edit sky"))
+		require.NoError(t, writer.WriteField("n", "2"))
+		part, err := writer.CreateFormFile("image", "src\"bad\r\nX-Inject: 1.png")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("png-bytes"))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		origContentType := writer.FormDataContentType()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
+		c.Request.Header.Set("Content-Type", origContentType)
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesEdits,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: "minimax-h3-image",
+				ApiKey:            "sk-mm",
+			},
+		}
+
+		converted, err := adaptor.ConvertImageRequest(c, info, dto.ImageRequest{Model: "minimax-h3-image", Prompt: "edit sky"})
+		require.NoError(t, err)
+		buf, ok := converted.(*bytes.Buffer)
+		require.True(t, ok)
+		assert.Contains(t, buf.String(), "minimax-h3-image")
+		assert.NotContains(t, buf.String(), "\r\nX-Inject: 1")
+		assert.Equal(t, origContentType, c.Request.Header.Get("Content-Type"), "must not corrupt client request Content-Type across retries")
+
+		outboundHeader := http.Header{}
+		require.NoError(t, adaptor.SetupRequestHeader(c, &outboundHeader, info))
+		assert.Contains(t, outboundHeader.Get("Content-Type"), "multipart/form-data")
+		assert.NotEqual(t, origContentType, outboundHeader.Get("Content-Type"))
+	})
+}
+
+func TestMiniMaxImageDoResponseAndBillingCount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+
+	t.Run("H3-Image base_resp error returns error without writing 200", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "minimax-h3-image"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(`{"base_resp":{"status_code":1004,"status_msg":"invalid prompt"}}`),
+		}
+
+		usage, apiErr := adaptor.DoResponse(c, resp, info)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.False(t, c.Writer.Written())
+	})
+
+	t.Run("H3-Image empty data returns error to avoid zero-delivery charge", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesEdits,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "minimax-h3-image"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(`{"data":[{"revised_prompt":"no payload"}]}`),
+		}
+
+		usage, apiErr := adaptor.DoResponse(c, resp, info)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.False(t, c.Writer.Written())
+	})
+
+	t.Run("H3-Image updates delivered image count", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "minimax-h3-image"},
+		}
+		info.PriceData.UsePrice = true
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       ioNopCloser(`{"data":[{"url":"https://example.com/1.png"},{"url":"https://example.com/2.png"}]}`),
+		}
+
+		usage, apiErr := adaptor.DoResponse(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 2.0, info.PriceData.OtherRatios()["n"])
+	})
+
+	t.Run("H3-Image error object without type still surfaces upstream error", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "minimax-h3-image"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(`{"error":{"message":"invalid aspect ratio","code":"invalid_param"}}`),
+		}
+
+		usage, apiErr := adaptor.DoResponse(c, resp, info)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Contains(t, apiErr.Error(), "invalid aspect ratio")
+	})
+
+	t.Run("legacy image-01 rejects empty data and counts dual url+b64 as max(urls, b64s)", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesGenerations,
+			StartTime: time.Unix(1700000000, 0),
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(`{"data":{"image_urls":[]}}`),
+		}
+		_, apiErr := adaptor.DoResponse(c, resp, info)
+		require.NotNil(t, apiErr)
+		assert.False(t, c.Writer.Written())
+
+		rec2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(rec2)
+		info2 := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesGenerations,
+			StartTime: time.Unix(1700000000, 0),
+		}
+		info2.PriceData.UsePrice = true
+		resp2 := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(`{"data":{"image_urls":["https://example.com/1.png"],"image_base64":["aGVsbG8="]}}`),
+		}
+		_, apiErr2 := adaptor.DoResponse(c2, resp2, info2)
+		require.Nil(t, apiErr2)
+		assert.Equal(t, 1.0, info2.PriceData.OtherRatios()["n"])
+	})
+}
+
+func TestMiniMaxClaudeHeadersAndTTSResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+
+	t.Run("Claude SetupRequestHeader sets anthropic-version and forwards anthropic-beta", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c.Request.Header.Set("anthropic-beta", "prompt-caching-2024-07-31")
+		header := http.Header{}
+		info := &relaycommon.RelayInfo{
+			RelayFormat: types.RelayFormatClaude,
+			ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "sk-mm"},
+		}
+
+		require.NoError(t, adaptor.SetupRequestHeader(c, &header, info))
+		assert.Equal(t, "Bearer sk-mm", header.Get("Authorization"))
+		assert.Equal(t, "2023-06-01", header.Get("anthropic-version"))
+		assert.Equal(t, "prompt-caching-2024-07-31", header.Get("anthropic-beta"))
+	})
+
+	t.Run("TTS prefers UpstreamModelName when ChannelMeta is present", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeAudioSpeech,
+			OriginModelName: "speech-alias",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "speech-02-hd"},
+		}
+		reader, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+			Model: "speech-alias",
+			Input: "hello",
+		})
+		require.NoError(t, err)
+		raw, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var out MiniMaxTTSRequest
+		require.NoError(t, common.Unmarshal(raw, &out))
+		assert.Equal(t, "speech-02-hd", out.Model)
+	})
+
+	t.Run("TTS response uses requested format content type and saturates usage_characters", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeAudioSpeech,
+			Request:   &dto.AudioRequest{ResponseFormat: "wav"},
+		}
+		audioHex := hex.EncodeToString([]byte("RIFFfakewav"))
+		body := fmt.Sprintf(`{"data":{"audio":"%s","status":2},"extra_info":{"usage_characters":999999999999},"base_resp":{"status_code":0}}`, audioHex)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(body),
+		}
+
+		usageAny, apiErr := handleTTSResponse(c, resp, info)
+		require.Nil(t, apiErr)
+		usage, ok := usageAny.(*dto.Usage)
+		require.True(t, ok)
+		assert.Equal(t, "audio/wav", recorder.Header().Get("Content-Type"))
+		assert.Equal(t, common.MaxQuota, usage.TotalTokens)
+		require.NotNil(t, info.QuotaClamp)
+		assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+	})
 }

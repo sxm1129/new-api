@@ -198,6 +198,7 @@ func GetCandidateChannelsDB(
 		return nil, nil
 	}
 
+	excluding := false
 	if len(excludeChannelIDs) > 0 {
 		filtered := make([]Ability, 0, len(abilities))
 		for _, ability := range abilities {
@@ -207,6 +208,7 @@ func GetCandidateChannelsDB(
 		}
 		if len(filtered) > 0 {
 			abilities = filtered
+			excluding = true
 		}
 	}
 
@@ -225,8 +227,15 @@ func GetCandidateChannelsDB(
 	slices.SortFunc(priorities, func(a, b int64) int {
 		return cmp.Compare(b, a)
 	})
-	retry = max(0, min(retry, len(priorities)-1))
-	targetPriority := priorities[retry]
+	var targetPriority int64
+	if excluding {
+		// Previously attempted channels are already excluded (or may have been
+		// auto-disabled mid-retry), so always pick the highest remaining tier.
+		targetPriority = priorities[0]
+	} else {
+		retry = max(0, min(retry, len(priorities)-1))
+		targetPriority = priorities[retry]
+	}
 
 	channelIDs := make([]int, 0, len(abilities))
 	seenIDs := make(map[int]struct{}, len(abilities))

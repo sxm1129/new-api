@@ -32,6 +32,7 @@ import type {
   PluginLoginInput,
   PluginLoginStep,
 } from './lib/plugin-login'
+import { normalizeVolcAssetConfig } from './lib/volc-asset'
 import type {
   AddChannelRequest,
   BatchDeleteParams,
@@ -51,6 +52,11 @@ import type {
   SearchChannelsParams,
   SearchChannelsResponse,
   TagOperationParams,
+  UpsertVolcAssetRequest,
+  VolcAssetConfig,
+  VolcAssetResponse,
+  VolcAssetTestRequest,
+  VolcAssetTestResponse,
 } from './types'
 
 const channelActionConfig = (
@@ -468,6 +474,55 @@ export async function resetCodexUsage(
     `/api/channel/${channelId}/codex/usage/reset`,
     {},
     channelActionConfig({ disableDuplicate: true })
+  )
+  return res.data
+}
+
+// ============================================================================
+// VolcEngine Asset Library Operations
+// ============================================================================
+
+export async function getChannelVolcAsset(
+  channelId: number,
+  signal?: AbortSignal
+): Promise<VolcAssetConfig> {
+  const res = await api.get<VolcAssetResponse>(
+    `/api/channel/${channelId}/volc-asset`,
+    channelActionConfig({ signal, disableDuplicate: true })
+  )
+  return normalizeVolcAssetConfig(requireServerSuccess(res.data).data)
+}
+
+export async function upsertChannelVolcAsset(
+  channelId: number,
+  data: UpsertVolcAssetRequest
+): Promise<VolcAssetResponse> {
+  const res = await api.put<VolcAssetResponse>(
+    `/api/channel/${channelId}/volc-asset`,
+    data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function deleteChannelVolcAsset(
+  channelId: number
+): Promise<{ success: boolean; message?: string }> {
+  const res = await api.delete<{ success: boolean; message?: string }>(
+    `/api/channel/${channelId}/volc-asset`,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function testChannelVolcAsset(
+  channelId: number,
+  data?: VolcAssetTestRequest
+): Promise<VolcAssetTestResponse> {
+  const res = await api.post<VolcAssetTestResponse>(
+    `/api/channel/${channelId}/volc-asset/test`,
+    data ?? {},
+    channelActionConfig()
   )
   return res.data
 }

@@ -1,0 +1,1720 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+const (
+	VolcAssetService    = "ark"
+	VolcAssetRegion     = "cn-beijing"
+	VolcAssetAPIVersion = "2024-01-01"
+
+	DefaultVolcAssetHost = "ark.cn-beijing.volcengineapi.com"
+
+	volcAssetMaxNameRunes          = 64
+	volcAssetMaxAssetTypeRunes     = 32
+	volcAssetMaxErrorMessageRunes  = 512
+	volcAssetMaxErrorCodeLen       = 64
+	volcAssetMaxResponseBodyBytes  = 4 << 20
+	volcAssetHTTPTimeout           = 30 * time.Second
+	volcAssetRollbackTimeout       = 5 * time.Second
+	volcAssetGenericUpstreamErrMsg = "upstream asset service request failed"
+)
+
+var (
+	ErrVolcAssetNotConfigured         = errors.New("volc asset credential is not configured")
+	ErrVolcAssetInvalidBaseURL        = errors.New("volc asset base_url is invalid")
+	ErrVolcAssetAccessKeyRequired     = errors.New("volc asset access_key_id is required")
+	ErrVolcAssetInvalidProviderFlavor = errors.New("volc asset provider_flavor is invalid")
+	ErrVolcAssetInvalidParameters     = errors.New("volc asset parameters are invalid")
+
+	volcAssetActionPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+	volcAssetRawActionRe   = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	volcAssetErrorCodeRe   = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	volcAssetVendorLeakRe  = regexp.MustCompile(`(?i)(?:火山引擎|火山方舟|山海星辰|山海|volcengine(?:api)?|volcanoplus|volces|bytedance|kunlun|tokenhub(?:-bytedance)?|zhiyuntokenhub|covect|sophnet|telecomjs|nova[-_]?shanhaix|shanhaix|shanhai|https?://|wss?://|\b(?:AKLT|AKTP)[a-z0-9_-]{4,}|\b(?:ep|bot|sk|ak|pk|rk|vk)-[a-z0-9_-]{3,})`)
+
+	volcAssetAllowedActions = map[string]string{
+		"createassetgroup":            "CreateAssetGroup",
+		"listassetgroups":             "ListAssetGroups",
+		"getassetgroup":               "GetAssetGroup",
+		"updateassetgroup":            "UpdateAssetGroup",
+		"deleteassetgroup":            "DeleteAssetGroup",
+		"createasset":                 "CreateAsset",
+		"listassets":                  "ListAssets",
+		"getasset":                    "GetAsset",
+		"updateasset":                 "UpdateAsset",
+		"deleteasset":                 "DeleteAsset",
+		"createvisualvalidatesession": "CreateVisualValidateSession",
+		"getvisualvalidateresult":     "GetVisualValidateResult",
+	}
+
+	volcAssetStrictClientOnce sync.Once
+	volcAssetStrictClient     *http.Client
+
+	// volcAssetTestHTTPClient and volcAssetSkipBaseURLSSRFForTest are test-only
+	// hooks within package service so unit tests can exercise full HTTP flows
+	// against httptest.NewServer on loopback without weakening production SSRF.
+	volcAssetTestHTTPClient         *http.Client
+	volcAssetSkipBaseURLSSRFForTest bool
+)
+
+// VolcAssetError is a structured, sanitized HTTP error returned by the
+// VolcAsset proxy service.
+type VolcAssetError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *VolcAssetError) Error() string {
+	return e.Message
+}
+
+func newVolcAssetError(statusCode int, code, message string) *VolcAssetError {
+	return &VolcAssetError{
+		StatusCode: statusCode,
+		Code:       code,
+		Message:    message,
+	}
+}
+
+// VolcAssetSignParams describes inputs for Volcengine Ark V4 HMAC-SHA256 signing.
+type VolcAssetSignParams struct {
+	AccessKeyID string
+	SecretKey   string
+	BaseURL     string
+	Host        string
+	Path        string
+	Action      string
+	Version     string
+	Body        any
+	BodyBytes   []byte
+	Now         time.Time
+}
+
+// VolcAssetSignedRequest is the signed HTTP request metadata produced by SignVolcAssetRequest.
+type VolcAssetSignedRequest struct {
+	URL         string
+	Host        string
+	Path        string
+	QueryString string
+	BodyBytes   []byte
+	Headers     map[string]string
+}
+
+// VolcAssetProxyRequest represents a validated client request to POST /v1/video/assets/ark.
+type VolcAssetProxyRequest struct {
+	Action  string
+	Version string
+	Model   string
+	Body    map[string]any
+}
+
+// VolcAssetCredentialTestOverride carries optional unsaved form fields for
+// POST /api/channel/:id/volc-asset/test.
+type VolcAssetCredentialTestOverride struct {
+	BaseURL        string
+	AccessKeyID    string
+	SecretKey      string
+	ProjectName    string
+	DefaultGroup   string
+	ProviderFlavor string
+}
+
+// VolcAssetCredentialTestResult reports connectivity test outcome for admin UI.
+type VolcAssetCredentialTestResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Message   string `json:"message"`
+}
+
+type volcAssetResponseEnvelope struct {
+	ResponseMetadata struct {
+		RequestId string `json:"RequestId"`
+		Action    string `json:"Action"`
+		Version   string `json:"Version"`
+		Service   string `json:"Service"`
+		Region    string `json:"Region"`
+		Error     *struct {
+			Code    string `json:"Code"`
+			CodeN   int    `json:"CodeN"`
+			Message string `json:"Message"`
+		} `json:"Error"`
+	} `json:"ResponseMetadata"`
+	Result map[string]any `json:"Result"`
+	Id     string         `json:"Id"`
+	Status string         `json:"Status"`
+}
+
+// NormalizeVolcAssetAction normalizes and validates an Ark Action against the
+// strict 12-action whitelist.
+func NormalizeVolcAssetAction(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !volcAssetRawActionRe.MatchString(trimmed) {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := range len(trimmed) {
+		ch := trimmed[i]
+		if ch == '_' || ch == '-' {
+			continue
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		b.WriteByte(ch)
+	}
+	canonical, ok := volcAssetAllowedActions[b.String()]
+	return canonical, ok
+}
+
+func newStrictVolcAssetBaseURLSSRFProtection() *common.SSRFProtection {
+	return &common.SSRFProtection{
+		AllowPrivateIp:         false,
+		DomainFilterMode:       false,
+		IpFilterMode:           false,
+		AllowedPorts:           []int{443, 8443},
+		ApplyIPFilterForDomain: true,
+	}
+}
+
+func newStrictVolcAssetMediaURLSSRFProtection() *common.SSRFProtection {
+	return &common.SSRFProtection{
+		AllowPrivateIp:         false,
+		DomainFilterMode:       false,
+		IpFilterMode:           false,
+		AllowedPorts:           []int{80, 443},
+		ApplyIPFilterForDomain: true,
+	}
+}
+
+// ValidateVolcAssetBaseURL enforces strict https-only, no userinfo/query/fragment,
+// and strict SSRF protection (independent of the global fetch SSRF toggle).
+func ValidateVolcAssetBaseURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("base_url is required")
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return errors.New("base_url must not contain query or fragment")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid base_url: %w", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return errors.New("base_url must use https scheme")
+	}
+	if parsed.User != nil {
+		return errors.New("base_url must not contain userinfo")
+	}
+	if parsed.Hostname() == "" {
+		return errors.New("base_url host is required")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return errors.New("base_url must not contain query or fragment")
+	}
+	if err := newStrictVolcAssetBaseURLSSRFProtection().ValidateURL(trimmed); err != nil {
+		return fmt.Errorf("base_url rejected by SSRF policy: %w", err)
+	}
+	return nil
+}
+
+// ValidateVolcAssetMediaURL enforces http/https, no userinfo, and strict SSRF
+// checks (independent of the global fetch SSRF toggle) on CreateAsset.URL.
+func ValidateVolcAssetMediaURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return errors.New("URL must use http or https scheme")
+	}
+	if parsed.User != nil {
+		return errors.New("URL must not contain userinfo")
+	}
+	if parsed.Hostname() == "" {
+		return errors.New("URL host is required")
+	}
+	if err := newStrictVolcAssetMediaURLSSRFProtection().ValidateURL(trimmed); err != nil {
+		return fmt.Errorf("URL rejected by SSRF policy: %w", err)
+	}
+	return nil
+}
+
+func normalizeVolcAssetSignHost(scheme, host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+			if strings.Contains(h, ":") {
+				return "[" + h + "]"
+			}
+			return h
+		}
+	}
+	return host
+}
+
+// parseVolcAssetEndpoint extracts scheme, host (hostname[:port]), and canonical
+// path from a control-plane base URL. Non-root paths such as /api/v3/ark are
+// normalized to end with a trailing slash (/api/v3/ark/) as required by Ark/Nova.
+func parseVolcAssetEndpoint(baseURL string) (scheme, host, canonicalPath string, err error) {
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return "https", DefaultVolcAssetHost, "/", nil
+	}
+	withScheme := raw
+	if !strings.Contains(raw, "://") {
+		withScheme = "https://" + raw
+	}
+	parsed, parseErr := url.Parse(withScheme)
+	if parseErr != nil {
+		return "", "", "", fmt.Errorf("invalid volc asset endpoint: %w", parseErr)
+	}
+	if parsed.Host == "" {
+		return "", "", "", errors.New("volc asset endpoint host is empty")
+	}
+	p := parsed.Path
+	if p == "" {
+		p = "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if p != "/" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	normalizedScheme := strings.ToLower(parsed.Scheme)
+	return normalizedScheme, normalizeVolcAssetSignHost(normalizedScheme, parsed.Host), p, nil
+}
+
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func hmacSHA256Bytes(key []byte, message string) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(message))
+	return mac.Sum(nil)
+}
+
+// SignVolcAssetRequest signs a Volcengine Ark asset control-plane POST request
+// using V4 HMAC-SHA256. SecretKey is used as raw UTF-8 bytes without base64 decoding.
+func SignVolcAssetRequest(params VolcAssetSignParams) (*VolcAssetSignedRequest, error) {
+	action := strings.TrimSpace(params.Action)
+	if action == "" || !volcAssetActionPattern.MatchString(action) {
+		return nil, fmt.Errorf("invalid volc asset action: %q", params.Action)
+	}
+	version := strings.TrimSpace(params.Version)
+	if version == "" {
+		version = VolcAssetAPIVersion
+	}
+
+	scheme := "https"
+	host := strings.TrimSpace(params.Host)
+	canonicalPath := strings.TrimSpace(params.Path)
+
+	if strings.TrimSpace(params.BaseURL) != "" {
+		parsedScheme, parsedHost, parsedPath, err := parseVolcAssetEndpoint(params.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		scheme = parsedScheme
+		host = parsedHost
+		if canonicalPath == "" {
+			canonicalPath = parsedPath
+		}
+	} else if strings.Contains(host, "://") || strings.Contains(host, "/") {
+		parsedScheme, parsedHost, parsedPath, err := parseVolcAssetEndpoint(host)
+		if err != nil {
+			return nil, err
+		}
+		scheme = parsedScheme
+		host = parsedHost
+		if canonicalPath == "" {
+			canonicalPath = parsedPath
+		}
+	}
+
+	if host == "" {
+		host = DefaultVolcAssetHost
+	}
+	host = normalizeVolcAssetSignHost(scheme, host)
+	if canonicalPath == "" {
+		canonicalPath = "/"
+	}
+	if !strings.HasPrefix(canonicalPath, "/") {
+		canonicalPath = "/" + canonicalPath
+	}
+
+	var bodyBytes []byte
+	if len(params.BodyBytes) > 0 {
+		bodyBytes = params.BodyBytes
+	} else {
+		payload := params.Body
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		var err error
+		bodyBytes, err = common.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal volc asset body: %w", err)
+		}
+	}
+
+	nowUTC := params.Now.UTC()
+	if params.Now.IsZero() {
+		nowUTC = time.Now().UTC()
+	}
+	xDate := nowUTC.Format("20060102T150405Z")
+	dateShort := nowUTC.Format("20060102")
+
+	payloadHash := sha256HexBytes(bodyBytes)
+	queryString := "Action=" + url.QueryEscape(action) + "&Version=" + url.QueryEscape(version)
+	signedHeaders := "content-type;host;x-content-sha256;x-date"
+
+	canonicalRequest := strings.Join([]string{
+		http.MethodPost,
+		canonicalPath,
+		queryString,
+		"content-type:application/json",
+		"host:" + host,
+		"x-content-sha256:" + payloadHash,
+		"x-date:" + xDate,
+		"",
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	credentialScope := dateShort + "/" + VolcAssetRegion + "/" + VolcAssetService + "/request"
+	stringToSign := strings.Join([]string{
+		"HMAC-SHA256",
+		xDate,
+		credentialScope,
+		sha256HexBytes([]byte(canonicalRequest)),
+	}, "\n")
+
+	// Volcengine Ark V4 derives kDate from SecretKey's literal UTF-8 bytes (no base64 decode).
+	kDate := hmacSHA256Bytes([]byte(params.SecretKey), dateShort)
+	kRegion := hmacSHA256Bytes(kDate, VolcAssetRegion)
+	kService := hmacSHA256Bytes(kRegion, VolcAssetService)
+	kSigning := hmacSHA256Bytes(kService, "request")
+	signature := hex.EncodeToString(hmacSHA256Bytes(kSigning, stringToSign))
+
+	authorization := fmt.Sprintf(
+		"HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		params.AccessKeyID,
+		credentialScope,
+		signedHeaders,
+		signature,
+	)
+
+	return &VolcAssetSignedRequest{
+		URL:         fmt.Sprintf("%s://%s%s?%s", scheme, host, canonicalPath, queryString),
+		Host:        host,
+		Path:        canonicalPath,
+		QueryString: queryString,
+		BodyBytes:   bodyBytes,
+		Headers: map[string]string{
+			"Content-Type":     "application/json",
+			"Host":             host,
+			"X-Date":           xDate,
+			"X-Content-Sha256": payloadHash,
+			"Authorization":    authorization,
+		},
+	}, nil
+}
+
+func getVolcAssetHTTPClient() *http.Client {
+	if volcAssetTestHTTPClient != nil {
+		return volcAssetTestHTTPClient
+	}
+	volcAssetStrictClientOnce.Do(func() {
+		netDialer := &net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		strictProtection := newStrictVolcAssetBaseURLSSRFProtection()
+		protectedDialer := &protectedFetchDialer{
+			resolver:    net.DefaultResolver,
+			dialContext: netDialer.DialContext,
+			getProtection: func() (*common.SSRFProtection, bool, error) {
+				return strictProtection, true, nil
+			},
+		}
+		transport := &http.Transport{
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			ForceAttemptHTTP2:     true,
+			DialContext:           protectedDialer.DialContext,
+		}
+		volcAssetStrictClient = &http.Client{
+			Transport: transport,
+			Timeout:   volcAssetHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not allowed for volc asset control-plane requests")
+			},
+		}
+	})
+	return volcAssetStrictClient
+}
+
+func truncateVolcAssetName(name string, maxRunes int) string {
+	if maxRunes <= 0 || name == "" {
+		return name
+	}
+	runes := []rune(name)
+	if len(runes) <= maxRunes {
+		return name
+	}
+	return string(runes[:maxRunes])
+}
+
+// SanitizeVolcAssetErrorMessage strips upstream hostnames, AK/SK values, and
+// internal vendor names before surfacing errors to clients.
+func SanitizeVolcAssetErrorMessage(rawMessage, baseURL, accessKeyID, secretKey string) string {
+	msg := strings.TrimSpace(rawMessage)
+	if msg == "" {
+		return volcAssetGenericUpstreamErrMsg
+	}
+	if secretKey != "" && strings.Contains(msg, secretKey) {
+		return volcAssetGenericUpstreamErrMsg
+	}
+	if accessKeyID != "" && strings.Contains(msg, accessKeyID) {
+		return volcAssetGenericUpstreamErrMsg
+	}
+	if baseURL != "" {
+		if strings.Contains(strings.ToLower(msg), strings.ToLower(strings.TrimSpace(baseURL))) {
+			return volcAssetGenericUpstreamErrMsg
+		}
+		if _, host, _, err := parseVolcAssetEndpoint(baseURL); err == nil && host != "" {
+			hostOnly := host
+			if h, _, splitErr := net.SplitHostPort(host); splitErr == nil && h != "" {
+				hostOnly = h
+			}
+			if strings.Contains(strings.ToLower(msg), strings.ToLower(hostOnly)) {
+				return volcAssetGenericUpstreamErrMsg
+			}
+		}
+	}
+	if volcAssetVendorLeakRe.MatchString(msg) {
+		return volcAssetGenericUpstreamErrMsg
+	}
+	return msg
+}
+
+func normalizeVolcAssetBodyKeys(action string, raw map[string]any) map[string]any {
+	out := make(map[string]any, len(raw))
+	maps.Copy(out, raw)
+
+	assetIDTarget := "Id"
+	if action == "CreateVisualValidateSession" {
+		assetIDTarget = "AssetId"
+	}
+
+	aliases := [][2]string{
+		{"url", "URL"},
+		{"image_url", "URL"},
+		{"name", "Name"},
+		{"group_id", "GroupId"},
+		{"asset_type", "AssetType"},
+		{"id", "Id"},
+		{"asset_id", assetIDTarget},
+		{"byted_token", "BytedToken"},
+		{"callback_url", "CallbackURL"},
+		{"project_name", "ProjectName"},
+		{"page_size", "PageSize"},
+		{"page_number", "PageNumber"},
+		{"cursor", "Cursor"},
+	}
+	for _, pair := range aliases {
+		from, to := pair[0], pair[1]
+		if val, exists := out[from]; exists {
+			if _, hasTarget := out[to]; !hasTarget {
+				out[to] = val
+			}
+			delete(out, from)
+		}
+	}
+	// Strip proxy-only routing/envelope keys before upstream signing.
+	delete(out, "Action")
+	delete(out, "action")
+	delete(out, "Version")
+	delete(out, "version")
+	delete(out, "model")
+	delete(out, "Model")
+	return out
+}
+
+func stringFromBody(body map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if raw, ok := body[k]; ok && raw != nil {
+			if s, ok := raw.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func intFromBody(body map[string]any, key string, fallback int) int {
+	raw, ok := body[key]
+	if !ok || raw == nil {
+		return fallback
+	}
+	switch v := raw.(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func extractListFilterGroupId(body map[string]any) string {
+	if gid := stringFromBody(body, "GroupId"); gid != "" && !strings.EqualFold(gid, "default") {
+		return gid
+	}
+	filterMap, ok := body["Filter"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if gid := stringFromBody(filterMap, "GroupId"); gid != "" && !strings.EqualFold(gid, "default") {
+		return gid
+	}
+	if rawIDs, ok := filterMap["GroupIds"].([]any); ok && len(rawIDs) == 1 {
+		if gid, ok := rawIDs[0].(string); ok {
+			gid = strings.TrimSpace(gid)
+			if gid != "" && !strings.EqualFold(gid, "default") {
+				return gid
+			}
+		}
+	}
+	return ""
+}
+
+func resolveVolcAssetCandidateGroups(c *gin.Context) []string {
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	if usingGroup == "auto" {
+		return GetRequestAutoGroups(c, userGroup)
+	}
+	if usingGroup != "" {
+		return []string{usingGroup}
+	}
+	if userGroup != "" {
+		return []string{userGroup}
+	}
+	return []string{"default"}
+}
+
+func sanitizeVolcAssetErrorCode(rawCode, baseURL, accessKeyID, secretKey string) string {
+	code := strings.TrimSpace(rawCode)
+	if code == "" || len(code) > volcAssetMaxErrorCodeLen || !volcAssetErrorCodeRe.MatchString(code) {
+		return "upstream_asset_error"
+	}
+	if SanitizeVolcAssetErrorMessage(code, baseURL, accessKeyID, secretKey) != code {
+		return "upstream_asset_error"
+	}
+	return code
+}
+
+func volcAssetTokenModelLimitAllows(limit map[string]bool, modelName string) bool {
+	if limit[modelName] {
+		return true
+	}
+	if formatted := ratio_setting.FormatMatchingModelName(modelName); limit[formatted] {
+		return true
+	}
+	return limit[ratio_setting.RoutingMatchModelName(modelName)]
+}
+
+func getVolcAssetTokenModelLimit(c *gin.Context) (map[string]bool, bool, bool) {
+	if c == nil || !common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+		return nil, false, true
+	}
+	rawLimits, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+	if !ok {
+		return nil, true, false
+	}
+	limit, ok := rawLimits.(map[string]bool)
+	if !ok || len(limit) == 0 {
+		return nil, true, false
+	}
+	return limit, true, true
+}
+
+func channelHasAllowedVolcAssetModel(group string, ch *model.Channel, limit map[string]bool) bool {
+	if ch == nil || len(limit) == 0 {
+		return false
+	}
+	for _, rawModel := range ch.GetModels() {
+		m := strings.TrimSpace(rawModel)
+		if m == "" {
+			continue
+		}
+		if volcAssetTokenModelLimitAllows(limit, m) && model.IsChannelEnabledForGroupModel(group, m, ch.Id) {
+			return true
+		}
+	}
+	for allowedModel, permitted := range limit {
+		if !permitted {
+			continue
+		}
+		if model.IsChannelEnabledForGroupModel(group, allowedModel, ch.Id) {
+			return true
+		}
+	}
+	return false
+}
+
+func channelMatchesVolcAssetGroupAndModel(group, modelName string, ch *model.Channel) bool {
+	if ch == nil || ch.Status != common.ChannelStatusEnabled {
+		return false
+	}
+	if !slices.Contains(ch.GetGroups(), group) {
+		return false
+	}
+	if modelName != "" {
+		return model.IsChannelEnabledForGroupModel(group, modelName, ch.Id)
+	}
+	return true
+}
+
+func selectVolcAssetChannel(c *gin.Context, modelName string, requiredDefaultGroup string) (*model.Channel, *model.VolcAssetCredential, *VolcAssetError) {
+	tokenLimit, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
+	if limitEnabled {
+		if !limitValid {
+			return nil, nil, newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access")
+		}
+		if modelName != "" && !volcAssetTokenModelLimitAllows(tokenLimit, modelName) {
+			return nil, nil, newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no access to the requested model")
+		}
+	}
+
+	groups := resolveVolcAssetCandidateGroups(c)
+	if len(groups) == 0 {
+		return nil, nil, newVolcAssetError(http.StatusServiceUnavailable, "no_available_volc_asset_channel", "no available asset channel for the current group")
+	}
+
+	if pin, found, _ := GetChannelConstraints(c).ResolvedPin(); found && pin.Source == taskdto.PinSourceToken {
+		ch, cred, chErr := resolveBoundVolcAssetChannel(pin.ChannelId)
+		if chErr != nil {
+			return nil, nil, chErr
+		}
+		if requiredDefaultGroup != "" && strings.TrimSpace(cred.DefaultGroup) != requiredDefaultGroup {
+			return nil, nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "pinned channel does not match the requested default asset group")
+		}
+		if limitEnabled {
+			permitted := false
+			for _, group := range groups {
+				if modelName != "" {
+					if channelMatchesVolcAssetGroupAndModel(group, modelName, ch) {
+						permitted = true
+						break
+					}
+				} else if channelHasAllowedVolcAssetModel(group, ch, tokenLimit) {
+					permitted = true
+					break
+				}
+			}
+			if !permitted {
+				return nil, nil, newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access on the pinned asset channel")
+			}
+		}
+		return ch, cred, nil
+	}
+
+	creds, err := model.ListAllVolcAssetCredentials()
+	if err != nil {
+		return nil, nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to load asset channel configuration")
+	}
+	if len(creds) == 0 {
+		return nil, nil, newVolcAssetError(http.StatusServiceUnavailable, "no_available_volc_asset_channel", "no asset channel is configured")
+	}
+
+	type candidate struct {
+		channel *model.Channel
+		cred    *model.VolcAssetCredential
+	}
+	loaded := make([]candidate, 0, len(creds))
+	for _, cred := range creds {
+		if cred == nil || cred.ChannelId <= 0 || cred.BaseURL == "" || cred.AccessKeyID == "" || cred.SecretKey == "" {
+			continue
+		}
+		if requiredDefaultGroup != "" && strings.TrimSpace(cred.DefaultGroup) != requiredDefaultGroup {
+			continue
+		}
+		ch, chErr := model.CacheGetChannel(cred.ChannelId)
+		if chErr != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		loaded = append(loaded, candidate{channel: ch, cred: cred})
+	}
+
+	matchedGroupModel := false
+	for _, group := range groups {
+		var best *candidate
+		for i := range loaded {
+			cand := &loaded[i]
+			if !channelMatchesVolcAssetGroupAndModel(group, modelName, cand.channel) {
+				continue
+			}
+			matchedGroupModel = true
+			if limitEnabled && modelName == "" && !channelHasAllowedVolcAssetModel(group, cand.channel, tokenLimit) {
+				continue
+			}
+			if best == nil ||
+				cand.channel.GetPriority() > best.channel.GetPriority() ||
+				(cand.channel.GetPriority() == best.channel.GetPriority() && cand.channel.Id < best.channel.Id) {
+				best = cand
+			}
+		}
+		if best != nil {
+			return best.channel, best.cred, nil
+		}
+	}
+
+	if limitEnabled && matchedGroupModel {
+		return nil, nil, newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access to any eligible asset channel")
+	}
+	return nil, nil, newVolcAssetError(http.StatusServiceUnavailable, "no_available_volc_asset_channel", "no eligible asset channel is available for the requested group or model")
+}
+
+func resolveBoundVolcAssetChannel(channelId int) (*model.Channel, *model.VolcAssetCredential, *VolcAssetError) {
+	ch, err := model.CacheGetChannel(channelId)
+	if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+		return nil, nil, newVolcAssetError(http.StatusBadRequest, "asset_channel_unavailable", "asset channel is unavailable")
+	}
+	cred, err := model.GetVolcAssetCredentialByChannelId(channelId)
+	if err != nil || cred == nil || cred.BaseURL == "" || cred.AccessKeyID == "" || cred.SecretKey == "" {
+		return nil, nil, newVolcAssetError(http.StatusBadRequest, "asset_channel_unavailable", "asset channel credential is unavailable")
+	}
+	return ch, cred, nil
+}
+
+func isChannelAllowedForUserGroups(c *gin.Context, channel *model.Channel, modelName string) bool {
+	if channel == nil {
+		return false
+	}
+	if pin, found, _ := GetChannelConstraints(c).ResolvedPin(); found && pin.Source == taskdto.PinSourceToken && pin.ChannelId != channel.Id {
+		return false
+	}
+	tokenLimit, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
+	if limitEnabled {
+		if !limitValid {
+			return false
+		}
+		if modelName != "" && !volcAssetTokenModelLimitAllows(tokenLimit, modelName) {
+			return false
+		}
+	}
+	for _, group := range resolveVolcAssetCandidateGroups(c) {
+		if !channelMatchesVolcAssetGroupAndModel(group, modelName, channel) {
+			continue
+		}
+		if limitEnabled && modelName == "" && !channelHasAllowedVolcAssetModel(group, channel, tokenLimit) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isVolcAssetNotFoundError(err *VolcAssetError) bool {
+	if err == nil {
+		return false
+	}
+	if err.StatusCode == http.StatusNotFound {
+		return true
+	}
+	lowerCode := strings.ToLower(err.Code)
+	lowerMsg := strings.ToLower(err.Message)
+	return strings.Contains(lowerCode, "notfound") ||
+		strings.Contains(lowerCode, "not_found") ||
+		strings.Contains(lowerMsg, "not found")
+}
+
+func callVolcAssetUpstream(
+	ctx context.Context,
+	cred *model.VolcAssetCredential,
+	action string,
+	version string,
+	body map[string]any,
+) ([]byte, *volcAssetResponseEnvelope, *VolcAssetError) {
+	if cred == nil {
+		return nil, nil, newVolcAssetError(http.StatusBadRequest, "asset_channel_unavailable", "asset channel credential is unavailable")
+	}
+	if !volcAssetSkipBaseURLSSRFForTest {
+		if err := ValidateVolcAssetBaseURL(cred.BaseURL); err != nil {
+			return nil, nil, newVolcAssetError(http.StatusBadGateway, "invalid_asset_endpoint", "upstream asset endpoint configuration is invalid")
+		}
+	}
+
+	payload := make(map[string]any, len(body)+1)
+	maps.Copy(payload, body)
+	if projectName := strings.TrimSpace(cred.ProjectName); projectName != "" {
+		payload["ProjectName"] = projectName
+	}
+
+	signed, err := SignVolcAssetRequest(VolcAssetSignParams{
+		AccessKeyID: cred.AccessKeyID,
+		SecretKey:   cred.SecretKey,
+		BaseURL:     cred.BaseURL,
+		Action:      action,
+		Version:     version,
+		Body:        payload,
+	})
+	if err != nil {
+		return nil, nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_sign_failed", "failed to sign asset request")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, signed.URL, bytes.NewReader(signed.BodyBytes))
+	if err != nil {
+		return nil, nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_request_failed", "failed to build upstream asset request")
+	}
+	req.Host = signed.Host
+	for k, v := range signed.Headers {
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+
+	resp, err := getVolcAssetHTTPClient().Do(req)
+	if err != nil {
+		sanitizedDetail := truncateVolcAssetName(
+			SanitizeVolcAssetErrorMessage(err.Error(), cred.BaseURL, cred.AccessKeyID, cred.SecretKey),
+			volcAssetMaxErrorMessageRunes,
+		)
+		common.SysError(common.LogText("volc_asset upstream connection failed action=%s channel=%d: %s", action, cred.ChannelId, sanitizedDetail))
+		return nil, nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_request_failed", "upstream connection failed")
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, volcAssetMaxResponseBodyBytes+1))
+	if err != nil {
+		return nil, nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_read_failed", "failed to read upstream asset response")
+	}
+	if len(respBytes) > volcAssetMaxResponseBodyBytes {
+		return nil, nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_response_too_large", "upstream asset response exceeded size limit")
+	}
+
+	var envelope volcAssetResponseEnvelope
+	_ = common.Unmarshal(respBytes, &envelope)
+
+	if envelope.ResponseMetadata.Error != nil {
+		upErr := envelope.ResponseMetadata.Error
+		rawCode := strings.TrimSpace(upErr.Code)
+		code := sanitizeVolcAssetErrorCode(rawCode, cred.BaseURL, cred.AccessKeyID, cred.SecretKey)
+		status := mapVolcAssetUpstreamErrorStatus(resp.StatusCode, rawCode)
+		msg := truncateVolcAssetName(
+			SanitizeVolcAssetErrorMessage(upErr.Message, cred.BaseURL, cred.AccessKeyID, cred.SecretKey),
+			volcAssetMaxErrorMessageRunes,
+		)
+		return respBytes, &envelope, newVolcAssetError(status, code, msg)
+	}
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		status := mapVolcAssetUpstreamErrorStatus(resp.StatusCode, "")
+		rawPreview := truncateVolcAssetName(strings.TrimSpace(string(respBytes)), volcAssetMaxErrorMessageRunes)
+		msg := truncateVolcAssetName(
+			SanitizeVolcAssetErrorMessage(rawPreview, cred.BaseURL, cred.AccessKeyID, cred.SecretKey),
+			volcAssetMaxErrorMessageRunes,
+		)
+		return respBytes, &envelope, newVolcAssetError(status, "upstream_asset_error", msg)
+	}
+
+	return respBytes, &envelope, nil
+}
+
+func mapVolcAssetUpstreamErrorStatus(httpStatus int, upstreamCode string) int {
+	lowerCode := strings.ToLower(upstreamCode)
+	if strings.Contains(lowerCode, "notfound") || strings.Contains(lowerCode, "not_found") || httpStatus == http.StatusNotFound {
+		return http.StatusNotFound
+	}
+	if strings.Contains(lowerCode, "invalidparameter") || strings.Contains(lowerCode, "missingparameter") || httpStatus == http.StatusBadRequest {
+		return http.StatusBadRequest
+	}
+	if httpStatus == http.StatusTooManyRequests {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
+func extractResultStringField(envelope *volcAssetResponseEnvelope, keys ...string) string {
+	if envelope == nil {
+		return ""
+	}
+	if envelope.Result != nil {
+		for _, k := range keys {
+			if raw, ok := envelope.Result[k]; ok {
+				if s, ok := raw.(string); ok {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						return trimmed
+					}
+				}
+			}
+		}
+	}
+	for _, k := range keys {
+		switch k {
+		case "Id":
+			if trimmed := strings.TrimSpace(envelope.Id); trimmed != "" {
+				return trimmed
+			}
+		case "Status":
+			if trimmed := strings.TrimSpace(envelope.Status); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func rollbackVolcAssetUpstream(cred *model.VolcAssetCredential, deleteAction, resourceId string) {
+	if cred == nil || resourceId == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), volcAssetRollbackTimeout)
+	defer cancel()
+	_, _, err := callVolcAssetUpstream(ctx, cred, deleteAction, VolcAssetAPIVersion, map[string]any{"Id": resourceId})
+	if err != nil {
+		common.SysError(common.LogText("volc_asset rollback %s failed for resource=%s channel=%d: %s", deleteAction, resourceId, cred.ChannelId, err.Message))
+	}
+}
+
+func buildLocalDeleteResponse(c *gin.Context, action, version, targetId string) ([]byte, *VolcAssetError) {
+	requestId := ""
+	if c != nil {
+		requestId = c.GetString(common.RequestIdKey)
+	}
+	if requestId == "" {
+		requestId = fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	resp := map[string]any{
+		"ResponseMetadata": map[string]any{
+			"RequestId": requestId,
+			"Action":    action,
+			"Version":   version,
+			"Service":   VolcAssetService,
+			"Region":    VolcAssetRegion,
+		},
+		"Result": map[string]any{
+			"Id":      targetId,
+			"Deleted": true,
+		},
+	}
+	data, err := common.Marshal(resp)
+	if err != nil {
+		return nil, newVolcAssetError(http.StatusInternalServerError, "marshal_response_failed", "failed to encode asset delete response")
+	}
+	return data, nil
+}
+
+func buildLocalListResponse(c *gin.Context, action, version string, pageNumber, pageSize int, total int64, items []map[string]any, altKey string) ([]byte, *VolcAssetError) {
+	requestId := ""
+	if c != nil {
+		requestId = c.GetString(common.RequestIdKey)
+	}
+	if requestId == "" {
+		requestId = fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	result := map[string]any{
+		"TotalCount": total,
+		"PageNumber": pageNumber,
+		"PageSize":   pageSize,
+		"Items":      items,
+	}
+	if altKey != "" {
+		result[altKey] = items
+	}
+	resp := map[string]any{
+		"ResponseMetadata": map[string]any{
+			"RequestId": requestId,
+			"Action":    action,
+			"Version":   version,
+			"Service":   VolcAssetService,
+			"Region":    VolcAssetRegion,
+		},
+		"Result": result,
+	}
+	data, err := common.Marshal(resp)
+	if err != nil {
+		return nil, newVolcAssetError(http.StatusInternalServerError, "marshal_response_failed", "failed to encode asset list response")
+	}
+	return data, nil
+}
+
+// ProxyVolcAssetArkAction executes one of the 12 controlled Ark asset actions
+// with tenant isolation, SSRF defense, Shanhai quirks, and main-DB ownership bindings.
+func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte, *VolcAssetError) {
+	action, ok := NormalizeVolcAssetAction(req.Action)
+	if !ok {
+		return nil, newVolcAssetError(http.StatusBadRequest, "unsupported_action", "unsupported Action parameter")
+	}
+	version := strings.TrimSpace(req.Version)
+	if version != VolcAssetAPIVersion {
+		return nil, newVolcAssetError(http.StatusBadRequest, "invalid_version", "Version must be 2024-01-01")
+	}
+
+	userId := c.GetInt("id")
+	if userId <= 0 {
+		return nil, newVolcAssetError(http.StatusUnauthorized, "unauthorized", "user authentication required")
+	}
+	tokenId := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
+	body := normalizeVolcAssetBodyKeys(action, req.Body)
+	ctx := c.Request.Context()
+
+	switch action {
+	case "ListAssets":
+		pageNumber := max(intFromBody(body, "PageNumber", 1), 1)
+		pageSize := intFromBody(body, "PageSize", 50)
+		if pageSize <= 0 {
+			pageSize = 50
+		} else if pageSize > 200 {
+			pageSize = 200
+		}
+		groupId := extractListFilterGroupId(body)
+		rows, total, err := model.ListVolcAssetBindingsByUser(userId, model.VolcAssetResourceTypeAsset, 0, groupId, pageNumber, pageSize)
+		if err != nil {
+			return nil, newVolcAssetError(http.StatusInternalServerError, "list_assets_failed", "failed to list assets")
+		}
+		items := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			status := row.Status
+			if status == "" {
+				status = "Pending"
+			}
+			assetType := row.AssetType
+			if assetType == "" {
+				assetType = "Image"
+			}
+			items = append(items, map[string]any{
+				"Id":         row.ResourceId,
+				"Name":       row.Name,
+				"GroupId":    row.ParentGroupId,
+				"AssetType":  assetType,
+				"Status":     status,
+				"CreateTime": time.Unix(row.CreatedTime, 0).UTC().Format(time.RFC3339),
+				"UpdateTime": time.Unix(row.UpdatedTime, 0).UTC().Format(time.RFC3339),
+			})
+		}
+		return buildLocalListResponse(c, action, version, pageNumber, pageSize, total, items, "Assets")
+
+	case "ListAssetGroups":
+		pageNumber := max(intFromBody(body, "PageNumber", 1), 1)
+		pageSize := intFromBody(body, "PageSize", 50)
+		if pageSize <= 0 {
+			pageSize = 50
+		} else if pageSize > 200 {
+			pageSize = 200
+		}
+		rows, total, err := model.ListVolcAssetBindingsByUser(userId, model.VolcAssetResourceTypeGroup, 0, "", pageNumber, pageSize)
+		if err != nil {
+			return nil, newVolcAssetError(http.StatusInternalServerError, "list_asset_groups_failed", "failed to list asset groups")
+		}
+		items := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			items = append(items, map[string]any{
+				"Id":         row.ResourceId,
+				"Name":       row.Name,
+				"Status":     row.Status,
+				"CreateTime": time.Unix(row.CreatedTime, 0).UTC().Format(time.RFC3339),
+				"UpdateTime": time.Unix(row.UpdatedTime, 0).UTC().Format(time.RFC3339),
+			})
+		}
+		return buildLocalListResponse(c, action, version, pageNumber, pageSize, total, items, "AssetGroups")
+
+	case "CreateAssetGroup":
+		if name := stringFromBody(body, "Name"); name != "" {
+			body["Name"] = truncateVolcAssetName(name, volcAssetMaxNameRunes)
+		}
+		ch, cred, selErr := selectVolcAssetChannel(c, req.Model, "")
+		if selErr != nil {
+			return nil, selErr
+		}
+		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		createdId := extractResultStringField(env, "Id", "GroupId")
+		if createdId == "" {
+			return nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_invalid_response", "upstream did not return asset group Id")
+		}
+		binding := &model.VolcAssetBinding{
+			ResourceType: model.VolcAssetResourceTypeGroup,
+			ResourceId:   createdId,
+			ChannelId:    ch.Id,
+			UserId:       userId,
+			TokenId:      tokenId,
+			Name:         stringFromBody(body, "Name"),
+			Status:       "Active",
+		}
+		if _, err := model.CreateVolcAssetBinding(binding); err != nil {
+			if errors.Is(err, model.ErrVolcAssetOwnershipConflict) {
+				return nil, newVolcAssetError(http.StatusConflict, "asset_group_conflict", "asset group already belongs to another user")
+			}
+			logger.LogError(c, common.LogText("volc_asset failed to persist group binding id=%s channel=%d: %v", createdId, ch.Id, err))
+			rollbackVolcAssetUpstream(cred, "DeleteAssetGroup", createdId)
+			return nil, newVolcAssetError(http.StatusInternalServerError, "persist_asset_group_failed", "failed to save asset group ownership")
+		}
+		return respBytes, nil
+
+	case "GetAssetGroup":
+		targetId := stringFromBody(body, "Id")
+		if targetId == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "missing_parameter", "Id is required")
+		}
+		var cred *model.VolcAssetCredential
+		if strings.EqualFold(targetId, "default") {
+			_, resolvedCred, selErr := selectVolcAssetChannel(c, req.Model, "")
+			if selErr != nil {
+				return nil, selErr
+			}
+			if strings.TrimSpace(resolvedCred.DefaultGroup) == "" {
+				return nil, newVolcAssetError(http.StatusNotFound, "asset_group_not_found", "default asset group is not configured")
+			}
+			body["Id"] = resolvedCred.DefaultGroup
+			cred = resolvedCred
+		} else {
+			isDefault, defErr := model.IsVolcAssetDefaultGroup(targetId)
+			if defErr != nil {
+				return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to verify asset group")
+			}
+			if isDefault {
+				_, resolvedCred, selErr := selectVolcAssetChannel(c, req.Model, targetId)
+				if selErr != nil {
+					if selErr.StatusCode == http.StatusForbidden {
+						return nil, selErr
+					}
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "asset group not found or access denied")
+				}
+				cred = resolvedCred
+			} else {
+				binding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId)
+				if err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "asset group not found or access denied")
+					}
+					return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query asset group")
+				}
+				if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "access to asset group denied")
+				}
+				_, resolvedCred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+				if chErr != nil {
+					return nil, chErr
+				}
+				cred = resolvedCred
+			}
+		}
+		respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		return respBytes, nil
+
+	case "UpdateAssetGroup", "DeleteAssetGroup":
+		targetId := stringFromBody(body, "Id")
+		if targetId == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "missing_parameter", "Id is required")
+		}
+		if strings.EqualFold(targetId, "default") {
+			return nil, newVolcAssetError(http.StatusForbidden, "default_group_protected", "cannot modify or delete the default shared asset group")
+		}
+		isDefault, err := model.IsVolcAssetDefaultGroup(targetId)
+		if err != nil {
+			return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to verify asset group")
+		}
+		if isDefault {
+			return nil, newVolcAssetError(http.StatusForbidden, "default_group_protected", "cannot modify or delete the default shared asset group")
+		}
+
+		binding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "asset group not found or access denied")
+			}
+			return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query asset group")
+		}
+		if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
+			return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "access to asset group denied")
+		}
+		_, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+		if chErr != nil {
+			if action == "DeleteAssetGroup" {
+				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
+					_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+					return buildLocalDeleteResponse(c, action, version, targetId)
+				}
+			}
+			return nil, chErr
+		}
+
+		if action == "UpdateAssetGroup" {
+			if name := stringFromBody(body, "Name"); name != "" {
+				body["Name"] = truncateVolcAssetName(name, volcAssetMaxNameRunes)
+			}
+			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+			if upErr != nil {
+				return nil, upErr
+			}
+			if name := stringFromBody(body, "Name"); name != "" {
+				_ = model.UpdateVolcAssetBindingMetadata(model.VolcAssetResourceTypeGroup, targetId, userId, map[string]any{"name": name})
+			}
+			return respBytes, nil
+		}
+
+		respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			if isVolcAssetNotFoundError(upErr) {
+				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
+				_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+			}
+			return nil, upErr
+		}
+		_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
+		_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+		return respBytes, nil
+
+	case "CreateAsset":
+		mediaURL := stringFromBody(body, "URL")
+		if err := ValidateVolcAssetMediaURL(mediaURL); err != nil {
+			return nil, newVolcAssetError(http.StatusBadRequest, "invalid_media_url", "URL is not allowed by SSRF policy")
+		}
+		body["URL"] = mediaURL
+		if name := stringFromBody(body, "Name"); name != "" {
+			body["Name"] = truncateVolcAssetName(name, volcAssetMaxNameRunes)
+		}
+		assetType := stringFromBody(body, "AssetType")
+		if assetType == "" {
+			assetType = "Image"
+		}
+		if utf8.RuneCountInString(assetType) > volcAssetMaxAssetTypeRunes || len(assetType) > volcAssetMaxAssetTypeRunes {
+			return nil, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "AssetType exceeds maximum length")
+		}
+
+		var ch *model.Channel
+		var cred *model.VolcAssetCredential
+		groupId := stringFromBody(body, "GroupId")
+		if groupId == "" || strings.EqualFold(groupId, "default") {
+			var selErr *VolcAssetError
+			ch, cred, selErr = selectVolcAssetChannel(c, req.Model, "")
+			if selErr != nil {
+				return nil, selErr
+			}
+			if strings.TrimSpace(cred.DefaultGroup) == "" {
+				return nil, newVolcAssetError(http.StatusBadRequest, "default_group_not_configured", "channel default asset group is not configured")
+			}
+			groupId = strings.TrimSpace(cred.DefaultGroup)
+			body["GroupId"] = groupId
+		} else {
+			isDefault, err := model.IsVolcAssetDefaultGroup(groupId)
+			if err != nil {
+				return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to verify asset group")
+			}
+			if isDefault {
+				var selErr *VolcAssetError
+				ch, cred, selErr = selectVolcAssetChannel(c, req.Model, groupId)
+				if selErr != nil {
+					return nil, selErr
+				}
+			} else {
+				groupBinding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, groupId)
+				if err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "asset group not found or access denied")
+					}
+					return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query asset group")
+				}
+				if groupBinding.UserId != userId || groupBinding.Status == model.VolcAssetBindingStatusDeleted {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "access to asset group denied")
+				}
+				var chErr *VolcAssetError
+				ch, cred, chErr = resolveBoundVolcAssetChannel(groupBinding.ChannelId)
+				if chErr != nil {
+					return nil, chErr
+				}
+				if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "asset group channel is not allowed for the requested group or model")
+				}
+			}
+		}
+
+		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		createdId := extractResultStringField(env, "Id", "AssetId")
+		if createdId == "" {
+			return nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_invalid_response", "upstream did not return asset Id")
+		}
+		status := extractResultStringField(env, "Status")
+		if status == "" {
+			status = "Processing"
+		}
+		binding := &model.VolcAssetBinding{
+			ResourceType:  model.VolcAssetResourceTypeAsset,
+			ResourceId:    createdId,
+			ChannelId:     ch.Id,
+			UserId:        userId,
+			TokenId:       tokenId,
+			ParentGroupId: groupId,
+			Name:          stringFromBody(body, "Name"),
+			AssetType:     assetType,
+			Status:        status,
+		}
+		if _, err := model.CreateVolcAssetBinding(binding); err != nil {
+			if errors.Is(err, model.ErrVolcAssetOwnershipConflict) {
+				return nil, newVolcAssetError(http.StatusConflict, "asset_conflict", "asset already belongs to another user")
+			}
+			logger.LogError(c, common.LogText("volc_asset failed to persist asset binding id=%s channel=%d: %v", createdId, ch.Id, err))
+			rollbackVolcAssetUpstream(cred, "DeleteAsset", createdId)
+			return nil, newVolcAssetError(http.StatusInternalServerError, "persist_asset_failed", "failed to save asset ownership")
+		}
+		return respBytes, nil
+
+	case "GetAsset", "UpdateAsset", "DeleteAsset":
+		targetId := stringFromBody(body, "Id")
+		if targetId == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "missing_parameter", "Id is required")
+		}
+		binding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, newVolcAssetError(http.StatusForbidden, "asset_forbidden", "asset not found or access denied")
+			}
+			return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query asset")
+		}
+		if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
+			return nil, newVolcAssetError(http.StatusForbidden, "asset_forbidden", "access to asset denied")
+		}
+		_, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+		if chErr != nil {
+			if action == "DeleteAsset" {
+				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+					return buildLocalDeleteResponse(c, action, version, targetId)
+				}
+			}
+			return nil, chErr
+		}
+
+		if action == "UpdateAsset" {
+			if name := stringFromBody(body, "Name"); name != "" {
+				body["Name"] = truncateVolcAssetName(name, volcAssetMaxNameRunes)
+			}
+			if newGroupId := stringFromBody(body, "GroupId"); newGroupId != "" && newGroupId != binding.ParentGroupId && newGroupId != strings.TrimSpace(cred.DefaultGroup) {
+				gb, gErr := model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, newGroupId)
+				if gErr != nil || gb.UserId != userId || gb.ChannelId != binding.ChannelId || gb.Status == model.VolcAssetBindingStatusDeleted {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "target asset group is not owned on the same channel")
+				}
+			}
+			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+			if upErr != nil {
+				return nil, upErr
+			}
+			updates := map[string]any{}
+			if name := stringFromBody(body, "Name"); name != "" {
+				updates["name"] = name
+			}
+			if newGroupId := stringFromBody(body, "GroupId"); newGroupId != "" {
+				updates["parent_group_id"] = newGroupId
+			}
+			if len(updates) > 0 {
+				_ = model.UpdateVolcAssetBindingMetadata(model.VolcAssetResourceTypeAsset, targetId, userId, updates)
+			}
+			return respBytes, nil
+		}
+
+		if action == "DeleteAsset" {
+			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+			if upErr != nil {
+				if isVolcAssetNotFoundError(upErr) {
+					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+				}
+				return nil, upErr
+			}
+			_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+			return respBytes, nil
+		}
+
+		// GetAsset
+		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		if status := extractResultStringField(env, "Status"); status != "" {
+			_ = model.UpdateVolcAssetBindingStatus(model.VolcAssetResourceTypeAsset, targetId, userId, status)
+		}
+		return respBytes, nil
+
+	case "CreateVisualValidateSession":
+		if cb := stringFromBody(body, "CallbackURL"); cb != "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "callback_url_not_allowed", "external CallbackURL is not allowed")
+		}
+		delete(body, "CallbackURL")
+
+		var ch *model.Channel
+		var cred *model.VolcAssetCredential
+		assetId := stringFromBody(body, "AssetId")
+		if assetId != "" {
+			assetBinding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeAsset, assetId)
+			if err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_forbidden", "asset not found or access denied")
+				}
+				return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query asset")
+			}
+			if assetBinding.UserId != userId || assetBinding.Status == model.VolcAssetBindingStatusDeleted {
+				return nil, newVolcAssetError(http.StatusForbidden, "asset_forbidden", "access to asset denied")
+			}
+			var chErr *VolcAssetError
+			ch, cred, chErr = resolveBoundVolcAssetChannel(assetBinding.ChannelId)
+			if chErr != nil {
+				return nil, chErr
+			}
+			if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+				return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "asset channel is not allowed for the requested group or model")
+			}
+		} else {
+			var selErr *VolcAssetError
+			ch, cred, selErr = selectVolcAssetChannel(c, req.Model, "")
+			if selErr != nil {
+				return nil, selErr
+			}
+		}
+
+		if strings.EqualFold(strings.TrimSpace(cred.ProviderFlavor), model.VolcAssetProviderFlavorShanhai) {
+			delete(body, "AssetId")
+		}
+
+		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		bytedToken := extractResultStringField(env, "BytedToken")
+		if bytedToken == "" {
+			return nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_invalid_response", "upstream did not return BytedToken")
+		}
+		sessionKey := sha256HexBytes([]byte(bytedToken))
+		sessionBinding := &model.VolcAssetBinding{
+			ResourceType:  model.VolcAssetResourceTypeSession,
+			ResourceId:    sessionKey,
+			ChannelId:     ch.Id,
+			UserId:        userId,
+			TokenId:       tokenId,
+			ParentGroupId: assetId,
+			Status:        "Pending",
+		}
+		if _, err := model.CreateVolcAssetBinding(sessionBinding); err != nil {
+			if errors.Is(err, model.ErrVolcAssetOwnershipConflict) {
+				return nil, newVolcAssetError(http.StatusConflict, "session_conflict", "validation session already belongs to another user")
+			}
+			logger.LogError(c, common.LogText("volc_asset failed to persist validate session channel=%d: %v", ch.Id, err))
+			return nil, newVolcAssetError(http.StatusInternalServerError, "persist_session_failed", "failed to save validation session ownership")
+		}
+		return respBytes, nil
+
+	case "GetVisualValidateResult":
+		bytedToken := stringFromBody(body, "BytedToken")
+		if bytedToken == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "missing_parameter", "BytedToken is required")
+		}
+		sessionKey := sha256HexBytes([]byte(bytedToken))
+		sessionBinding, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeSession, sessionKey)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, newVolcAssetError(http.StatusForbidden, "session_forbidden", "validation session not found or access denied")
+			}
+			return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to query validation session")
+		}
+		if sessionBinding.UserId != userId || sessionBinding.Status == model.VolcAssetBindingStatusDeleted {
+			return nil, newVolcAssetError(http.StatusForbidden, "session_forbidden", "access to validation session denied")
+		}
+		_, cred, chErr := resolveBoundVolcAssetChannel(sessionBinding.ChannelId)
+		if chErr != nil {
+			return nil, chErr
+		}
+
+		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
+		if upErr != nil {
+			return nil, upErr
+		}
+		if status := extractResultStringField(env, "Status"); status != "" {
+			_ = model.UpdateVolcAssetBindingStatus(model.VolcAssetResourceTypeSession, sessionKey, userId, status)
+		}
+		// If liveness verification minted a dedicated GroupId, bind it to the
+		// caller on the exact same channel so subsequent CreateAsset calls succeed.
+		// Never bind a shared DefaultGroup to an individual user.
+		if resultGroupId := extractResultStringField(env, "GroupId"); resultGroupId != "" && resultGroupId != strings.TrimSpace(cred.DefaultGroup) {
+			isDefault, defErr := model.IsVolcAssetDefaultGroup(resultGroupId)
+			if defErr != nil {
+				logger.LogError(c, common.LogText("volc_asset failed to verify liveness group id=%s channel=%d: %v", resultGroupId, sessionBinding.ChannelId, defErr))
+				return nil, newVolcAssetError(http.StatusInternalServerError, "persist_asset_group_failed", "failed to save asset group ownership")
+			}
+			if !isDefault {
+				if _, bindErr := model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+					ResourceType: model.VolcAssetResourceTypeGroup,
+					ResourceId:   resultGroupId,
+					ChannelId:    sessionBinding.ChannelId,
+					UserId:       userId,
+					TokenId:      tokenId,
+					Name:         "LivenessFace",
+					Status:       "Active",
+				}); bindErr != nil {
+					if errors.Is(bindErr, model.ErrVolcAssetOwnershipConflict) {
+						return nil, newVolcAssetError(http.StatusConflict, "asset_group_conflict", "asset group already belongs to another user")
+					}
+					logger.LogError(c, common.LogText("volc_asset failed to persist liveness group binding id=%s channel=%d: %v", resultGroupId, sessionBinding.ChannelId, bindErr))
+					return nil, newVolcAssetError(http.StatusInternalServerError, "persist_asset_group_failed", "failed to save asset group ownership")
+				}
+			}
+		}
+		return respBytes, nil
+	}
+
+	return nil, newVolcAssetError(http.StatusBadRequest, "unsupported_action", "unsupported Action parameter")
+}
+
+// TestVolcAssetCredential verifies connectivity and V4 signature against the
+// configured (or temporary unsaved form) VolcAsset endpoint using a read-only
+// ListAssetGroups(PageSize=1) call.
+func TestVolcAssetCredential(
+	ctx context.Context,
+	channelId int,
+	override *VolcAssetCredentialTestOverride,
+) (*VolcAssetCredentialTestResult, error) {
+	saved, savedErr := model.GetVolcAssetCredentialByChannelId(channelId)
+	if savedErr != nil && !errors.Is(savedErr, gorm.ErrRecordNotFound) {
+		return nil, savedErr
+	}
+
+	var cred model.VolcAssetCredential
+	if override != nil && (strings.TrimSpace(override.BaseURL) != "" || strings.TrimSpace(override.AccessKeyID) != "" || strings.TrimSpace(override.SecretKey) != "") {
+		cred = model.VolcAssetCredential{
+			ChannelId:      channelId,
+			BaseURL:        strings.TrimSpace(override.BaseURL),
+			AccessKeyID:    strings.TrimSpace(override.AccessKeyID),
+			SecretKey:      strings.TrimSpace(override.SecretKey),
+			ProjectName:    strings.TrimSpace(override.ProjectName),
+			DefaultGroup:   strings.TrimSpace(override.DefaultGroup),
+			ProviderFlavor: strings.ToLower(strings.TrimSpace(override.ProviderFlavor)),
+		}
+		if len(cred.BaseURL) > 255 {
+			return nil, ErrVolcAssetInvalidBaseURL
+		}
+		if !volcAssetSkipBaseURLSSRFForTest {
+			if err := ValidateVolcAssetBaseURL(cred.BaseURL); err != nil {
+				return nil, ErrVolcAssetInvalidBaseURL
+			}
+		} else if cred.BaseURL == "" {
+			return nil, ErrVolcAssetInvalidBaseURL
+		}
+		if cred.AccessKeyID == "" {
+			return nil, ErrVolcAssetAccessKeyRequired
+		}
+		if len(cred.AccessKeyID) > 255 ||
+			utf8.RuneCountInString(cred.ProjectName) > 128 ||
+			utf8.RuneCountInString(cred.DefaultGroup) > 128 {
+			return nil, ErrVolcAssetInvalidParameters
+		}
+		switch cred.ProviderFlavor {
+		case "", model.VolcAssetProviderFlavorVolcengine, model.VolcAssetProviderFlavorShanhai:
+		default:
+			return nil, ErrVolcAssetInvalidProviderFlavor
+		}
+		if cred.SecretKey == "" && saved != nil {
+			if model.NormalizeVolcAssetBaseURLForCompare(cred.BaseURL) != model.NormalizeVolcAssetBaseURLForCompare(saved.BaseURL) ||
+				cred.AccessKeyID != strings.TrimSpace(saved.AccessKeyID) {
+				return nil, model.ErrVolcAssetSecretRequiredOnChange
+			}
+			cred.SecretKey = saved.SecretKey
+		}
+	} else {
+		if saved == nil {
+			return nil, ErrVolcAssetNotConfigured
+		}
+		cred = *saved
+		if !volcAssetSkipBaseURLSSRFForTest {
+			if err := ValidateVolcAssetBaseURL(cred.BaseURL); err != nil {
+				return nil, ErrVolcAssetInvalidBaseURL
+			}
+		}
+	}
+
+	if cred.AccessKeyID == "" {
+		return nil, ErrVolcAssetAccessKeyRequired
+	}
+	if cred.SecretKey == "" {
+		return nil, model.ErrVolcAssetSecretKeyMissing
+	}
+
+	start := time.Now()
+	_, _, upErr := callVolcAssetUpstream(ctx, &cred, "ListAssetGroups", VolcAssetAPIVersion, map[string]any{
+		"Filter": map[string]any{
+			"GroupType": "AIGC",
+		},
+		"PageNumber": 1,
+		"PageSize":   1,
+	})
+	latencyMS := time.Since(start).Milliseconds()
+	if upErr != nil {
+		return &VolcAssetCredentialTestResult{
+			OK:        false,
+			LatencyMS: latencyMS,
+			Message:   upErr.Message,
+		}, nil
+	}
+	return &VolcAssetCredentialTestResult{
+		OK:        true,
+		LatencyMS: latencyMS,
+		Message:   "VolcAsset connectivity verified",
+	}, nil
+}

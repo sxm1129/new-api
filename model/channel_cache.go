@@ -140,8 +140,7 @@ func GetCandidateChannels(
 	channels, _ := filterCandidateIDs(group2model2channels[group][modelName], modelName, filters)
 
 	// If no channels found, try to find channels with the normalized model name.
-	if len(channels) == 0 {
-		normalizedModel := ratio_setting.RoutingMatchModelName(modelName)
+	if normalizedModel := ratio_setting.RoutingMatchModelName(modelName); len(channels) == 0 && normalizedModel != "" && normalizedModel != modelName {
 		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], modelName, filters)
 	}
 
@@ -149,6 +148,7 @@ func GetCandidateChannels(
 		return nil, nil
 	}
 
+	excluding := false
 	if len(excludeChannelIDs) > 0 {
 		filtered := make([]int, 0, len(channels))
 		for _, channelID := range channels {
@@ -158,6 +158,7 @@ func GetCandidateChannels(
 		}
 		if len(filtered) > 0 {
 			channels = filtered
+			excluding = true
 		}
 	}
 
@@ -184,16 +185,28 @@ func GetCandidateChannels(
 		return cmp.Compare(b, a)
 	})
 
-	retry = max(0, min(retry, len(sortedUniquePriorities)-1))
-	targetPriority := sortedUniquePriorities[retry]
+	var targetPriority int64
+	if excluding {
+		// Previously attempted channels are already excluded (or may have been
+		// auto-disabled mid-retry), so always pick the highest remaining tier.
+		targetPriority = sortedUniquePriorities[0]
+	} else {
+		retry = max(0, min(retry, len(sortedUniquePriorities)-1))
+		targetPriority = sortedUniquePriorities[retry]
+	}
 
 	targetChannels := make([]*Channel, 0, len(channels))
+	seenIDs := make(map[int]struct{}, len(channels))
 	for _, channelID := range channels {
+		if _, ok := seenIDs[channelID]; ok {
+			continue
+		}
 		channel, ok := channelsIDM[channelID]
 		if !ok {
 			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelID)
 		}
 		if channel.GetPriority() == targetPriority {
+			seenIDs[channelID] = struct{}{}
 			targetChannels = append(targetChannels, channel)
 		}
 	}

@@ -181,9 +181,15 @@ func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError
 	}
 	ch, err := model.CacheGetChannel(pin.ChannelId)
 	if err != nil {
+		if pin.Source == dto.PinSourceVolcAsset {
+			return service.TaskErrorWrapperLocal(err, "asset_channel_unavailable", http.StatusBadRequest)
+		}
 		return service.TaskErrorWrapperLocal(err, "origin_task_channel_disabled", http.StatusBadRequest)
 	}
 	if ch.Status != common.ChannelStatusEnabled {
+		if pin.Source == dto.PinSourceVolcAsset {
+			return service.TaskErrorWrapperLocal(errors.New("the channel of the referenced asset is disabled"), "asset_channel_unavailable", http.StatusBadRequest)
+		}
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "origin_task_channel_disabled", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
@@ -376,6 +382,39 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	requestBody, apiErr := requestplugin.TaskEgress(c, info, requestBody)
 	if apiErr != nil {
 		return nil, requestplugin.TaskError(apiErr)
+	}
+	if requestBody != nil {
+		var validateErr error
+		switch rb := requestBody.(type) {
+		case *bytes.Buffer:
+			validateErr = middleware.ValidateOutboundVolcAssetsReader(c, bytes.NewReader(rb.Bytes()))
+		case common.ReplayableBody:
+			reader, readErr := rb.NewReader()
+			if readErr != nil {
+				return nil, service.TaskErrorWrapperLocal(readErr, "read_request_body_failed", http.StatusBadRequest)
+			}
+			validateErr = middleware.ValidateOutboundVolcAssetsReader(c, reader)
+			_ = reader.Close()
+		case io.ReadSeeker:
+			pos, seekErr := rb.Seek(0, io.SeekCurrent)
+			if seekErr != nil {
+				return nil, service.TaskErrorWrapperLocal(seekErr, "read_request_body_failed", http.StatusBadRequest)
+			}
+			validateErr = middleware.ValidateOutboundVolcAssetsReader(c, rb)
+			if _, resetErr := rb.Seek(pos, io.SeekStart); resetErr != nil {
+				return nil, service.TaskErrorWrapperLocal(resetErr, "read_request_body_failed", http.StatusBadRequest)
+			}
+		default:
+			outboundRaw, readErr := io.ReadAll(requestBody)
+			if readErr != nil {
+				return nil, service.TaskErrorWrapperLocal(readErr, "read_request_body_failed", http.StatusBadRequest)
+			}
+			requestBody = bytes.NewReader(outboundRaw)
+			validateErr = middleware.ValidateOutboundVolcAssets(c, outboundRaw)
+		}
+		if validateErr != nil {
+			return nil, service.TaskErrorWrapperLocal(validateErr, "volc_asset_unverified", http.StatusForbidden)
+		}
 	}
 
 	// 9. 发送请求

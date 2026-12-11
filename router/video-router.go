@@ -14,6 +14,7 @@ func SetVideoRouter(router *gin.Engine) {
 	videoSharedRouter.Use(middleware.SystemPerformanceCheck())
 	videoSharedRouter.POST(
 		"/video/generations",
+		middleware.ResolveVolcAssetAffinity(),
 		middleware.PinTaskPluginEndpoint(),
 		middleware.TaskPluginEndpointOnly(middleware.ModelRequestRateLimit()),
 		middleware.PrepareTaskPluginEndpoint(),
@@ -23,11 +24,18 @@ func SetVideoRouter(router *gin.Engine) {
 		},
 	)
 
+	volcAssetRouter := router.Group("/v1")
+	volcAssetRouter.Use(middleware.RouteTag("relay"))
+	volcAssetRouter.Use(globalAPIRateLimit(), middleware.TokenAuth(), middleware.SystemPerformanceCheck())
+	{
+		volcAssetRouter.POST("/video/assets/ark", controller.ProxyVolcAssetArk)
+	}
+
 	videoV1Router := router.Group("/v1")
 	videoV1Router.Use(middleware.RouteTag("relay"))
-	videoV1Router.Use(middleware.TokenAuth(), middleware.Distribute())
+	videoV1Router.Use(middleware.TokenAuth())
 	{
-		videoV1Router.GET("/video/generations/:task_id", controller.RelayTaskFetch)
-		videoV1Router.POST("/videos/:video_id/remix", controller.RelayTask)
+		videoV1Router.GET("/video/generations/:task_id", middleware.Distribute(), controller.RelayTaskFetch)
+		videoV1Router.POST("/videos/:video_id/remix", middleware.ResolveVolcAssetAffinity(), middleware.Distribute(), controller.RelayTask)
 	}
 }

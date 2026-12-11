@@ -1,0 +1,496 @@
+const VIDEO_MODELS = ["wan3.0-video"];
+const ALLOWED_RESOLUTIONS = ["480P", "720P", "1080P"];
+const MAX_VIDEO_SECONDS = 30;
+const DEFAULT_VIDEO_SECONDS = 5;
+const DEFAULT_VIDEO_RESOLUTION = "720P";
+const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024;
+
+export const meta = {
+  apiVersion: 1,
+  key: "shanhai-wan",
+  name: "Shanhai Wan",
+  description: {
+    en: "Shanhai Nova OpenAPI Wan 3.0 video generation",
+    zh: "山海 Nova OpenAPI Wan 3.0 视频生成",
+  },
+  version: "1.0.0",
+  author: { name: "QuantumNous" },
+  baseUrl: "https://nova.shanhaix.com",
+  models: VIDEO_MODELS,
+  fetchMode: "per_task",
+  protocols: ["openai_video"],
+  usageSchema: {
+    seconds: {
+      type: "number",
+      unit: "second",
+      description: { en: "Video generation unit price", zh: "视频生成单价" },
+    },
+    resolution: {
+      enum: ALLOWED_RESOLUTIONS,
+      enumLabels: {
+        "480P": { en: "480P", zh: "480P" },
+        "720P": { en: "720P", zh: "720P" },
+        "1080P": { en: "1080P", zh: "1080P" },
+      },
+      description: { en: "Output video resolution", zh: "输出视频分辨率" },
+    },
+  },
+};
+
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function plainObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function isFileRefObject(value) {
+  return Boolean(plainObject(value) && typeof value.__fileRef === "string" && value.__fileRef.trim());
+}
+
+function resolveOpenApiBase(baseUrl) {
+  const base = trimmed(baseUrl || meta.baseUrl).replace(/\/+$/, "");
+  if (base.endsWith("/open/v1")) return base;
+  const stripped = base.replace(/\/api\/v3(?:\/contents\/generations\/tasks)?$/i, "").replace(/\/+$/, "");
+  return stripped + "/open/v1";
+}
+
+function toMediaRef(value) {
+  if (isFileRefObject(value)) return value;
+  if (typeof value === "string") return value.trim();
+  const obj = plainObject(value);
+  if (!obj) return "";
+  if (typeof obj.url === "string" && obj.url.trim()) return obj.url.trim();
+  if (isFileRefObject(obj.url)) return obj.url;
+  const nested = plainObject(obj.image_url) || plainObject(obj.video_url) || plainObject(obj.audio_url);
+  if (nested) {
+    if (typeof nested.url === "string" && nested.url.trim()) return nested.url.trim();
+    if (isFileRefObject(nested.url)) return nested.url;
+  }
+  return "";
+}
+
+function pushUniqueRef(arr, ref) {
+  if (!ref) return;
+  for (const item of arr) {
+    if (typeof item === "string" && typeof ref === "string" && item === ref) return;
+    if (isFileRefObject(item) && isFileRefObject(ref) && item.__fileRef === ref.__fileRef) return;
+  }
+  arr.push(ref);
+}
+
+function pickFirstDefined(list) {
+  for (const val of list) {
+    if (val !== undefined && val !== null && val !== "") return val;
+  }
+  return undefined;
+}
+
+function parseRequestedDuration(req) {
+  const paramsObj = plainObject(req.parameters) || {};
+  const raw = pickFirstDefined([req.duration, req.duration_seconds, req.seconds, paramsObj.duration, paramsObj.duration_seconds]);
+  if (raw === undefined) return { provided: false, value: null, reserveSeconds: DEFAULT_VIDEO_SECONDS };
+  if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) {
+    throw new Error("duration must be -1 or an integer between 1 and " + MAX_VIDEO_SECONDS);
+  }
+  const num = Number(raw);
+  if (!Number.isInteger(num)) {
+    throw new Error("duration must be -1 or an integer between 1 and " + MAX_VIDEO_SECONDS);
+  }
+  if (num === -1) {
+    // Vendor-chosen duration: reserve maximum allowed length and settle on completion.
+    return { provided: true, value: -1, reserveSeconds: MAX_VIDEO_SECONDS };
+  }
+  if (num < 1 || num > MAX_VIDEO_SECONDS) {
+    throw new Error("duration must be -1 or an integer between 1 and " + MAX_VIDEO_SECONDS);
+  }
+  return { provided: true, value: num, reserveSeconds: num };
+}
+
+function hasReferenceVideos(req) {
+  const inputObj = plainObject(req.input) || {};
+  const directVideos = [req.video, req.video_url, req.input_video]
+    .concat(Array.isArray(req.refVideos) ? req.refVideos : [])
+    .concat(Array.isArray(req.reference_videos) ? req.reference_videos : [])
+    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : []);
+  for (const item of directVideos) {
+    if (toMediaRef(item)) return true;
+  }
+  if (Array.isArray(req.content)) {
+    for (const item of req.content) {
+      const part = plainObject(item);
+      if (part && part.type === "video_url" && toMediaRef(part.video_url !== undefined ? part.video_url : part.url)) {
+        return true;
+      }
+    }
+  }
+  const rawInputMedia = inputObj.media || req.media;
+  if (Array.isArray(rawInputMedia)) {
+    for (const item of rawInputMedia) {
+      const part = plainObject(item);
+      if (!part || !toMediaRef(part.url)) continue;
+      const t = trimmed(part.type).toLowerCase();
+      if (t === "reference_video" || t === "video") return true;
+    }
+  }
+  return false;
+}
+
+function parseRequestedResolution(req) {
+  const paramsObj = plainObject(req.parameters) || {};
+  const raw = pickFirstDefined([req.resolution, paramsObj.resolution]);
+  if (raw === undefined) return { provided: false, value: DEFAULT_VIDEO_RESOLUTION };
+  const upper = trimmed(String(raw)).toUpperCase();
+  if (!ALLOWED_RESOLUTIONS.includes(upper)) {
+    throw new Error("Unsupported resolution '" + upper + "'; expected 480P, 720P, or 1080P");
+  }
+  return { provided: true, value: upper };
+}
+
+function extractPrompt(req) {
+  const direct = trimmed(req.prompt);
+  if (direct) return direct;
+  const inputObj = plainObject(req.input);
+  if (inputObj && trimmed(inputObj.prompt)) return trimmed(inputObj.prompt);
+  if (trimmed(req.text)) return trimmed(req.text);
+  if (Array.isArray(req.content)) {
+    const parts = [];
+    for (const item of req.content) {
+      const part = plainObject(item);
+      if (part && part.type === "text" && trimmed(part.text)) parts.push(trimmed(part.text));
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return "";
+}
+
+export function buildSubmitRequest(ctx) {
+  const req = plainObject(ctx.requestBody) || {};
+  const paramsObj = plainObject(req.parameters) || {};
+  const inputObj = plainObject(req.input) || {};
+  const prompt = extractPrompt(req);
+
+  const durationInfo = parseRequestedDuration(req);
+  const resInfo = parseRequestedResolution(req);
+
+  const firstFrameCandidate = pickFirstDefined([
+    req.firstFrame,
+    req.first_frame,
+    req.first_frame_url,
+    req.first_frame_image,
+    req.image_url,
+    req.image,
+    req.input_reference,
+    inputObj.img_url,
+    inputObj.image_url,
+  ]);
+  const lastFrameCandidate = pickFirstDefined([req.lastFrame, req.last_frame, req.last_frame_url, req.last_frame_image, req.end_frame]);
+
+  let firstFrame = toMediaRef(firstFrameCandidate);
+  let lastFrame = toMediaRef(lastFrameCandidate);
+  const refImages = [];
+  const refVideos = [];
+  const refAudios = [];
+
+  const rawRefImages = req.refImages || req.ref_images || req.reference_images || req.images;
+  if (Array.isArray(rawRefImages)) {
+    for (const item of rawRefImages) pushUniqueRef(refImages, toMediaRef(item));
+  }
+
+  const rawRefVideos = [req.video, req.video_url, req.input_video]
+    .concat(Array.isArray(req.refVideos) ? req.refVideos : [])
+    .concat(Array.isArray(req.reference_videos) ? req.reference_videos : [])
+    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : []);
+  for (const item of rawRefVideos) pushUniqueRef(refVideos, toMediaRef(item));
+
+  const rawRefAudios = [req.audio_url, typeof req.audio === "string" ? req.audio : "", req.reference_audio]
+    .concat(Array.isArray(req.refAudios) ? req.refAudios : [])
+    .concat(Array.isArray(req.reference_audios) ? req.reference_audios : []);
+  for (const item of rawRefAudios) pushUniqueRef(refAudios, toMediaRef(item));
+
+  if (Array.isArray(req.content)) {
+    for (const item of req.content) {
+      const part = plainObject(item);
+      if (!part) continue;
+      if (part.type === "image_url") {
+        const u = toMediaRef(part.image_url !== undefined ? part.image_url : part.url);
+        if (!u) continue;
+        if (part.role === "last_frame" || part.role === "end_frame") {
+          if (!lastFrame) lastFrame = u;
+        } else if (part.role === "reference_image") {
+          pushUniqueRef(refImages, u);
+        } else if (!firstFrame) {
+          firstFrame = u;
+        } else {
+          pushUniqueRef(refImages, u);
+        }
+      } else if (part.type === "video_url") {
+        pushUniqueRef(refVideos, toMediaRef(part.video_url !== undefined ? part.video_url : part.url));
+      } else if (part.type === "audio_url") {
+        pushUniqueRef(refAudios, toMediaRef(part.audio_url !== undefined ? part.audio_url : part.url));
+      }
+    }
+  }
+
+  const rawInputMedia = inputObj.media || req.media;
+  if (Array.isArray(rawInputMedia)) {
+    for (const item of rawInputMedia) {
+      const part = plainObject(item);
+      if (!part) continue;
+      const u = toMediaRef(part.url);
+      if (!u) continue;
+      const t = trimmed(part.type).toLowerCase();
+      if (t === "first_frame" && !firstFrame) firstFrame = u;
+      else if ((t === "last_frame" || t === "end_frame") && !lastFrame) lastFrame = u;
+      else if (t === "reference_video" || t === "video") pushUniqueRef(refVideos, u);
+      else if (t === "reference_audio" || t === "audio") pushUniqueRef(refAudios, u);
+      else pushUniqueRef(refImages, u);
+    }
+  }
+
+  const hasMedia = Boolean(firstFrame || lastFrame || refImages.length || refVideos.length || refAudios.length);
+  if (!prompt && !hasMedia) {
+    throw new Error("prompt is required");
+  }
+
+  const body = {
+    model: trimmed(ctx.upstreamModel || ctx.model),
+  };
+  if (prompt) body.prompt = prompt;
+
+  const ratio = pickFirstDefined([req.ratio, req.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio]);
+  if (ratio !== undefined) body.ratio = trimmed(String(ratio));
+  if (resInfo.provided) body.resolution = resInfo.value;
+  if (durationInfo.provided) body.duration = String(durationInfo.value);
+
+  if (firstFrame) body.firstFrame = firstFrame;
+  if (lastFrame) body.lastFrame = lastFrame;
+  if (refImages.length > 0) body.refImages = refImages;
+  if (refVideos.length > 0) body.refVideos = refVideos;
+  if (refAudios.length > 0) body.refAudios = refAudios;
+
+  if (req.generateAudio !== undefined) {
+    body.generateAudio = Boolean(req.generateAudio);
+  } else if (req.generate_audio !== undefined || paramsObj.generate_audio !== undefined) {
+    body.generateAudio = Boolean(req.generate_audio !== undefined ? req.generate_audio : paramsObj.generate_audio);
+  } else if (typeof req.audio === "boolean" || typeof paramsObj.audio === "boolean") {
+    body.generateAudio = Boolean(typeof req.audio === "boolean" ? req.audio : paramsObj.audio);
+  }
+
+  const headers = {
+    "Content-Type": "application/json",
+    "Idempotency-Key": utils.uuid(),
+  };
+  if (trimmed(ctx.apiKey)) headers.Authorization = "Bearer " + trimmed(ctx.apiKey);
+
+  return {
+    url: resolveOpenApiBase(ctx.baseUrl) + "/videos/generations",
+    method: "POST",
+    headers: headers,
+    body: body,
+    action: hasMedia ? "image_to_video" : "text_to_video",
+  };
+}
+
+export function parseSubmitResponse(_ctx, resp) {
+  const body = plainObject(resp && resp.body) || {};
+  const data = plainObject(body.data) || {};
+  const taskId = trimmed(body.id || body.task_id || data.id || data.task_id);
+  if (!taskId) {
+    const errObj = plainObject(body.error);
+    const msg = trimmed((errObj && errObj.message) || body.message || data.message) || "Shanhai Wan response missing task id";
+    throw new Error(msg);
+  }
+  return {
+    taskId: taskId,
+    taskData: body,
+  };
+}
+
+export function buildQueryRequest(ctx) {
+  const headers = {};
+  if (trimmed(ctx.apiKey)) headers.Authorization = "Bearer " + trimmed(ctx.apiKey);
+  return {
+    url: resolveOpenApiBase(ctx.baseUrl) + "/videos/generations/" + encodeURIComponent(trimmed(ctx.taskId)),
+    method: "GET",
+    headers: headers,
+  };
+}
+
+function extractVideoUrl(payload) {
+  const obj = plainObject(payload) || {};
+  const data = plainObject(obj.data) || {};
+  const content = plainObject(obj.content) || plainObject(data.content) || {};
+  const output = plainObject(obj.output) || plainObject(data.output) || {};
+  const candidates = [
+    content.video_url,
+    content.videoUrl,
+    data.video_url,
+    data.videoUrl,
+    data.url,
+    output.video_url,
+    output.videoUrl,
+    obj.video_url,
+    obj.videoUrl,
+    obj.result_url,
+    obj.url,
+  ];
+  for (const cand of candidates) {
+    const s = trimmed(cand);
+    if (/^https?:\/\/\S+$/i.test(s)) return s;
+  }
+  return "";
+}
+
+export function parseTaskResult(_ctx, body) {
+  const obj = plainObject(body) || {};
+  const data = plainObject(obj.data) || {};
+  const status = trimmed(obj.status || data.status).toLowerCase();
+  const errObj = plainObject(obj.error) || plainObject(data.error);
+  const failReason = trimmed((errObj && errObj.message) || obj.failure_reason || data.failure_reason || obj.fail_reason || data.fail_reason);
+  const videoUrl = extractVideoUrl(obj);
+
+  if (status === "failed" || status === "failure" || status === "error" || status === "cancelled" || status === "canceled" || status === "expired") {
+    return { status: "FAILURE", reason: failReason || "Shanhai Wan video generation failed" };
+  }
+  if (status === "succeeded" || status === "completed" || status === "success") {
+    if (!videoUrl) return { status: "UNKNOWN", reason: "upstream reported success without output url" };
+    return { status: "SUCCESS", progress: "100%", url: videoUrl };
+  }
+  if (status === "queued" || status === "pending" || status === "submitted") {
+    return { status: "QUEUED" };
+  }
+  if (status === "processing" || status === "running" || status === "in_progress") {
+    const res = { status: "IN_PROGRESS" };
+    const prog = Number(obj.progress !== undefined ? obj.progress : data.progress);
+    if (Number.isFinite(prog) && prog > 0 && prog < 100) res.progress = Math.floor(prog) + "%";
+    return res;
+  }
+  return { status: "UNKNOWN", reason: "unrecognized status: " + status };
+}
+
+export function extractUsage(ctx) {
+  const req = plainObject(ctx.requestBody) || {};
+  const durationInfo = parseRequestedDuration(req);
+  const resInfo = parseRequestedResolution(req);
+  // Reference videos can expand billable duration; reserve max length and settle on completion.
+  const seconds = hasReferenceVideos(req) ? MAX_VIDEO_SECONDS : durationInfo.reserveSeconds;
+  return {
+    seconds: seconds,
+    resolution: resInfo.value,
+  };
+}
+
+export function extractUsageOnComplete(_task, _taskResult, body) {
+  const obj = plainObject(body) || {};
+  const data = plainObject(obj.data) || {};
+  const metaObj = plainObject(obj.metadata) || plainObject(data.metadata) || {};
+  const facts = {};
+
+  const durCandidates = [obj.duration, obj.duration_seconds, data.duration, data.duration_seconds, metaObj.duration, metaObj.duration_seconds];
+  for (const cand of durCandidates) {
+    const n = Number(cand);
+    if (Number.isFinite(n) && n > 0 && n <= MAX_VIDEO_SECONDS) {
+      facts.seconds = n;
+      break;
+    }
+  }
+
+  const resCandidates = [obj.resolution, data.resolution, metaObj.resolution];
+  for (const cand of resCandidates) {
+    const upper = trimmed(String(cand || "")).toUpperCase();
+    if (ALLOWED_RESOLUTIONS.includes(upper)) {
+      facts.resolution = upper;
+      break;
+    }
+  }
+  return facts;
+}
+
+export function listArtifacts(task) {
+  if (!task || task.status !== "SUCCESS") return [];
+  const url = extractVideoUrl(task.data);
+  if (!url) return [];
+  return [{ key: "video", type: "video", mimeType: "video/mp4" }];
+}
+
+export function buildContentRequest(ctx) {
+  if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
+  const url = extractVideoUrl(ctx.data !== undefined ? ctx.data : ctx.task && ctx.task.data);
+  if (!url) throw new Error("video artifact is unavailable");
+  return {
+    url: url,
+    method: (ctx.clientRequest && ctx.clientRequest.method) || "GET",
+    credentialless: true,
+  };
+}
+
+export const protocols = {
+  openai_video: {
+    decodeRequest: function (ctx) {
+      const model = trimmed(ctx.model);
+      if (!model) throw new Error("model is required");
+      let req = {};
+      if (ctx.body && ctx.body.kind === "json") {
+        req = plainObject(ctx.body.value);
+        if (!req) throw new Error("request body must be an object");
+      } else if (ctx.body && ctx.body.kind === "multipart") {
+        const fields = ctx.body.fields || {};
+        for (const name of Object.keys(fields)) {
+          if (fields[name].length > 1) throw new Error(name + " must be provided once");
+          req[name] = fields[name][0];
+        }
+        for (const file of ctx.body.files || []) {
+          if (file.field === "input_reference" || file.field === "image" || file.field === "first_frame") {
+            const mimeType = trimmed(file.mimeType).toLowerCase();
+            req.firstFrame = {
+              __fileRef: file.ref,
+              encoding: "dataUrl",
+              mimeType: /^image\/[a-z0-9.+-]+$/.test(mimeType) ? mimeType : "image/png",
+              maxBytes: MAX_INPUT_IMAGE_BYTES,
+            };
+          } else {
+            throw new Error(file.field + " is not supported");
+          }
+        }
+      } else {
+        throw new Error("JSON or multipart body required");
+      }
+
+      const requestBody = Object.assign({}, req, { model: model });
+      parseRequestedDuration(requestBody);
+      parseRequestedResolution(requestBody);
+      return {
+        kind: "submit",
+        model: model,
+        action: "text_to_video",
+        requestBody: requestBody,
+      };
+    },
+    render: function (_ctx, task) {
+      const statuses = {
+        NOT_START: "queued",
+        SUBMITTED: "queued",
+        QUEUED: "queued",
+        IN_PROGRESS: "in_progress",
+        SUCCESS: "completed",
+        FAILURE: "failed",
+      };
+      const output = {
+        id: task.task_id,
+        object: "video",
+        model: (task.properties && task.properties.origin_model_name) || "",
+        status: statuses[task.status] || "unknown",
+        progress: Number(String(task.progress || "0").replace("%", "")) || 0,
+        created_at: Number(task.created_at || 0),
+      };
+      const completedAt = Number(task.finished_at || task.updated_at || 0);
+      if (completedAt > 0) output.completed_at = completedAt;
+      if (task.status === "FAILURE") {
+        output.error = { code: "video_generation_failed", message: task.fail_reason || "The video generation task failed." };
+      }
+      return output;
+    },
+  },
+};

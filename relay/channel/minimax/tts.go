@@ -2,13 +2,13 @@ package minimax
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -118,7 +118,7 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 
 	// Parse response
 	var minimaxResp MiniMaxTTSResponse
-	if unmarshalErr := json.Unmarshal(body, &minimaxResp); unmarshalErr != nil {
+	if unmarshalErr := common.Unmarshal(body, &minimaxResp); unmarshalErr != nil {
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("failed to unmarshal minimax TTS response: %w", unmarshalErr),
 			types.ErrorCodeBadResponseBody,
@@ -157,16 +157,30 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 			)
 		}
 
-		// Determine content type - default to mp3
-		contentType := "audio/mpeg"
+		// Determine content type from requested audio format
+		audioFormat := ""
+		if info != nil {
+			if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq != nil {
+				audioFormat = strings.ToLower(strings.TrimSpace(audioReq.ResponseFormat))
+			}
+		}
+		contentType := getContentTypeByFormat(audioFormat)
 
 		c.Data(http.StatusOK, contentType, audioData)
 	}
 
+	totalTokens := 0
+	if minimaxResp.ExtraInfo.UsageCharacters > 0 {
+		clamped, clamp := common.QuotaFromFloatChecked(float64(minimaxResp.ExtraInfo.UsageCharacters))
+		if clamp != nil && info != nil && info.QuotaClamp == nil {
+			info.QuotaClamp = clamp
+		}
+		totalTokens = clamped
+	}
 	usage = &dto.Usage{
 		PromptTokens:     info.GetEstimatePromptTokens(),
 		CompletionTokens: 0,
-		TotalTokens:      int(minimaxResp.ExtraInfo.UsageCharacters),
+		TotalTokens:      totalTokens,
 	}
 
 	return usage, nil

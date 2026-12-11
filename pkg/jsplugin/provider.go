@@ -1037,11 +1037,13 @@ func (e *UpstreamError) Error() string {
 }
 
 // ConvertedResponse is a convertResponse result: the body the client gets
-// and its content type, or the Next request of a chain with the State the
-// next call reads. Tools are the tool calls the response counts.
+// and its content type (plus optional response headers), or the Next request
+// of a chain with the State the next call reads. Tools are the tool calls the
+// response counts.
 type ConvertedResponse struct {
 	Body        []byte
 	ContentType string
+	Headers     map[string]string
 	Next        *ConvertedRequest
 	State       json.RawMessage
 	Tools       map[string]int
@@ -1084,7 +1086,7 @@ func (p *LoadedPlugin) CallConvertResponse(ctx context.Context, hookCtx HookCont
 	const subject = "convertResponse result"
 	object, err := resultObject(result, subject)
 	if err == nil {
-		err = allowMembers(object, subject, "body", "bodyBase64", "contentType", "error", "next", "state", "tools")
+		err = allowMembers(object, subject, "body", "bodyBase64", "contentType", "headers", "error", "next", "state", "tools")
 	}
 	var upstreamErr *UpstreamError
 	if err == nil {
@@ -1124,7 +1126,7 @@ func decodeConvertedResponse(object map[string]any, text json.RawMessage) (Conve
 		return ConvertedResponse{}, err
 	}
 	if next, exists := object["next"]; exists && next != nil {
-		for _, name := range []string{"body", "bodyBase64", "contentType"} {
+		for _, name := range []string{"body", "bodyBase64", "contentType", "headers"} {
 			if object[name] != nil {
 				return ConvertedResponse{}, fmt.Errorf("%s with next has no %s", subject, name)
 			}
@@ -1143,10 +1145,14 @@ func decodeConvertedResponse(object map[string]any, text json.RawMessage) (Conve
 	if err != nil {
 		return ConvertedResponse{}, err
 	}
+	headers, err := responseHeadersMember(object, "headers", subject)
+	if err != nil {
+		return ConvertedResponse{}, err
+	}
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	return ConvertedResponse{Body: body, ContentType: contentType, Tools: tools}, nil
+	return ConvertedResponse{Body: body, ContentType: contentType, Headers: headers, Tools: tools}, nil
 }
 
 // decodeNextRequest reads the next request and state of a chain result;
@@ -1802,6 +1808,26 @@ func requestHeadersMember(object map[string]any, name, subject string) (map[stri
 		return nil, fmt.Errorf("%s %s: %v", strings.TrimSpace(subject), name, err)
 	}
 	return headers, nil
+}
+
+func responseHeadersMember(object map[string]any, name, subject string) (map[string]string, error) {
+	headers, err := stringMapMember(object, name, subject)
+	if err != nil || len(headers) == 0 {
+		return nil, err
+	}
+	if err = ValidateRequestHeaders(headers); err != nil {
+		return nil, fmt.Errorf("%s %s: %v", strings.TrimSpace(subject), name, err)
+	}
+	normalized := make(map[string]string, len(headers))
+	for key, value := range headers {
+		trimmed := strings.TrimSpace(key)
+		switch strings.ToLower(trimmed) {
+		case "content-type", "content-encoding", "proxy-authenticate", "set-cookie":
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", strings.TrimSpace(subject), name, trimmed)
+		}
+		normalized[trimmed] = value
+	}
+	return normalized, nil
 }
 
 func queryMember(object map[string]any, name, subject string) (map[string]string, error) {

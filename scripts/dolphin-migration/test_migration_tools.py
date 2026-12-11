@@ -1,0 +1,1760 @@
+"""Comprehensive pytest suite for DolphinLitePark -> new-api migration tools.
+
+SECURITY: Uses ONLY synthetic fake test secrets (e.g. `sk-test-xxx`, `AK-TEST-xxx`).
+Zero real production credentials appear anywhere in this test suite.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+MIGRATION_DIR = Path(__file__).resolve().parent
+if str(MIGRATION_DIR) not in sys.path:
+    sys.path.insert(0, str(MIGRATION_DIR))
+
+import import_channels as ic
+import sync_pricing as sp
+
+SSOT_PATH = MIGRATION_DIR / "canonical_models.yaml"
+RECONCILE_SQL_PATH = MIGRATION_DIR / "reconcile_cost.sql"
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Synthetic Fixtures (100% fake credentials)
+# ---------------------------------------------------------------------------
+
+
+def make_fake_secrets_for_ssot(ssot: dict[str, Any]) -> dict[str, ic.ProviderSecret]:
+    providers = sorted({ch["provider_code"] for ch in ssot["channels"]})
+    secrets: dict[str, ic.ProviderSecret] = {}
+    for idx, prov in enumerate(providers, start=1):
+        secrets[prov] = ic.ProviderSecret(
+            api_key=f"sk-test-fakekey-{idx:02d}-{prov}-SECRETVALUE",
+            volc_asset_access_key_id=f"AK-TEST-FAKE-{idx:02d}-{prov}",
+            volc_asset_secret_key=f"SK-TEST-FAKE-{idx:02d}-{prov}-SUPERSECRET",
+        )
+    return secrets
+
+
+def make_complete_pricing_snapshot(ssot: dict[str, Any], currency: str = "CNY") -> dict[str, Any]:
+    """Generate a valid synthetic pricing snapshot covering 100% of SSOT canonical models."""
+    models_map: dict[str, Any] = {}
+    for model_name, meta in ssot["models"].items():
+        topology = meta["topology"]
+        modality = meta["modality"]
+        if topology == "relay":
+            if modality == "text":
+                models_map[model_name] = {
+                    "pricing_unit": "token",
+                    "input_per_1m": "7.3",
+                    "output_per_1m": "29.2",
+                    "cache_read_per_1m": "0.73",
+                }
+            elif modality == "embedding":
+                models_map[model_name] = {
+                    "pricing_unit": "token",
+                    "input_per_1m": "0.73",
+                    "output_per_1m": "0",
+                }
+            elif modality == "image":
+                models_map[model_name] = {
+                    "pricing_unit": "image",
+                    "unit_price": "0.365",
+                }
+            elif modality == "audio_tts":
+                models_map[model_name] = {
+                    "pricing_unit": "audio_char",
+                    "per_10k_chars": "0.73",
+                }
+            elif modality == "audio_asr":
+                models_map[model_name] = {
+                    "pricing_unit": "audio_second",
+                    "per_second": "0.0002",
+                }
+            else:
+                raise AssertionError(f"unexpected relay modality: {modality}")
+        else:
+            plugins = meta.get("task_plugins") or []
+            if modality == "image":
+                if "doubao" in plugins and meta.get("doubao_has_lower_image_tier", True):
+                    models_map[model_name] = {
+                        "unit_price_up_to_1_5k": "0.146",
+                        "unit_price_above_1_5k": "0.292",
+                        "unit_price": "0.292",
+                        "input_image_price": "0.073",
+                    }
+                elif "doubao" in plugins:
+                    models_map[model_name] = {
+                        "unit_price": "0.292",
+                    }
+                elif any(p in plugins for p in ("linkmodel", "visionular", "qihu360-media")):
+                    models_map[model_name] = {
+                        "quality_prices": {"1K": "0.365", "2K": "0.73", "4K": "1.46"},
+                    }
+                else:
+                    models_map[model_name] = {"unit_price": "0.219"}
+            elif modality == "video":
+                if "doubao" in plugins:
+                    if meta.get("doubao_has_video_input", True):
+                        models_map[model_name] = {
+                            "per_1m_tokens": "73.0",
+                            "video_input_per_1m_tokens": "36.5",
+                        }
+                    else:
+                        models_map[model_name] = {
+                            "per_1m_tokens": "73.0",
+                        }
+                elif meta.get("resolutions"):
+                    models_map[model_name] = {
+                        "resolution_prices": {
+                            res: str(Decimal("0.73") * (i + 1))
+                            for i, res in enumerate(meta["resolutions"])
+                        }
+                    }
+                else:
+                    models_map[model_name] = {"per_second": "0.73"}
+            elif modality in ("3d", "document"):
+                models_map[model_name] = {"unit_price": "1.46"}
+            else:
+                raise AssertionError(f"unexpected task modality: {modality}")
+
+    return {
+        "source": "pytest_synthetic_pg_snapshot",
+        "currency": currency,
+        "fx_usd_cny": 7.3,
+        "models": models_map,
+    }
+
+
+def make_minimal_ssot() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "reasoning_suffix_blacklist": {
+            "thinking_model_blacklist": ["MiniMax-H3-Max"],
+            "effort_tail_model_ids": ["qwen-max", "MiniMax-H3-Max"],
+        },
+        "override_templates": {},
+        "models": {
+            "qwen-max": {
+                "visibility": "public_plaza",
+                "topology": "relay",
+                "modality": "text",
+                "legacy_lf_names": ["lf/qwen-max"],
+            },
+            "gemini-nano-banana-3": {
+                "visibility": "public_plaza",
+                "topology": "relay",
+                "modality": "image",
+                "allowed_channel_types": [24],
+                "legacy_lf_names": ["lf/gemini-nano-banana-3"],
+            },
+            "gemini-3.1-flash-image-preview": {
+                "visibility": "public_plaza",
+                "topology": "task_plugin",
+                "modality": "image",
+                "task_plugins": ["visionular", "qihu360-media"],
+                "legacy_lf_names": ["lf/gemini-3.1-flash-image-preview"],
+            },
+            "gpt-image-2": {
+                "visibility": "public_plaza",
+                "topology": "task_plugin",
+                "modality": "image",
+                "task_plugins": ["linkmodel", "visionular", "qihu360-media"],
+                "legacy_lf_names": ["lf/gpt-image-2"],
+            },
+            "MiniMax-H3": {
+                "visibility": "public_plaza",
+                "topology": "task_plugin",
+                "modality": "video",
+                "task_plugins": ["hailuo", "qihu360-media"],
+                "resolutions": ["768P", "2K"],
+                "legacy_lf_names": ["lf/minimax-h3"],
+            },
+            "minimax-h3-image": {
+                "visibility": "public_plaza",
+                "topology": "relay",
+                "modality": "image",
+                "relay_plugins": ["h100-cluster"],
+                "legacy_lf_names": ["lf/minimax-h3-image"],
+            },
+            "wan2.7-videoedit": {
+                "visibility": "internal_only",
+                "topology": "task_plugin",
+                "modality": "video",
+                "task_plugins": ["alibaba"],
+                "resolutions": ["720P", "1080P"],
+                "legacy_lf_names": ["lf/wan2.7-videoedit"],
+            },
+            "doubao-seed-2.1-lite": {
+                "visibility": "authorized_only",
+                "topology": "relay",
+                "modality": "text",
+                "legacy_lf_names": ["lf/doubao-seed-2.1-lite"],
+            },
+        },
+        "channels": [
+            {
+                "name": "test-openai",
+                "provider_code": "p1",
+                "type": 1,
+                "base_url": "https://api.example.com/v1",
+                "tag": "dlp:p1",
+                "group": "default,authorized,internal",
+                "cost_multiplier": 0.45,
+                "weight": 100,
+                "is_primary_balance_channel": True,
+                "remark": "ok",
+                "models": ["qwen-max"],
+                "model_mapping": {},
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. SSOT Completeness, Contract Alignment & Zero-Secret Security Audit
+# ---------------------------------------------------------------------------
+
+
+def test_ssot_validates_cleanly_and_matches_locked_contract() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    secrets = make_fake_secrets_for_ssot(ssot)
+    plans = ic.build_and_validate_channel_plans(ssot, secrets, require_secrets=True)
+
+    # All 25 active upstream providers covered; 9 disabled archived providers excluded.
+    providers = {p.provider_code for p in plans}
+    assert len(providers) == 25
+    archived = set(ssot["metadata"]["disabled_archived_providers"])
+    assert len(archived) == 9
+    assert providers.isdisjoint(archived)
+
+    # Every canonical model is served by at least one channel, and all 117 LF primary entries map in.
+    served_models = {m for p in plans for m in p.models}
+    assert served_models == set(ssot["models"].keys())
+    legacy_lf = {
+        lf_name
+        for meta in ssot["models"].values()
+        for lf_name in (meta.get("legacy_lf_names") or [])
+    }
+    assert len(legacy_lf) == 117
+
+    # Exact locked case-sensitive canonical model names.
+    locked_models = {
+        "MiniMax-H3",
+        "MiniMax-H3-Highspeed",
+        "MiniMax-H3-Lite",
+        "MiniMax-H3-Max",
+        "minimax-h3-image",
+        "minimax-h3-image-highspeed",
+        "wan3.0-video",
+        "doubao-seedance-2.0",
+        "doubao-seedance-2.0-fast",
+        "doubao-seedance-2.0-mini",
+        "doubao-seedance-2.5",
+        "doubao-seedance-2.5-flash",
+        "doubao-seedance-1.0-pro",
+        "doubao-seedance-1.0-pro-fast",
+        "doubao-seedream-5.5",
+        "doubao-seedream-5.0-pro",
+        "doubao-seedream-5.0-flash",
+        "doubao-seedream-5.0",
+        "doubao-seedream-4.5",
+        "doubao-seedream-4.0",
+        "gpt-image-2",
+        "gemini-3-pro-image-preview",
+        "gemini-3.1-flash-image-preview",
+        "gemini-3-pro-image-preview-edit",
+        "gemini-nano-banana-3",
+        "tripo-h3.1",
+        "tripo-p1.0",
+        "claude-opus-4.7",
+    }
+    assert locked_models.issubset(served_models)
+
+    # Gemini(24) serves ONLY gemini-nano-banana-3 among image models.
+    gemini_ch = next(p for p in plans if p.channel_type == ic.CHANNEL_TYPE_GEMINI)
+    gemini_image_models = [m for m in gemini_ch.models if ssot["models"][m]["modality"] == "image"]
+    assert gemini_image_models == ["gemini-nano-banana-3"]
+
+    # Visibility isolation: internal_only & authorized_only models never leak to `default`.
+    for p in plans:
+        if "wan2.7-videoedit" in p.models:
+            assert p.group == "internal"
+        if "doubao-seed-2.1-lite" in p.models:
+            assert p.group == "authorized,internal"
+
+    # Secondary sub-channels automatically set skip_balance_sync=True.
+    by_tag: dict[str, list[ic.ChannelPlan]] = {}
+    for p in plans:
+        by_tag.setdefault(p.tag, []).append(p)
+    for tag, sub in by_tag.items():
+        if len(sub) > 1:
+            primaries = [p for p in sub if not p.settings.get("skip_balance_sync", False)]
+            secondaries = [p for p in sub if p.settings.get("skip_balance_sync") is True]
+            assert len(primaries) == 1, f"tag {tag} must have exactly 1 primary balance channel"
+            assert len(secondaries) == len(sub) - 1
+
+    # VolcAsset credentials exist ONLY on shanhai-seedance & volcengine-yutao and NEVER in settings/setting.
+    volc_channels = [p.name for p in plans if p.volc_asset_payload is not None]
+    assert sorted(volc_channels) == ["dlp-shanhai-seedance", "dlp-volcengine-yutao"]
+    for p in plans:
+        assert "volc_asset" not in p.settings
+        assert "secret_key" not in p.settings
+        assert "access_key_id" not in p.settings
+
+
+def test_zero_plaintext_secrets_in_migration_directory() -> None:
+    """Guardrail: ensure no real API key / AK / SK patterns were ever committed in scripts/dolphin-migration/."""
+    real_secret_patterns = [
+        re.compile(r"sk-[A-Za-z0-9]{20,}"),
+        re.compile(r"sk-api-[A-Za-z0-9_-]{20,}"),
+        re.compile(r"ark-[0-9a-f]{8}-[0-9a-f]{4}-"),
+        re.compile(r"nova_sk_[0-9a-f]{20,}"),
+        re.compile(r"fk\d{6,}\.[A-Za-z0-9]{15,}"),
+        re.compile(r"AQ\.[A-Za-z0-9_-]{20,}"),
+        re.compile(r"AKLT[A-Za-z0-9]{20,}"),
+        re.compile(r"\b[0-9a-f]{64}\b"),
+    ]
+    for path in sorted(MIGRATION_DIR.iterdir()):
+        if not path.is_file() or path.name.startswith("."):
+            continue
+        content = path.read_text(encoding="utf-8")
+        for pat in real_secret_patterns:
+            matches = pat.findall(content)
+            # Filter out obvious fake markers like sk-test-...
+            real_hits = [m for m in matches if not m.startswith(("sk-test-", "AK-TEST-", "SK-TEST-"))]
+            assert not real_hits, f"Potential plaintext secret detected in {path.name}: {real_hits}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Base URL Cleaning & Discrete Priority Ladder
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "channel_type", "expected"),
+    [
+        ("https://api.covect.ai/v1", 1, "https://api.covect.ai"),
+        ("https://api.covect.ai/v1/", 1, "https://api.covect.ai"),
+        ("https://api.360.cn/v1", 60, "https://api.360.cn"),
+        ("https://www.tokenfoundryx.com/V1/", 60, "https://www.tokenfoundryx.com"),
+        ("https://ark.cn-beijing.volces.com/api/v3", 45, "https://ark.cn-beijing.volces.com"),
+        ("https://nova.shanhaix.com/api/v3/", 54, "https://nova.shanhaix.com"),
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", 17, "https://dashscope.aliyuncs.com"),
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1/", 17, "https://dashscope.aliyuncs.com"),
+        ("https://api.minimaxi.com/", 35, "https://api.minimaxi.com"),
+        ("https://guigu.aiapbot.com/", 24, "https://guigu.aiapbot.com"),
+        ("https://api-auroraai.visionular.cn/", 61, "https://api-auroraai.visionular.cn"),
+        ("http://117.148.167.104:18888/", 61, "http://117.148.167.104:18888"),
+    ],
+)
+def test_normalize_base_url(raw_url: str, channel_type: int, expected: str) -> None:
+    assert ic.normalize_base_url(raw_url, channel_type) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "ftp://api.example.com",
+        "https://user:pass@api.example.com/v1",
+        "https://api.example.com/v1?key=abc",
+        "https://api.example.com/v1#frag",
+    ],
+)
+def test_normalize_base_url_rejects_invalid_urls(bad_url: str) -> None:
+    with pytest.raises(ic.ValidationError):
+        ic.normalize_base_url(bad_url, 1)
+
+
+@pytest.mark.parametrize(
+    ("k_val", "expected_priority"),
+    [
+        (0.33, 700),
+        (0.35, 650),  # IEEE-754 float trap: 0.35 / 0.05 == 6.999999999999999
+        (0.39, 650),
+        (0.40, 600),
+        (0.45, 550),
+        (0.50, 500),
+        (0.55, 450),  # IEEE-754 float trap
+        (0.60, 400),  # IEEE-754 float trap
+        (0.70, 300),  # IEEE-754 float trap
+        (0.85, 150),
+        (0.95, 50),
+        (1.00, 10),
+        (1.02, 10),
+        (1.50, 10),
+    ],
+)
+def test_discrete_priority_ladder_exact_decimal(k_val: float, expected_priority: int) -> None:
+    assert ic.compute_discrete_priority(k_val) == expected_priority
+
+
+def test_invalid_weight_and_cost_multiplier_rejected() -> None:
+    ssot = make_minimal_ssot()
+    ssot["channels"][0]["weight"] = 50
+    with pytest.raises(ic.ValidationError, match="weight"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    ssot = make_minimal_ssot()
+    ssot["channels"][0]["cost_multiplier"] = 0
+    with pytest.raises(ic.ValidationError, match="cost_multiplier"):
+        ic.build_and_validate_channel_plans(ssot)
+
+
+# ---------------------------------------------------------------------------
+# 3. Mutual Exclusion, Cross-Layer Pollution, Cycle Detection & Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_models_blocked_on_same_tag_and_same_api_key() -> None:
+    # Same tag overlap
+    ssot = make_minimal_ssot()
+    ssot["channels"].append(
+        {
+            **ssot["channels"][0],
+            "name": "test-openai-dup",
+            "cost_multiplier": 0.60,
+            "is_primary_balance_channel": False,
+        }
+    )
+    with pytest.raises(ic.ValidationError, match="overlapping model"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # Different tags/providers but SAME physical API key -> still blocked!
+    ssot2 = make_minimal_ssot()
+    ssot2["channels"].append(
+        {
+            **ssot2["channels"][0],
+            "name": "test-openai-same-key",
+            "provider_code": "p2",
+            "tag": "dlp:p2",
+            "cost_multiplier": 0.60,
+        }
+    )
+    shared_secrets = {
+        "p1": ic.ProviderSecret(api_key="sk-test-shared-key-0001"),
+        "p2": ic.ProviderSecret(api_key="sk-test-shared-key-0001"),
+    }
+    with pytest.raises(ic.ValidationError, match="overlapping model"):
+        ic.build_and_validate_channel_plans(ssot2, shared_secrets, require_secrets=True)
+
+
+def test_cross_layer_pollution_blocked() -> None:
+    # 1. TaskPlugin Gemini image model on Gemini(24) -> BLOCKED
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "bad-gemini-image",
+            "provider_code": "g1",
+            "type": 24,
+            "base_url": "https://guigu.aiapbot.com",
+            "tag": "dlp:g1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.90,
+            "weight": 100,
+            "models": ["gemini-3.1-flash-image-preview"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="cross-layer pollution"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # 2. TaskPlugin gpt-image-2 on plugin-less NewAPI(60) -> BLOCKED
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "bad-newapi-image",
+            "provider_code": "n1",
+            "type": 60,
+            "base_url": "https://api.example.com/v1",
+            "tag": "dlp:n1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.77,
+            "weight": 100,
+            "models": ["gpt-image-2"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="cross-layer pollution"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # 3. Hailuo MiniMax-H3 on Ali(17) -> BLOCKED
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "bad-ali-hailuo",
+            "provider_code": "a1",
+            "type": 17,
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "tag": "dlp:a1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.92,
+            "weight": 100,
+            "models": ["MiniMax-H3"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="cross-layer pollution"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # 4. Relay-only gemini-nano-banana-3 on linkmodel(61) -> BLOCKED
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "bad-linkmodel-nano3",
+            "provider_code": "l1",
+            "type": 61,
+            "task_plugin_key": "linkmodel",
+            "base_url": "https://api.linkmodel.ai",
+            "tag": "dlp:l1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.82,
+            "weight": 100,
+            "models": ["gemini-nano-banana-3"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="cross-layer pollution"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # 5. minimax-h3-image allowed on BOTH MiniMax(35) and h100-cluster(61) meta.relay
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "ok-minimax-img",
+            "provider_code": "m1",
+            "type": 35,
+            "base_url": "https://api.minimaxi.com/",
+            "tag": "dlp:m1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.62,
+            "weight": 100,
+            "models": ["minimax-h3-image"],
+            "model_mapping": {"minimax-h3-image": "MiniMax-H3-Image"},
+        },
+        {
+            "name": "ok-h100-img",
+            "provider_code": "h1",
+            "type": 61,
+            "task_plugin_key": "h100-cluster",
+            "base_url": "http://117.148.167.104:18888",
+            "tag": "dlp:h1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.50,
+            "weight": 100,
+            "models": ["minimax-h3-image"],
+        },
+    ]
+    plans = ic.build_and_validate_channel_plans(ssot)
+    assert len(plans) == 2
+
+
+def test_visibility_widening_blocked() -> None:
+    ssot = make_minimal_ssot()
+    ssot["channels"] = [
+        {
+            "name": "leak-internal",
+            "provider_code": "a1",
+            "type": 17,
+            "base_url": "https://dashscope.aliyuncs.com",
+            "tag": "dlp:a1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.92,
+            "weight": 100,
+            "models": ["wan2.7-videoedit"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="visibility 'internal_only'"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    ssot2 = make_minimal_ssot()
+    ssot2["channels"] = [
+        {
+            "name": "leak-authorized",
+            "provider_code": "q1",
+            "type": 60,
+            "base_url": "https://api.360.cn",
+            "tag": "dlp:q1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 1.0,
+            "weight": 100,
+            "models": ["doubao-seed-2.1-lite"],
+        }
+    ]
+    with pytest.raises(ic.ValidationError, match="visibility 'authorized_only'"):
+        ic.build_and_validate_channel_plans(ssot2)
+
+
+def test_model_mapping_cycle_json_hygiene_remark_and_blacklist() -> None:
+    # 2-node cycle
+    with pytest.raises(ic.ValidationError, match="cycle"):
+        ic.validate_model_mapping({"a": "b", "b": "a"}, ["a", "b"], "ch")
+
+    # 3-node cycle
+    with pytest.raises(ic.ValidationError, match="cycle"):
+        ic.validate_model_mapping({"a": "b", "b": "c", "c": "a"}, ["a", "b", "c"], "ch")
+
+    # Self-loop
+    with pytest.raises(ic.ValidationError, match="self-loop"):
+        ic.validate_model_mapping({"a": "a"}, ["a"], "ch")
+
+    # Invalid JSON string
+    with pytest.raises(ic.ValidationError, match="invalid JSON"):
+        ic.validate_model_mapping("{bad json", ["a"], "ch")
+
+    # Leading/trailing whitespace in mapping value
+    with pytest.raises(ic.ValidationError, match="whitespace"):
+        ic.validate_model_mapping({"a": " b "}, ["a"], "ch")
+
+    # Remark > 255 rejected
+    ssot = make_minimal_ssot()
+    ssot["channels"][0]["remark"] = "x" * 256
+    with pytest.raises(ic.ValidationError, match="255"):
+        ic.build_and_validate_channel_plans(ssot)
+
+    # Model with whitespace / empty / lf/ prefix rejected
+    for bad_model in (" qwen-max", "", "lf/qwen-max"):
+        ssot = make_minimal_ssot()
+        ssot["channels"][0]["models"] = [bad_model]
+        with pytest.raises(ic.ValidationError):
+            ic.build_and_validate_channel_plans(ssot)
+
+    # Unlisted -max suffix model rejected by reasoning-suffix blacklist check
+    ssot = make_minimal_ssot()
+    ssot["models"]["unprotected-model-max"] = {
+        "visibility": "public_plaza",
+        "topology": "relay",
+        "modality": "text",
+        "legacy_lf_names": [],
+    }
+    with pytest.raises(ic.ValidationError, match="reasoning_suffix_blacklist"):
+        ic.build_and_validate_channel_plans(ssot)
+
+
+# ---------------------------------------------------------------------------
+# 4. Idempotent Channel Import: Pagination, PUT Strips Status, VolcAsset API, Dry-Run Masking
+# ---------------------------------------------------------------------------
+
+
+def test_idempotent_import_put_strips_status_and_calls_volc_asset_separately() -> None:
+    ssot = make_minimal_ssot()
+    ssot["models"]["doubao-seedance-2.0"] = {
+        "visibility": "public_plaza",
+        "topology": "task_plugin",
+        "modality": "video",
+        "task_plugins": ["doubao"],
+        "legacy_lf_names": ["lf/doubao-seedance-2.0"],
+    }
+    ssot["channels"] = [
+        {
+            "name": "existing-openai",
+            "provider_code": "p1",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "dlp:p1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.45,
+            "weight": 100,
+            "remark": "updated",
+            "models": ["qwen-max"],
+        },
+        {
+            "name": "new-shanhai",
+            "provider_code": "shanhai",
+            "type": 54,
+            "base_url": "https://nova.shanhaix.com/api/v3",
+            "tag": "dlp:shanhai",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.44,
+            "weight": 100,
+            "remark": "seedance",
+            "volc_asset": {
+                "base_url": "https://nova.shanhaix.com/api/v3/ark",
+                "project_name": "default",
+                "default_group": "",
+                "provider_flavor": "shanhai",
+            },
+            "models": ["doubao-seedance-2.0"],
+            "model_mapping": {"doubao-seedance-2.0": "doubao-seedance-2-0-260128"},
+        },
+    ]
+    secrets = {
+        "p1": ic.ProviderSecret(api_key="sk-test-p1-secret-11111"),
+        "shanhai": ic.ProviderSecret(
+            api_key="nova_sk_test_shanhai_22222",
+            volc_asset_access_key_id="AK-TEST-SHANHAI-33333",
+            volc_asset_secret_key="SK-TEST-SHANHAI-44444",
+        ),
+    }
+    plans = ic.build_and_validate_channel_plans(ssot, secrets, require_secrets=True, desired_status=1)
+
+    recorded_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        parsed_body = json.loads(body.decode("utf-8")) if body else None
+        recorded_calls.append((method, url, parsed_body))
+
+        if method == "GET" and "/api/channel/?p=1" in url:
+            return 200, json.dumps(
+                {
+                    "success": True,
+                    "data": {
+                        "total": 2,
+                        "items": [{"id": 10, "name": "unrelated-channel", "status": 1}],
+                    },
+                }
+            ).encode()
+        if method == "GET" and "/api/channel/?p=2" in url:
+            return 200, json.dumps(
+                {
+                    "success": True,
+                    "data": {
+                        "total": 2,
+                        "items": [{"id": 42, "name": "existing-openai", "status": 2}],
+                    },
+                }
+            ).encode()
+        if method == "PUT" and url.endswith("/api/channel/"):
+            # Controller contract: PUT /api/channel/ MUST NOT contain status!
+            assert parsed_body is not None
+            assert "status" not in parsed_body
+            assert parsed_body["id"] == 42
+            return 200, json.dumps({"success": True, "data": parsed_body}).encode()
+        if method == "POST" and url.endswith("/api/channel/42/status"):
+            assert parsed_body == {"status": 1}
+            return 200, json.dumps({"success": True, "data": True}).encode()
+        if method == "POST" and url.endswith("/api/channel/"):
+            assert parsed_body is not None
+            assert parsed_body["mode"] == "single"
+            ch_obj = parsed_body["channel"]
+            assert "volc_asset" not in ch_obj["settings"]
+            assert "SK-TEST-SHANHAI-44444" not in ch_obj["settings"]
+            assert "AK-TEST-SHANHAI-33333" not in ch_obj["settings"]
+            assert ch_obj["base_url"] == "https://nova.shanhaix.com"
+            return 200, json.dumps({"success": True, "data": {"id": 99, "ids": [99]}}).encode()
+        if method == "PUT" and url.endswith("/api/channel/99/volc-asset"):
+            assert parsed_body == {
+                "base_url": "https://nova.shanhaix.com/api/v3/ark",
+                "access_key_id": "AK-TEST-SHANHAI-33333",
+                "secret_key": "SK-TEST-SHANHAI-44444",
+                "project_name": "default",
+                "default_group": "",
+                "provider_flavor": "shanhai",
+            }
+            return 200, json.dumps({"success": True, "data": {"configured": True}}).encode()
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    client = ic.NewAPIChannelClient("https://gw.example.com", "sk-test-admin-pat", transport=mock_transport)
+    results = ic.apply_channel_plans(
+        plans,
+        client,
+        dry_run=False,
+        known_secrets=ic.collect_secret_values(secrets, ["sk-test-admin-pat"]),
+    )
+
+    methods_and_paths = [(m, u.replace("https://gw.example.com", "")) for m, u, _ in recorded_calls]
+    assert methods_and_paths == [
+        ("GET", "/api/channel/?p=1&page_size=100&id_sort=true"),
+        ("GET", "/api/channel/?p=2&page_size=100&id_sort=true"),
+        ("PUT", "/api/channel/"),
+        ("POST", "/api/channel/"),
+        ("PUT", "/api/channel/99/volc-asset"),
+    ]
+    assert results[0]["action"] == "update" and results[0]["channel_id"] == 42
+    # Default mode preserves existing disabled status (2) without calling POST /:id/status.
+    assert results[0]["status"] == 2 and results[0]["status_preserved"] is True
+    assert results[1]["action"] == "create" and results[1]["channel_id"] == 99 and results[1]["volc_asset_synced"] is True
+    # Returned summary must mask all secrets
+    serialized = json.dumps(results)
+    assert "sk-test-p1-secret-11111" not in serialized
+    assert "nova_sk_test_shanhai_22222" not in serialized
+    assert "AK-TEST-SHANHAI-33333" not in serialized
+    assert "SK-TEST-SHANHAI-44444" not in serialized
+
+    # With force_status=True, POST /api/channel/42/status IS called to enforce desired_status=1.
+    recorded_calls.clear()
+    forced_results = ic.apply_channel_plans(
+        plans,
+        client,
+        dry_run=False,
+        force_status=True,
+        known_secrets=ic.collect_secret_values(secrets, ["sk-test-admin-pat"]),
+    )
+    forced_paths = [(m, u.replace("https://gw.example.com", "")) for m, u, _ in recorded_calls]
+    assert ("POST", "/api/channel/42/status") in forced_paths
+    assert forced_results[0]["status"] == 1 and forced_results[0]["status_preserved"] is False
+
+
+def test_parse_upstream_md_in_memory_and_dry_run_zero_secret_leakage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_md = tmp_path / "fake_upstream.md"
+    fake_md.write_text(
+        """# Synthetic Upstream Info
+## 二、已启用渠道详情
+### 1. Shanhai（`shanhai`）
+- **API Key**：`nova_sk_test_fake_shanhai_secret_987654`
+- **素材库 Access Key ID**：`AK-TEST-SHANHAI-XYZ999`
+- **素材库 Secret Key**：`SK-TEST-SHANHAI-SECRET-ABC123`
+
+### 2. TokenHub（`tokenhub`）
+- **API Key**：`sk-test-fake-tokenhub-secret-555555`
+
+## 三、已停用上游渠道
+### 1. Disabled（`openrouter`）
+- **API Key**：`sk-test-disabled-should-not-load-111111`
+""",
+        encoding="utf-8",
+    )
+    parsed = ic.parse_upstream_markdown_secrets(fake_md)
+    assert set(parsed.keys()) == {"shanhai", "tokenhub"}
+    assert "openrouter" not in parsed
+    assert parsed["shanhai"].api_key == "nova_sk_test_fake_shanhai_secret_987654"
+    assert parsed["shanhai"].volc_asset_access_key_id == "AK-TEST-SHANHAI-XYZ999"
+    assert parsed["shanhai"].volc_asset_secret_key == "SK-TEST-SHANHAI-SECRET-ABC123"
+
+    # Run CLI --dry-run with secrets JSON and verify ZERO plaintext leakage in stdout/stderr
+    ssot = ic.load_ssot(SSOT_PATH)
+    fake_secrets = make_fake_secrets_for_ssot(ssot)
+    secrets_file = tmp_path / "fake_secrets.json"
+    secrets_file.write_text(
+        json.dumps(
+            {
+                prov: {
+                    "api_key": sec.api_key,
+                    "volc_asset": {
+                        "access_key_id": sec.volc_asset_access_key_id,
+                        "secret_key": sec.volc_asset_secret_key,
+                    },
+                }
+                for prov, sec in fake_secrets.items()
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = ic.main(
+        [
+            "--ssot",
+            str(SSOT_PATH),
+            "--secrets-json",
+            str(secrets_file),
+            "--admin-token",
+            "sk-test-admin-token-SECRET999",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "sk-test-admin-token-SECRET999" not in combined
+    for sec in fake_secrets.values():
+        assert sec.api_key not in combined
+        assert sec.volc_asset_access_key_id not in combined
+        assert sec.volc_asset_secret_key not in combined
+    dry_payload = json.loads(captured.out)
+    assert dry_payload["dry_run"] is True
+    assert dry_payload["channel_count"] == len(ssot["channels"])
+
+
+# ---------------------------------------------------------------------------
+# 5. Pricing Sync: Coverage Gate, FX Conversion, Dual-Mode Expressions & 409 Retry
+# ---------------------------------------------------------------------------
+
+
+def test_pricing_export_sql_and_rejects_stale_markdown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = sp.main(["--export-sql"])
+    assert rc == 0
+    sql_out = capsys.readouterr().out
+    assert "pricing.public_price_publications" in sql_out
+    assert "pricing.public_price_items" in sql_out
+    assert "pricing.sell_price_versions" in sql_out
+    assert "catalog.models" in sql_out
+
+    stale_md = tmp_path / "价格.md"
+    stale_md.write_text("# stale", encoding="utf-8")
+    with pytest.raises(sp.PricingValidationError, match="stale Markdown"):
+        sp.load_pricing_snapshot(stale_md)
+
+
+def test_pricing_100_percent_coverage_and_nonzero_fail_fast() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    snapshot = make_complete_pricing_snapshot(ssot)
+
+    # Complete snapshot builds 100% of 132 models cleanly.
+    plans = sp.build_pricing_plans(ssot, snapshot, fx_rate=Decimal("7.3"))
+    assert len(plans) == len(ssot["models"])
+
+    # Missing even 1 canonical model -> PricingCoverageError (fail-fast).
+    missing_snap = copy.deepcopy(snapshot)
+    missing_snap["models"].pop("claude-opus-4.7")
+    with pytest.raises(sp.PricingCoverageError, match="claude-opus-4.7"):
+        sp.build_pricing_plans(ssot, missing_snap, fx_rate=Decimal("7.3"))
+
+    # Zero price on a text model -> PricingValidationError (fail-fast).
+    zero_text = copy.deepcopy(snapshot)
+    zero_text["models"]["qwen-max"]["output_per_1m"] = 0
+    with pytest.raises(sp.PricingValidationError, match="qwen-max"):
+        sp.build_pricing_plans(ssot, zero_text, fx_rate=Decimal("7.3"))
+
+    # Zero price on an image/task model -> PricingValidationError (fail-fast).
+    zero_img = copy.deepcopy(snapshot)
+    zero_img["models"]["gpt-image-2"]["quality_prices"]["1K"] = 0
+    with pytest.raises(sp.PricingValidationError, match="gpt-image-2"):
+        sp.build_pricing_plans(ssot, zero_img, fx_rate=Decimal("7.3"))
+
+
+def test_pricing_dual_mode_expressions_and_fx_conversion() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    snapshot = make_complete_pricing_snapshot(ssot, currency="CNY")
+    # Also test legacy `lf/` key resolution + tiered context pricing on claude-opus-4.7
+    snapshot["models"].pop("claude-opus-4.7")
+    snapshot["models"]["lf/claude-opus-4-7"] = {
+        "pricing_unit": "token",
+        "tiers": [
+            {"name": "standard", "max_len": 200000, "input_per_1m": "36.5", "output_per_1m": "182.5", "cache_read_per_1m": "3.65", "cache_write_per_1m": "45.625", "cache_write_1h_per_1m": "73"},
+            {"name": "long_context", "input_per_1m": "73", "output_per_1m": "273.75"},
+        ],
+    }
+
+    plans = {p.model_name: p for p in sp.build_pricing_plans(ssot, snapshot, fx_rate=Decimal("7.3"))}
+
+    # 1. Tiered Claude text relay: CNY / 7.3 => exact USD ($5 / $25 / $0.5 / $6.25 / $10)
+    claude = plans["claude-opus-4.7"]
+    assert claude.plugin_billing_expr == {}
+    assert "len <= 200000" in claude.billing_expr
+    assert "p * 5 + c * 25 + cr * 0.5 + cc * 6.25 + cc1h * 10" in claude.billing_expr
+    assert "u(" not in claude.billing_expr
+
+    # 2. HTTP Image Relay: uses fixed(usd) * image_count, NEVER u()
+    nano3 = plans["gemini-nano-banana-3"]
+    assert nano3.billing_expr == 'tier("image", fixed(0.05)) * image_count'
+    assert nano3.plugin_billing_expr == {}
+
+    # 3. Character-billed TTS Relay: p-only (NEVER c or ao!)
+    tts = plans["cosyvoice-v3.5-flash"]
+    assert tts.billing_expr == 'tier("base", p * 10)'  # 0.73 CNY/10k = 73 CNY/1M = $10/1M chars
+    assert "c *" not in tts.billing_expr and "ao *" not in tts.billing_expr
+
+    # 4. ASR Relay: per_second * 60000 / fx
+    asr = plans["qwen3-asr-flash"]
+    assert asr.billing_expr.startswith('tier("base", p * ')
+    assert "u(" not in asr.billing_expr
+
+    # 5. Multi-plugin shared TaskPlugin image model (gpt-image-2): nested per-plugin u(), NEVER fixed()
+    gpt_img = plans["gpt-image-2"]
+    assert set(gpt_img.plugin_billing_expr.keys()) == {"linkmodel", "visionular", "qihu360-media"}
+    for p_expr in gpt_img.plugin_billing_expr.values():
+        assert 'u("image_count")' in p_expr
+        assert "fixed(" not in p_expr
+
+    # 6. Multi-plugin shared Seedream (doubao vs qihu360-media): distinct schemas per plugin!
+    seedream55 = plans["doubao-seedream-5.5"]
+    assert 'u("images_up_to_1_5k")' in seedream55.plugin_billing_expr["doubao"]
+    assert 'u("images_above_1_5k")' in seedream55.plugin_billing_expr["doubao"]
+    assert 'u("image_count")' in seedream55.plugin_billing_expr["qihu360-media"]
+
+    # Seedream 5.0 (no lower tier): MUST NOT reference images_up_to_1_5k!
+    seedream50 = plans["doubao-seedream-5.0"]
+    assert "images_up_to_1_5k" not in seedream50.plugin_billing_expr["doubao"]
+    assert 'u("images_above_1_5k")' in seedream50.plugin_billing_expr["doubao"]
+
+    # 7. Seedance video: u("tokens") * usd_per_1m / 1000000
+    seedance = plans["doubao-seedance-2.0"]
+    assert 'u("tokens") * 10 / 1000000' in seedance.plugin_billing_expr["doubao"]
+
+    # 8. Multi-plugin wan3.0-video: alibaba, qihu360-media, shanhai-wan all populated
+    wan3 = plans["wan3.0-video"]
+    assert set(wan3.plugin_billing_expr.keys()) == {"alibaba", "qihu360-media", "shanhai-wan"}
+
+    # 9. Explicit negative checks on dual-mode validator
+    with pytest.raises(sp.PricingValidationError, match="MUST NOT use u"):
+        sp.validate_billing_expression('tier("base", u("seconds") * 0.1)', is_task=False, model_name="qwen-max")
+    with pytest.raises(sp.PricingValidationError, match="MUST NOT use fixed"):
+        sp.validate_billing_expression(
+            'tier("base", fixed(0.1) * u("image_count"))', is_task=True, model_name="gpt-image-2", plugin_key="linkmodel"
+        )
+    with pytest.raises(sp.PricingValidationError, match="MUST NOT read chat variables"):
+        sp.validate_billing_expression(
+            'tier("base", u("image_count") * 0.1 + p * 1)', is_task=True, model_name="gpt-image-2", plugin_key="linkmodel"
+        )
+    with pytest.raises(sp.PricingValidationError, match="undeclared u\\(\\) keys"):
+        sp.validate_billing_expression(
+            'tier("base", u("images_up_to_1_5k") * 0.04)',
+            is_task=True,
+            model_name="doubao-seedream-5.0",
+            plugin_key="doubao",
+            allowed_usage_keys=sp.allowed_plugin_usage_keys("doubao", "image", {"doubao_has_lower_image_tier": False}),
+        )
+
+
+def test_pricing_sync_merge_409_optimistic_lock_retry_and_dry_run_masking(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plans = [
+        sp.ModelPricingPlan(
+            model_name="qwen-max",
+            topology="relay",
+            modality="text",
+            billing_expr='tier("base", p * 1 + c * 4)',
+            plugin_billing_expr={},
+        ),
+        sp.ModelPricingPlan(
+            model_name="gpt-image-2",
+            topology="task_plugin",
+            modality="image",
+            billing_expr='tier("base", u("image_count") * 0.05)',
+            plugin_billing_expr={
+                "linkmodel": 'tier("base", u("image_count") * 0.05)',
+                "visionular": 'tier("base", u("image_count") * 0.05)',
+            },
+        ),
+    ]
+
+    get_count = 0
+    patch_attempts: list[dict[str, Any]] = []
+
+    def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        nonlocal get_count
+        assert headers["Authorization"] == "Bearer sk-test-root-pat-99999"
+        if method == "GET" and url.endswith("/api/option/model_pricing"):
+            get_count += 1
+            return 200, json.dumps(
+                {
+                    "success": True,
+                    "data": {
+                        "empty_version": f"empty-v{get_count}",
+                        "entries": [
+                            {
+                                "model_name": "qwen-max",
+                                "version": f"qwen-v{get_count}",
+                                "configured": {
+                                    "ModelRatio": 10.0,
+                                    "CompletionRatio": 3.0,
+                                    "billing_setting.billing_mode": "ratio",
+                                },
+                            },
+                            {
+                                "model_name": "gpt-image-2",
+                                "version": f"gptimg-v{get_count}",
+                                "configured": {
+                                    "billing_setting.plugin_billing_expr": {
+                                        "legacy-other-plugin": 'tier("base", u("image_count") * 0.99)'
+                                    }
+                                },
+                            },
+                        ],
+                    },
+                }
+            ).encode()
+
+        if method == "PATCH" and url.endswith("/api/option/model_pricing"):
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            patch_attempts.append(payload)
+            # Fail first 2 attempts with 409 Conflict; succeed on attempt 3!
+            if len(patch_attempts) <= 2:
+                return 409, json.dumps({"success": False, "message": "model pricing changed; reload before saving"}).encode()
+            return 200, json.dumps({"success": True, "data": {"updated_models": ["qwen-max", "gpt-image-2"]}}).encode()
+
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    client = sp.ModelPricingClient("https://gw.example.com", "sk-test-root-pat-99999", transport=mock_transport)
+    result = sp.sync_pricing_to_server(plans, client, dry_run=False, max_retries=3)
+
+    assert result["attempts"] == 3
+    assert get_count == 3
+    assert len(patch_attempts) == 3
+    # Verify version refreshed on each retry
+    assert patch_attempts[0]["changes"][0]["expected_version"] == "qwen-v1"
+    assert patch_attempts[1]["changes"][0]["expected_version"] == "qwen-v2"
+    assert patch_attempts[2]["changes"][0]["expected_version"] == "qwen-v3"
+
+    # Verify merge preserved untouched legacy keys and untouched plugin entries!
+    final_qwen = patch_attempts[2]["changes"][0]["pricing"]
+    assert final_qwen["ModelRatio"] == 10.0
+    assert final_qwen["CompletionRatio"] == 3.0
+    assert final_qwen[sp.BILLING_MODE_KEY] == "tiered_expr"
+
+    final_gptimg = patch_attempts[2]["changes"][1]["pricing"]
+    assert final_gptimg[sp.PLUGIN_BILLING_EXPR_KEY]["legacy-other-plugin"] == 'tier("base", u("image_count") * 0.99)'
+    assert final_gptimg[sp.PLUGIN_BILLING_EXPR_KEY]["linkmodel"] == 'tier("base", u("image_count") * 0.05)'
+    assert final_gptimg[sp.PLUGIN_BILLING_EXPR_KEY]["visionular"] == 'tier("base", u("image_count") * 0.05)'
+
+    # Exhausting all 3 retries on perpetual 409 raises PricingAPIError(409)
+    def always_409(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        if method == "GET":
+            return 200, json.dumps({"success": True, "data": {"empty_version": "ev1", "entries": []}}).encode()
+        return 409, json.dumps({"success": False, "message": "conflict"}).encode()
+
+    conflict_client = sp.ModelPricingClient("https://gw.example.com", "sk-test-root-pat-99999", transport=always_409)
+    with pytest.raises(sp.PricingAPIError) as exc_info:
+        sp.sync_pricing_to_server(plans, conflict_client, dry_run=False, max_retries=3)
+    assert exc_info.value.status_code == 409
+
+    # CLI --dry-run produces diff and masks root token
+    ssot = ic.load_ssot(SSOT_PATH)
+    snap_path = tmp_path / "pricing_snapshot.json"
+    snap_path.write_text(json.dumps(make_complete_pricing_snapshot(ssot)), encoding="utf-8")
+    rc = sp.main(
+        [
+            "--ssot",
+            str(SSOT_PATH),
+            "--pricing-json",
+            str(snap_path),
+            "--root-token",
+            "sk-test-root-secret-DO-NOT-LEAK",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "sk-test-root-secret-DO-NOT-LEAK" not in (captured.out + captured.err)
+    dry_res = json.loads(captured.out)
+    assert dry_res["dry_run"] is True
+    assert dry_res["total_models"] == len(ssot["models"])
+    assert dry_res["pending_changes"] == len(ssot["models"])
+
+
+# ---------------------------------------------------------------------------
+# 6. reconcile_cost.sql Structural & Contract Checks
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_cost_sql_covers_required_reconciliation_contracts() -> None:
+    sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
+
+    # Core tables joined
+    assert "FROM logs l" in sql
+    assert "LEFT JOIN tasks t ON t.task_id" in sql
+    assert "LEFT JOIN channels c" in sql
+
+    # Upstream model name resolution
+    assert "COALESCE(NULLIF(r.other_json->>'upstream_model_name', ''), r.client_model_name)" in sql
+
+    # Task deduplication + terminal tasks.private_data usage_facts + Type=6 refund deduction
+    assert "task_logs_dedup" in sql
+    assert "t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'" in sql
+    assert "WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota" in sql
+
+    # usage_semantic branching + 5m / 1h / 12h cache columns
+    assert "usage_semantic" in sql
+    assert "cache_creation_tokens_5m" in sql
+    assert "cache_creation_tokens_1h" in sql
+    assert "cache_creation_tokens_12h" in sql
+
+    # Anomaly variance buckets
+    assert "local_count_tokens" in sql
+    assert "stream_status" in sql
+    assert "use_channel" in sql
+    assert "quota_saturation" in sql
+    assert "task_zero_delta_facts_drift" in sql
+    assert "failed_task_unrefunded" in sql
+
+    # Approximate channel-K proxy disclaimer + exact finance-close provider_model_unit_cost CTE template
+    assert "APPROXIMATE channel-tier proxy ONLY" in sql
+    assert "provider_model_unit_cost AS" in sql
+    assert "exact_cost_usd" in sql
+    assert "exact_gross_margin_usd" in sql
+
+    # Fixed cache_write_5m subtraction formula (GREATEST(cc - cc1h - cc12h, 0))
+    assert "GREATEST(" in sql
+    assert "cache_creation_tokens_12h" in sql
+
+    # Fixed stream_status whitelist: includes handler_stop, omits non-existent completed/stop
+    assert "'handler_stop'" in sql
+    assert "'completed', 'stop'" not in sql
+
+    # Fixed Bucket 7: full-lifecycle Type IN (2, 6) refund join across UTC midnight
+    assert "JOIN LATERAL (" in sql
+    assert "FULL-LIFECYCLE" in sql
+
+    # MySQL 8.0+ compatibility counterpart annotated (including Section 3 anomaly buckets)
+    assert "MySQL >= 8.0" in sql
+    assert "MySQL 8.0+ Section 3: Anomaly & Variance Buckets" in sql
+    assert "JSON_UNQUOTE(JSON_EXTRACT(" in sql
+    assert "JSON_LENGTH(" in sql
+
+    # SQLite adaptation notes & LOG_DSN / ClickHouse split-DB deployment note
+    assert "SQLite >= 3.38" in sql
+    assert "json_extract(" in sql
+    assert "LOG_DSN" in sql
+    assert "ClickHouse" in sql
+
+
+# ---------------------------------------------------------------------------
+# 7. P0/P1 Regression Tests: PG Snapshot Adapter, Task Schemas, Import Safety & Routing
+# ---------------------------------------------------------------------------
+
+
+def test_pricing_export_sql_schemas_payg_and_1m_unit_scaling() -> None:
+    sql = sp.DOLPHIN_EXPORT_PRICING_SQL
+    for required in (
+        "pricing.public_price_publications",
+        "pricing.public_price_items",
+        "pricing.pricing_plans",
+        "pricing.pricing_rules",
+        "pricing.sell_price_versions",
+        "catalog.models",
+        "pp.plan_code = 'payg'",
+        "pr.plan_id IS NULL",
+        "fx_usd_cny",
+        "am.pricing_unit IN ('token', 'video_token', 'hybrid', 'character')",
+        "am.input_unit_price * 1000000",
+        "am.output_unit_price * 1000000",
+        "am.cached_input_unit_price * 1000000",
+        "am.cached_write_unit_price * 1000000",
+    ):
+        assert required in sql, f"missing expected SQL clause: {required}"
+
+
+def test_pricing_pg_snapshot_adapter_all_modalities_and_fx_fallback() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    # Build a subset raw-PG-style snapshot and validate each real PG shape via model_filter.
+    raw_pg_snapshot = {
+        "source": "dolphinlitepark_production_pg",
+        "currency": "CNY",
+        "fx_usd_cny": 7.0,
+        "models": {
+            # 1. Raw PG per-single-token unit prices (token mode -> auto × 1e6)
+            "qwen-max": {
+                "pricing_unit": "token",
+                "input_unit_price": "0.000007",
+                "output_unit_price": "0.000021",
+                "cached_input_unit_price": "0.0000007",
+                "cached_write_unit_price": "0.00000875",
+            },
+            # 2. Raw PG tiered context-window pricing_tiers (`0_32768`, `32769_131072`)
+            "claude-opus-4.7": {
+                "pricing_unit": "token",
+                "input_per_1m": "35",
+                "output_per_1m": "175",
+                "pricing_tiers": {
+                    "time_of_day": {"windows": []},
+                    "0_32768": {
+                        "input_unit_price": "0.000007",
+                        "output_unit_price": "0.000028",
+                        "cached_input_unit_price": "0.0000007",
+                    },
+                    "32769_131072": {
+                        "input_unit_price": "0.000014",
+                        "output_unit_price": "0.000056",
+                    },
+                },
+            },
+            # 3. Raw PG video_second with uppercase resolution pricing_tiers (`platform_cny_per_sec`)
+            "MiniMax-H3": {
+                "pricing_unit": "video_second",
+                "image_unit_price": "0.70",
+                "pricing_tiers": {
+                    "768P": {"platform_cny_per_sec": "0.70"},
+                    "2K": {"platform_cny_per_sec": "1.40"},
+                },
+            },
+            # 4. Flat video_second fallback to `image_unit_price`
+            "ltx-2.3": {
+                "pricing_unit": "video_second",
+                "image_unit_price": "0.35",
+                "pricing_tiers": None,
+            },
+            # 5. audio_second fallback to `image_unit_price`
+            "qwen3-asr-flash": {
+                "pricing_unit": "audio_second",
+                "image_unit_price": "0.0007",
+            },
+            # 6. character TTS (raw per-single-char `input_unit_price` -> × 1e6 -> per-1M chars)
+            "cosyvoice-v3.5-flash": {
+                "pricing_unit": "character",
+                "input_unit_price": "0.00007",
+            },
+            # 7. character TTS (SQL-scaled `input_per_1m`)
+            "qwen3-tts-flash": {
+                "pricing_unit": "character",
+                "input_per_1m": "70",
+            },
+            # 8. Fixed request (`3d` & `document`) fallback to `image_unit_price`
+            "tripo-h3.1": {
+                "pricing_unit": "request",
+                "image_unit_price": "1.40",
+            },
+            "mineru-html": {
+                "pricing_unit": "request",
+                "image_unit_price": "0.70",
+            },
+            # 9. video_token with uppercase resolution pricing_tiers (`video_token_price_1m`)
+            "doubao-seedance-2.0": {
+                "pricing_unit": "video_token",
+                "output_per_1m": "70",
+                "pricing_tiers": {
+                    "480P": {"video_token_price_1m": 35, "video_token_price_1m_input_video": 21},
+                    "720P": {"video_token_price_1m": 70, "video_token_price_1m_input_video": 42},
+                },
+            },
+            # 10. Flat image (pricing_tiers NULL) across all 3 gpt-image-2 plugins
+            "gpt-image-2": {
+                "pricing_unit": "image",
+                "image_unit_price": "0.35",
+                "pricing_tiers": None,
+            },
+        },
+    }
+
+    target_set = set(raw_pg_snapshot["models"].keys())
+    # Omit fx_rate -> MUST pick up snapshot top-level fx_usd_cny = 7.0!
+    plans = {
+        p.model_name: p
+        for p in sp.build_pricing_plans(ssot, raw_pg_snapshot, fx_rate=None, model_filter=target_set)
+    }
+
+    assert plans["qwen-max"].billing_expr == 'tier("base", p * 1 + c * 3 + cr * 0.1 + cc * 1.25)'
+    assert (
+        plans["claude-opus-4.7"].billing_expr
+        == 'len <= 32768 ? tier("ctx_0_32768", p * 1 + c * 4 + cr * 0.1) : tier("ctx_32769_131072", p * 2 + c * 8)'
+    )
+    assert (
+        plans["MiniMax-H3"].plugin_billing_expr["hailuo"]
+        == 'u("resolution") == "768P" ? tier("768P", u("seconds") * 0.1) : tier("2K", u("seconds") * 0.2)'
+    )
+    assert plans["MiniMax-H3"].plugin_billing_expr["qihu360-media"] == plans["MiniMax-H3"].plugin_billing_expr["hailuo"]
+    assert plans["ltx-2.3"].plugin_billing_expr["h100-cluster"] == 'tier("base", u("seconds") * 0.05)'
+    assert plans["qwen3-asr-flash"].billing_expr == 'tier("base", p * 6)'  # 0.0007 / 7.0 * 60000 = 6
+    assert plans["cosyvoice-v3.5-flash"].billing_expr == 'tier("base", p * 10)'
+    assert plans["qwen3-tts-flash"].billing_expr == 'tier("base", p * 10)'
+    assert plans["tripo-h3.1"].plugin_billing_expr["dashscope-extra"] == 'tier("base", u("count") * 0.2)'
+    assert plans["mineru-html"].plugin_billing_expr["h100-cluster"] == 'tier("base", u("count") * 0.1)'
+
+    # doubao-seedance-2.0 lowercases resolutions & includes video_input branches
+    sd20_expr = plans["doubao-seedance-2.0"].plugin_billing_expr["doubao"]
+    assert 'u("resolution") == "480p" && u("video_input") == "video"' in sd20_expr
+    assert 'tier("480p_video_input", u("tokens") * 3 / 1000000)' in sd20_expr
+    assert 'tier("480p", u("tokens") * 5 / 1000000)' in sd20_expr
+    assert 'tier("720p_video_input", u("tokens") * 6 / 1000000)' in sd20_expr
+    assert 'tier("720p", u("tokens") * 10 / 1000000)' in sd20_expr
+    assert "480P" not in sd20_expr and "720P" not in sd20_expr
+
+    # gpt-image-2 flat when pricing_tiers is None
+    for plugin_k in ("linkmodel", "visionular", "qihu360-media"):
+        assert plans["gpt-image-2"].plugin_billing_expr[plugin_k] == 'tier("base", u("image_count") * 0.05)'
+
+    # Explicit fx_rate overrides snapshot fx_usd_cny
+    override_plans = sp.build_pricing_plans(
+        ssot, raw_pg_snapshot, fx_rate=Decimal("10"), model_filter={"qwen3-tts-flash"}
+    )
+    assert override_plans[0].billing_expr == 'tier("base", p * 7)'
+
+
+def test_pricing_sanity_lower_bound_guard_and_allow_sub_milli() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    bad_cny_snap = {
+        "currency": "CNY",
+        "fx_usd_cny": 7.3,
+        "models": {
+            "qwen-max": {
+                "pricing_unit": "token",
+                # Accidental unscaled per-token value placed into input_per_1m!
+                "input_per_1m": "0.00001",
+                "output_per_1m": "0.00003",
+            }
+        },
+    }
+    with pytest.raises(sp.PricingValidationError, match="sanity lower bound"):
+        sp.build_pricing_plans(ssot, bad_cny_snap, model_filter={"qwen-max"})
+
+    bad_usd_snap = {
+        "currency": "USD",
+        "models": {
+            "qwen-max": {
+                "pricing_unit": "token",
+                "input_per_1m": "0.00005",
+                "output_per_1m": "0.0002",
+            }
+        },
+    }
+    with pytest.raises(sp.PricingValidationError, match="sanity lower bound"):
+        sp.build_pricing_plans(ssot, bad_usd_snap, model_filter={"qwen-max"})
+
+    # Explicit allow_sub_milli=True permits sub-milli override.
+    allowed = sp.build_pricing_plans(ssot, bad_cny_snap, model_filter={"qwen-max"}, allow_sub_milli=True)
+    assert len(allowed) == 1
+    assert "p * 0.000001" in allowed[0].billing_expr
+
+
+def test_task_plugin_schemas_enums_seedream_360_happywan_and_seedance() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    snap = {
+        "currency": "CNY",
+        "fx_usd_cny": 7.3,
+        "models": {
+            "gpt-image-2": {"quality_prices": {"1k": "0.365", "2K": "0.73", "4k": "1.46"}},
+            "doubao-seedream-5.0-pro": {
+                # Deliberately omit `unit_price` — qihu360-media must NOT crash!
+                "unit_price_up_to_1_5k": "0.146",
+                "unit_price_above_1_5k": "0.292",
+            },
+            "doubao-seedream-5.5": {
+                "unit_price_up_to_1_5k": "0.219",
+                "unit_price_above_1_5k": "0.438",
+            },
+            "doubao-seedance-1.0-pro": {
+                "resolution_token_prices_per_1m": {"480P": "36.5", "720P": "73.0", "1080P": "109.5"},
+                "video_input_per_1m_tokens": "18.25",
+            },
+            "doubao-seedance-2.0-mini": {
+                # Includes 1080P which SEEDANCE_2_0_LIGHT_PROFILE does not declare -> filtered out.
+                "resolution_token_prices_per_1m": {"480P": "36.5", "720P": "73.0", "1080P": "109.5"},
+            },
+            "happywan-prime": {
+                "resolution_prices": {"480P": "0.73", "720P": "1.46", "1080P": "2.19"},
+            },
+            "qwen-image-edit-plus": {"unit_price": "0.365"},
+        },
+    }
+
+    plans = {
+        p.model_name: p
+        for p in sp.build_pricing_plans(ssot, snap, model_filter=set(snap["models"].keys()))
+    }
+
+    # 1. gpt-image-2 unified 1K/2K/4K across all 3 plugins
+    expected_gpt2 = (
+        'u("quality") == "1K" ? tier("1K", u("image_count") * 0.05) : '
+        'u("quality") == "2K" ? tier("2K", u("image_count") * 0.1) : '
+        'tier("4K", u("image_count") * 0.2)'
+    )
+    for pk in ("linkmodel", "visionular", "qihu360-media"):
+        assert plans["gpt-image-2"].plugin_billing_expr[pk] == expected_gpt2
+
+    # Legacy 360 quality names rejected!
+    with pytest.raises(sp.PricingValidationError, match="invalid quality key"):
+        sp.build_pricing_plans(
+            ssot,
+            {"currency": "CNY", "models": {"gpt-image-2": {"quality_prices": {"low": "0.365", "high": "1.46"}}}},
+            model_filter={"gpt-image-2"},
+        )
+
+    # 2. doubao-seedream-5.0-pro & 5.5 on qihu360-media map cleanly without `unit_price`
+    assert (
+        plans["doubao-seedream-5.0-pro"].plugin_billing_expr["qihu360-media"]
+        == 'u("quality") == "1K" ? tier("1K", u("image_count") * 0.02) : tier("above_1_5k", u("image_count") * 0.04)'
+    )
+    assert (
+        plans["doubao-seedream-5.5"].plugin_billing_expr["qihu360-media"]
+        == 'u("quality") == "1K" ? tier("1K", u("image_count") * 0.03) : tier("above_1_5k", u("image_count") * 0.06)'
+    )
+
+    # 3. doubao-seedance-1.0-pro lowercases resolutions and NEVER emits video_input
+    sd10 = plans["doubao-seedance-1.0-pro"].plugin_billing_expr["doubao"]
+    assert 'u("resolution") == "480p"' in sd10
+    assert 'u("resolution") == "720p"' in sd10
+    assert 'tier("1080p", u("tokens") * 15 / 1000000)' in sd10
+    assert "video_input" not in sd10
+
+    # 4. doubao-seedance-2.0-mini filters out undeclared 1080p
+    sd20_mini = plans["doubao-seedance-2.0-mini"].plugin_billing_expr["doubao"]
+    assert 'u("resolution") == "480p"' in sd20_mini
+    assert 'tier("720p", u("tokens") * 10 / 1000000)' in sd20_mini
+    assert "1080p" not in sd20_mini
+
+    # 5. alibaba happywan-prime includes (u("seconds") + u("input_video_seconds") * 0.6) * usd
+    hw = plans["happywan-prime"].plugin_billing_expr["alibaba"]
+    assert '(u("seconds") + u("input_video_seconds") * 0.6) * 0.1' in hw
+    assert '(u("seconds") + u("input_video_seconds") * 0.6) * 0.2' in hw
+    assert '(u("seconds") + u("input_video_seconds") * 0.6) * 0.3' in hw
+
+    # 6. Tightened allowed_plugin_usage_keys per actual usageProfiles
+    assert "video_input" not in sp.allowed_plugin_usage_keys(
+        "doubao", "video", ssot["models"]["doubao-seedance-1.0-pro"], model_name="doubao-seedance-1.0-pro"
+    )
+    assert "video_input" in sp.allowed_plugin_usage_keys(
+        "doubao", "video", ssot["models"]["doubao-seedance-2.0"], model_name="doubao-seedance-2.0"
+    )
+    for sr_no_layer in ("doubao-seedream-4.0", "doubao-seedream-4.5", "doubao-seedream-5.0"):
+        assert "layer_decomposition" not in sp.allowed_plugin_usage_keys(
+            "doubao", "image", ssot["models"][sr_no_layer], model_name=sr_no_layer
+        )
+    assert "audio" not in sp.allowed_plugin_usage_keys(
+        "alibaba", "video", ssot["models"]["wan3.0-video"], model_name="wan3.0-video"
+    )
+    assert sp.allowed_plugin_usage_keys(
+        "alibaba", "video", ssot["models"]["happywan-prime"], model_name="happywan-prime"
+    ) == frozenset({"seconds", "resolution", "input_video_seconds"})
+    assert sp.allowed_plugin_usage_keys(
+        "alibaba", "image", ssot["models"]["qwen-image-edit-plus"], model_name="qwen-image-edit-plus"
+    ) == frozenset({"image_count"})
+
+
+def test_pricing_alias_mismatch_warning_model_filter_and_check_issues(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    snap = {
+        "currency": "CNY",
+        "fx_usd_cny": 7.3,
+        "models": {
+            "lf/minimax-h3-image": {"pricing_unit": "image", "unit_price": "0.365"},
+            "lf/minimax-h3-image-pro": {"pricing_unit": "image", "unit_price": "0.73"},
+        },
+    }
+    warnings_out: list[str] = []
+    plans = sp.build_pricing_plans(
+        ssot, snap, model_filter={"minimax-h3-image"}, warnings_out=warnings_out
+    )
+    assert len(plans) == 1
+    assert len(warnings_out) == 1
+    assert "lf/minimax-h3-image-pro" in warnings_out[0]
+    err_out = capsys.readouterr().err
+    assert "WARNING:" in err_out and "minimax-h3-image" in err_out
+
+    # Unknown --model raises PricingValidationError
+    with pytest.raises(sp.PricingValidationError, match="unknown canonical model"):
+        sp.build_pricing_plans(ssot, snap, model_filter={"nonexistent-model"})
+
+    # Post-sync GET /api/option/model_pricing/issues check
+    calls: list[tuple[str, str]] = []
+
+    def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        calls.append((method, url))
+        if method == "GET" and url.endswith("/api/option/model_pricing"):
+            return 200, json.dumps({"success": True, "data": {"empty_version": "v0", "entries": []}}).encode()
+        if method == "PATCH" and url.endswith("/api/option/model_pricing"):
+            return 200, json.dumps({"success": True, "data": {"updated_models": ["minimax-h3-image"]}}).encode()
+        if method == "GET" and url.endswith("/api/option/model_pricing/issues"):
+            return 200, json.dumps({"success": True, "data": [{"model_name": "demo", "issue": "stale"}]}).encode()
+        raise AssertionError(f"unexpected call: {method} {url}")
+
+    client = sp.ModelPricingClient("https://gw.example.com", "sk-test-root-pat", transport=mock_transport)
+    res = sp.sync_pricing_to_server(plans, client, dry_run=False, check_issues=True)
+    assert res["pricing_issues_count"] == 1
+    assert res["pricing_issues"] == [{"model_name": "demo", "issue": "stale"}]
+    assert ("GET", "https://gw.example.com/api/option/model_pricing/issues") in calls
+
+
+def test_import_channels_merge_settings_scoped_dups_partial_failure_and_verify_volc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ssot = make_minimal_ssot()
+    ssot["models"]["doubao-seedance-2.0"] = {
+        "visibility": "public_plaza",
+        "topology": "task_plugin",
+        "modality": "video",
+        "task_plugins": ["doubao"],
+        "legacy_lf_names": ["lf/doubao-seedance-2.0"],
+    }
+    ssot["channels"] = [
+        {
+            "name": "target-update-ch",
+            "provider_code": "p1",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "dlp:p1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.45,
+            "weight": 100,
+            "is_primary_balance_channel": True,
+            "remark": "primary",
+            "models": ["qwen-max"],
+        },
+        {
+            "name": "target-volc-ch",
+            "provider_code": "shanhai",
+            "type": 54,
+            "base_url": "https://nova.shanhaix.com/api/v3",
+            "tag": "dlp:shanhai",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.44,
+            "weight": 100,
+            "is_primary_balance_channel": True,
+            "remark": "seedance",
+            "volc_asset": {
+                "base_url": "https://nova.shanhaix.com/api/v3/ark",
+                "project_name": "default",
+                "default_group": "",
+                "provider_flavor": "shanhai",
+            },
+            "models": ["doubao-seedance-2.0"],
+        },
+    ]
+    secrets = {
+        "p1": ic.ProviderSecret(api_key="sk-test-p1-secret-99999"),
+        "shanhai": ic.ProviderSecret(
+            api_key="nova_sk_test_shanhai_88888",
+            volc_asset_access_key_id="AK-TEST-VOLC-77777",
+            volc_asset_secret_key="SK-TEST-VOLC-66666",
+        ),
+    }
+    plans = ic.build_and_validate_channel_plans(ssot, secrets, require_secrets=True)
+
+    captured_put: dict[str, Any] = {}
+    volc_test_called = False
+
+    def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        nonlocal volc_test_called
+        parsed_body = json.loads(body.decode("utf-8")) if body else None
+        if method == "GET" and "/api/channel/?" in url:
+            assert "id_sort=true" in url
+            return 200, json.dumps(
+                {
+                    "success": True,
+                    "data": {
+                        "total": 3,
+                        "items": [
+                            # Unrelated pre-existing duplicate names MUST be ignored!
+                            {"id": 1, "name": "legacy-unrelated-dup", "status": 1},
+                            {"id": 2, "name": "legacy-unrelated-dup", "status": 1},
+                            {
+                                "id": 50,
+                                "name": "target-update-ch",
+                                "status": 3,  # auto-banned -> must stay preserved!
+                                "setting": json.dumps(
+                                    {
+                                        "proxy": "http://proxy.internal:8080",
+                                        "system_prompt": "keep-me",
+                                        "request_plugins": ["audit-log"],
+                                        "plugin_config": {"foo": "bar"},
+                                        "cost_multiplier": 0.99,
+                                    }
+                                ),
+                                "settings": json.dumps(
+                                    {
+                                        "thinking_to_content": True,
+                                        "pass_through_body_enabled": True,
+                                    }
+                                ),
+                            },
+                        ],
+                    },
+                }
+            ).encode()
+        if method == "PUT" and url.endswith("/api/channel/"):
+            assert parsed_body is not None
+            captured_put.update(parsed_body)
+            return 200, json.dumps({"success": True, "data": parsed_body}).encode()
+        if method == "POST" and url.endswith("/api/channel/"):
+            return 200, json.dumps({"success": True, "data": {"id": 88}}).encode()
+        if method == "PUT" and url.endswith("/api/channel/88/volc-asset"):
+            return 200, json.dumps({"success": True, "data": {"configured": True}}).encode()
+        if method == "POST" and url.endswith("/api/channel/88/volc-asset/test"):
+            volc_test_called = True
+            return 200, json.dumps({"success": True, "data": {"ok": True, "latency_ms": 42}}).encode()
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    client = ic.NewAPIChannelClient("https://gw.example.com", "sk-test-admin", transport=mock_transport)
+    results = ic.apply_channel_plans(
+        plans,
+        client,
+        dry_run=False,
+        force_status=False,
+        verify_volc_asset=True,
+        known_secrets=ic.collect_secret_values(secrets, ["sk-test-admin"]),
+    )
+
+    # Admin keys in setting & settings preserved while script-managed cost_multiplier updated!
+    merged_setting = json.loads(captured_put["setting"])
+    assert merged_setting["cost_multiplier"] == 0.45
+    assert merged_setting["proxy"] == "http://proxy.internal:8080"
+    assert merged_setting["system_prompt"] == "keep-me"
+    assert merged_setting["request_plugins"] == ["audit-log"]
+    assert merged_setting["plugin_config"] == {"foo": "bar"}
+
+    merged_settings = json.loads(captured_put["settings"])
+    assert merged_settings["thinking_to_content"] is True
+    assert merged_settings["pass_through_body_enabled"] is True
+
+    # Auto-banned status (3) preserved without POST /:id/status
+    assert results[0]["status"] == 3 and results[0]["status_preserved"] is True
+
+    # --verify-volc-asset called POST /api/channel/88/volc-asset/test
+    assert volc_test_called is True
+    assert results[1]["volc_asset_verified"] is True
+    assert results[1]["volc_asset_test"] == {"ok": True, "latency_ms": 42}
+
+    # Mid-run failure emits structured PartialImportError with completed channel IDs!
+    def failing_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        if method == "GET":
+            return 200, json.dumps({"success": True, "data": {"total": 0, "items": []}}).encode()
+        if method == "POST" and url.endswith("/api/channel/"):
+            parsed = json.loads(body.decode("utf-8")) if body else {}
+            if parsed["channel"]["name"] == "target-update-ch":
+                return 200, json.dumps({"success": True, "data": {"id": 101}}).encode()
+            return 500, json.dumps({"success": False, "message": "boom on second channel"}).encode()
+        raise AssertionError(f"unexpected call: {method} {url}")
+
+    fail_client = ic.NewAPIChannelClient("https://gw.example.com", "sk-test-admin", transport=failing_transport)
+    with pytest.raises(ic.PartialImportError) as exc_info:
+        ic.apply_channel_plans(plans, fail_client, dry_run=False)
+    summary = exc_info.value.to_dict()
+    assert summary["partial_failure"] is True
+    assert summary["completed_count"] == 1
+    assert summary["completed_channel_ids"] == [101]
+    assert summary["failed_channel"] == "target-volc-ch"
+    assert summary["failed_step"] == "create_channel"
+    assert summary["remaining_channels"] == []
+
+    # CLI help documents task_plugin.bind requirement and legacy --user-id
+    help_text = ic.build_arg_parser().format_help()
+    assert "task_plugin.bind" in help_text
+    assert "--force-status" in help_text
+    assert "--verify-volc-asset" in help_text
+    assert "--user-id" in help_text
+
+
+def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    plans = ic.build_and_validate_channel_plans(ssot)
+    by_name = {p.name: p for p in plans}
+
+    # Exact channel count matches YAML header comment
+    raw_yaml = SSOT_PATH.read_text(encoding="utf-8")
+    m = re.search(r"Logical Channel Split Templates \((\d+) logical channels", raw_yaml)
+    assert m is not None
+    assert int(m.group(1)) == len(plans) == 46
+
+    # Cross-topology fallback routes explicitly documented in YAML comments
+    assert "gemini-3.1-flash-image" in raw_yaml
+    assert "gemini-3.1-flash-image-preview" in raw_yaml
+    assert "MiniMax/MiniMax-H3" in raw_yaml
+
+    # ZERO Gemini models remain on any NewAPI(60) channel!
+    for p in plans:
+        if p.channel_type == ic.CHANNEL_TYPE_NEWAPI:
+            gem_models = [mod for mod in p.models if mod.startswith("gemini-")]
+            assert not gem_models, f"NewAPI(60) channel {p.name} must not serve Gemini models: {gem_models}"
+
+    # Gemini-only aggregators switched to OpenAI(1) keeping exact priorities
+    assert by_name["dlp-ant-gemini"].channel_type == ic.CHANNEL_TYPE_OPENAI
+    assert by_name["dlp-ant-gemini"].priority == 600
+    assert by_name["dlp-yunqi"].channel_type == ic.CHANNEL_TYPE_OPENAI
+    assert by_name["dlp-yunqi"].priority == 450
+
+    # Mixed Claude+Gemini aggregators split cleanly: Claude on NewAPI(60), Gemini on OpenAI(1) with skip_balance_sync=True
+    for claude_ch, gemini_ch, expected_tag in (
+        ("dlp-chemcloud-overseas-t2-claude", "dlp-chemcloud-overseas-t2-gemini", "dlp:chemcloud-overseas"),
+        ("dlp-qihu360-text-t3-high", "dlp-qihu360-gemini-t3-high", "dlp:qihu360"),
+        ("dlp-qihu360-text-t4-fallback", "dlp-qihu360-gemini-t4-fallback", "dlp:qihu360"),
+    ):
+        assert by_name[claude_ch].channel_type == ic.CHANNEL_TYPE_NEWAPI
+        assert by_name[gemini_ch].channel_type == ic.CHANNEL_TYPE_OPENAI
+        assert by_name[gemini_ch].tag == expected_tag
+        assert by_name[gemini_ch].settings.get("skip_balance_sync") is True
+        assert set(by_name[claude_ch].models).isdisjoint(set(by_name[gemini_ch].models))
+        assert all(m.startswith("gemini-") for m in by_name[gemini_ch].models)
+
+    # Inversion fix #1: doubao-seedance-2.0-mini (shanhai > ant-mini K=0.45 > yutao K=0.49 > volc-t1)
+    assert by_name["dlp-shanhai-seedance"].priority > by_name["dlp-ant-seedance-2.0-mini-rp"].priority
+    assert by_name["dlp-ant-seedance-2.0-mini-rp"].priority > by_name["dlp-volcengine-yutao"].priority
+    assert by_name["dlp-volcengine-yutao"].priority > by_name["dlp-volcengine-t1-low"].priority
+    assert by_name["dlp-ant-seedance-2.0-mini-rp"].settings.get("skip_balance_sync") is True
+    assert "doubao-seedance-2.0-mini" not in by_name["dlp-ant-seedance-2.0-fast-rp"].models
+
+    # Inversion fix #2: glm-5.3-flash (chemcloud-t1 K=0.42 > dashscope-t1 K=0.64 > logicuary-glm K=0.67 > qihu360-t3 K=0.67)
+    assert "glm-5.3-flash" not in by_name["dlp-qihu360-text-t2-mid"].models
+    assert "glm-5.3-flash" in by_name["dlp-qihu360-text-t3-high"].models
+    assert by_name["dlp-chemcloud-domestic-t1-low"].priority > by_name["dlp-dashscope-t1-thirdparty"].priority
+    assert by_name["dlp-dashscope-t1-thirdparty"].priority > by_name["dlp-logicuary-glm"].priority
+    assert by_name["dlp-logicuary-glm"].priority > by_name["dlp-qihu360-text-t3-high"].priority

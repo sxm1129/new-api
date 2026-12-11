@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	channelconstant "github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,4 +79,37 @@ func TestConvertAudioRequestProtectsAppAndRequestFieldsFromMetadata(t *testing.T
 			assert.Contains(t, err.Error(), "protected")
 		})
 	}
+}
+
+func TestConvertClaudeRequestPreservesStreamOptionsForNonSpecialBase(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+	maxTokens := uint(1024)
+	streamTrue := true
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatClaude,
+		IsStream:        true,
+		OriginModelName: "doubao-seed-1-6",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:          channelconstant.ChannelTypeVolcEngine,
+			ChannelBaseUrl:       "https://ark.cn-beijing.volces.com",
+			UpstreamModelName:    "doubao-seed-1-6",
+			SupportStreamOptions: true,
+		},
+	}
+	req := &dto.ClaudeRequest{
+		Model:     "doubao-seed-1-6",
+		MaxTokens: &maxTokens,
+		Stream:    &streamTrue,
+		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+	}
+
+	converted, err := adaptor.ConvertClaudeRequest(c, info, req)
+	require.NoError(t, err)
+	oaiReq, ok := converted.(*dto.GeneralOpenAIRequest)
+	require.True(t, ok)
+	require.NotNil(t, oaiReq.StreamOptions, "Volcengine non-special base streaming /v1/messages must keep StreamOptions")
+	assert.True(t, oaiReq.StreamOptions.IncludeUsage)
 }

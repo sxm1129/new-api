@@ -192,7 +192,7 @@ func HandleStreamResponseChunk(c *gin.Context, info *relaycommon.RelayInfo, clau
 
 		if claudeResponse.Type == "message_start" {
 			// message_start, 获取usage
-			if claudeResponse.Message != nil {
+			if info.HasChannelMeta() && claudeResponse.Message != nil && claudeResponse.Message.Model != "" {
 				info.UpstreamModelName = claudeResponse.Message.Model
 			}
 		} else if claudeResponse.Type == "message_delta" {
@@ -514,12 +514,14 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
 	}
+	wireBillingUsage := false
 	if claudeResponse.Usage != nil {
 		claudeInfo.Usage.PromptTokens = claudeResponse.Usage.InputTokens
 		claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
 		claudeInfo.Usage.TotalTokens = claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens
 		claudeInfo.Usage.UsageSemantic = "anthropic"
 		claudeInfo.Usage.BillingUsage = dto.CloneBillingUsage(claudeResponse.Usage.BillingUsage)
+		wireBillingUsage = claudeInfo.Usage.BillingUsage != nil
 		if claudeInfo.Usage.BillingUsage == nil {
 			claudeInfo.Usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(claudeResponse.Usage)
 		}
@@ -527,6 +529,64 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = claudeResponse.Usage.CacheCreationInputTokens
 		claudeInfo.Usage.ClaudeCacheCreation5mTokens = claudeResponse.Usage.GetCacheCreation5mTokens()
 		claudeInfo.Usage.ClaudeCacheCreation1hTokens = claudeResponse.Usage.GetCacheCreation1hTokens()
+	}
+	var responseText strings.Builder
+	toolUseCount := 0
+	for i := range claudeResponse.Content {
+		block := &claudeResponse.Content[i]
+		if block.Text != nil && *block.Text != "" {
+			responseText.WriteString(*block.Text)
+		}
+		if block.Thinking != nil && *block.Thinking != "" {
+			responseText.WriteString(*block.Thinking)
+		}
+		if block.Type == "tool_use" || block.Type == "server_tool_use" || block.Type == "mcp_tool_use" {
+			toolUseCount++
+			if block.Name != "" {
+				responseText.WriteString(block.Name)
+			}
+			if block.Input != nil {
+				if inputBytes, marshalErr := common.Marshal(block.Input); marshalErr == nil {
+					responseText.Write(inputBytes)
+				}
+			}
+		}
+	}
+	missingInputUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens == 0
+	missingOutputUsage := claudeInfo.Usage.CompletionTokens == 0 && (responseText.Len() > 0 || toolUseCount > 0)
+	if claudeResponse.Usage == nil || missingInputUsage || missingOutputUsage {
+		fallback := service.ResponseText2Usage(c, responseText.String(), cmp.Or(info.GetUpstreamModelName(), info.OriginModelName), info.GetEstimatePromptTokens())
+		fallback.CompletionTokens += toolUseCount * 40
+		if claudeResponse.Usage == nil || missingInputUsage {
+			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
+		}
+		if claudeResponse.Usage == nil || missingOutputUsage {
+			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
+		}
+		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
+		claudeInfo.Usage.UsageSemantic = "anthropic"
+		if !wireBillingUsage {
+			patchedUsage := &dto.ClaudeUsage{}
+			if claudeResponse.Usage != nil {
+				*patchedUsage = *claudeResponse.Usage
+				patchedUsage.BillingUsage = nil
+			}
+			patchedUsage.InputTokens = claudeInfo.Usage.PromptTokens
+			patchedUsage.OutputTokens = claudeInfo.Usage.CompletionTokens
+			claudeInfo.Usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(patchedUsage)
+			if claudeInfo.Usage.BillingUsage != nil {
+				claudeInfo.Usage.BillingUsage.Estimated = true
+			}
+		} else {
+			claudeInfo.Usage.BillingUsage = patchClaudeWireBillingUsage(
+				claudeInfo.Usage.BillingUsage,
+				claudeResponse.Usage,
+				claudeInfo.Usage.PromptTokens,
+				claudeInfo.Usage.CompletionTokens,
+				missingInputUsage,
+				missingOutputUsage,
+			)
+		}
 	}
 	var responseData []byte
 	switch info.RelayFormat {
@@ -581,6 +641,68 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 
 	service.IOCopyBytesGracefully(c, httpResp, responseData)
 	return nil
+}
+
+func patchClaudeWireBillingUsage(
+	billingUsage *dto.BillingUsage,
+	wireUsage *dto.ClaudeUsage,
+	promptTokens, completionTokens int,
+	missingInputUsage, missingOutputUsage bool,
+) *dto.BillingUsage {
+	canonical, ok := billingUsage.CanonicalUsage()
+	if !ok {
+		patchedUsage := &dto.ClaudeUsage{}
+		if wireUsage != nil {
+			*patchedUsage = *wireUsage
+			patchedUsage.BillingUsage = nil
+		}
+		patchedUsage.InputTokens = promptTokens
+		patchedUsage.OutputTokens = completionTokens
+		rebuilt := dto.NewClaudeMessagesBillingUsage(patchedUsage)
+		if rebuilt != nil {
+			rebuilt.Estimated = true
+		}
+		return rebuilt
+	}
+
+	patched := dto.CloneBillingUsage(billingUsage)
+	if missingOutputUsage && canonical.CompletionTokens == 0 && completionTokens > 0 {
+		patched = dto.CloneBillingUsageWithEstimatedCompletion(patched, completionTokens)
+	}
+	if missingInputUsage && canonical.PromptTokens == 0 && canonical.InputTokens == 0 && promptTokens > 0 {
+		switch {
+		case patched.OpenAIUsage != nil:
+			if patched.OpenAIUsage.PromptTokens == 0 && patched.OpenAIUsage.InputTokens == 0 {
+				patched.OpenAIUsage.PromptTokens = promptTokens
+				patched.OpenAIUsage.InputTokens = promptTokens
+				out := max(patched.OpenAIUsage.CompletionTokens, patched.OpenAIUsage.OutputTokens)
+				if total := promptTokens + out; patched.OpenAIUsage.TotalTokens < total {
+					patched.OpenAIUsage.TotalTokens = total
+				}
+				patched.Estimated = true
+			}
+		case patched.ClaudeUsage != nil:
+			if patched.ClaudeUsage.InputTokens == 0 &&
+				patched.ClaudeUsage.CacheReadInputTokens == 0 &&
+				patched.ClaudeUsage.CacheCreationInputTokens == 0 {
+				patched.ClaudeUsage.InputTokens = promptTokens
+				patched.Estimated = true
+			}
+		case patched.GeminiUsageMetadata != nil:
+			if patched.GeminiUsageMetadata.PromptTokenCount == 0 &&
+				patched.GeminiUsageMetadata.ToolUsePromptTokenCount == 0 {
+				patched.GeminiUsageMetadata.PromptTokenCount = promptTokens
+				total := patched.GeminiUsageMetadata.PromptTokenCount +
+					patched.GeminiUsageMetadata.CandidatesTokenCount +
+					patched.GeminiUsageMetadata.ThoughtsTokenCount
+				if patched.GeminiUsageMetadata.TotalTokenCount < total {
+					patched.GeminiUsageMetadata.TotalTokenCount = total
+				}
+				patched.Estimated = true
+			}
+		}
+	}
+	return patched
 }
 
 func ClaudeHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {

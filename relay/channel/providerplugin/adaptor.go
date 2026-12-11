@@ -67,7 +67,7 @@ type Adaptor struct {
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.Adaptor.Init(info)
-	a.credential, a.prepared = nil, false
+	a.route, a.credential, a.prepared = dto.AdvancedCustomRoute{}, nil, false
 	credential, ok := jsplugin.ParseCredential(info.ApiKey)
 	if !ok {
 		return
@@ -185,12 +185,83 @@ func (a *Adaptor) prepareKey(c *gin.Context, info *relaycommon.RelayInfo) error 
 	return a.useToken(c, info)
 }
 
+func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
+	if a.isPluginRoute(c, info) && !isMultipartRequest(c) {
+		if rawBody, ok := readRawJSONObjectWithModel(c, cmp.Or(request.Model, info.GetUpstreamModelName())); ok {
+			return rawBody, nil
+		}
+	}
+	return a.Adaptor.ConvertImageRequest(c, info, request)
+}
+
+func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
+	if a.isPluginRoute(c, info) && info.RelayMode == relayconstant.RelayModeAudioSpeech {
+		if isMultipartRequest(c) {
+			return http.NoBody, nil
+		}
+		if rawBody, ok := readRawJSONObjectWithModel(c, cmp.Or(request.Model, info.GetUpstreamModelName())); ok {
+			patched, err := common.Marshal(rawBody)
+			if err == nil {
+				return bytes.NewReader(patched), nil
+			}
+		}
+	}
+	return a.Adaptor.ConvertAudioRequest(c, info, request)
+}
+
+func (a *Adaptor) isPluginRoute(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c == nil || info == nil {
+		return false
+	}
+	if a.plugin == nil {
+		if err := a.bind(c, info); err != nil {
+			return false
+		}
+	}
+	_, pluginRoute := jsplugin.SplitProviderConverter(a.route.Converter)
+	return pluginRoute
+}
+
+func isMultipartRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(c.GetHeader("Content-Type")), "multipart/form-data")
+}
+
+func readRawJSONObjectWithModel(c *gin.Context, model string) (map[string]json.RawMessage, bool) {
+	if c == nil || c.Request == nil {
+		return nil, false
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, false
+	}
+	raw, err := storage.Bytes()
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	var payload map[string]json.RawMessage
+	if err := common.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return nil, false
+	}
+	if model != "" {
+		encodedModel, err := common.Marshal(model)
+		if err != nil {
+			return nil, false
+		}
+		payload["model"] = json.RawMessage(encodedModel)
+	}
+	return payload, true
+}
+
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	if err := a.prepareKey(c, info); err != nil {
 		return nil, err
 	}
 	_, pluginRoute := jsplugin.SplitProviderConverter(a.route.Converter)
-	formRequest := advancedcustom.UsesFormRequest(c, info)
+	formRequest := advancedcustom.UsesFormRequest(c, info) ||
+		(pluginRoute && info.RelayMode == relayconstant.RelayModeAudioSpeech && isMultipartRequest(c))
 	// A plugin route converts a form too; other routes send it as it came.
 	bodyless := (formRequest && !pluginRoute) || info.RelayMode == relayconstant.RelayModeRealtime
 	if bodyless || (!pluginRoute && !a.canRenew() && !a.plugin.HasProviderHook("prepareRequest") && !a.plugin.HasProviderHook("signRequest")) {

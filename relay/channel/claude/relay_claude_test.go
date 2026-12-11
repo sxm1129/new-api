@@ -667,3 +667,105 @@ func TestClaudeResponsesStreamHandlerMidStreamErrorFinalizesPartialUsage(t *test
 		assert.NotContains(t, recorder.Body.String(), "event: response.completed")
 	})
 }
+
+func TestHandleClaudeResponseDataEstimatesMissingUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name           string
+		body           string
+		wantInput      int
+		wantOutputMin  int
+		wantOutputZero bool
+		wantLocalCount bool
+	}{
+		{
+			name:           "nil usage estimates input and text+tool output",
+			body:           `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hello world"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"a.go"}}],"stop_reason":"tool_use"}`,
+			wantInput:      1200,
+			wantOutputMin:  41,
+			wantLocalCount: true,
+		},
+		{
+			name:           "all-zero usage with text output estimates both and rebuilds BillingUsage",
+			body:           `{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}`,
+			wantInput:      1200,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "cache-only input with zero output estimates only output",
+			body:           `{"id":"msg_3","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"cached answer"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":5000}}`,
+			wantInput:      0,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "cache-only refusal without output keeps zeros",
+			body:           `{"id":"msg_4","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":"refusal","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":2000}}`,
+			wantInput:      0,
+			wantOutputZero: true,
+			wantLocalCount: false,
+		},
+		{
+			name:           "wire billing_usage with zero output patches BillingUsage completion",
+			body:           `{"id":"msg_5","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"wire response with text"}],"stop_reason":"end_turn","usage":{"input_tokens":80,"output_tokens":0,"billing_usage":{"source":"claude_messages","semantic":"anthropic","claude_usage":{"input_tokens":80,"output_tokens":0}}}}`,
+			wantInput:      80,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "wire openai billing_usage with zero input patches BillingUsage input",
+			body:           `{"id":"msg_6","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":12,"billing_usage":{"source":"oai_chat","semantic":"openai","openai_usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12}}}}`,
+			wantInput:      1200,
+			wantOutputMin:  12,
+			wantLocalCount: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatClaude,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(1200)
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+			apiErr := HandleClaudeResponseData(c, info, claudeInfo, nil, []byte(tc.body))
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.wantInput, claudeInfo.Usage.PromptTokens)
+			assert.Equal(t, tc.wantLocalCount, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			if tc.wantOutputZero {
+				assert.Zero(t, claudeInfo.Usage.CompletionTokens)
+			} else {
+				assert.GreaterOrEqual(t, claudeInfo.Usage.CompletionTokens, tc.wantOutputMin)
+			}
+			canonical, ok := claudeInfo.Usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantInput, canonical.PromptTokens)
+			assert.Equal(t, claudeInfo.Usage.CompletionTokens, canonical.CompletionTokens)
+		})
+	}
+}
+
+func TestHandleStreamResponseMessageStartEmptyModelPreservesUpstreamModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+	}
+	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	apiErr := HandleStreamResponseData(c, info, state, `{"type":"message_start","message":{"id":"msg_1","model":"","usage":{"input_tokens":10,"output_tokens":1}}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "claude-sonnet-4-6", info.UpstreamModelName)
+
+	apiErr = HandleStreamResponseData(c, info, state, `{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6-20260101","usage":{"input_tokens":10,"output_tokens":1}}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "claude-sonnet-4-6-20260101", info.UpstreamModelName)
+}

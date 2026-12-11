@@ -2,26 +2,23 @@ package service
 
 import (
 	"cmp"
-	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/bytedance/gopkg/util/gopool"
 )
 
 const (
 	smartRouterShards           = 64
 	smartRouterMinSamples       = 5
 	smartRouterStaleWindow      = 10 * time.Minute
+	smartRouterProbeTimeout     = 60 * time.Second
 	smartRouterDefaultAlpha     = 0.2
 	smartRouterMinLatencyFactor = 0.2
 	smartRouterMaxLatencyFactor = 2.0
@@ -55,7 +52,12 @@ type channelModelHealth struct {
 	state               RouteHealthState
 	openUntil           time.Time
 	probeInFlight       bool
+	probeStartedAt      time.Time
 	lastUpdated         time.Time
+}
+
+func (h *channelModelHealth) isProbeExpired(now time.Time) bool {
+	return h.probeInFlight && !h.probeStartedAt.IsZero() && now.Sub(h.probeStartedAt) >= smartRouterProbeTimeout
 }
 
 type smartRouterShard struct {
@@ -200,15 +202,45 @@ func RecordRouteSuccess(channelID int, modelName string, ttftMs float64, tps flo
 	h.consecutiveFailures = 0
 	h.backoffLevel = 0
 	h.probeInFlight = false
+	h.probeStartedAt = time.Time{}
 	h.state = RouteStateClosed
 	h.openUntil = time.Time{}
 	h.lastUpdated = now
 }
 
+// ReleaseHalfOpenProbe releases an in-flight half-open probe for (channelID, modelName)
+// without penalizing EWMA metrics or extending backoff, so a subsequent request can
+// immediately probe the channel again.
+func ReleaseHalfOpenProbe(channelID int, modelName string) {
+	if channelID <= 0 {
+		return
+	}
+	now := smartRouterNow()
+	key := makeRouteMetricKey(channelID, modelName)
+	shard := getSmartRouterShard(key)
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	h, ok := shard.metrics[key]
+	if !ok || h.state != RouteStateHalfOpen || !h.probeInFlight {
+		return
+	}
+	h.state = RouteStateOpen
+	h.probeInFlight = false
+	h.probeStartedAt = time.Time{}
+	h.openUntil = now
+}
+
 // RecordRouteFailure records a failed upstream attempt for (channelID, modelName).
-// Client errors (e.g. 400, 404, 413, 422) are ignored so client bugs do not trip channel circuits.
+// Client errors (e.g. 400, 404, 413, 422) do not penalize EWMA or failure counters,
+// but still release any active half-open probe so the channel is never stuck half-open.
 func RecordRouteFailure(channelID int, modelName string, err *types.NewAPIError) {
-	if channelID <= 0 || !isPenalizableRouteError(err) {
+	if channelID <= 0 {
+		return
+	}
+	if !isPenalizableRouteError(err) {
+		ReleaseHalfOpenProbe(channelID, modelName)
 		return
 	}
 	setting := getSmartRoutingSettingSafe()
@@ -218,6 +250,7 @@ func RecordRouteFailure(channelID int, modelName string, err *types.NewAPIError)
 	shard := getSmartRouterShard(key)
 
 	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
 	h, ok := shard.metrics[key]
 	if !ok {
@@ -235,16 +268,14 @@ func RecordRouteFailure(channelID int, modelName string, err *types.NewAPIError)
 	h.lastUpdated = now
 
 	if !setting.CircuitBreakerEnabled {
-		shard.mu.Unlock()
 		return
 	}
 
-	var openCooldown time.Duration
-	var openUntilUnix int64
 	threshold := max(setting.FailureThreshold, 1)
 	if h.state == RouteStateHalfOpen || h.consecutiveFailures >= threshold {
 		h.state = RouteStateOpen
 		h.probeInFlight = false
+		h.probeStartedAt = time.Time{}
 
 		baseSec := max(setting.BaseCooldownSeconds, 1)
 		maxSec := max(setting.MaxCooldownSeconds, baseSec)
@@ -254,19 +285,8 @@ func RecordRouteFailure(channelID int, modelName string, err *types.NewAPIError)
 		if cooldownSec <= 0 || cooldownSec > int64(maxSec) {
 			cooldownSec = int64(maxSec)
 		}
-		openCooldown = time.Duration(cooldownSec) * time.Second
-		h.openUntil = now.Add(openCooldown)
-		openUntilUnix = h.openUntil.Unix()
+		h.openUntil = now.Add(time.Duration(cooldownSec) * time.Second)
 		h.backoffLevel++
-	}
-	shard.mu.Unlock()
-
-	if openCooldown > 0 && common.RedisEnabled && common.RDB != nil {
-		redisKey := fmt.Sprintf("smart_route:open:%d:%s", key.ChannelID, key.Model)
-		redisVal := strconv.FormatInt(openUntilUnix, 10)
-		gopool.Go(func() {
-			_ = common.RedisSet(redisKey, redisVal, openCooldown)
-		})
 	}
 }
 
@@ -346,6 +366,12 @@ func tryClaimHalfOpenProbe(channelID int, modelName string, now time.Time) bool 
 	if h.state == RouteStateOpen && !now.Before(h.openUntil) && !h.probeInFlight {
 		h.state = RouteStateHalfOpen
 		h.probeInFlight = true
+		h.probeStartedAt = now
+		return true
+	}
+	if h.state == RouteStateHalfOpen && (!h.probeInFlight || h.isProbeExpired(now)) {
+		h.probeInFlight = true
+		h.probeStartedAt = now
 		return true
 	}
 	return false
@@ -375,15 +401,23 @@ func SelectSmartChannel(candidates []*model.Channel, modelName string) (*model.C
 			var state RouteHealthState
 			var openUntil time.Time
 			var probeInFlight bool
+			var probeExpired bool
 			if ok {
 				state = h.state
 				openUntil = h.openUntil
 				probeInFlight = h.probeInFlight
+				probeExpired = h.isProbeExpired(now)
 			}
 			shard.mu.RUnlock()
 
 			if ok && state == RouteStateOpen {
 				if !now.Before(openUntil) && !probeInFlight && tryClaimHalfOpenProbe(ch.Id, modelName, now) {
+					return ch, smartRouteTagHalfOpenProbe
+				}
+				return ch, smartRouteTagFailOpen
+			}
+			if ok && state == RouteStateHalfOpen {
+				if (!probeInFlight || probeExpired) && tryClaimHalfOpenProbe(ch.Id, modelName, now) {
 					return ch, smartRouteTagHalfOpenProbe
 				}
 				return ch, smartRouteTagFailOpen
@@ -409,10 +443,12 @@ func SelectSmartChannel(candidates []*model.Channel, modelName string) (*model.C
 			var state RouteHealthState
 			var openUntil time.Time
 			var probeInFlight bool
+			var probeExpired bool
 			if ok {
 				state = h.state
 				openUntil = h.openUntil
 				probeInFlight = h.probeInFlight
+				probeExpired = h.isProbeExpired(now)
 			}
 			shard.mu.RUnlock()
 
@@ -420,7 +456,8 @@ func SelectSmartChannel(candidates []*model.Channel, modelName string) (*model.C
 				eligible = append(eligible, ch)
 				continue
 			}
-			if state == RouteStateOpen && !now.Before(openUntil) && !probeInFlight {
+			if (state == RouteStateOpen && !now.Before(openUntil) && !probeInFlight) ||
+				(state == RouteStateHalfOpen && (!probeInFlight || probeExpired)) {
 				if tryClaimHalfOpenProbe(ch.Id, modelName, now) {
 					return ch, smartRouteTagHalfOpenProbe
 				}
@@ -544,6 +581,8 @@ func selectCostFirst(
 		costMultiplier := ch.GetSetting().CostMultiplier
 		if costMultiplier <= 0 || math.IsNaN(costMultiplier) || math.IsInf(costMultiplier, 0) {
 			costMultiplier = 1.0
+		} else {
+			costMultiplier = clampFloat64(costMultiplier, model.ChannelCostMultiplierMin, model.ChannelCostMultiplierMax)
 		}
 		effWeights[i] = wBase * fHealth * fLatencyGuard / costMultiplier
 	}

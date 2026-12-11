@@ -82,6 +82,33 @@ function isOptionalProxyURL(value: string | undefined): boolean {
 export const HTTP_PROTOCOL_AUTO = 'auto'
 export const HTTP_PROTOCOL_HTTP1 = 'http1'
 export const MAX_HTTP2_CONNECTION_SHARDS = 8
+export const COST_MULTIPLIER_MIN = 0.001
+export const COST_MULTIPLIER_MAX = 10000
+export const COST_MULTIPLIER_RANGE_ERROR =
+  'Cost multiplier must be a decimal number between 0.001 and 10000'
+
+const PLAIN_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/
+
+export function isValidCostMultiplier(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= COST_MULTIPLIER_MIN &&
+    value <= COST_MULTIPLIER_MAX
+  )
+}
+
+export function parseCostMultiplierInput(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    return undefined
+  }
+  if (!PLAIN_DECIMAL_REGEX.test(trimmed)) {
+    return Number.NaN
+  }
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : Number.NaN
+}
 
 export function normalizeHttpProtocol(
   value: string | undefined | null
@@ -271,6 +298,10 @@ export const channelFormSchema = z
     http_protocol: z.enum(['auto', 'http1']).optional(),
     http2_connection_shards: z.number().int().optional(),
     tls_insecure_skip_verify: z.boolean().optional(),
+    cost_multiplier: z
+      .number({ message: COST_MULTIPLIER_RANGE_ERROR })
+      .refine(isValidCostMultiplier, COST_MULTIPLIER_RANGE_ERROR)
+      .optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -293,6 +324,7 @@ export const channelFormSchema = z
     claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
     ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
     disable_task_polling_sleep: z.boolean().optional(),
+    skip_balance_sync: z.boolean().optional(),
     // Upstream model update settings (stored in settings JSON)
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
@@ -474,6 +506,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
   tls_insecure_skip_verify: false,
+  cost_multiplier: undefined,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -496,6 +529,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_beta_query: false,
   ollama_openai_chat: false,
   disable_task_polling_sleep: false,
+  skip_balance_sync: false,
   upstream_model_update_check_enabled: false,
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
@@ -525,6 +559,7 @@ export function transformChannelToFormDefaults(
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
+    cost_multiplier: undefined as number | undefined,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -538,6 +573,13 @@ export function transformChannelToFormDefaults(
       const shards = normalizeHttp2ConnectionShards(
         parsed.http2_connection_shards
       )
+      const rawCostMultiplier = parsed.cost_multiplier
+      const costMultiplier =
+        typeof rawCostMultiplier === 'number' &&
+        Number.isFinite(rawCostMultiplier) &&
+        rawCostMultiplier > 0
+          ? rawCostMultiplier
+          : undefined
       extraSettings = {
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
@@ -552,6 +594,7 @@ export function transformChannelToFormDefaults(
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
+        cost_multiplier: costMultiplier,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -581,6 +624,7 @@ export function transformChannelToFormDefaults(
   let claudeBetaQuery = false
   let ollamaOpenAIChat = false
   let disableTaskPollingSleep = false
+  let skipBalanceSync = false
   let upstreamModelUpdateCheckEnabled = false
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
@@ -607,6 +651,7 @@ export function transformChannelToFormDefaults(
       claudeBetaQuery = parsed.claude_beta_query === true
       ollamaOpenAIChat = parsed.ollama_openai_chat === true
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
+      skipBalanceSync = parsed.skip_balance_sync === true
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
       upstreamModelUpdateAutoSyncEnabled =
@@ -672,6 +717,7 @@ export function transformChannelToFormDefaults(
     claude_beta_query: claudeBetaQuery,
     ollama_openai_chat: ollamaOpenAIChat,
     disable_task_polling_sleep: disableTaskPollingSleep,
+    skip_balance_sync: skipBalanceSync,
     allow_safety_identifier: allowSafetyIdentifier,
     upstream_model_update_check_enabled: upstreamModelUpdateCheckEnabled,
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
@@ -686,31 +732,54 @@ export function transformChannelToFormDefaults(
  * Build the setting JSON string from form extra settings
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
-  const settingObj: Record<string, unknown> = {
-    task_plugin_key:
-      formData.type === CHANNEL_TYPE_TASK_PLUGIN
-        ? formData.task_plugin_key?.trim() || ''
-        : undefined,
-    task_extend_plugin_keys:
-      formData.type === CHANNEL_TYPE_NEW_API &&
-      formData.task_extend_plugin_keys?.length
-        ? formData.task_extend_plugin_keys
-        : undefined,
-    request_plugins: formData.request_plugins?.length
-      ? formData.request_plugins
-      : undefined,
-    force_format: formData.force_format || false,
-    thinking_to_content: formData.thinking_to_content || false,
-    proxy: formData.proxy?.trim() || '',
-    pass_through_body_enabled: formData.pass_through_body_enabled === true,
-    // A plugin channel shows the switch only when its plugin can serve it.
-    responses_websocket_enabled:
-      (supportsResponsesWebSocket(formData.type) ||
-        formData.type === CHANNEL_TYPE_TASK_PLUGIN) &&
-      formData.responses_websocket_enabled === true,
-    system_prompt: formData.system_prompt || '',
-    system_prompt_override: formData.system_prompt_override || false,
+  let settingObj: Record<string, unknown> = {}
+
+  // Preserve unknown keys from existing setting JSON before applying managed form fields.
+  if (formData.setting?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(formData.setting)
+      if (isJsonObjectValue(parsed)) {
+        settingObj = { ...parsed }
+      }
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error('Failed to parse existing setting:', error)
+    }
   }
+
+  if (formData.type === CHANNEL_TYPE_TASK_PLUGIN) {
+    settingObj.task_plugin_key = formData.task_plugin_key?.trim() || ''
+  } else {
+    delete settingObj.task_plugin_key
+  }
+
+  if (
+    formData.type === CHANNEL_TYPE_NEW_API &&
+    formData.task_extend_plugin_keys?.length
+  ) {
+    settingObj.task_extend_plugin_keys = formData.task_extend_plugin_keys
+  } else {
+    delete settingObj.task_extend_plugin_keys
+  }
+
+  if (formData.request_plugins?.length) {
+    settingObj.request_plugins = formData.request_plugins
+  } else {
+    delete settingObj.request_plugins
+  }
+
+  settingObj.force_format = formData.force_format || false
+  settingObj.thinking_to_content = formData.thinking_to_content || false
+  settingObj.proxy = formData.proxy?.trim() || ''
+  settingObj.pass_through_body_enabled =
+    formData.pass_through_body_enabled === true
+  // A plugin channel shows the switch only when its plugin can serve it.
+  settingObj.responses_websocket_enabled =
+    (supportsResponsesWebSocket(formData.type) ||
+      formData.type === CHANNEL_TYPE_TASK_PLUGIN) &&
+    formData.responses_websocket_enabled === true
+  settingObj.system_prompt = formData.system_prompt || ''
+  settingObj.system_prompt_override = formData.system_prompt_override || false
 
   const protocol = normalizeHttpProtocol(formData.http_protocol)
   const shards =
@@ -719,13 +788,24 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
 
   // Omit defaults so unchanged channels keep equivalent JSON.
+  delete settingObj.http_protocol
+  delete settingObj.http2_connection_shards
   if (protocol === HTTP_PROTOCOL_HTTP1) {
     settingObj.http_protocol = HTTP_PROTOCOL_HTTP1
   } else if (shards > 1) {
     settingObj.http2_connection_shards = shards
   }
+
   if (formData.tls_insecure_skip_verify === true) {
     settingObj.tls_insecure_skip_verify = true
+  } else {
+    delete settingObj.tls_insecure_skip_verify
+  }
+
+  if (isValidCostMultiplier(formData.cost_multiplier)) {
+    settingObj.cost_multiplier = formData.cost_multiplier
+  } else {
+    delete settingObj.cost_multiplier
   }
 
   return JSON.stringify(settingObj)
@@ -740,7 +820,10 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   // Try to parse existing settings first
   if (formData.settings && formData.settings !== '{}') {
     try {
-      settingsObj = JSON.parse(formData.settings)
+      const parsed: unknown = JSON.parse(formData.settings)
+      if (isJsonObjectValue(parsed)) {
+        settingsObj = { ...parsed }
+      }
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to parse existing settings:', error)
@@ -845,6 +928,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
 
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
+
+  if (formData.skip_balance_sync === true) {
+    settingsObj.skip_balance_sync = true
+  } else {
+    delete settingsObj.skip_balance_sync
+  }
 
   // Upstream model update settings (for model-fetchable channel types; a
   // plugin channel shows them when its plugin can list models)

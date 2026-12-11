@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -48,6 +49,84 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 		})
 		if common.IsMasterNode && channel != nil {
 			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
+		}
+		if channel != nil && channel.Status != common.ChannelStatusEnabled {
+			disableLinkedSplitTierChannels(channel, channelError.UsingKey, reason)
+		}
+	}
+}
+
+const linkedSplitTierTagPrefix = "dlp:"
+
+var explicitAccountStatusCodeRe = regexp.MustCompile(`\b(?:status[_\s-]*code\s*[:=]\s*|status\s+code\s+|http(?:/[0-9.]+)?\s+)(?:401|402)\b`)
+
+func isAccountLevelDisableReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	if explicitAccountStatusCodeRe.MatchString(lower) {
+		return true
+	}
+	accountKeywords := []string{
+		"insufficient_balance",
+		"insufficient balance",
+		"insufficient_quota",
+		"insufficient quota",
+		"exceeded your current quota",
+		"out of credit",
+		"credit balance",
+		"payment required",
+		"arrears",
+		"overdue",
+		"account_deactivated",
+		"account disabled",
+		"invalid_api_key",
+		"invalid api key",
+		"authentication_error",
+		"authentication failed",
+		"余额不足",
+		"欠费",
+		"余额已用尽",
+	}
+	for _, kw := range accountKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reason string) {
+	if source == nil {
+		return
+	}
+	tag := strings.TrimSpace(source.GetTag())
+	if !strings.HasPrefix(tag, linkedSplitTierTagPrefix) || !isAccountLevelDisableReason(reason) {
+		return
+	}
+	siblings, err := model.GetChannelsByTag(tag, false, false)
+	if err != nil {
+		common.SysError(common.LogText("failed to list linked split-tier channels for tag %q triggered by channel #%d: %v", tag, source.Id, err))
+		return
+	}
+	siblingReason := fmt.Sprintf("linked tag %s disabled by channel #%d: %s", tag, source.Id, reason)
+	for _, sibling := range siblings {
+		if sibling == nil || sibling.Id == source.Id || sibling.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if sibling.AutoBan != nil && !sibling.GetAutoBan() {
+			continue
+		}
+		siblingUsingKey := ""
+		if sibling.ChannelInfo.IsMultiKey {
+			siblingUsingKey = usingKey
+		}
+		if model.UpdateChannelStatus(sibling.Id, siblingUsingKey, common.ChannelStatusAutoDisabled, siblingReason) {
+			if closeWS, _ := shouldCloseActiveWebSocketsAfterDisable(sibling.Id); closeWS {
+				CloseActiveWebSocketsForChannel(sibling.Id, ChannelDisabledCloseReason)
+			}
+			common.SysLog(common.LogText("cascade disabled linked split-tier channel %q (#%d) under tag %q triggered by channel #%d, reason: %s", sibling.Name, sibling.Id, tag, source.Id, common.LocalLogPreview(reason)))
 		}
 	}
 }

@@ -1,0 +1,2075 @@
+# DolphinLitePark -> new-api Canonical Model & Channel SSOT
+#
+# SECURITY POLICY:
+# - ZERO plaintext API keys, Access Key IDs, or Secret Keys are allowed in this file.
+# - All runtime credentials MUST be injected at execution time via `--secrets-json` or
+#   `--parse-upstream-md` (read in memory only, never persisted to repository files).
+#
+# ARCHITECTURAL DECISIONS LOCKED:
+# 1. Strip `lf/` prefix across all external canonical model names (no legacy `lf/` retention).
+# 2. Exact case alignment with built-in (`doubao`, `hailuo`, `alibaba`) and custom
+#    (`linkmodel`, `visionular`, `qihu360-media`, `h100-cluster`, `dashscope-extra`, `shanhai-wan`)
+#    JS plugins.
+# 3. Strict cross-layer topology isolation (`relay` vs `task_plugin`):
+#    - `gemini-nano-banana-3` belongs exclusively to `Gemini(24)` (`relay`).
+#    - All other Gemini image models belong exclusively to TaskPlugin channels
+#      (`linkmodel`, `visionular`, `qihu360-media`) and are forbidden on `Gemini(24)`
+#      and plugin-less `NewAPI(60)` channels.
+#    - `minimax-h3-image` & `flux3` live in `relay` (`MiniMax(35)` + `h100-cluster` `meta.relay`),
+#      never in TaskPlugin `meta.models`, enabling bidirectional retry and eliminating
+#      dual-mode billing conflicts.
+#    - Cross-topology upstream fallback routes intentionally excluded from relay/native channels
+#      to preserve strict `relay` vs `task_plugin` isolation (3 routes):
+#      (a) `gemini` official `gemini-3.1-flash-image` (K=0.90) -> served on `task_plugin` (`dlp-linkmodel`, K=0.82).
+#      (b) `gemini` official `gemini-3.1-flash-image-preview` (K=0.90) -> served on `task_plugin`
+#          (`dlp-qihu360-media-t2` K=0.77, `dlp-visionular` K=0.82).
+#      (c) `dashscope` `MiniMax/MiniMax-H3` (K=0.92) -> excluded from `Ali(17)` because `Ali(17)`
+#          binds `alibaba` (not `hailuo`); served on `dlp-minimax-t1-media` (`MiniMax(35)`, K=0.62)
+#          and `dlp-qihu360-media-t3-fallback` (`qihu360-media(61)`, K=0.82).
+#    - Non-`gemini_native` aggregators (`ant_gemini`, `yunqi`, `chemcloud-overseas`, `qihu360`)
+#      route Gemini text models exclusively on `OpenAI(1)` (converting `/v1beta/models/*` to
+#      OpenAI Chat) while keeping Claude models on `NewAPI(60)` for native `/v1/messages`.
+# 4. Discrete Priority Ladder: `Priority = max(10, 1000 - floor(K / 0.05) * 50)`,
+#    `weight >= 100`, `setting.cost_multiplier = K`.
+# 5. Same physical provider / tag sub-channels have strictly mutually exclusive `models`,
+#    and secondary sub-channels set `settings.skip_balance_sync = true`.
+
+schema_version: 1
+
+metadata:
+  source_date: "2026-12-11"
+  active_upstream_provider_count: 25
+  disabled_archived_provider_count: 9
+  lf_primary_entry_count: 117
+  # lf/minimax-h3-image (h100_cluster) and lf/minimax-h3-image-pro (minimax_provider)
+  # unify onto canonical `minimax-h3-image` so both channels can retry each other cleanly.
+  canonical_primary_model_count: 116
+  secondary_active_model_count: 16
+  default_fx_rate_cny_per_usd: 7.3
+  quota_per_unit: 500000
+  disabled_archived_providers:
+    - ant-aistudio-gemini
+    - ant-vertex-gemini
+    - logicuary-claude
+    - logicuary-gpt
+    - openrouter
+    - rightapi_gemini_06x
+    - rightcode
+    - tokenhub-bytedance
+    - virtaicloud
+
+visibility_to_groups:
+  public_plaza: "default,authorized,internal"
+  authorized_only: "authorized,internal"
+  internal_only: "internal"
+
+# Anti-truncation blacklist for new-api `global.thinking_model_blacklist` and
+# `global.effort_tail_model_ids` (see setting/model_setting/global.go and
+# relaykit/relayconvert/reasoning/suffix.go). Any real canonical or upstream model ID
+# ending in -max/-xhigh/-high/-medium/-low/-minimal/-none/-thinking/-nothinking MUST
+# be listed here to prevent accidental model-name truncation.
+reasoning_suffix_blacklist:
+  thinking_model_blacklist:
+    - moonshotai/kimi-k2-thinking
+    - kimi-k2-thinking
+    - MiniMax-H3-Max
+    - minimax/MiniMax-H3-Max
+  effort_tail_model_ids:
+    - gpt-5.1-codex-max
+    - qwen-image-edit-max
+    - qwen-max
+    - qwen3.7-max
+    - qwen3.8-max
+    - qwen4-max
+    - qwen/qwen3.8-max
+    - MiniMax-H3-Max
+    - minimax/MiniMax-H3-Max
+    - stable-diffusion-3-medium
+    - yi-medium
+
+# Reusable HeaderOverride / ParamOverride templates aligned with
+# DolphinLitePark/packages/gateway-core/src/quirks/provider-quirks.ts
+# and new-api relay/common/override.go.
+override_templates:
+  dashscope_header:
+    X-DashScope-OssResourceResolve: enable
+
+  dashscope_qwen_and_kimi_k2_params:
+    operations:
+      - path: enable_thinking
+        mode: set
+        value: false
+        keep_origin: true
+        logic: AND
+        conditions:
+          - path: model
+            mode: contains
+            value: qwen
+          - path: stream
+            mode: full
+            value: true
+            invert: true
+            pass_missing_key: true
+      - path: temperature
+        mode: set
+        value: 0.6
+        logic: AND
+        conditions:
+          - path: model
+            mode: contains
+            value: kimi-k2
+      - path: max_tokens
+        mode: delete
+        logic: AND
+        conditions:
+          - path: max_completion_tokens
+            mode: gt
+            value: 0
+            pass_missing_key: false
+
+  dashscope_kimi_k3_params:
+    operations:
+      - path: temperature
+        mode: set
+        value: 1
+        logic: AND
+        conditions:
+          - path: model
+            mode: regex
+            value: "(?i)kimi-k3(?:\\b|\\.|[-_])"
+          - path: thinking.type
+            mode: full
+            value: disabled
+            invert: true
+            pass_missing_key: true
+          - path: temperature
+            mode: gt
+            value: -1
+            pass_missing_key: false
+      - path: top_p
+        mode: set
+        value: 0.95
+        logic: AND
+        conditions:
+          - path: model
+            mode: regex
+            value: "(?i)kimi-k3(?:\\b|\\.|[-_])"
+          - path: thinking.type
+            mode: full
+            value: disabled
+            invert: true
+            pass_missing_key: true
+          - path: top_p
+            mode: gt
+            value: -1
+            pass_missing_key: false
+      - path: max_tokens
+        mode: delete
+        logic: AND
+        conditions:
+          - path: max_completion_tokens
+            mode: gt
+            value: 0
+            pass_missing_key: false
+
+  kimi_k31_params:
+    operations:
+      - path: temperature
+        mode: set
+        value: 1
+        logic: AND
+        conditions:
+          - path: model
+            mode: regex
+            value: "(?i)kimi-k3\\.1"
+          - path: thinking.type
+            mode: full
+            value: disabled
+            invert: true
+            pass_missing_key: true
+          - path: temperature
+            mode: gt
+            value: -1
+            pass_missing_key: false
+      - path: top_p
+        mode: set
+        value: 0.95
+        logic: AND
+        conditions:
+          - path: model
+            mode: regex
+            value: "(?i)kimi-k3\\.1"
+          - path: thinking.type
+            mode: full
+            value: disabled
+            invert: true
+            pass_missing_key: true
+          - path: top_p
+            mode: gt
+            value: -1
+            pass_missing_key: false
+      - path: max_tokens
+        mode: delete
+        logic: AND
+        conditions:
+          - path: max_completion_tokens
+            mode: gt
+            value: 0
+            pass_missing_key: false
+
+  openai_max_tokens_mutex:
+    operations:
+      - path: max_tokens
+        mode: delete
+        logic: AND
+        conditions:
+          - path: max_completion_tokens
+            mode: gt
+            value: 0
+            pass_missing_key: false
+
+# Complete Canonical Model Registry (132 active canonical models:
+# 116 primary from 117 LF primary entries + 16 secondary active multi-channel models)
+models:
+  # --- Anthropic Claude (Relay / Token) ---
+  claude-fable-5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-fable-5"]
+  claude-fable-5.1:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-fable-5.1"]
+  claude-fable-5.2:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-fable-5.2"]
+  claude-haiku-4.5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-haiku-4.5"]
+  claude-haiku-5.5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-haiku-5.5"]
+  claude-opus-4.5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  claude-opus-4.6:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  claude-opus-4.7:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-opus-4-7"]
+  claude-opus-4.8:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-opus-4.8"]
+  claude-opus-5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-opus-5"]
+  claude-opus-5.5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-opus-5.5"]
+  claude-sonnet-4.6:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-sonnet-4.6"]
+  claude-sonnet-5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-sonnet-5"]
+  claude-sonnet-5.5:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/claude-sonnet-5.5"]
+
+  # --- OpenAI GPT Text (Relay / Token) ---
+  gpt-5.6-luna:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-5.6-luna"]
+  gpt-5.6-sol:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-5.6-sol"]
+  gpt-5.6-terra:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-5.6-terra"]
+  gpt-6-astra:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6-astra"]
+  gpt-6-luna:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6-luna"]
+  gpt-6-sol:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6-sol"]
+  gpt-6.1-sol:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6.1-sol"]
+  gpt-6.1-terra:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6.1-terra"]
+  gpt-6.2-astra:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6.2-astra"]
+  gpt-6.2-sol:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6.2-sol"]
+
+  # --- Google Gemini Text (Relay / Token) ---
+  gemini-2.5-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  gemini-2.5-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  gemini-3-flash-preview:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-3-flash-preview"]
+  gemini-3.1-pro-preview:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-3.1-pro-preview"]
+  gemini-3.5-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-3.5-flash"]
+  gemini-3.8-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-3.8-flash"]
+  gemini-4-argon:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-4-argon"]
+  gemini-4-carbon:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-4-carbon"]
+  gemini-4-hydrogen:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gemini-4-hydrogen"]
+
+  # --- DeepSeek (Relay / Token) ---
+  deepseek-v4-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/deepseek-v4-flash"]
+  deepseek-v4-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/deepseek-v4-pro"]
+  deepseek-v4.1-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/deepseek-v4.1-flash"]
+
+  # --- Zhipu GLM (Relay / Token) ---
+  glm-5.1:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  glm-5.2:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/glm-5.2"]
+  glm-5.3:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/glm-5.3"]
+  glm-5.3-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/glm-5.3-flash"]
+  glm-5.4:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/glm-5.4"]
+
+  # --- Moonshot Kimi (Relay / Token) ---
+  kimi-k2.6:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/kimi-k2.6"]
+  kimi-k3:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/kimi-k3"]
+  kimi-k3.1-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/kimi-k3.1-pro"]
+  kimi-k3.1-pro-highspeed:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/kimi-k3.1-pro-highspeed"]
+
+  # --- Alibaba Qwen & Embeddings (Relay / Token) ---
+  qwen-long:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen-long"]
+  qwen-max:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen-max"]
+  qwen-plus:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen-plus"]
+  qwen-vl-ocr:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen-vl-ocr"]
+  qwen3-coder-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3-coder-flash"]
+  qwen3.5-ocr:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.5-ocr"]
+  qwen3.5-omni-plus:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.5-omni-plus"]
+  qwen3.7-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.7-flash"]
+  qwen3.7-max:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.7-max"]
+  qwen3.8-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.8-flash"]
+  qwen3.8-max:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.8-max"]
+  qwen4-max:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen4-max"]
+  text-embedding-v3:
+    visibility: public_plaza
+    topology: relay
+    modality: embedding
+    legacy_lf_names: ["lf/text-embedding-v3"]
+  text-embedding-v4:
+    visibility: public_plaza
+    topology: relay
+    modality: embedding
+    legacy_lf_names: ["lf/text-embedding-v4"]
+
+  # --- MiniMax Text (Relay / Token) ---
+  minimax-m3:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/minimax-m3"]
+  minimax-m3.1-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/minimax-m3.1-flash"]
+  minimax-m4:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/minimax-m4"]
+
+  # --- ByteDance Doubao Seed Text (Relay / Token) ---
+  doubao-seed-2.0-lite:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/doubao-seed-2.0-lite"]
+  doubao-seed-2.0-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/doubao-seed-2.0-pro"]
+  doubao-seed-2.1-lite:
+    visibility: authorized_only
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/doubao-seed-2.1-lite"]
+  doubao-seed-2.1-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  doubao-seed-2.1-turbo:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/doubao-seed-2.1-turbo"]
+  doubao-seed-character:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/doubao-seed-character"]
+  doubao-seed-evolving:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+
+  # --- Xiaomi MiMo Text (Relay / Token) ---
+  mimo-v2.6-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+  mimo-v2.6-pro:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: []
+
+  # --- HTTP Image Relay (Go Relay + ProviderPlugin meta.relay, NEVER TaskPlugin) ---
+  gemini-nano-banana-3:
+    visibility: public_plaza
+    topology: relay
+    modality: image
+    allowed_channel_types: [24]
+    legacy_lf_names: ["lf/gemini-nano-banana-3"]
+  minimax-h3-image:
+    visibility: public_plaza
+    topology: relay
+    modality: image
+    relay_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/minimax-h3-image", "lf/minimax-h3-image-pro"]
+  minimax-h3-image-highspeed:
+    visibility: public_plaza
+    topology: relay
+    modality: image
+    allowed_channel_types: [35]
+    legacy_lf_names: ["lf/minimax-h3-image-highspeed"]
+  flux3:
+    visibility: public_plaza
+    topology: relay
+    modality: image
+    relay_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/flux3"]
+
+  # --- Audio Relay (ProviderPlugin meta.relay /v1/audio/speech & /transcriptions) ---
+  cosyvoice-v3.5-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/cosyvoice-v3.5-flash"]
+  qwen-audio-3.1-tts-plus:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/qwen-audio-3.1-tts-plus"]
+  qwen3-tts-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/qwen3-tts-flash"]
+  qwen3-asr-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_asr
+    relay_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/qwen3-asr-flash"]
+  indextts:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["h100-cluster"]
+    legacy_lf_names: []
+  indextts-2.5:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/indextts-2.5"]
+  voxcpm2:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_tts
+    relay_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/voxcpm2"]
+
+  # --- TaskPlugin Pool: GPT & Gemini Image (FORBIDDEN on Gemini(24) & plugin-less NewAPI(60)) ---
+  gpt-image-2:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel", "visionular", "qihu360-media"]
+    legacy_lf_names: ["lf/gpt-image-2"]
+  gpt-image-2.5-flare:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gpt-image-2.5-flare"]
+  gpt-image-2.5-sunburst:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gpt-image-2.5-sunburst"]
+  gpt-image-2.6-flare:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gpt-image-2.6-flare"]
+  gpt-image-2.6-sunburst:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gpt-image-2.6-sunburst"]
+  gemini-2.5-flash-image:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: []
+  gemini-3-pro-image:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gemini-3-pro-image"]
+  gemini-3-pro-image-preview:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["visionular", "qihu360-media"]
+    legacy_lf_names: ["lf/gemini-3-pro-image-preview"]
+  gemini-3-pro-image-preview-edit:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["qihu360-media"]
+    legacy_lf_names: []
+  gemini-3.1-flash-image:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gemini-3.1-flash-image"]
+  gemini-3.1-flash-image-preview:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["visionular", "qihu360-media"]
+    legacy_lf_names: ["lf/gemini-3.1-flash-image-preview"]
+  gemini-3.1-flash-lite-image:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gemini-3.1-flash-lite-image"]
+  gemini-nano-banana-2.1:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["linkmodel"]
+    legacy_lf_names: ["lf/gemini-nano-banana-2.1"]
+
+  # --- TaskPlugin Pool: Doubao Seedream Image & Seedance Video ---
+  doubao-seedream-5.5:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao", "qihu360-media"]
+    doubao_has_lower_image_tier: true
+    doubao_has_layer_decomposition: true
+    legacy_lf_names: ["lf/doubao-seedream-5.5"]
+  doubao-seedream-5.0-pro:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao", "qihu360-media"]
+    doubao_has_lower_image_tier: true
+    doubao_has_layer_decomposition: true
+    legacy_lf_names: ["lf/doubao-seedream-5.0-pro"]
+  doubao-seedream-5.0-flash:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao"]
+    doubao_has_lower_image_tier: true
+    doubao_has_layer_decomposition: true
+    legacy_lf_names: ["lf/doubao-seedream-5.0-flash"]
+  doubao-seedream-5.0:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao"]
+    doubao_has_lower_image_tier: false
+    doubao_has_layer_decomposition: false
+    legacy_lf_names: []
+  doubao-seedream-4.5:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao"]
+    doubao_has_lower_image_tier: false
+    doubao_has_layer_decomposition: false
+    legacy_lf_names: []
+  doubao-seedream-4.0:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["doubao"]
+    doubao_has_lower_image_tier: true
+    doubao_has_layer_decomposition: false
+    legacy_lf_names: []
+  doubao-seedance-1.0-pro:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: false
+    resolutions: ["480p", "720p", "1080p"]
+    legacy_lf_names: ["lf/doubao-seedance-1.0-pro"]
+  doubao-seedance-1.0-pro-fast:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: false
+    resolutions: ["480p", "720p", "1080p"]
+    legacy_lf_names: ["lf/doubao-seedance-1.0-pro-fast"]
+  doubao-seedance-2.0:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: true
+    resolutions: ["480p", "720p", "1080p", "4k"]
+    legacy_lf_names: ["lf/doubao-seedance-2.0"]
+  doubao-seedance-2.0-fast:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: true
+    resolutions: ["480p", "720p"]
+    legacy_lf_names: ["lf/doubao-seedance-2.0-fast"]
+  doubao-seedance-2.0-mini:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: true
+    resolutions: ["480p", "720p"]
+    legacy_lf_names: ["lf/doubao-seedance-2.0-mini"]
+  doubao-seedance-2.5:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: true
+    resolutions: ["480p", "720p", "1080p"]
+    legacy_lf_names: ["lf/doubao-seedance-2.5"]
+  doubao-seedance-2.5-flash:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["doubao"]
+    doubao_has_video_input: true
+    resolutions: ["480p", "720p"]
+    legacy_lf_names: ["lf/doubao-seedance-2.5-flash"]
+
+  # --- TaskPlugin Pool: MiniMax Hailuo H3 Video ---
+  MiniMax-H3:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["hailuo", "qihu360-media"]
+    resolutions: ["768P", "2K"]
+    legacy_lf_names: ["lf/minimax-h3"]
+  MiniMax-H3-Highspeed:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["hailuo"]
+    resolutions: ["480P", "768P"]
+    legacy_lf_names: ["lf/minimax-h3-highspeed"]
+  MiniMax-H3-Lite:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["hailuo"]
+    resolutions: ["480P", "768P"]
+    legacy_lf_names: ["lf/minimax-h3-lite"]
+  MiniMax-H3-Max:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["hailuo", "qihu360-media"]
+    resolutions: ["480P", "768P"]
+    legacy_lf_names: ["lf/minimax-h3-max"]
+
+  # --- TaskPlugin Pool: Alibaba Wan / HappyHorse / HappyWan / Qwen-Image ---
+  wan3.0-video:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba", "qihu360-media", "shanhai-wan"]
+    resolutions: ["480P", "720P", "1080P"]
+    legacy_lf_names: ["lf/wan3.0-video"]
+  wan2.7-i2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/wan2.7-i2v"]
+  wan2.7-r2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/wan2.7-r2v"]
+  wan2.7-videoedit:
+    visibility: internal_only
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/wan2.7-videoedit"]
+  happyhorse-1.0-t2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.0-t2v"]
+  happyhorse-1.0-i2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.0-i2v"]
+  happyhorse-1.0-r2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.0-r2v"]
+  happyhorse-1.0-video-edit:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.0-video-edit"]
+  happyhorse-1.1-t2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["480P", "720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.1-t2v"]
+  happyhorse-1.1-i2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["480P", "720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.1-i2v"]
+  happyhorse-1.1-r2v:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["480P", "720P", "1080P"]
+    legacy_lf_names: ["lf/happyhorse-1.1-r2v"]
+  happywan:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["480P", "720P", "1080P"]
+    legacy_lf_names: ["lf/happywan"]
+  happywan-prime:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["alibaba"]
+    resolutions: ["480P", "720P", "1080P"]
+    has_input_video_seconds: true
+    legacy_lf_names: ["lf/happywan-prime"]
+  qwen-image-edit-plus:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: image
+    task_plugins: ["alibaba"]
+    legacy_lf_names: []
+
+  # --- TaskPlugin Pool: DashScope Tripo 3D ---
+  tripo-h3.1:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: 3d
+    task_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/Tripo-H3.1"]
+  tripo-p1.0:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: 3d
+    task_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/Tripo-P1.0"]
+
+  # --- TaskPlugin Pool: H100 Cluster Video & Document Extract ---
+  ltx-2.3:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/ltx-2.3"]
+  flashvsr:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/flashvsr"]
+  latentsync-1.6:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/latentsync-1.6"]
+  mineru-html:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: document
+    task_plugins: ["h100-cluster"]
+    legacy_lf_names: ["lf/mineru-html"]
+
+# Logical Channel Split Templates (46 logical channels across all 25 active upstream providers)
+channels:
+  # 1. ant-claude-max-pool
+  - name: dlp-ant-claude-max-pool
+    provider_code: ant-claude-max-pool
+    type: 60
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant-claude-max-pool"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.39
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Claude Max Pool (39% K; OpenAI/Anthropic compatible)"
+    models:
+      - claude-fable-5
+      - claude-fable-5.1
+      - claude-haiku-4.5
+      - claude-opus-4.6
+      - claude-opus-4.7
+      - claude-opus-4.8
+      - claude-opus-5
+      - claude-opus-5.5
+      - claude-sonnet-4.6
+      - claude-sonnet-5
+      - claude-sonnet-5.5
+    model_mapping:
+      claude-fable-5.1: claude-fable-5-1
+      claude-haiku-4.5: claude-haiku-4-5
+      claude-opus-4.6: claude-opus-4-6
+      claude-opus-4.7: claude-opus-4-7
+      claude-opus-4.8: claude-opus-4-8
+      claude-opus-5.5: claude-opus-5-5
+      claude-sonnet-4.6: claude-sonnet-4-6
+      claude-sonnet-5.5: claude-sonnet-5-5
+    param_override_template: openai_max_tokens_mutex
+
+  # 2. ant-deepseek
+  - name: dlp-ant-deepseek
+    provider_code: ant-deepseek
+    type: 1
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant-deepseek"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.48
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect DeepSeek dedicated (48% K)"
+    models:
+      - deepseek-v4-flash
+      - deepseek-v4-pro
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 3. ant-kimi
+  - name: dlp-ant-kimi
+    provider_code: ant-kimi
+    type: 1
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant-kimi"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.71
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Kimi dedicated (71% K)"
+    models:
+      - kimi-k3
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 4. ant-zipu
+  - name: dlp-ant-zipu
+    provider_code: ant-zipu
+    type: 60
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant-zipu"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.48
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Zhipu GLM dedicated (48% K)"
+    models:
+      - glm-5.2
+      - glm-5.3
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 5. ant_Seedance2.0-RP
+  - name: dlp-ant-seedance-2.0-rp
+    provider_code: ant_Seedance2.0-RP
+    type: 54
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant_Seedance2.0-RP"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.77
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Seedance 2.0 RP (77% K; maps canonical to doubao-seedance-2-0/mno)"
+    models:
+      - doubao-seedance-2.0
+    model_mapping:
+      doubao-seedance-2.0: doubao-seedance-2-0/mno
+
+  # 6. ant_Seedance2.0-fast-RP (split fast 52% K vs mini 45% K so mini outranks volcengine-yutao 49% K)
+  - name: dlp-ant-seedance-2.0-fast-rp
+    provider_code: ant_Seedance2.0-fast-RP
+    type: 54
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant_Seedance2.0-fast-RP"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.52
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Seedance 2.0 fast RP (52% K; non-asset fallback behind shanhai/yutao)"
+    models:
+      - doubao-seedance-2.0-fast
+    model_mapping:
+      doubao-seedance-2.0-fast: doubao-seedance-2-0-fast
+
+  - name: dlp-ant-seedance-2.0-mini-rp
+    provider_code: ant_Seedance2.0-fast-RP
+    type: 54
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant_Seedance2.0-fast-RP"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.45
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "Covect Seedance 2.0 mini RP (45% K; P=550 outranks volcengine-yutao K=0.49)"
+    models:
+      - doubao-seedance-2.0-mini
+    model_mapping:
+      doubao-seedance-2.0-mini: doubao-seedance-2-0-mini
+
+  # 7. ant_Seedance2.5-RP
+  - name: dlp-ant-seedance-2.5-rp
+    provider_code: ant_Seedance2.5-RP
+    type: 54
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant_Seedance2.5-RP"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.80
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Seedance 2.5 RP (80% K; default 720p handled by doubao plugin)"
+    models:
+      - doubao-seedance-2.5
+    model_mapping:
+      doubao-seedance-2.5: doubao-seedance-2-5
+
+  # 8. ant_gemini (Text ONLY; OpenAI(1) converts /v1beta/models/* cleanly; lacks gemini_native)
+  - name: dlp-ant-gemini
+    provider_code: ant_gemini
+    type: 1
+    base_url: "https://api.covect.ai"
+    tag: "dlp:ant_gemini"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.41
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Covect Gemini text dedicated (40%-41% K; OpenAI(1) for /v1beta conversion, image excluded)"
+    models:
+      - gemini-2.5-flash
+      - gemini-2.5-pro
+      - gemini-3.5-flash
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 9. chemcloud-domestic (split into 3 mutually exclusive tiers)
+  - name: dlp-chemcloud-domestic-t1-low
+    provider_code: chemcloud-domestic
+    type: 1
+    base_url: "https://apihub.chem-cloud.cn"
+    tag: "dlp:chemcloud-domestic"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.42
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "ChemCloud Domestic Tier 1 low-cost (33%-42% K)"
+    models:
+      - deepseek-v4.1-flash
+      - glm-5.2
+      - glm-5.3
+      - glm-5.3-flash
+    model_mapping:
+      deepseek-v4.1-flash: deepseek-v4.1-flash-1017
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-chemcloud-domestic-t2-mid
+    provider_code: chemcloud-domestic
+    type: 1
+    base_url: "https://apihub.chem-cloud.cn"
+    tag: "dlp:chemcloud-domestic"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.52
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Domestic Tier 2 mid-cost (49%-55% K)"
+    models:
+      - kimi-k3
+      - kimi-k3.1-pro
+      - qwen3.8-flash
+      - qwen3.8-max
+    model_mapping: {}
+    param_override_template: kimi_k31_params
+
+  - name: dlp-chemcloud-domestic-t3-high
+    provider_code: chemcloud-domestic
+    type: 1
+    base_url: "https://apihub.chem-cloud.cn"
+    tag: "dlp:chemcloud-domestic"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.77
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Domestic Tier 3 high-cost (67%-87% K)"
+    models:
+      - qwen4-max
+      - glm-5.4
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 10. chemcloud-overseas (split into 3 mutually exclusive tiers: GPT(60), Claude(60), Gemini(1))
+  - name: dlp-chemcloud-overseas-t1-gpt
+    provider_code: chemcloud-overseas
+    type: 60
+    base_url: "https://www.tokenfoundryx.com"
+    tag: "dlp:chemcloud-overseas"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.67
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "ChemCloud Overseas Tier 1 GPT (67% K)"
+    models:
+      - gpt-5.6-sol
+      - gpt-5.6-terra
+      - gpt-6-astra
+      - gpt-6-luna
+      - gpt-6-sol
+      - gpt-6.1-sol
+      - gpt-6.1-terra
+      - gpt-6.2-astra
+      - gpt-6.2-sol
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-chemcloud-overseas-t2-claude
+    provider_code: chemcloud-overseas
+    type: 60
+    base_url: "https://www.tokenfoundryx.com"
+    tag: "dlp:chemcloud-overseas"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.84
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Overseas Tier 2 Claude native (84% K; NewAPI(60) preserves /v1/messages)"
+    models:
+      - claude-fable-5
+      - claude-fable-5.1
+      - claude-fable-5.2
+      - claude-haiku-5.5
+      - claude-opus-4.7
+      - claude-opus-4.8
+      - claude-opus-5
+      - claude-opus-5.5
+      - claude-sonnet-4.6
+      - claude-sonnet-5
+      - claude-sonnet-5.5
+    model_mapping:
+      claude-fable-5.1: claude-fable-5-1
+      claude-fable-5.2: claude-fable-5-2
+      claude-haiku-5.5: claude-haiku-5-5
+      claude-opus-4.7: claude-opus-4-7
+      claude-opus-4.8: claude-opus-4-8
+      claude-opus-5.5: claude-opus-5-5
+      claude-sonnet-4.6: claude-sonnet-4-6
+      claude-sonnet-5.5: claude-sonnet-5-5
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-chemcloud-overseas-t2-gemini
+    provider_code: chemcloud-overseas
+    type: 1
+    base_url: "https://www.tokenfoundryx.com"
+    tag: "dlp:chemcloud-overseas"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.82
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Overseas Tier 2 Gemini text (82% K; OpenAI(1) for /v1beta conversion)"
+    models:
+      - gemini-3.8-flash
+      - gemini-4-argon
+      - gemini-4-hydrogen
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 11. dashscope (3 public Ali(17) tiers + 1 internal Ali(17) tier + 1 dashscope-extra(61))
+  - name: dlp-dashscope-t1-thirdparty
+    provider_code: dashscope
+    type: 17
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "dlp:dashscope"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.64
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "DashScope Tier 1 DeepSeek/GLM (56%-64% K)"
+    models:
+      - deepseek-v4.1-flash
+      - deepseek-v4-flash
+      - deepseek-v4-pro
+      - glm-5.3
+      - glm-5.3-flash
+    model_mapping:
+      deepseek-v4-flash: deepseek-v4-flash-0731
+      glm-5.3: ZHIPU/GLM-5.3
+      glm-5.3-flash: ZHIPU/GLM-5.3-Flash
+    header_override_template: dashscope_header
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-dashscope-t2-kimi
+    provider_code: dashscope
+    type: 17
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "dlp:dashscope"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.72
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope Tier 2 Kimi K3/K3.1 (72% K; temp=1/top_p=0.95 quirk)"
+    models:
+      - kimi-k3
+      - kimi-k3.1-pro
+      - kimi-k3.1-pro-highspeed
+    model_mapping:
+      kimi-k3: kimi/kimi-k3
+      kimi-k3.1-pro: kimi/kimi-k3.1-pro
+      kimi-k3.1-pro-highspeed: kimi/kimi-k3.1-pro-highspeed
+    header_override_template: dashscope_header
+    param_override_template: dashscope_kimi_k3_params
+
+  # Cross-topology fallback note: DashScope also exposes `MiniMax/MiniMax-H3` (K=0.92),
+  # intentionally excluded here because `Ali(17)` binds `alibaba` (not `hailuo`); served via
+  # `dlp-minimax-t1-media` (K=0.62) and `dlp-qihu360-media-t3-fallback` (K=0.82).
+  - name: dlp-dashscope-t3-qwen-wan
+    provider_code: dashscope
+    type: 17
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "dlp:dashscope"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.92
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope Tier 3 Qwen/Wan/HappyHorse/HappyWan (90%-95% K; MiniMax-H3 excluded)"
+    models:
+      - minimax-m3
+      - minimax-m3.1-flash
+      - qwen-max
+      - glm-5.2
+      - kimi-k2.6
+      - qwen-long
+      - qwen-plus
+      - qwen-vl-ocr
+      - qwen3-coder-flash
+      - qwen3.5-ocr
+      - qwen3.5-omni-plus
+      - qwen3.7-flash
+      - qwen3.7-max
+      - text-embedding-v3
+      - text-embedding-v4
+      - happyhorse-1.0-t2v
+      - happyhorse-1.0-i2v
+      - happyhorse-1.0-r2v
+      - happyhorse-1.0-video-edit
+      - happyhorse-1.1-t2v
+      - happyhorse-1.1-i2v
+      - happyhorse-1.1-r2v
+      - happywan
+      - happywan-prime
+      - wan2.7-i2v
+      - wan2.7-r2v
+      - qwen-image-edit-plus
+    model_mapping:
+      minimax-m3: MiniMax/MiniMax-M3
+      minimax-m3.1-flash: MiniMax/MiniMax-M3.1-Flash
+    header_override_template: dashscope_header
+    param_override_template: dashscope_qwen_and_kimi_k2_params
+
+  - name: dlp-dashscope-t3-internal
+    provider_code: dashscope
+    type: 17
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "dlp:dashscope"
+    group: "internal"
+    cost_multiplier: 0.92
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope internal-only Wan 2.7 videoedit (92% K; isolated to internal group)"
+    models:
+      - wan2.7-videoedit
+    model_mapping: {}
+    header_override_template: dashscope_header
+
+  - name: dlp-dashscope-extra
+    provider_code: dashscope
+    type: 61
+    task_plugin_key: dashscope-extra
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "dlp:dashscope"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.92
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope Extra plugin: TTS/ASR meta.relay + Tripo 3D tasks (92%-100% K)"
+    models:
+      - cosyvoice-v3.5-flash
+      - qwen-audio-3.1-tts-plus
+      - qwen3-tts-flash
+      - qwen3-asr-flash
+      - tripo-h3.1
+      - tripo-p1.0
+    model_mapping:
+      tripo-h3.1: Tripo/Tripo-H3.1
+      tripo-p1.0: Tripo/Tripo-P1.0
+    header_override_template: dashscope_header
+
+  # 12. gemini (Text + gemini-nano-banana-3 ONLY; cross-topology fallback note: official
+  # `gemini-3.1-flash-image` & `gemini-3.1-flash-image-preview` at K=0.90 are intentionally
+  # excluded here to prevent relay/task_plugin billing pollution — served by TaskPlugin channels
+  # `dlp-linkmodel` K=0.82, `dlp-qihu360-media-t2` K=0.77, and `dlp-visionular` K=0.82.)
+  - name: dlp-gemini-official
+    provider_code: gemini
+    type: 24
+    base_url: "https://guigu.aiapbot.com"
+    tag: "dlp:gemini"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.90
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Google AI Studio native via guigu proxy (90%-100% K; only gemini-nano-banana-3 image)"
+    models:
+      - gemini-3-flash-preview
+      - gemini-3.1-pro-preview
+      - gemini-3.5-flash
+      - gemini-3.8-flash
+      - gemini-4-argon
+      - gemini-4-carbon
+      - gemini-4-hydrogen
+      - gemini-nano-banana-3
+    model_mapping: {}
+
+  # 13. h100_cluster
+  - name: dlp-h100-cluster
+    provider_code: h100_cluster
+    type: 61
+    task_plugin_key: h100-cluster
+    base_url: "http://117.148.167.104:18888"
+    tag: "dlp:h100_cluster"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.50
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Self-hosted H100 hybrid plugin (meta.relay image/TTS + task video/mineru)"
+    models:
+      - flux3
+      - minimax-h3-image
+      - indextts
+      - indextts-2.5
+      - voxcpm2
+      - ltx-2.3
+      - flashvsr
+      - latentsync-1.6
+      - mineru-html
+    model_mapping: {}
+
+  # 14. linkmodel
+  - name: dlp-linkmodel
+    provider_code: linkmodel
+    type: 61
+    task_plugin_key: linkmodel
+    base_url: "https://api.linkmodel.ai"
+    tag: "dlp:linkmodel"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.82
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "LinkModel async image TaskPlugin (82% K)"
+    models:
+      - gemini-2.5-flash-image
+      - gemini-3-pro-image
+      - gemini-3.1-flash-image
+      - gemini-3.1-flash-lite-image
+      - gemini-nano-banana-2.1
+      - gpt-image-2
+      - gpt-image-2.5-flare
+      - gpt-image-2.5-sunburst
+      - gpt-image-2.6-flare
+      - gpt-image-2.6-sunburst
+    model_mapping: {}
+
+  # 15. logicuary-deepseek
+  - name: dlp-logicuary-deepseek
+    provider_code: logicuary-deepseek
+    type: 1
+    base_url: "https://api.logicuary.com"
+    tag: "dlp:logicuary-deepseek"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.47
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Logicuary DeepSeek Ark dedicated (47% K)"
+    models:
+      - deepseek-v4-flash
+      - deepseek-v4-pro
+      - deepseek-v4.1-flash
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 16. logicuary-glm
+  - name: dlp-logicuary-glm
+    provider_code: logicuary-glm
+    type: 1
+    base_url: "https://api.logicuary.com"
+    tag: "dlp:logicuary-glm"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.67
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Logicuary GLM dedicated (67% K)"
+    models:
+      - glm-5.2
+      - glm-5.3
+      - glm-5.3-flash
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
+  # 17. logicuary-kimi
+  - name: dlp-logicuary-kimi
+    provider_code: logicuary-kimi
+    type: 1
+    base_url: "https://api.logicuary.com"
+    tag: "dlp:logicuary-kimi"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.67
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Logicuary Kimi dedicated (67% K; K3.1 temp=1/top_p=0.95 quirk)"
+    models:
+      - kimi-k3
+      - kimi-k3.1-pro
+      - kimi-k3.1-pro-highspeed
+    model_mapping: {}
+    param_override_template: kimi_k31_params
+
+  # 18. minimax_provider (split into 2 mutually exclusive tiers: 62% media vs 95% text)
+  - name: dlp-minimax-t1-media
+    provider_code: minimax_provider
+    type: 35
+    base_url: "https://api.minimaxi.com"
+    tag: "dlp:minimax_provider"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.62
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "MiniMax Official Tier 1 H3 video/image (62% K)"
+    models:
+      - MiniMax-H3
+      - MiniMax-H3-Highspeed
+      - MiniMax-H3-Lite
+      - MiniMax-H3-Max
+      - minimax-h3-image
+      - minimax-h3-image-highspeed
+    model_mapping:
+      minimax-h3-image: MiniMax-H3-Image
+      minimax-h3-image-highspeed: MiniMax-H3-Image-Highspeed
+
+  - name: dlp-minimax-t2-text
+    provider_code: minimax_provider
+    type: 35
+    base_url: "https://api.minimaxi.com"
+    tag: "dlp:minimax_provider"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.95
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "MiniMax Official Tier 2 M3/M4 text (92%-95% K)"
+    models:
+      - minimax-m3
+      - minimax-m3.1-flash
+      - minimax-m4
+    model_mapping:
+      minimax-m3: MiniMax-M3
+      minimax-m3.1-flash: MiniMax-M3.1-Flash
+      minimax-m4: MiniMax-M4
+
+  # 19. qihu360 (text split into 4 NewAPI(60) tiers + 2 OpenAI(1) Gemini tiers + authorized + 3 media tiers)
+  - name: dlp-qihu360-text-t1-low
+    provider_code: qihu360
+    type: 60
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.33
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "360 Text Tier 1 ultra-low (33% K; deepseek-v4-flash)"
+    models:
+      - deepseek-v4-flash
+    model_mapping:
+      deepseek-v4-flash: deepseek/deepseek-v4-flash
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-text-t2-mid
+    provider_code: qihu360
+    type: 60
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.58
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Text Tier 2 mid-cost (52%-65% K; glm-5.3-flash moved to t3-high to avoid dashscope inversion)"
+    models:
+      - deepseek-v4-pro
+      - deepseek-v4.1-flash
+      - glm-5.1
+      - glm-5.2
+      - glm-5.3
+      - minimax-m3
+      - kimi-k3
+      - gpt-5.6-luna
+      - gpt-5.6-sol
+      - gpt-5.6-terra
+      - claude-opus-5
+      - claude-sonnet-5
+    model_mapping:
+      deepseek-v4-pro: deepseek/deepseek-v4-pro
+      deepseek-v4.1-flash: deepseek/deepseek-v4.1-flash
+      glm-5.1: z-ai/glm-5.1
+      glm-5.2: z-ai/glm-5.2
+      glm-5.3: z-ai/glm-5.3
+      minimax-m3: minimax/MiniMax-M3
+      kimi-k3: moonshotai/kimi-k3
+      gpt-5.6-luna: openai/gpt-5.6-luna
+      gpt-5.6-sol: openai/gpt-5.6-sol
+      gpt-5.6-terra: openai/gpt-5.6-terra
+      claude-opus-5: anthropic/claude-opus-5
+      claude-sonnet-5: anthropic/claude-sonnet-5
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-text-t3-high
+    provider_code: qihu360
+    type: 60
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.78
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Text Tier 3 high-cost (67%-92% K; Claude/GPT/Qwen/GLM-5.3-flash/Doubao/Kimi; Gemini split to OpenAI(1))"
+    models:
+      - glm-5.3-flash
+      - claude-opus-4.7
+      - claude-opus-4.8
+      - claude-haiku-4.5
+      - claude-haiku-5.5
+      - claude-fable-5.1
+      - claude-fable-5.2
+      - gpt-6-luna
+      - gpt-6-sol
+      - qwen3.8-flash
+      - qwen3.8-max
+      - doubao-seed-2.1-pro
+      - doubao-seed-2.1-turbo
+      - doubao-seed-2.0-pro
+      - kimi-k3.1-pro
+    model_mapping:
+      glm-5.3-flash: z-ai/glm-5.3-flash
+      claude-opus-4.7: anthropic/claude-opus-4.7
+      claude-opus-4.8: anthropic/claude-opus-4.8
+      claude-haiku-4.5: anthropic/claude-haiku-4.5
+      claude-haiku-5.5: anthropic/claude-haiku-5-5
+      claude-fable-5.1: anthropic/claude-fable-5-1
+      claude-fable-5.2: anthropic/claude-fable-5-2
+      gpt-6-luna: openai/gpt-6-luna
+      gpt-6-sol: openai/gpt-6-sol
+      qwen3.8-flash: qwen/qwen3.8-flash
+      qwen3.8-max: qwen/qwen3.8-max
+      doubao-seed-2.1-pro: bytedance/doubao-seed-2-1-pro
+      doubao-seed-2.1-turbo: bytedance/doubao-seed-2-1-turbo
+      doubao-seed-2.0-pro: volcengine/doubao-seed-2-0-pro
+      kimi-k3.1-pro: moonshotai/kimi-k3.1-pro
+    param_override_template: kimi_k31_params
+
+  - name: dlp-qihu360-gemini-t3-high
+    provider_code: qihu360
+    type: 1
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.7978
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Gemini Tier 3 high-cost (79.78%-82% K; OpenAI(1) converts /v1beta/models/* cleanly)"
+    models:
+      - gemini-3.8-flash
+      - gemini-3-flash-preview
+    model_mapping:
+      gemini-3.8-flash: google/gemini-3.8-flash
+      gemini-3-flash-preview: google/gemini-3-flash-preview
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-text-t4-fallback
+    provider_code: qihu360
+    type: 60
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Text Tier 4 fallback (100%-102% K; Claude/Kimi/MiniMax/MiMo; Gemini split to OpenAI(1))"
+    models:
+      - claude-sonnet-4.6
+      - kimi-k2.6
+      - minimax-m3.1-flash
+      - claude-opus-4.5
+      - mimo-v2.6-flash
+      - mimo-v2.6-pro
+    model_mapping:
+      claude-sonnet-4.6: anthropic/claude-sonnet-4-6
+      kimi-k2.6: moonshotai/kimi-k2.6
+      minimax-m3.1-flash: minimax/MiniMax-M3.1-Flash
+      claude-opus-4.5: anthropic/claude-opus-4.5
+      mimo-v2.6-flash: xiaomi/mimo-v2.6-flash
+      mimo-v2.6-pro: xiaomi/mimo-v2.6-pro
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-gemini-t4-fallback
+    provider_code: qihu360
+    type: 1
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Gemini Tier 4 fallback (97%-102% K; OpenAI(1) converts /v1beta/models/* cleanly)"
+    models:
+      - gemini-3.5-flash
+      - gemini-4-carbon
+      - gemini-4-hydrogen
+      - gemini-4-argon
+      - gemini-2.5-flash
+      - gemini-2.5-pro
+    model_mapping:
+      gemini-3.5-flash: google/gemini-3.5-flash
+      gemini-4-carbon: google/gemini-4-carbon
+      gemini-4-hydrogen: google/gemini-4-hydrogen
+      gemini-4-argon: google/gemini-4-argon
+      gemini-2.5-flash: google/gemini-2.5-flash
+      gemini-2.5-pro: google/gemini-2.5-pro
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-text-authorized
+    provider_code: qihu360
+    type: 60
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Text authorized-only (doubao-seed-2.1-lite; isolated from default group)"
+    models:
+      - doubao-seed-2.1-lite
+    model_mapping:
+      doubao-seed-2.1-lite: bytedance/doubao-seed-2-1-lite
+    param_override_template: openai_max_tokens_mutex
+
+  - name: dlp-qihu360-media-t1
+    provider_code: qihu360
+    type: 61
+    task_plugin_key: qihu360-media
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.67
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Media TaskPlugin Tier 1 (67%-72% K; wan3.0-video & seedream-5.5)"
+    models:
+      - wan3.0-video
+      - doubao-seedream-5.5
+    model_mapping:
+      wan3.0-video: alibaba/wan3.0-video
+      doubao-seedream-5.5: bytedance/doubao-seedream-5.5
+
+  - name: dlp-qihu360-media-t2
+    provider_code: qihu360
+    type: 61
+    task_plugin_key: qihu360-media
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.77
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Media TaskPlugin Tier 2 (77% K; gpt-image-2/gemini-3.1-flash-image-preview/seedream-5.0-pro)"
+    models:
+      - gpt-image-2
+      - gemini-3.1-flash-image-preview
+      - doubao-seedream-5.0-pro
+    model_mapping:
+      gpt-image-2: openai/gpt-image-2
+      gemini-3.1-flash-image-preview: google/gemini-3.1-flash-image-preview
+      doubao-seedream-5.0-pro: bytedance/doubao-seedream-5.0-pro
+
+  - name: dlp-qihu360-media-t3-fallback
+    provider_code: qihu360
+    type: 61
+    task_plugin_key: qihu360-media
+    base_url: "https://api.360.cn"
+    tag: "dlp:qihu360"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "360 Media TaskPlugin Tier 3 fallback (82%-100% K; behind visionular/minimax)"
+    models:
+      - gemini-3-pro-image-preview
+      - gemini-3-pro-image-preview-edit
+      - MiniMax-H3
+      - MiniMax-H3-Max
+    model_mapping:
+      gemini-3-pro-image-preview: google/gemini-3-pro-image-preview
+      gemini-3-pro-image-preview-edit: google/gemini-3-pro-image-preview-edit
+      MiniMax-H3: minimax/MiniMax-H3
+      MiniMax-H3-Max: minimax/MiniMax-H3-Max
+
+  # 20. shanhai (split into DoubaoVideo(54) + shanhai-wan(61))
+  - name: dlp-shanhai-seedance
+    provider_code: shanhai
+    type: 54
+    base_url: "https://nova.shanhaix.com"
+    tag: "dlp:shanhai"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.44
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Shanhaix Nova Seedance 2.0/2.5 (34%-72% K; unified VolcAsset affinity channel)"
+    volc_asset:
+      base_url: "https://nova.shanhaix.com/api/v3/ark"
+      project_name: "default"
+      default_group: ""
+      provider_flavor: "shanhai"
+    models:
+      - doubao-seedance-2.0
+      - doubao-seedance-2.0-fast
+      - doubao-seedance-2.0-mini
+      - doubao-seedance-2.5
+      - doubao-seedance-2.5-flash
+    model_mapping:
+      doubao-seedance-2.0: doubao-seedance-2-0-260128
+      doubao-seedance-2.0-fast: doubao-seedance-2-0-fast-260128
+      doubao-seedance-2.0-mini: doubao-seedance-2-0-mini-260615
+      doubao-seedance-2.5: doubao-seedance-2-5-260628
+      doubao-seedance-2.5-flash: doubao-seedance-2-5-flash-261115
+
+  - name: dlp-shanhai-wan
+    provider_code: shanhai
+    type: 61
+    task_plugin_key: shanhai-wan
+    base_url: "https://nova.shanhaix.com"
+    tag: "dlp:shanhai"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.74
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "Shanhaix Nova Wan 3.0 TaskPlugin (74% K; behind qihu360-media-t1)"
+    models:
+      - wan3.0-video
+    model_mapping:
+      wan3.0-video: wan-3.0
+
+  # 21. tokenhub
+  - name: dlp-tokenhub
+    provider_code: tokenhub
+    type: 1
+    base_url: "https://aigw.telecomjs.com"
+    tag: "dlp:tokenhub"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.45
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "TokenHub GPT 5.6/6/6.1 dedicated (45% K)"
+    models:
+      - gpt-5.6-luna
+      - gpt-5.6-sol
+      - gpt-5.6-terra
+      - gpt-6-astra
+      - gpt-6-luna
+      - gpt-6-sol
+      - gpt-6.1-sol
+      - gpt-6.1-terra
+    model_mapping:
+      gpt-5.6-luna: orb_base_56_lite-wxfj
+      gpt-5.6-sol: orb_base_56_ultra-wxfj
+      gpt-5.6-terra: orb_base_56_std-wxfj
+      gpt-6-astra: orb_base_60_ultra-wxfj
+      gpt-6-luna: orb_base_60_lite-wxfj
+      gpt-6-sol: orb_base_60_std-wxfj
+      gpt-6.1-sol: orb_base_61_ultra-wxfj
+      gpt-6.1-terra: orb_base_61_std-wxfj
+    param_override_template: openai_max_tokens_mutex
+
+  # 22. visionular
+  - name: dlp-visionular
+    provider_code: visionular
+    type: 61
+    task_plugin_key: visionular
+    base_url: "https://api-auroraai.visionular.cn"
+    tag: "dlp:visionular"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.82
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "Visionular async image TaskPlugin (82% K; primary for gemini-3-pro-image-preview)"
+    models:
+      - gemini-3-pro-image-preview
+      - gemini-3.1-flash-image-preview
+      - gpt-image-2
+    model_mapping: {}
+
+  # 23. volcengine (split into 2 mutually exclusive tiers)
+  - name: dlp-volcengine-t1-low
+    provider_code: volcengine
+    type: 45
+    base_url: "https://ark.cn-beijing.volces.com"
+    tag: "dlp:volcengine"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.62
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "VolcEngine Ark Tier 1 low-cost & Seedream 5.0/4.0 (34%-62% K / absolute)"
+    models:
+      - deepseek-v4-flash
+      - deepseek-v4-pro
+      - doubao-seedream-4.0
+      - doubao-seedream-5.0
+      - doubao-seedream-5.0-flash
+      - doubao-seedream-5.0-pro
+      - doubao-seedance-2.0-mini
+    model_mapping:
+      deepseek-v4-flash: deepseek-v4-flash-260425
+      deepseek-v4-pro: deepseek-v4-pro-260425
+      doubao-seedream-4.0: doubao-seedream-4-0-250828
+      doubao-seedream-5.0: doubao-seedream-5-0-260128
+      doubao-seedream-5.0-flash: doubao-seedream-5-0-flash-260915
+      doubao-seedream-5.0-pro: doubao-seedream-5-0-pro-260628
+      doubao-seedance-2.0-mini: doubao-seedance-2-0-mini-260615
+
+  - name: dlp-volcengine-t2-high
+    provider_code: volcengine
+    type: 45
+    base_url: "https://ark.cn-beijing.volces.com"
+    tag: "dlp:volcengine"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.92
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "VolcEngine Ark Tier 2 Seed text/Seedance 1.0 & 2.x backup (79%-92% K)"
+    models:
+      - doubao-seed-2.0-lite
+      - doubao-seed-2.0-pro
+      - doubao-seed-2.1-turbo
+      - doubao-seed-character
+      - doubao-seed-evolving
+      - doubao-seedance-1.0-pro
+      - doubao-seedance-1.0-pro-fast
+      - doubao-seedance-2.0
+      - doubao-seedance-2.0-fast
+      - doubao-seedance-2.5
+      - doubao-seedream-4.5
+    model_mapping:
+      doubao-seed-2.0-lite: doubao-seed-2-0-lite-260428
+      doubao-seed-2.0-pro: doubao-seed-2-0-pro-260215
+      doubao-seed-2.1-turbo: doubao-seed-2-1-turbo-260628
+      doubao-seed-character: doubao-seed-character-260628
+      doubao-seedance-1.0-pro: doubao-seedance-1-0-pro-250528
+      doubao-seedance-1.0-pro-fast: doubao-seedance-1-0-pro-fast-251015
+      doubao-seedance-2.0: doubao-seedance-2-0-260128
+      doubao-seedance-2.0-fast: doubao-seedance-2-0-fast-260128
+      doubao-seedance-2.5: doubao-seedance-2-5-260628
+      doubao-seedream-4.5: doubao-seedream-4-5-251128
+
+  # 24. volcengine-yutao (P=500 at 0.50 so ant-seedance-2.0-mini-rp K=0.45 P=550 outranks on mini,
+  # while yutao cm=0.50 still wins cost-first over ant-seedance-2.0-fast-rp cm=0.52 on fast)
+  - name: dlp-volcengine-yutao
+    provider_code: volcengine-yutao
+    type: 54
+    base_url: "https://ark.cn-beijing.volces.com"
+    tag: "dlp:volcengine-yutao"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.50
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "VolcEngine YuTao Seedance 2.0/2.5 (49%-77% K; official VolcAsset fsuser-015)"
+    volc_asset:
+      base_url: "https://ark.cn-beijing.volcengineapi.com"
+      project_name: "fsuser-015"
+      default_group: "group-20261117233452-gp5zz"
+      provider_flavor: "volcengine"
+    models:
+      - doubao-seedance-2.0
+      - doubao-seedance-2.0-fast
+      - doubao-seedance-2.0-mini
+      - doubao-seedance-2.5
+    model_mapping:
+      doubao-seedance-2.0: doubao-seedance-2-0-260128
+      doubao-seedance-2.0-fast: doubao-seedance-2-0-fast-260128
+      doubao-seedance-2.0-mini: doubao-seedance-2-0-mini-260615
+      doubao-seedance-2.5: doubao-seedance-2-5-260628
+
+  # 25. yunqi (OpenAI(1) converts /v1beta/models/* cleanly; lacks gemini_native)
+  - name: dlp-yunqi
+    provider_code: yunqi
+    type: 1
+    base_url: "https://apisf.atom2any.com"
+    tag: "dlp:yunqi"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.58
+    weight: 100
+    is_primary_balance_channel: true
+    remark: "YunQi Gemini text dedicated (58% K; OpenAI(1) for /v1beta conversion, image excluded)"
+    models:
+      - gemini-3.1-pro-preview
+      - gemini-3.8-flash
+      - gemini-4-argon
+      - gemini-4-carbon
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex

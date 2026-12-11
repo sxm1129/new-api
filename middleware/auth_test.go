@@ -1,10 +1,12 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -664,4 +666,119 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTokenAuthStripsQueryKey(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+
+	user := createMiddlewarePATUser(t, "gemini-query-user", "gemini-query-pat")
+	const rawKey = "geminiquerykey0123456789abcdefghijklmnopqrstuv"
+	require.NoError(t, model.DB.Create(&model.Token{
+		UserId: user.Id, Key: rawKey, Name: "gemini key", Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, UnlimitedQuota: true,
+	}).Error)
+
+	tests := []struct {
+		name           string
+		target         string
+		wantStatus     int
+		wantRawQuery   string
+		wantRequestURI string
+	}{
+		{
+			name:           "valid key stripped and other query preserved",
+			target:         "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-" + rawKey + "&alt=sse",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+		},
+		{
+			name:           "only key query stripped completely",
+			target:         "/v1beta/models/gemini-2.5-flash:generateContent?key=sk-" + rawKey,
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:generateContent",
+		},
+		{
+			name:           "multiple and percent-encoded key params stripped",
+			target:         "/v1/models/gemini-2.5-flash:generateContent?%6bey=sk-" + rawKey + "&key=sk-second&alt=sse",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1/models/gemini-2.5-flash:generateContent?alt=sse",
+		},
+		{
+			name:           "invalid key still stripped before abort",
+			target:         "/v1beta/models/gemini-2.5-flash:generateContent?key=sk-invalid-secret&alt=sse",
+			wantStatus:     http.StatusUnauthorized,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+		},
+		{
+			name:           "v1 engines path strips valid query key",
+			target:         "/v1/engines/text-embedding-004/embeddings?key=sk-" + rawKey + "&foo=bar",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "foo=bar",
+			wantRequestURI: "/v1/engines/text-embedding-004/embeddings?foo=bar",
+		},
+		{
+			name:           "v1 engines path strips uppercase malformed query key before abort",
+			target:         "/v1/engines/text-embedding-004/embeddings?KEY=sk-invalid%ZZ&foo=bar",
+			wantStatus:     http.StatusUnauthorized,
+			wantRawQuery:   "foo=bar",
+			wantRequestURI: "/v1/engines/text-embedding-004/embeddings?foo=bar",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotRawQuery, gotRequestURI string
+			router := gin.New()
+			capture := func(c *gin.Context) {
+				gotRawQuery = c.Request.URL.RawQuery
+				gotRequestURI = c.Request.RequestURI
+				c.Status(http.StatusOK)
+			}
+			router.POST("/v1beta/models/*action", TokenAuth(), capture)
+			router.POST("/v1/models/*action", TokenAuth(), capture)
+			router.POST("/v1/engines/:model/embeddings", TokenAuth(), capture)
+
+			req := httptest.NewRequest(http.MethodPost, tt.target, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantRawQuery, req.URL.RawQuery)
+			assert.Equal(t, tt.wantRequestURI, req.RequestURI)
+			assert.NotContains(t, req.URL.RawQuery, "sk-")
+			assert.NotContains(t, req.RequestURI, "sk-")
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, tt.wantRawQuery, gotRawQuery)
+				assert.Equal(t, tt.wantRequestURI, gotRequestURI)
+			}
+		})
+	}
+}
+
+func TestGetModelRequestMultipartAudioSpeech(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	require.NoError(t, mw.WriteField("model", "indextts-2.5"))
+	require.NoError(t, mw.WriteField("text", "hello"))
+	require.NoError(t, mw.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", bytes.NewReader(body.Bytes()))
+	c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+
+	modelReq, shouldSelect, err := getModelRequest(c)
+	require.NoError(t, err)
+	assert.True(t, shouldSelect)
+	require.NotNil(t, modelReq)
+	assert.Equal(t, "indextts-2.5", modelReq.Model)
 }

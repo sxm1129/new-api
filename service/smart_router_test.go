@@ -3,13 +3,17 @@ package service
 import (
 	"errors"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -496,4 +500,157 @@ func TestSmartRouterHealthSnapshotAndReset(t *testing.T) {
 	// Reset all
 	assert.Equal(t, 2, ResetSmartRouteChannelHealth(0, ""))
 	assert.Empty(t, GetSmartRouteHealthSnapshot())
+}
+
+func TestSmartRouterHalfOpenProbeLeaseAndNonPenalizableRelease(t *testing.T) {
+	now := setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+		CircuitBreakerEnabled: true,
+		FailureThreshold:      2,
+		BaseCooldownSeconds:   10,
+		MaxCooldownSeconds:    60,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.05,
+		DegradedSuccessRate:   0.5,
+	})
+
+	ch1 := makeTestChannel(1, 100)
+	ch2 := makeTestChannel(2, 100)
+	candidates := []*model.Channel{ch1, ch2}
+	err503 := &types.NewAPIError{StatusCode: 503}
+
+	// Open ch1 and advance past cooldown.
+	RecordRouteFailure(1, "gpt-4o", err503)
+	RecordRouteFailure(1, "gpt-4o", err503)
+	*now = now.Add(10 * time.Second)
+
+	// Claim first half-open probe.
+	selected, tag := SelectSmartChannel(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 1, selected.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag)
+
+	// At 59s elapsed, probe lease has not expired; traffic stays on ch2.
+	*now = now.Add(59 * time.Second)
+	selected, _ = SelectSmartChannel(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 2, selected.Id)
+
+	// At 60s elapsed (= smartRouterProbeTimeout), stale probe expires and ch1 is re-probed.
+	*now = now.Add(1 * time.Second)
+	selected, tag = SelectSmartChannel(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 1, selected.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag)
+
+	// Non-penalizable client 400 error releases half-open probe immediately without backoff penalty.
+	RecordRouteFailure(1, "gpt-4o", &types.NewAPIError{StatusCode: 400})
+	selected, tag = SelectSmartChannel(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 1, selected.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag)
+
+	// Explicit ReleaseHalfOpenProbe (used on early exit / StreamStatus.ResponseFailed) also releases cleanly.
+	ReleaseHalfOpenProbe(1, "gpt-4o")
+	selected, tag = SelectSmartChannel(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 1, selected.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag)
+
+	// Success closes circuit cleanly.
+	RecordRouteSuccess(1, "gpt-4o", 100, 50)
+	assert.True(t, IsChannelHealthyForAffinity(1, "gpt-4o"))
+}
+
+func TestSmartRouterCostFirstExtremeMultiplierClamped(t *testing.T) {
+	setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyCostFirst,
+		CircuitBreakerEnabled: false,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.0,
+		DegradedSuccessRate:   0.5,
+	})
+
+	ultraCheap := makeTestChannelWithCost(1, 100, 1e-308)
+	normal := makeTestChannelWithCost(2, 100, 1.0)
+	ultraExpensive := makeTestChannelWithCost(3, 100, 1e20)
+
+	counts := map[int]int{}
+	for range 500 {
+		ch, tag := SelectSmartChannel([]*model.Channel{ultraCheap, normal, ultraExpensive}, "gpt-4o")
+		require.NotNil(t, ch)
+		assert.Equal(t, operation_setting.SmartRoutingStrategyCostFirst, tag)
+		counts[ch.Id]++
+	}
+	// Clamped to 0.001 (not +Inf/NaN), so ultraCheap wins overwhelmingly instead of NaN-falling back to the last element.
+	assert.Greater(t, counts[1], 450)
+	assert.Less(t, counts[3], 5)
+}
+
+func TestSmartRouterSingleTierCircuitBreakerDescent(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+	setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+		CircuitBreakerEnabled: true,
+		ExcludeFailedChannels: true,
+		FailureThreshold:      1,
+		BaseCooldownSeconds:   30,
+		MaxCooldownSeconds:    300,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.05,
+		DegradedSuccessRate:   0.5,
+	})
+
+	const modelName = "cb-descent-model"
+	seedVolcAssetChannel(t, db, 501, "default", modelName, 100, nil)
+	seedVolcAssetChannel(t, db, 502, "default", modelName, 90, nil)
+	seedVolcAssetChannel(t, db, 503, "default", modelName, 80, nil)
+
+	for _, cached := range []bool{true, false} {
+		t.Run("cache="+map[bool]string{true: "true", false: "false"}[cached], func(t *testing.T) {
+			ResetSmartRouterForTest()
+			common.MemoryCacheEnabled = cached
+			model.InitChannelCache()
+
+			newCtx := func() *gin.Context {
+				gin.SetMode(gin.TestMode)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				return c
+			}
+
+			// All healthy -> top tier 501.
+			c0 := newCtx()
+			ch, _, err := CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c0, TokenGroup: "default", ModelName: modelName})
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 501, ch.Id)
+
+			// Open tier 1 (501) -> Attempt 0 descends directly to healthy tier 2 (502).
+			RecordRouteFailure(501, modelName, &types.NewAPIError{StatusCode: 503})
+			c1 := newCtx()
+			ch, _, err = CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c1, TokenGroup: "default", ModelName: modelName})
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 502, ch.Id)
+			assert.NotEqual(t, smartRouteTagFailOpen, c1.GetString(ginKeySmartRouteDecision))
+
+			// Open tier 2 (502) as well -> Attempt 0 descends directly to healthy tier 3 (503).
+			RecordRouteFailure(502, modelName, &types.NewAPIError{StatusCode: 503})
+			c2 := newCtx()
+			ch, _, err = CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c2, TokenGroup: "default", ModelName: modelName})
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 503, ch.Id)
+
+			// Open tier 3 (503) as well (all tiers open) -> falls back to original fail_open top tier (501).
+			RecordRouteFailure(503, modelName, &types.NewAPIError{StatusCode: 503})
+			c3 := newCtx()
+			ch, _, err = CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c3, TokenGroup: "default", ModelName: modelName})
+			require.NoError(t, err)
+			require.NotNil(t, ch)
+			assert.Equal(t, 501, ch.Id)
+			assert.Equal(t, smartRouteTagFailOpen, c3.GetString(ginKeySmartRouteDecision))
+		})
+	}
 }

@@ -235,6 +235,104 @@ func TestPricingConversionOfProviderChannelModels(t *testing.T) {
 	conversion, err = PreviewModelPricingConversion("task-model", PricingValues{})
 	require.NoError(t, err)
 	assert.Equal(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
+
+	const thirdPartyImagePlugin = `
+export const meta = {apiVersion: 1, key: "%KEY%", name: "ThirdPartyImage", version: "1.0.0", author: {name: "Test"}, models: ["gpt-image-2"], fetchMode: "per_task"};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit"}; }
+export function parseSubmitResponse() { return {taskId: "id"}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl + "/query"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`
+	registerModelTestPlugin(t, thirdPartyImagePlugin, "conversion-third-party-image")
+	conversion, err = PreviewModelPricingConversion("gpt-image-2", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Empty(t, conversion.UnsupportedReason)
+	assert.Equal(t, `tier("image", fixed(1)) * image_count`, conversion.Expression)
+
+	thirdPartySetting := `{"task_plugin_key":"conversion-third-party-image"}`
+	require.NoError(t, (&Channel{Id: 980003, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "third-party-image", Models: "gpt-image-2", Group: "default", Setting: &thirdPartySetting}).Insert())
+	conversion, err = PreviewModelPricingConversion("gpt-image-2", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Equal(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
+
+	// Hybrid provider+task plugin serving a built-in relay image model as a task model must be rejected,
+	// while its relay-only model stays convertible.
+	const hybridImagePlugin = `
+export const meta = {
+  apiVersion: 1, key: "%KEY%", name: "HybridImage", version: "1.0.0", author: {name: "Test"},
+  models: ["gemini-3-pro-image-preview"], fetchMode: "per_task",
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat", models: ["hybrid-chat"]}]
+};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit"}; }
+export function parseSubmitResponse() { return {taskId: "id"}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl + "/query"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`
+	registerModelTestPlugin(t, hybridImagePlugin, "conversion-hybrid-image")
+
+	// Before any task plugin channel serves gemini-3-pro-image-preview, an ordinary OpenAI/Gemini channel
+	// aliasing to it must NOT be falsely rejected by ResolveTaskModelAlias.
+	openaiAliasMapping := `{"my-banana":"gemini-3-pro-image-preview"}`
+	require.NoError(t, (&Channel{
+		Id:           980004,
+		Type:         constant.ChannelTypeOpenAI,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "ordinary-openai-alias",
+		Models:       "my-banana",
+		ModelMapping: &openaiAliasMapping,
+		Group:        "default",
+	}).Insert())
+	rebuildTaskAliasView()
+
+	conversion, err = PreviewModelPricingConversion("my-banana", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Empty(t, conversion.UnsupportedReason, "ordinary channel alias to built-in relay model must not be rejected as task pricing")
+	assert.Equal(t, `tier("image", fixed(1)) * image_count`, conversion.Expression)
+
+	// An ordinary channel aliasing to a non-builtin task model must still be rejected.
+	taskAliasMapping := `{"my-dual-video":"dual-video"}`
+	require.NoError(t, (&Channel{
+		Id:           980005,
+		Type:         constant.ChannelTypeOpenAI,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "ordinary-task-alias",
+		Models:       "my-dual-video",
+		ModelMapping: &taskAliasMapping,
+		Group:        "default",
+	}).Insert())
+	rebuildTaskAliasView()
+
+	conversion, err = PreviewModelPricingConversion("my-dual-video", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Equal(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
+
+	// Once a hybrid ChannelTypeTaskPlugin channel serves gemini-3-pro-image-preview (directly or via mapping),
+	// conversion must reject that task model while keeping hybrid-chat convertible.
+	hybridSetting := `{"task_plugin_key":"conversion-hybrid-image"}`
+	hybridMapping := `{"hybrid-banana":"gemini-3-pro-image-preview"}`
+	require.NoError(t, (&Channel{
+		Id:           980006,
+		Type:         constant.ChannelTypeTaskPlugin,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "hybrid-image",
+		Models:       "gemini-3-pro-image-preview,hybrid-banana,hybrid-chat",
+		ModelMapping: &hybridMapping,
+		Group:        "default",
+		Setting:      &hybridSetting,
+	}).Insert())
+	rebuildTaskAliasView()
+
+	conversion, err = PreviewModelPricingConversion("gemini-3-pro-image-preview", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Equal(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
+
+	conversion, err = PreviewModelPricingConversion("hybrid-banana", PricingValues{"ModelPrice": float64(1)})
+	require.NoError(t, err)
+	assert.Equal(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
+
+	conversion, err = PreviewModelPricingConversion("hybrid-chat", PricingValues{})
+	require.NoError(t, err)
+	assert.NotEqual(t, "Task pricing must be converted manually using the task usage schema.", conversion.UnsupportedReason)
 }
 
 // useScheduledChannelDatabase isolates these locked-update tests on each real

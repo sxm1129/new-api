@@ -191,6 +191,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		requestBody = body
 	}
 
+	if requestBody, newAPIError = validateRelayOutboundVolcAssets(c, info, requestBody); newAPIError != nil {
+		return newAPIError
+	}
+
 	if billingErr := service.PrepareImageBillingForRequest(c, info, imageCount); billingErr != nil {
 		return billingErr
 	}

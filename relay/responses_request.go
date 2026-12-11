@@ -1,12 +1,16 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -18,6 +22,75 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
+
+func shouldValidateOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && (info.ChannelType == constant.ChannelTypeVolcEngine || info.ChannelType == constant.ChannelTypeDoubaoVideo) {
+		return true
+	}
+	return service.GetChannelConstraints(c).HasPinSource(taskdto.PinSourceVolcAsset)
+}
+
+func validateRelayOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io.Reader, *types.NewAPIError) {
+	if body == nil || !shouldValidateOutboundVolcAssets(c, info) {
+		return body, nil
+	}
+	var validateErr error
+	switch rb := body.(type) {
+	case *bytes.Buffer:
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, bytes.NewReader(rb.Bytes()))
+	case common.ReplayableBody:
+		reader, readErr := rb.NewReader()
+		if readErr != nil {
+			return body, types.NewErrorWithStatusCode(readErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, reader)
+		_ = reader.Close()
+	case io.ReadSeeker:
+		pos, seekErr := rb.Seek(0, io.SeekCurrent)
+		if seekErr != nil {
+			return body, types.NewErrorWithStatusCode(seekErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, rb)
+		if _, resetErr := rb.Seek(pos, io.SeekStart); resetErr != nil {
+			return body, types.NewErrorWithStatusCode(resetErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+	default:
+		raw, readErr := io.ReadAll(body)
+		if readErr != nil {
+			return body, types.NewErrorWithStatusCode(readErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		body = bytes.NewReader(raw)
+		validateErr = middleware.ValidateOutboundVolcAssets(c, raw)
+	}
+	if validateErr != nil {
+		return body, types.NewErrorWithStatusCode(
+			validateErr,
+			types.ErrorCode("volc_asset_unverified"),
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return body, nil
+}
+
+func validateRelayOutboundVolcAssetsForRequest(c *gin.Context, info *relaycommon.RelayInfo, request any) *types.NewAPIError {
+	if !shouldValidateOutboundVolcAssets(c, info) {
+		return nil
+	}
+	if storage, bodyErr := common.GetBodyStorage(c); bodyErr == nil && storage != nil && storage.Size() > 0 {
+		_, apiErr := validateRelayOutboundVolcAssets(c, info, common.NewReplayableBodyReader(storage))
+		return apiErr
+	}
+	if request == nil {
+		return nil
+	}
+	raw, marshalErr := common.Marshal(request)
+	if marshalErr != nil {
+		return types.NewErrorWithStatusCode(marshalErr, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	_, apiErr := validateRelayOutboundVolcAssets(c, info, bytes.NewReader(raw))
+	return apiErr
+}
 
 // PrepareResponsesRequest applies the same model, conversion and channel rules
 // for HTTP and WebSocket requests. The caller closes closer after the attempt;
@@ -62,6 +135,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 			return nil, nil, nil, apiErr
 		}
 		body := common.NewReplayableBodyReader(storage)
+		if _, apiErr := validateRelayOutboundVolcAssets(c, info, body); apiErr != nil {
+			return nil, nil, nil, apiErr
+		}
 		return adaptor, body, io.NopCloser(body), nil
 	}
 
@@ -96,6 +172,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	}
 	// egress reads the body as it is sent, after the channel finalized it.
 	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+	if _, apiErr = validateRelayOutboundVolcAssets(c, info, bytes.NewReader(jsonData)); apiErr != nil {
 		return nil, nil, nil, apiErr
 	}
 

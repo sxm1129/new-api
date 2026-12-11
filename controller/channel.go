@@ -987,6 +987,12 @@ func DeleteChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if credErr := model.DeleteVolcAssetCredentialByChannelId(id); credErr != nil {
+		common.SysError(common.LogText("failed to delete volc asset credential for channel #%d: %v", id, credErr))
+	}
+	if bindErr := model.DeleteVolcAssetBindingsByChannelId(id); bindErr != nil {
+		common.SysError(common.LogText("failed to delete volc asset bindings for channel #%d: %v", id, bindErr))
+	}
 	if !channelLookupFailed {
 		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
 	}
@@ -1009,20 +1015,7 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
-	var ids []int
-	if err := model.DB.Model(&model.Channel{}).
-		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
-		Pluck("id", &ids).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
-		Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	rows, err := model.DeleteDisabledChannel()
+	rows, ids, revoked, err := model.DeleteDisabledChannelsAtomic()
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1178,6 +1171,12 @@ func DeleteChannelBatch(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if credErr := model.DeleteVolcAssetCredentialsByChannelIds(channelBatch.Ids); credErr != nil {
+		common.SysError(common.LogText("failed to delete volc asset credentials for batch deleted channels: %v", credErr))
+	}
+	if bindErr := model.DeleteVolcAssetBindingsByChannelIds(channelBatch.Ids); bindErr != nil {
+		common.SysError(common.LogText("failed to delete volc asset bindings for batch deleted channels: %v", bindErr))
 	}
 	service.RevokeDeletedChannelCredentials(revoked)
 	model.InitChannelCache()
@@ -1851,6 +1850,8 @@ func CopyChannel(c *gin.Context) {
 		clone.Balance = 0
 		clone.UsedQuota = 0
 	}
+	// VolcAsset credentials live in the isolated volc_asset_credentials table
+	// keyed by channel_id and are intentionally not copied to cloned channels.
 	service.DropPluginCredentials(&clone)
 
 	if err := clone.ValidateSettings(); err != nil {

@@ -150,6 +150,9 @@ type ChannelOtherSettings struct {
 	// PluginConfig is the config a type-61 channel gives its plugin, checked
 	// against the plugin's meta.channelConfig when the channel is saved.
 	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
+	// SkipBalanceSync skips scheduled/batch balance queries for secondary
+	// split-tier channels that share a physical upstream account.
+	SkipBalanceSync bool `json:"skip_balance_sync,omitempty"`
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {

@@ -78,6 +78,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		!service.HasMaaSAdmittedOperation(c)
 	if !passThroughEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
+		if newAPIError = validateRelayOutboundVolcAssetsForRequest(c, info, request); newAPIError != nil {
+			return newAPIError
+		}
 		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
 		if newApiErr != nil {
 			return newApiErr
@@ -136,6 +139,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		defer closer.Close()
 		jsonData = nil
 		requestBody = body
+	}
+
+	if requestBody, newAPIError = validateRelayOutboundVolcAssets(c, info, requestBody); newAPIError != nil {
+		return newAPIError
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")

@@ -783,7 +783,7 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 	}
 	enabled := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status == common.ChannelStatusEnabled {
+		if channel.Status == common.ChannelStatusEnabled && !channel.GetOtherSettings().SkipBalanceSync {
 			enabled = append(enabled, channel)
 		}
 	}

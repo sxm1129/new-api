@@ -1,7 +1,9 @@
 package gemini
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -51,7 +53,8 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	if responseText == "" && imageCount == 0 {
 		return
 	}
-	estimated := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, usage.PromptTokens)
+	modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
+	estimated := service.ResponseText2Usage(c, responseText, modelName, usage.PromptTokens)
 	usage.CompletionTokens = estimated.CompletionTokens
 	if imageCount != 0 && usage.CompletionTokens == 0 {
 		usage.CompletionTokens = imageCount * 1400
@@ -152,7 +155,15 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 		patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), geminiResponseInlineImageCount(response))
 		return usage
 	}
-	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
+	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), modelName, info.GetEstimatePromptTokens())
+	if imageCount := geminiResponseInlineImageCount(response); imageCount > 0 && usage.CompletionTokens == 0 {
+		usage.CompletionTokens = imageCount * 1400
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+		}
+	}
 	attachEstimatedGeminiBillingUsage(usage)
 	return *usage
 }
@@ -164,7 +175,12 @@ func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
 	count := 0
 	for _, candidate := range response.Candidates {
 		for _, part := range candidate.Content.Parts {
-			if part.InlineData != nil && part.InlineData.MimeType != "" {
+			if part.Thought || part.InlineData == nil {
+				continue
+			}
+			mediaType, _, _ := strings.Cut(part.InlineData.MimeType, ";")
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "image/") &&
+				strings.TrimSpace(part.InlineData.Data) != "" {
 				count++
 			}
 		}
@@ -607,22 +623,44 @@ func GeminiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		Data:    make([]dto.ImageData, 0, len(geminiResponse.Predictions)),
 	}
 
+	filteredCount := 0
 	for _, prediction := range geminiResponse.Predictions {
 		if prediction.RaiFilteredReason != "" {
+			filteredCount++
 			continue // skip filtered image
+		}
+		if strings.TrimSpace(prediction.BytesBase64Encoded) == "" {
+			continue
 		}
 		openAIResponse.Data = append(openAIResponse.Data, dto.ImageData{
 			B64Json: prediction.BytesBase64Encoded,
 		})
 	}
+	if len(openAIResponse.Data) == 0 {
+		if filteredCount == len(geminiResponse.Predictions) {
+			info.PerformanceBusinessRejection = true
+			return nil, types.NewOpenAIError(
+				errors.New("image generation blocked by Gemini safety filter"),
+				types.ErrorCodePromptBlocked,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		return nil, types.NewOpenAIError(errors.New("no valid images generated"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+	}
+	info.UpdateImageCount(int64(len(openAIResponse.Data)))
 
 	jsonResponse, jsonErr := common.Marshal(openAIResponse)
 	if jsonErr != nil {
 		return nil, types.NewError(jsonErr, types.ErrorCodeBadResponseBody)
 	}
 
+	statusCode := resp.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
 	c.Writer.Header().Set("Content-Type", "application/json")
-	c.Writer.WriteHeader(resp.StatusCode)
+	c.Writer.WriteHeader(statusCode)
 	_, _ = c.Writer.Write(jsonResponse)
 
 	// https://github.com/google-gemini/cookbook/blob/719a27d752aac33f39de18a8d3cb42a70874917e/quickstarts/Counting_Tokens.ipynb
@@ -637,6 +675,108 @@ func GeminiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	}
 
 	return usage, nil
+}
+
+func GeminiGenerateContentImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
+
+	responseBody, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return nil, types.NewOpenAIError(readErr, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	logger.LogDebug(c, "Gemini image response body length: %d", len(responseBody))
+
+	var geminiResponse dto.GeminiChatResponse
+	if jsonErr := common.Unmarshal(responseBody, &geminiResponse); jsonErr != nil {
+		return nil, types.NewOpenAIError(jsonErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	info.ObserveResponseModel(ojson.GetBytes(responseBody, "modelVersion").Str)
+
+	if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
+		info.PerformanceBusinessRejection = true
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+		}
+		return nil, types.NewOpenAIError(
+			errors.New("request blocked by Gemini API: "+*geminiResponse.PromptFeedback.BlockReason),
+			types.ErrorCodePromptBlocked,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+
+	openAIResponse := dto.ImageResponse{
+		Created: common.GetTimestamp(),
+		Data:    make([]dto.ImageData, 0),
+	}
+	hasSafetyRejection := false
+	for _, candidate := range geminiResponse.Candidates {
+		if candidate.FinishReason != nil {
+			switch *candidate.FinishReason {
+			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+				hasSafetyRejection = true
+			}
+		}
+		for _, part := range candidate.Content.Parts {
+			if part.Thought || part.InlineData == nil {
+				continue
+			}
+			mediaType, _, _ := strings.Cut(part.InlineData.MimeType, ";")
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+			if !strings.HasPrefix(mediaType, "image/") {
+				continue
+			}
+			rawData := strings.TrimSpace(part.InlineData.Data)
+			if rawData == "" {
+				continue
+			}
+			decoded, err := base64.StdEncoding.DecodeString(rawData)
+			if err != nil {
+				decoded, err = base64.RawStdEncoding.DecodeString(rawData)
+			}
+			if err != nil || len(decoded) == 0 {
+				continue
+			}
+			openAIResponse.Data = append(openAIResponse.Data, dto.ImageData{
+				B64Json: rawData,
+			})
+		}
+	}
+
+	if len(openAIResponse.Data) == 0 {
+		if hasSafetyRejection {
+			info.PerformanceBusinessRejection = true
+			return nil, types.NewOpenAIError(
+				errors.New("image generation blocked by Gemini safety filter"),
+				types.ErrorCodePromptBlocked,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		return nil, types.NewOpenAIError(
+			errors.New("no valid images generated by Gemini API"),
+			types.ErrorCodeEmptyResponse,
+			http.StatusBadGateway,
+		)
+	}
+
+	info.UpdateImageCount(int64(len(openAIResponse.Data)))
+	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
+
+	jsonResponse, jsonErr := common.Marshal(openAIResponse)
+	if jsonErr != nil {
+		return nil, types.NewError(jsonErr, types.ErrorCodeBadResponseBody)
+	}
+
+	statusCode := resp.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	c.Writer.Header().Set("Content-Type", "application/json")
+	c.Writer.WriteHeader(statusCode)
+	_, _ = c.Writer.Write(jsonResponse)
+
+	return &usage, nil
 }
 
 type GeminiModelsResponse struct {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 	"strings"
@@ -23,6 +24,11 @@ import (
 	"github.com/samber/lo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+)
+
+const (
+	ChannelCostMultiplierMin = 0.001
+	ChannelCostMultiplierMax = 10000.0
 )
 
 type Channel struct {
@@ -793,56 +799,57 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 // another refresh of the channel longer than it may.
 var ErrPluginRefreshLockTimeout = errors.New("timed out waiting for another credential refresh of the channel")
 
-func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) {
+func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) bool {
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
 		channel.Status = status
-	} else {
-		keyIndex := -1
-		for i, key := range keys {
-			if key == usingKey {
-				keyIndex = i
-				break
-			}
-		}
-		if keyIndex < 0 {
-			if usingKey != "" {
-				common.SysLog(common.LogText("failed to update multi-key status: channel_id=%d, using key not found", channel.Id))
-				return
-			}
-			channel.Status = status
-			info := channel.GetOtherInfo()
-			info["status_reason"] = reason
-			info["status_time"] = common.GetTimestamp()
-			channel.SetOtherInfo(info)
-			return
-		}
-		if channel.ChannelInfo.MultiKeyStatusList == nil {
-			channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
-		}
-		if status == common.ChannelStatusEnabled {
-			delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
-		} else {
-			channel.ChannelInfo.MultiKeyStatusList[keyIndex] = status
-			if channel.ChannelInfo.MultiKeyDisabledReason == nil {
-				channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
-			}
-			if channel.ChannelInfo.MultiKeyDisabledTime == nil {
-				channel.ChannelInfo.MultiKeyDisabledTime = make(map[int]int64)
-			}
-			channel.ChannelInfo.MultiKeyDisabledReason[keyIndex] = reason
-			channel.ChannelInfo.MultiKeyDisabledTime[keyIndex] = common.GetTimestamp()
-		}
-		if !hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
-			channel.Status = common.ChannelStatusAutoDisabled
-			info := channel.GetOtherInfo()
-			info["status_reason"] = ChannelStatusReasonAllKeysDisabled
-			info["status_time"] = common.GetTimestamp()
-			channel.SetOtherInfo(info)
-		} else if status == common.ChannelStatusEnabled {
-			channel.Status = common.ChannelStatusEnabled
+		return true
+	}
+	keyIndex := -1
+	for i, key := range keys {
+		if key == usingKey {
+			keyIndex = i
+			break
 		}
 	}
+	if keyIndex < 0 {
+		if usingKey != "" {
+			common.SysLog(common.LogText("failed to update multi-key status: channel_id=%d, using key not found", channel.Id))
+			return false
+		}
+		channel.Status = status
+		info := channel.GetOtherInfo()
+		info["status_reason"] = reason
+		info["status_time"] = common.GetTimestamp()
+		channel.SetOtherInfo(info)
+		return true
+	}
+	if channel.ChannelInfo.MultiKeyStatusList == nil {
+		channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
+	}
+	if status == common.ChannelStatusEnabled {
+		delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
+	} else {
+		channel.ChannelInfo.MultiKeyStatusList[keyIndex] = status
+		if channel.ChannelInfo.MultiKeyDisabledReason == nil {
+			channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
+		}
+		if channel.ChannelInfo.MultiKeyDisabledTime == nil {
+			channel.ChannelInfo.MultiKeyDisabledTime = make(map[int]int64)
+		}
+		channel.ChannelInfo.MultiKeyDisabledReason[keyIndex] = reason
+		channel.ChannelInfo.MultiKeyDisabledTime[keyIndex] = common.GetTimestamp()
+	}
+	if !hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
+		channel.Status = common.ChannelStatusAutoDisabled
+		info := channel.GetOtherInfo()
+		info["status_reason"] = ChannelStatusReasonAllKeysDisabled
+		info["status_time"] = common.GetTimestamp()
+		channel.SetOtherInfo(info)
+	} else if status == common.ChannelStatusEnabled {
+		channel.Status = common.ChannelStatusEnabled
+	}
+	return true
 }
 
 func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
@@ -896,8 +903,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if channelCache.ChannelInfo.IsMultiKey {
 			beforeStatus := channelCache.Status
 			// 如果是多Key模式，更新缓存中的状态
-			handlerMultiKeyUpdate(channelCache, usingKey, status, reason)
-			if beforeStatus != channelCache.Status {
+			if handlerMultiKeyUpdate(channelCache, usingKey, status, reason) && beforeStatus != channelCache.Status {
 				CacheUpdateChannelStatus(channelId, channelCache.Status)
 			}
 			//CacheUpdateChannel(channelCache)
@@ -944,7 +950,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
-			handlerMultiKeyUpdate(channel, usingKey, status, reason)
+			if !handlerMultiKeyUpdate(channel, usingKey, status, reason) {
+				return nil, nil
+			}
 			shouldUpdateAbilities = beforeStatus != channel.Status
 		} else {
 			info := channel.GetOtherInfo()
@@ -1097,6 +1105,87 @@ func DeleteDisabledChannel() (int64, error) {
 	return result.RowsAffected, result.Error
 }
 
+// DeleteDisabledChannelsAtomic locks and deletes all currently disabled channels
+// inside a single transaction along with their abilities and VolcAsset
+// credentials/bindings, preventing TOCTOU races with concurrent re-enable operations.
+func DeleteDisabledChannelsAtomic() (deletedCount int64, deletedIDs []int, revokedTaskPluginChannels []*Channel, err error) {
+	hasCredTable := DB.Migrator().HasTable(&VolcAssetCredential{})
+	hasBindingTable := DB.Migrator().HasTable(&VolcAssetBinding{})
+
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var disabled []*Channel
+		if qErr := lockForUpdate(tx).
+			Where("status = ? OR status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
+			Find(&disabled).Error; qErr != nil {
+			return qErr
+		}
+		if len(disabled) == 0 {
+			return nil
+		}
+		candidateIDs := make([]int, 0, len(disabled))
+		byID := make(map[int]*Channel, len(disabled))
+		for _, ch := range disabled {
+			candidateIDs = append(candidateIDs, ch.Id)
+			byID[ch.Id] = ch
+		}
+
+		for _, chunk := range lo.Chunk(candidateIDs, 200) {
+			res := tx.Where("id IN ? AND (status = ? OR status = ?)", chunk, common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				continue
+			}
+			actuallyDeleted := chunk
+			if res.RowsAffected != int64(len(chunk)) {
+				var surviving []int
+				if sErr := tx.Model(&Channel{}).Where("id IN ?", chunk).Pluck("id", &surviving).Error; sErr != nil {
+					return sErr
+				}
+				survivingSet := make(map[int]struct{}, len(surviving))
+				for _, id := range surviving {
+					survivingSet[id] = struct{}{}
+				}
+				actuallyDeleted = make([]int, 0, len(chunk)-len(surviving))
+				for _, id := range chunk {
+					if _, alive := survivingSet[id]; !alive {
+						actuallyDeleted = append(actuallyDeleted, id)
+					}
+				}
+				if len(actuallyDeleted) == 0 {
+					continue
+				}
+			}
+			deletedCount += res.RowsAffected
+			for _, id := range actuallyDeleted {
+				deletedIDs = append(deletedIDs, id)
+				if ch := byID[id]; ch != nil && ch.Type == constant.ChannelTypeTaskPlugin {
+					revokedTaskPluginChannels = append(revokedTaskPluginChannels, ch)
+				}
+			}
+			if delErr := tx.Where("channel_id IN ?", actuallyDeleted).Delete(&Ability{}).Error; delErr != nil {
+				return delErr
+			}
+			if hasCredTable {
+				if delErr := tx.Where("channel_id IN ?", actuallyDeleted).Delete(&VolcAssetCredential{}).Error; delErr != nil {
+					return delErr
+				}
+			}
+			if hasBindingTable {
+				if delErr := tx.Where("channel_id IN ?", actuallyDeleted).Delete(&VolcAssetBinding{}).Error; delErr != nil {
+					return delErr
+				}
+			}
+		}
+		return nil
+	})
+	if err == nil && deletedCount > 0 {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return deletedCount, deletedIDs, revokedTaskPluginChannels, err
+}
+
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
 	return GetPaginatedChannelTags(DB.Model(&Channel{}), offset, limit)
 }
@@ -1170,6 +1259,11 @@ func (channel *Channel) ValidateSettings() error {
 	}
 	if err := channelParams.ValidateHTTPTransport(); err != nil {
 		return err
+	}
+	if cm := channelParams.CostMultiplier; cm != 0 {
+		if math.IsNaN(cm) || math.IsInf(cm, 0) || cm < ChannelCostMultiplierMin || cm > ChannelCostMultiplierMax {
+			return fmt.Errorf("cost_multiplier must be between %g and %g", ChannelCostMultiplierMin, ChannelCostMultiplierMax)
+		}
 	}
 	channelOtherSettings := &dto.ChannelOtherSettings{}
 	if channel.OtherSettings != "" {

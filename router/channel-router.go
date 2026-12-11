@@ -106,4 +106,8 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/upstream_updates/apply_all", permission: authz.ChannelWrite, handler: controller.ApplyAllChannelUpstreamModelUpdates},
 	{method: http.MethodPost, path: "/upstream_updates/detect", permission: authz.ChannelOperate, handler: controller.DetectChannelUpstreamModelUpdates},
 	{method: http.MethodPost, path: "/upstream_updates/detect_all", permission: authz.ChannelOperate, handler: controller.DetectAllChannelUpstreamModelUpdates},
+	{method: http.MethodGet, path: "/:id/volc-asset", permission: authz.ChannelSensitiveWrite, handler: controller.GetChannelVolcAsset},
+	{method: http.MethodPut, path: "/:id/volc-asset", permission: authz.ChannelSensitiveWrite, handler: controller.UpsertChannelVolcAsset},
+	{method: http.MethodDelete, path: "/:id/volc-asset", permission: authz.ChannelSensitiveWrite, handler: controller.DeleteChannelVolcAsset},
+	{method: http.MethodPost, path: "/:id/volc-asset/test", permission: authz.ChannelSensitiveWrite, handler: controller.TestChannelVolcAsset},
 }

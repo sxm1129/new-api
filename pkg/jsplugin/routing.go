@@ -496,6 +496,8 @@ var reservedRouteNamespaces = []string{
 	"/dashboard",
 	"/errors",
 	"/keys",
+	"/maas",
+	"/maas-admin",
 	"/models",
 	"/playground",
 	"/profile",

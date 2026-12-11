@@ -22,6 +22,7 @@ import (
 )
 
 type Adaptor struct {
+	multipartContentType string
 }
 
 func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {
@@ -42,8 +43,17 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	speed := lo.FromPtrOr(request.Speed, 0.0)
 	outputFormat := request.ResponseFormat
 
+	modelName := ""
+	if info != nil && info.HasChannelMeta() && info.UpstreamModelName != "" {
+		modelName = info.UpstreamModelName
+	} else if request.Model != "" {
+		modelName = request.Model
+	} else if info != nil {
+		modelName = info.OriginModelName
+	}
+
 	minimaxRequest := MiniMaxTTSRequest{
-		Model: info.OriginModelName,
+		Model: modelName,
 		Text:  request.Input,
 		VoiceSetting: VoiceSetting{
 			VoiceID: voiceID,
@@ -97,13 +107,46 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
+	a.multipartContentType = ""
+	if (request.Stream != nil && *request.Stream) || (info != nil && info.IsStream) {
+		return nil, types.NewErrorWithStatusCode(
+			errors.New("streaming is not supported for MiniMax image generation"),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	modelName := resolveMiniMaxModelName(info)
+	if modelName == "" {
+		modelName = request.Model
+	}
+	if isMiniMaxH3ImageModel(modelName) {
+		if info.RelayMode != constant.RelayModeImagesGenerations && info.RelayMode != constant.RelayModeImagesEdits {
+			return nil, fmt.Errorf("unsupported image relay mode: %d", info.RelayMode)
+		}
+		converted, contentType, err := convertMiniMaxH3ImageRequest(c, info, request, modelName)
+		if err != nil {
+			return nil, err
+		}
+		a.multipartContentType = contentType
+		return converted, nil
+	}
 	if info.RelayMode != constant.RelayModeImagesGenerations {
 		return nil, fmt.Errorf("unsupported image relay mode: %d", info.RelayMode)
+	}
+	if request.N != nil && *request.N > dto.MaxImageN {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 	return oaiImage2MiniMaxImageRequest(request), nil
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
+	a.multipartContentType = ""
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
@@ -111,8 +154,27 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
-	channel.SetupApiRequestHeader(info, c, req)
+	if c != nil && c.Request != nil {
+		channel.SetupApiRequestHeader(info, c, req)
+	}
+	if a.multipartContentType != "" {
+		req.Set("Content-Type", a.multipartContentType)
+	}
 	req.Set("Authorization", "Bearer "+info.ApiKey)
+	if info.RelayFormat == types.RelayFormatClaude {
+		savedVersion := req.Get("anthropic-version")
+		if savedVersion == "" && c != nil && c.Request != nil {
+			savedVersion = c.Request.Header.Get("anthropic-version")
+		}
+		if c != nil && c.Request != nil {
+			claude.CommonClaudeHeadersOperation(c, req, info)
+		}
+		if savedVersion != "" {
+			req.Set("anthropic-version", savedVersion)
+		} else if req.Get("anthropic-version") == "" {
+			req.Set("anthropic-version", "2023-06-01")
+		}
+	}
 	return nil
 }
 
@@ -136,6 +198,10 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
+	if info.RelayMode == constant.RelayModeImagesEdits && c != nil && c.Request != nil &&
+		!strings.Contains(strings.ToLower(c.GetHeader("Content-Type")), "application/json") {
+		return channel.DoFormRequest(a, c, info, requestBody)
+	}
 	return channel.DoApiRequest(a, c, info, requestBody)
 }
 
@@ -143,7 +209,10 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		return handleTTSResponse(c, resp, info)
 	}
-	if info.RelayMode == constant.RelayModeImagesGenerations {
+	if info.RelayMode == constant.RelayModeImagesGenerations || info.RelayMode == constant.RelayModeImagesEdits {
+		if isMiniMaxH3ImageModel(resolveMiniMaxModelName(info)) {
+			return miniMaxH3ImageHandler(c, resp, info)
+		}
 		return miniMaxImageHandler(c, resp, info)
 	}
 

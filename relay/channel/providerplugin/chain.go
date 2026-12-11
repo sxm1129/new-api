@@ -215,6 +215,7 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 	header := resp.Header.Clone()
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
+	header.Del("X-New-API-TTS-Billable-Chars")
 	limit := maxBodyBytes()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -246,6 +247,9 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		return stepOutcome{response: resp}, nil
 	case err != nil:
 		return stepOutcome{}, err
+	}
+	for name, value := range converted.Headers {
+		header.Set(name, value)
 	}
 	header.Set("Content-Type", converted.ContentType)
 	return stepOutcome{tools: converted.Tools, response: &http.Response{

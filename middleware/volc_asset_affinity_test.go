@@ -1,0 +1,434 @@
+package middleware
+
+import (
+	"bytes"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+func setupVolcAssetAffinityTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	require.NoError(t, i18n.Init())
+
+	originalDB := model.DB
+	originalMemoryCacheEnabled := common.MemoryCacheEnabled
+	originalAutoGroups := setting.AutoGroups2JsonString()
+	originalUsableGroups := setting.UserUsableGroups2JSONString()
+	originalGroupRatios := ratio_setting.GroupRatio2JSONString()
+	originalMaxTokenAutoGroups := setting.GetMaxTokenAutoGroups()
+
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(
+		&model.Channel{},
+		&model.Ability{},
+		&model.VolcAssetCredential{},
+		&model.VolcAssetBinding{},
+	))
+
+	model.DB = db
+	common.MemoryCacheEnabled = true
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["vip","default"]`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","internal":"Internal"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2,"internal":1}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+
+	t.Cleanup(func() {
+		model.DB = originalDB
+		common.MemoryCacheEnabled = originalMemoryCacheEnabled
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalGroupRatios))
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprintf("%d", originalMaxTokenAutoGroups)))
+
+		if originalMemoryCacheEnabled && originalDB != nil &&
+			originalDB.Migrator().HasTable(&model.Channel{}) && originalDB.Migrator().HasTable(&model.Ability{}) {
+			model.InitChannelCache()
+		}
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+	return db
+}
+
+func seedAffinityChannel(t *testing.T, db *gorm.DB, id int, status int, isMultiKey bool, group, modelName string) {
+	t.Helper()
+	priority := int64(100)
+	weight := uint(100)
+	ch := &model.Channel{
+		Id:       id,
+		Type:     constant.ChannelTypeDoubaoVideo,
+		Key:      fmt.Sprintf("sk-test-%d", id),
+		Status:   status,
+		Name:     fmt.Sprintf("affinity-ch-%d", id),
+		Models:   modelName,
+		Group:    group,
+		Priority: &priority,
+		Weight:   &weight,
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey: isMultiKey,
+		},
+	}
+	require.NoError(t, db.Create(ch).Error)
+	if status == common.ChannelStatusEnabled {
+		for g := range strings.SplitSeq(group, ",") {
+			for m := range strings.SplitSeq(modelName, ",") {
+				require.NoError(t, db.Create(&model.Ability{
+					Group:     strings.TrimSpace(g),
+					Model:     strings.TrimSpace(m),
+					ChannelId: id,
+					Enabled:   true,
+					Priority:  &priority,
+					Weight:    weight,
+				}).Error)
+			}
+		}
+	}
+	model.InitChannelCache()
+}
+
+func newAffinityRequestContext(method, path, contentType, body string, userId int) (*gin.Context, *httptest.ResponseRecorder) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+	if contentType != "" {
+		c.Request.Header.Set("Content-Type", contentType)
+	}
+	c.Set("id", userId)
+	return c, rec
+}
+
+func TestResolveVolcAssetAffinityEscapeBypassCrossTenantCrossChannelAndBase64(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	seedAffinityChannel(t, db, 20, common.ChannelStatusEnabled, true, "default", "doubao-seedance-2.5")
+	seedAffinityChannel(t, db, 30, common.ChannelStatusManuallyDisabled, false, "default", "doubao-seedance-2.0")
+
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ch10", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ch20", ChannelId: 20, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-disabled", ChannelId: 30, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-victim", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	// 1. Escaped JSON bypasses (asset:\/\/ and \u0061sset://) targeting another user's asset must be blocked with 403.
+	escapePayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "escaped slash",
+			body: `{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"asset:\/\/asset-u2-victim"}}]}`,
+		},
+		{
+			name: "unicode escaped scheme",
+			body: `{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"\u0061sset://asset-u2-victim"}}]}`,
+		},
+		{
+			name: "unicode escaped uppercase and slashes",
+			body: `{"model":"doubao-seedance-2.0","input":[{"content":[{"type":"input_image","image_url":"\u0041SSET:\u002f\u002fasset-u2-victim"}]}]}`,
+		},
+		{
+			name: "space padded input_reference",
+			body: `{"model":"doubao-seedance-2.0","input_reference":"   asset://asset-u2-victim   "}`,
+		},
+	}
+	for _, tc := range escapePayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", tc.body, 1)
+			ResolveVolcAssetAffinity()(c)
+			assert.True(t, c.IsAborted())
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Contains(t, rec.Body.String(), "asset_access_denied")
+		})
+	}
+
+	// 2. Cross-channel asset mixing returns 400.
+	cMix, recMix := newAffinityRequestContext(
+		http.MethodPost,
+		"/api/v3/contents/generations/tasks",
+		"application/json",
+		`{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"asset://asset-u1-ch10"}},{"type":"video_url","video_url":{"url":"asset://asset-u1-ch20"}}]}`,
+		1,
+	)
+	ResolveVolcAssetAffinity()(cMix)
+	assert.True(t, cMix.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recMix.Code)
+	assert.Contains(t, recMix.Body.String(), "asset_cross_channel_conflict")
+
+	// 3. Disabled channel returns 400 asset_channel_unavailable.
+	cDisabled, recDisabled := newAffinityRequestContext(
+		http.MethodPost,
+		"/v1/videos",
+		"application/json",
+		`{"model":"doubao-seedance-2.0","image":"asset://asset-u1-disabled"}`,
+		1,
+	)
+	ResolveVolcAssetAffinity()(cDisabled)
+	assert.True(t, cDisabled.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recDisabled.Code)
+	assert.Contains(t, recDisabled.Body.String(), "asset_channel_unavailable")
+
+	// 4. Single-key channel pins with PinRetrySingleAttempt; multi-key channel pins with PinRetrySameChannel.
+	// Also wrap BodyStorage with streamedBodyStorage to prove storage.Bytes() is NEVER called,
+	// and embed a large (>4KB) Base64 data URI before the asset:// reference.
+	largeBase64 := "data:image/png;base64," + strings.Repeat("A", 128<<10)
+	largeJSON := `{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"` + largeBase64 + `"}},{"type":"image_url","image_url":{"url":"asset://asset-u1-ch10"}}]}`
+	cSingle, recSingle := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", "", 1)
+	rawStorage, err := common.CreateBodyStorage([]byte(largeJSON))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawStorage.Close() })
+	cSingle.Set(common.KeyBodyStorage, streamedBodyStorage{BodyStorage: rawStorage})
+	ResolveVolcAssetAffinity()(cSingle)
+	assert.False(t, cSingle.IsAborted(), recSingle.Body.String())
+	pin, found, _ := service.GetChannelConstraints(cSingle).ResolvedPin()
+	require.True(t, found)
+	assert.Equal(t, 10, pin.ChannelId)
+	assert.Equal(t, taskdto.PinSourceVolcAsset, pin.Source)
+	assert.Equal(t, taskdto.PinRetrySingleAttempt, pin.RetryMode)
+
+	cMulti, recMulti := newAffinityRequestContext(
+		http.MethodPost,
+		"/v1/videos",
+		"application/json",
+		`{"model":"doubao-seedance-2.5","metadata":{"content":[{"type":"audio_url","audio_url":{"url":"asset://asset-u1-ch20"}}]}}`,
+		1,
+	)
+	ResolveVolcAssetAffinity()(cMulti)
+	assert.False(t, cMulti.IsAborted(), recMulti.Body.String())
+	pinMulti, foundMulti, _ := service.GetChannelConstraints(cMulti).ResolvedPin()
+	require.True(t, foundMulti)
+	assert.Equal(t, 20, pinMulti.ChannelId)
+	assert.Equal(t, taskdto.PinRetrySameChannel, pinMulti.RetryMode)
+
+	// 5. Prompt text containing asset:// must NOT trigger false-positive rejection.
+	cPrompt, recPrompt := newAffinityRequestContext(
+		http.MethodPost,
+		"/v1/videos",
+		"application/json",
+		`{"model":"doubao-seedance-2.0","prompt":"mention asset://not-owned-in-text only"}`,
+		1,
+	)
+	ResolveVolcAssetAffinity()(cPrompt)
+	assert.False(t, cPrompt.IsAborted(), recPrompt.Body.String())
+	_, promptPinned, _ := service.GetChannelConstraints(cPrompt).ResolvedPin()
+	assert.False(t, promptPinned)
+
+	// 6. Multipart form-data only scans text fields (e.g. metadata), skips binary file uploads.
+	var mpBuf bytes.Buffer
+	mpWriter := multipart.NewWriter(&mpBuf)
+	filePart, err := mpWriter.CreateFormFile("file", "sample.bin")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("binary-data-containing-asset://not-a-real-asset"))
+	require.NoError(t, err)
+	require.NoError(t, mpWriter.WriteField("metadata", `{"content":[{"type":"image_url","image_url":{"url":"asset://asset-u1-ch10"}}]}`))
+	require.NoError(t, mpWriter.Close())
+
+	cMP, recMP := newAffinityRequestContext(http.MethodPost, "/v1/videos", mpWriter.FormDataContentType(), mpBuf.String(), 1)
+	ResolveVolcAssetAffinity()(cMP)
+	assert.False(t, cMP.IsAborted(), recMP.Body.String())
+	pinMP, foundMP, _ := service.GetChannelConstraints(cMP).ResolvedPin()
+	require.True(t, foundMP)
+	assert.Equal(t, 10, pinMP.ChannelId)
+}
+
+func TestPinSourceVolcAssetEnforcesTokenModelLimitGroupIsolationAndConflict(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 40, common.ChannelStatusEnabled, false, "vip", "doubao-seedance-2.0")
+	seedAffinityChannel(t, db, 50, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.5")
+
+	// 1. PinSourceVolcAsset MUST NOT bypass TokenModelLimitAllows in Distribute().
+	cLimit, recLimit := newAffinityRequestContext(
+		http.MethodPost,
+		"/v1/video/generations",
+		"application/json",
+		`{"model":"doubao-seedance-2.0"}`,
+		1,
+	)
+	common.SetContextKey(cLimit, constant.ContextKeyUsingGroup, "vip")
+	common.SetContextKey(cLimit, constant.ContextKeyUserGroup, "vip")
+	common.SetContextKey(cLimit, constant.ContextKeyTokenModelLimitEnabled, true)
+	common.SetContextKey(cLimit, constant.ContextKeyTokenModelLimit, map[string]bool{"cheap-model": true})
+	service.GetChannelConstraints(cLimit).AddPin(taskdto.ChannelPin{
+		ChannelId: 40,
+		Source:    taskdto.PinSourceVolcAsset,
+		Rank:      taskdto.PinRankVolcAsset,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	Distribute()(cLimit)
+	assert.True(t, cLimit.IsAborted())
+	assert.Equal(t, http.StatusForbidden, recLimit.Code)
+
+	// 2. Group isolation: token in "default" group CANNOT reach pinned channel 40 in "vip" group.
+	cGroup, _ := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", `{"model":"doubao-seedance-2.0"}`, 1)
+	common.SetContextKey(cGroup, constant.ContextKeyUsingGroup, "default")
+	common.SetContextKey(cGroup, constant.ContextKeyUserGroup, "default")
+	service.GetChannelConstraints(cGroup).AddPin(taskdto.ChannelPin{
+		ChannelId: 40,
+		Source:    taskdto.PinSourceVolcAsset,
+		Rank:      taskdto.PinRankVolcAsset,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	_, _, groupErr := service.SelectChannelForRequest(cGroup, "doubao-seedance-2.0", &service.RetryParam{
+		Ctx: cGroup, ModelName: "doubao-seedance-2.0", TokenGroup: "default",
+	})
+	require.NotNil(t, groupErr)
+	assert.Equal(t, http.StatusForbidden, groupErr.StatusCode)
+	assert.Equal(t, "volc_asset_channel_forbidden", string(groupErr.Code))
+
+	// 3. Auto group expansion permits pinned channel 40 when "vip" is in token auto groups.
+	cAuto, _ := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", `{"model":"doubao-seedance-2.0"}`, 1)
+	common.SetContextKey(cAuto, constant.ContextKeyUsingGroup, "auto")
+	common.SetContextKey(cAuto, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(cAuto, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	service.GetChannelConstraints(cAuto).AddPin(taskdto.ChannelPin{
+		ChannelId: 40,
+		Source:    taskdto.PinSourceVolcAsset,
+		Rank:      taskdto.PinRankVolcAsset,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	selectedCh, selectedGroup, autoErr := service.SelectChannelForRequest(cAuto, "doubao-seedance-2.0", &service.RetryParam{
+		Ctx: cAuto, ModelName: "doubao-seedance-2.0", TokenGroup: "auto",
+	})
+	require.Nil(t, autoErr)
+	require.NotNil(t, selectedCh)
+	assert.Equal(t, 40, selectedCh.Id)
+	assert.Equal(t, "vip", selectedGroup)
+	assert.Equal(t, "vip", common.GetContextKeyString(cAuto, constant.ContextKeyAutoGroup))
+
+	// 4. Pin conflict between PinSourceVolcAsset and PinSourceOriginTask returns 400 (no silent override).
+	cConflict, _ := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", `{"model":"doubao-seedance-2.0"}`, 1)
+	common.SetContextKey(cConflict, constant.ContextKeyUsingGroup, "vip")
+	constraints := service.GetChannelConstraints(cConflict)
+	constraints.AddPin(taskdto.ChannelPin{
+		ChannelId: 40,
+		Source:    taskdto.PinSourceVolcAsset,
+		Rank:      taskdto.PinRankVolcAsset,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	constraints.AddPin(taskdto.ChannelPin{
+		ChannelId: 50,
+		Source:    taskdto.PinSourceOriginTask,
+		Rank:      taskdto.PinRankOriginTask,
+		RetryMode: taskdto.PinRetrySameChannel,
+	})
+	_, _, conflictErr := service.SelectChannelForRequest(cConflict, "doubao-seedance-2.0", &service.RetryParam{
+		Ctx: cConflict, ModelName: "doubao-seedance-2.0", TokenGroup: "vip",
+	})
+	require.NotNil(t, conflictErr)
+	assert.Equal(t, http.StatusBadRequest, conflictErr.StatusCode)
+	assert.Equal(t, "volc_asset_channel_conflict", string(conflictErr.Code))
+}
+
+func TestValidateOutboundVolcAssetsGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{
+		"asset-verified-1": {},
+	})
+
+	// Verified asset passes.
+	assert.NoError(t, ValidateOutboundVolcAssets(c, []byte(`{"content":[{"type":"image_url","image_url":{"url":"asset://asset-verified-1"}}]}`)))
+
+	// Unverified asset (including JSON-escaped variant) is rejected.
+	assert.Error(t, ValidateOutboundVolcAssets(c, []byte(`{"content":[{"type":"image_url","image_url":{"url":"asset://asset-unverified-2"}}]}`)))
+	assert.Error(t, ValidateOutboundVolcAssets(c, []byte(`{"custom_field":"\u0061sset:\/\/asset-unverified-2"}`)))
+
+	// Text/prompt fields starting with asset:// do not cause false positives.
+	assert.NoError(t, ValidateOutboundVolcAssets(c, []byte(`{"prompt":"asset://literal-prompt-text","content":[{"type":"text","text":"asset://literal-text"}]}`)))
+
+	// Missing whitelist fails closed on outbound asset:// references.
+	emptyCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	assert.Error(t, ValidateOutboundVolcAssets(emptyCtx, []byte(`{"image":"asset://sneaky"}`)))
+	assert.NoError(t, ValidateOutboundVolcAssets(emptyCtx, []byte(`{"image":"https://93.184.216.34/a.png"}`)))
+}
+
+func TestVolcAssetScannerFailClosedDepthAndTruncationBypass(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-owned", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-victim", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	deepNesting := strings.Repeat("[", volcAssetMaxJSONScanDepth+10) + strings.Repeat("]", volcAssetMaxJSONScanDepth+10)
+
+	// 1. Nesting depth > 128 before asset:// must fail closed (400 inbound, error outbound).
+	deepPayload := `{"a":` + deepNesting + `,"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"asset://asset-u2-victim"}}]}`
+	cDeep, recDeep := newAffinityRequestContext(http.MethodPost, "/api/v3/contents/generations/tasks", "application/json", deepPayload, 1)
+	ResolveVolcAssetAffinity()(cDeep)
+	assert.True(t, cDeep.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recDeep.Code)
+	assert.Contains(t, recDeep.Body.String(), "invalid_volc_asset_request")
+
+	// Outbound must fail closed even when no asset IDs were extracted prior to error.
+	cOut, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-owned": {}})
+	assert.Error(t, ValidateOutboundVolcAssets(cOut, []byte(deepPayload)))
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(deepPayload)))
+
+	// 2. Owned asset BEFORE deep nesting must STILL fail closed both inbound and outbound.
+	prefixOwnedDeepPayload := `{"image":"asset://asset-u1-owned","a":` + deepNesting + `,"content":[{"type":"image_url","image_url":{"url":"asset://asset-u2-victim"}}]}`
+	cPrefixDeep, recPrefixDeep := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", prefixOwnedDeepPayload, 1)
+	ResolveVolcAssetAffinity()(cPrefixDeep)
+	assert.True(t, cPrefixDeep.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recPrefixDeep.Code)
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(prefixOwnedDeepPayload)))
+
+	// 3. Trailing-space padding > 4KB on asset:// must never be silently skipped.
+	paddedTrailing := `{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"asset://asset-u2-victim` + strings.Repeat(" ", volcAssetMaxStringCaptureBytes+16) + `"}}]}`
+	cPadTrail, recPadTrail := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", paddedTrailing, 1)
+	ResolveVolcAssetAffinity()(cPadTrail)
+	assert.True(t, cPadTrail.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recPadTrail.Code)
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(paddedTrailing)))
+
+	// 4. Space padding after asset:// prefix exceeding 4KB must also be rejected.
+	paddedMiddle := `{"model":"doubao-seedance-2.0","content":[{"type":"image_url","image_url":{"url":"asset://` + strings.Repeat(" ", volcAssetMaxStringCaptureBytes+16) + `asset-u2-victim"}}]}`
+	cPadMid, recPadMid := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", paddedMiddle, 1)
+	ResolveVolcAssetAffinity()(cPadMid)
+	assert.True(t, cPadMid.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recPadMid.Code)
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(paddedMiddle)))
+
+	// 5. Oversized (>256KB) stringified metadata must fail closed with 400 inbound and error outbound.
+	oversizedMeta := `{"model":"doubao-seedance-2.0","metadata":"{\"pad\":\"` + strings.Repeat("x", volcAssetMaxMetadataStringBytes+1024) + `\",\"image\":\"asset://asset-u2-victim\"}"}`
+	cMeta, recMeta := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", oversizedMeta, 1)
+	ResolveVolcAssetAffinity()(cMeta)
+	assert.True(t, cMeta.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recMeta.Code)
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(oversizedMeta)))
+
+	// 6. Malformed JSON fails closed on outbound; non-JSON multipart body passes; large Base64 data URI passes.
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(`{"image":`)))
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader("--boundary123\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n--boundary123--")))
+	largeBase64 := `{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 64<<10) + `"}},{"type":"image_url","image_url":{"url":"asset://asset-u1-owned"}}]}`
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(largeBase64)))
+}

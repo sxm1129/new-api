@@ -8,26 +8,32 @@ const VIDEO_SECONDS_FIELD = {
 
 const RESOLUTION_DESCRIPTION = { en: "Output video resolution", zh: "输出视频分辨率" };
 
-// MiniMax-H3 allows duration 4 to 15 and renders 768P or 2K.
-const H3_USAGE_SCHEMA = {
-  seconds: VIDEO_SECONDS_FIELD,
-  resolution: {
-    enum: ["768P", "2K"],
-    description: RESOLUTION_DESCRIPTION,
-  },
-  // Input image count (estimated at submit, actual on completion).
-  input_images: {
-    type: "number",
-    unit: "count",
-    description: { en: "Input image unit price", zh: "输入图片单价" },
-  },
-  // Input video duration in seconds (reserved at the request maximum, actual on completion).
-  input_video_seconds: {
-    type: "number",
-    unit: "second",
-    description: { en: "Input video unit price", zh: "输入视频单价" },
-  },
-};
+function h3UsageSchema(resolutions) {
+  return {
+    seconds: VIDEO_SECONDS_FIELD,
+    resolution: {
+      enum: resolutions,
+      description: RESOLUTION_DESCRIPTION,
+    },
+    // Input image count (estimated at submit, actual on completion).
+    input_images: {
+      type: "number",
+      unit: "count",
+      description: { en: "Input image unit price", zh: "输入图片单价" },
+    },
+    // Input video duration in seconds (reserved at the request maximum, actual on completion).
+    input_video_seconds: {
+      type: "number",
+      unit: "second",
+      description: { en: "Input video unit price", zh: "输入视频单价" },
+    },
+  };
+}
+
+// MiniMax-H3 allows duration 4 to 15 and renders 768P or 2K; Highspeed, Lite
+// and Max render 480P or 768P.
+const H3_USAGE_SCHEMA = h3UsageSchema(["768P", "2K"]);
+const H3_LOW_RES_USAGE_SCHEMA = h3UsageSchema(["480P", "768P"]);
 
 // Hailuo 2.3 and 2.3-Fast allow duration 6 or 10 at 768P or 1080P.
 const HAILUO_23_USAGE_SCHEMA = {
@@ -53,8 +59,15 @@ const HAILUO_01_USAGE_SCHEMA = {
   seconds: VIDEO_SECONDS_FIELD,
 };
 
-// MiniMax serves MiniMax-H3 on its /v2 video API and every other model on /v1.
-const H3_MODEL = "MiniMax-H3";
+// MiniMax serves the H3 family on its /v2 video API and every other model on /v1.
+const H3_MODEL_SPECS = {
+  "MiniMax-H3": { minDuration: 4, maxDuration: 15, resolutions: ["768P", "2K"], defaultResolution: "768P" },
+  "MiniMax-H3-Highspeed": { minDuration: 4, maxDuration: 15, resolutions: ["480P", "768P"], defaultResolution: "768P" },
+  "MiniMax-H3-Lite": { minDuration: 4, maxDuration: 15, resolutions: ["480P", "768P"], defaultResolution: "768P" },
+  "MiniMax-H3-Max": { minDuration: 5, maxDuration: 15, resolutions: ["480P", "768P"], defaultResolution: "768P" },
+};
+const H3_MODELS = Object.keys(H3_MODEL_SPECS);
+const DEFAULT_H3_SPEC = { minDuration: 4, maxDuration: 15, resolutions: ["480P", "768P", "2K"], defaultResolution: "768P" };
 const V1_MODELS = [
   "MiniMax-Hailuo-2.3",
   "MiniMax-Hailuo-2.3-Fast",
@@ -86,20 +99,20 @@ export const meta = {
   name: "Hailuo Video",
   icon: "Hailuo.Color",
   description: {
-    en: "MiniMax Hailuo video generation (text-to-video, image-to-video, and MiniMax-H3 multimodal reference)",
+    en: "MiniMax Hailuo and H3 video generation from text, images or references",
     zh: "MiniMax 海螺视频生成（文生视频、图生视频、MiniMax-H3 多模态参考生视频）",
   },
   version: "1.4.0",
   author: { name: "QuantumNous" },
   channelTypes: [35],
-  models: [H3_MODEL].concat(V1_MODELS),
+  models: H3_MODELS.concat(V1_MODELS),
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
   // Fallback for a channel alias that resolves to more than one model: the
   // union of every family's fields and resolutions.
   usageSchema: Object.assign({}, H3_USAGE_SCHEMA, {
     resolution: {
-      enum: ["512P", "768P", "720P", "1080P", "2K"],
+      enum: ["480P", "512P", "768P", "720P", "1080P", "2K"],
       description: RESOLUTION_DESCRIPTION,
     },
   }),
@@ -110,6 +123,7 @@ export const meta = {
     { label: "02 512P 6s", facts: { seconds: 6, resolution: "512P", input_images: 0, input_video_seconds: 0 } },
     { label: "02 512P 10s", facts: { seconds: 10, resolution: "512P", input_images: 0, input_video_seconds: 0 } },
     { label: "01-series 720P 6s", facts: { seconds: 6, resolution: "720P", input_images: 0, input_video_seconds: 0 } },
+    { label: "H3-Max 480P 5s", facts: { seconds: 5, resolution: "480P", input_images: 0, input_video_seconds: 0 } },
     { label: "H3 768P 5s", facts: { seconds: 5, resolution: "768P", input_images: 0, input_video_seconds: 0 } },
     { label: "H3 2K 5s · 9 images", facts: { seconds: 5, resolution: "2K", input_images: 9, input_video_seconds: 0 } },
     { label: "H3 2K 5s · input video", facts: { seconds: 5, resolution: "2K", input_images: 0, input_video_seconds: 15 } },
@@ -123,6 +137,16 @@ export const meta = {
         { label: "H3 2K 5s", facts: { seconds: 5, resolution: "2K", input_images: 0, input_video_seconds: 0 } },
         { label: "H3 2K 5s · 9 images", facts: { seconds: 5, resolution: "2K", input_images: 9, input_video_seconds: 0 } },
         { label: "H3 2K 5s · input video", facts: { seconds: 5, resolution: "2K", input_images: 0, input_video_seconds: 15 } },
+      ],
+    },
+    {
+      models: ["MiniMax-H3-Highspeed", "MiniMax-H3-Lite", "MiniMax-H3-Max"],
+      schema: H3_LOW_RES_USAGE_SCHEMA,
+      examples: [
+        { label: "H3 480P 5s", facts: { seconds: 5, resolution: "480P", input_images: 0, input_video_seconds: 0 } },
+        { label: "H3 768P 5s", facts: { seconds: 5, resolution: "768P", input_images: 0, input_video_seconds: 0 } },
+        { label: "H3 768P 5s · 9 images", facts: { seconds: 5, resolution: "768P", input_images: 9, input_video_seconds: 0 } },
+        { label: "H3 768P 5s · input video", facts: { seconds: 5, resolution: "768P", input_images: 0, input_video_seconds: 15 } },
       ],
     },
     {
@@ -162,7 +186,7 @@ export const meta = {
     { method: "GET", path: "/hailuo/v1/query/video_generation/:task_id", type: "query", render: "taskStatus" },
     // The video of a /v1 task, under the file id its query reports.
     { method: "GET", path: "/v1/files/retrieve", type: "query", taskIdParam: "file_id", render: "fileRetrieve" },
-    { method: "POST", path: "/v2/video_generation", type: "submit", decode: "createH3Task", render: "taskCreated", models: [H3_MODEL] },
+    { method: "POST", path: "/v2/video_generation", type: "submit", decode: "createH3Task", render: "taskCreated", models: H3_MODELS },
     { method: "GET", path: "/v2/query/video_generation/:task_id", type: "query", render: "h3TaskStatus" },
   ],
   protocols: [{ name: "openai_responses", supports: ["stream", "sync", "background"] }, "openai_video"],
@@ -263,8 +287,6 @@ function hasHailuoImage(req, hasInputReferenceFile) {
   );
 }
 
-const H3_MIN_DURATION = 4;
-const H3_MAX_DURATION = 15;
 const H3_DEFAULT_DURATION = 5;
 const H3_MAX_FRAME_IMAGES = 2;
 const H3_MAX_REFERENCE_IMAGES = 9;
@@ -272,31 +294,66 @@ const H3_MAX_REFERENCE_VIDEOS = 3;
 const H3_MAX_REFERENCE_AUDIOS = 3;
 const H3_MAX_INPUT_VIDEO_SECONDS = 15;
 
-// MiniMax-H3 speaks the /v2 video generation contract: a multimodal `content`
-// array instead of flat frame fields, an explicit `ratio`, 768P/2K resolutions,
-// a task id path parameter on query, and a `{task: {...}}` query envelope.
-function isH3(model) {
-  return model === H3_MODEL;
+// The MiniMax-H3 family speaks the /v2 video generation contract: a multimodal
+// `content` array instead of flat frame fields, an explicit `ratio`, per-model
+// resolution and duration bounds, a task id path parameter on query, and a
+// `{task: {...}}` query envelope.
+function h3Spec(model) {
+  const name = trimmed(model);
+  if (!name) return null;
+  if (Object.prototype.hasOwnProperty.call(H3_MODEL_SPECS, name)) return H3_MODEL_SPECS[name];
+  const lower = name.toLowerCase();
+  for (const key of H3_MODELS) {
+    if (key.toLowerCase() === lower) return H3_MODEL_SPECS[key];
+  }
+  return null;
 }
 
-// MiniMax-H3 renders 4 to 15 seconds; the host protocols default to 5.
-function h3Duration(raw) {
+function isH3(model) {
+  return h3Spec(model) !== null;
+}
+
+function resolveH3Model(ctx) {
+  const upstream = trimmed(ctx && ctx.upstreamModel);
+  if (upstream) {
+    if (isH3(upstream)) return upstream;
+    if (V1_MODELS.includes(upstream)) return "";
+  }
+  const origin = trimmed(ctx && ctx.model);
+  if (isH3(origin)) return origin;
+  const reqModel = trimmed(ctx && ctx.requestBody && ctx.requestBody.model);
+  if (isH3(reqModel)) return reqModel;
+  return "";
+}
+
+function h3Label(model) {
+  return trimmed(model) || "MiniMax-H3";
+}
+
+// Each H3 model enforces its own minimum duration (4s, or 5s for MiniMax-H3-Max)
+// up to 15 seconds; the host protocols default to 5.
+function h3Duration(raw, model) {
   if (raw === undefined || raw === null || raw === "") return H3_DEFAULT_DURATION;
+  const spec = h3Spec(model) || DEFAULT_H3_SPEC;
   const seconds = Number(raw);
-  if (!Number.isInteger(seconds) || seconds < H3_MIN_DURATION || seconds > H3_MAX_DURATION) {
-    throw new Error(H3_MODEL + " duration must be an integer between " + H3_MIN_DURATION + " and " + H3_MAX_DURATION + " seconds");
+  if (!Number.isInteger(seconds) || seconds < spec.minDuration || seconds > spec.maxDuration) {
+    throw new Error(h3Label(model) + " duration must be an integer between " + spec.minDuration + " and " + spec.maxDuration + " seconds");
   }
   return seconds;
 }
 
-function h3Resolution(req) {
+function h3Resolution(req, model) {
+  const spec = h3Spec(model) || DEFAULT_H3_SPEC;
   const metadata = req.metadata || {};
   const raw = trimmed(metadata.resolution) || trimmed(req.resolution) || trimmed(req.size);
-  if (!raw) return "768P";
+  if (!raw) return spec.defaultResolution;
   const value = raw.toUpperCase();
-  if (value.includes("2K")) return "2K";
-  if (value.includes("768")) return "768P";
-  throw new Error(H3_MODEL + " resolution must be 768P or 2K");
+  let parsed = "";
+  if (value.includes("2K") || value.includes("1080")) parsed = "2K";
+  else if (value.includes("768") || value.includes("720")) parsed = "768P";
+  else if (value.includes("480")) parsed = "480P";
+  if (parsed && spec.resolutions.includes(parsed)) return parsed;
+  throw new Error(h3Label(model) + " resolution must be " + spec.resolutions.join(" or "));
 }
 
 function h3MediaItem(type, url, role) {
@@ -316,10 +373,11 @@ function h3MediaList(source, key) {
   });
 }
 
-function h3FrameImages(req) {
+function h3FrameImages(req, model) {
+  const label = h3Label(model);
   const metadata = req.metadata || {};
   const images = h3MediaList(req, "images");
-  if (images.length > H3_MAX_FRAME_IMAGES) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_FRAME_IMAGES + " frame images");
+  if (images.length > H3_MAX_FRAME_IMAGES) throw new Error(label + " accepts at most " + H3_MAX_FRAME_IMAGES + " frame images");
   const frames = [];
   if (metadata.first_frame_image) frames.push(h3MediaItem("image_url", metadata.first_frame_image, "first_frame"));
   if (metadata.last_frame_image) frames.push(h3MediaItem("image_url", metadata.last_frame_image, "last_frame"));
@@ -329,7 +387,8 @@ function h3FrameImages(req) {
   });
 }
 
-function validateH3Content(items) {
+function validateH3Content(items, model) {
+  const label = h3Label(model);
   let hasText = false;
   let hasFrame = false;
   let hasReference = false;
@@ -372,20 +431,21 @@ function validateH3Content(items) {
       hasReference = true;
     }
   }
-  if (!hasText) throw new Error(H3_MODEL + " requires a non-empty text item");
-  if (firstFrames > 1) throw new Error(H3_MODEL + " accepts at most one first_frame image");
-  if (lastFrames > 1) throw new Error(H3_MODEL + " accepts at most one last_frame image");
-  if (referenceImages > H3_MAX_REFERENCE_IMAGES) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_IMAGES + " reference images");
-  if (inputImages > H3_MAX_REFERENCE_IMAGES) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_IMAGES + " input images");
-  if (referenceVideos > H3_MAX_REFERENCE_VIDEOS) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_VIDEOS + " reference videos");
-  if (referenceAudios > H3_MAX_REFERENCE_AUDIOS) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_AUDIOS + " reference audios");
-  if (hasFrame && hasReference) throw new Error(H3_MODEL + " cannot mix frame images with reference media");
+  if (!hasText) throw new Error(label + " requires a non-empty text item");
+  if (firstFrames > 1) throw new Error(label + " accepts at most one first_frame image");
+  if (lastFrames > 1) throw new Error(label + " accepts at most one last_frame image");
+  if (referenceImages > H3_MAX_REFERENCE_IMAGES) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_IMAGES + " reference images");
+  if (inputImages > H3_MAX_REFERENCE_IMAGES) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_IMAGES + " input images");
+  if (referenceVideos > H3_MAX_REFERENCE_VIDEOS) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_VIDEOS + " reference videos");
+  if (referenceAudios > H3_MAX_REFERENCE_AUDIOS) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_AUDIOS + " reference audios");
+  if (hasFrame && hasReference) throw new Error(label + " cannot mix frame images with reference media");
   return items;
 }
 
 // metadata.content is the full multimodal passthrough; otherwise the content
 // array is assembled from prompt, frame images, and reference media.
-function h3Content(req) {
+function h3Content(req, model) {
+  const label = h3Label(model);
   const metadata = req.metadata || {};
   const prompt = trimmed(req.prompt);
   if (metadata.content !== undefined && metadata.content !== null) {
@@ -394,20 +454,20 @@ function h3Content(req) {
     const hasText = items.some(function (item) {
       return item && item.type === "text" && trimmed(item.text);
     });
-    if (hasText) return validateH3Content(items);
-    if (!prompt) throw new Error(H3_MODEL + " metadata.content requires a text item or a prompt");
-    return validateH3Content([{ type: "text", text: prompt }].concat(items));
+    if (hasText) return validateH3Content(items, model);
+    if (!prompt) throw new Error(label + " metadata.content requires a text item or a prompt");
+    return validateH3Content([{ type: "text", text: prompt }].concat(items), model);
   }
   const content = prompt ? [{ type: "text", text: prompt }] : [];
-  for (const frame of h3FrameImages(req)) content.push(frame);
+  for (const frame of h3FrameImages(req, model)) content.push(frame);
   const videos = h3MediaList(metadata, "reference_video");
-  if (videos.length > H3_MAX_REFERENCE_VIDEOS) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_VIDEOS + " reference videos");
+  if (videos.length > H3_MAX_REFERENCE_VIDEOS) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_VIDEOS + " reference videos");
   for (const video of videos) content.push(h3MediaItem("video_url", video, "reference_video"));
   const audios = h3MediaList(metadata, "reference_audio");
-  if (audios.length > H3_MAX_REFERENCE_AUDIOS) throw new Error(H3_MODEL + " accepts at most " + H3_MAX_REFERENCE_AUDIOS + " reference audios");
+  if (audios.length > H3_MAX_REFERENCE_AUDIOS) throw new Error(label + " accepts at most " + H3_MAX_REFERENCE_AUDIOS + " reference audios");
   for (const audio of audios) content.push(h3MediaItem("audio_url", audio, "reference_audio"));
-  if (!content.length) throw new Error(H3_MODEL + " requires a prompt or a media input");
-  return validateH3Content(content);
+  if (!content.length) throw new Error(label + " requires a prompt or a media input");
+  return validateH3Content(content, model);
 }
 
 function h3HasVisualContent(content) {
@@ -434,18 +494,21 @@ function h3Ratio(req, content) {
   return ratio;
 }
 
-// The content, duration and resolution MiniMax-H3 renders: those the host
+// The content, duration and resolution an H3 model renders: those the host
 // protocols build from prompt, images, size and metadata, with defaults, or a
 // native body's own. MiniMax checks a native body; a duration or resolution
-// it leaves out or the plugin cannot read is reserved at the dearest.
-function h3Request(req) {
+// it leaves out or the plugin cannot read is reserved at that model's dearest.
+function h3Request(req, model) {
   const body = req.vendorBody;
-  if (!body) return { content: h3Content(req), duration: h3Duration(req.duration), resolution: h3Resolution(req) };
+  if (!body) return { content: h3Content(req, model), duration: h3Duration(req.duration, model), resolution: h3Resolution(req, model) };
+  const spec = h3Spec(model) || DEFAULT_H3_SPEC;
   const missing = body.duration === undefined || body.duration === null || body.duration === "";
+  const nativeResolution = trimmed(body.resolution).toUpperCase();
+  const resolution = spec.resolutions.includes(nativeResolution) ? nativeResolution : spec.resolutions[spec.resolutions.length - 1];
   return {
-    content: validateH3Content(body.content),
-    duration: missing ? H3_MAX_DURATION : h3Duration(body.duration),
-    resolution: trimmed(body.resolution).toUpperCase() === "768P" ? "768P" : "2K",
+    content: validateH3Content(body.content, model),
+    duration: missing ? spec.maxDuration : h3Duration(body.duration, model),
+    resolution: resolution,
   };
 }
 
@@ -559,13 +622,16 @@ export const native = {
     const action = hasHailuoImage({ metadata: body }, false) ? "image_to_video" : "text_to_video";
     return { kind: "submit", model: body.model, action: action, requestBody: { model: body.model, vendorBody: body } };
   },
-  // MiniMax-H3's own body, sent as is for MiniMax to check.
+  // MiniMax-H3 family's own body, sent as is for MiniMax to check. A channel
+  // alias is validated against the mapped upstream model once selected, or the
+  // shared H3 bounds during initial candidate decode.
   createH3Task: function (ctx) {
     const body = nativeBody(ctx);
     refuseCallback(body);
     if (!Array.isArray(body.content)) throw new Error("content must be an array");
-    const content = validateH3Content(body.content);
-    h3Duration(body.duration);
+    const targetModel = isH3(ctx.upstreamModel) ? trimmed(ctx.upstreamModel) : body.model;
+    const content = validateH3Content(body.content, targetModel);
+    h3Duration(body.duration, targetModel);
     return { kind: "submit", model: body.model, action: h3HasVisualContent(content) ? "image_to_video" : "text_to_video", requestBody: { model: body.model, vendorBody: body } };
   },
   // MiniMax answers /v1 with a base_resp envelope and /v2 with a bare task_id.
@@ -624,10 +690,11 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody || {};
-  const model = ctx.upstreamModel;
+  const model = ctx.upstreamModel || req.model;
   const metadata = req.metadata || {};
-  if (isH3(model)) {
-    const h3 = h3Request(req);
+  const h3Model = resolveH3Model(ctx);
+  if (h3Model) {
+    const h3 = h3Request(req, h3Model);
     const content = h3.content;
     const h3Body = req.vendorBody
       ? Object.assign({}, req.vendorBody, { model: model })
@@ -671,14 +738,15 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   const body = resp.body || {};
-  const apiError = isH3(ctx.upstreamModel) ? h3APIError(body) : null;
+  const h3 = Boolean(resolveH3Model(ctx));
+  const apiError = h3 ? h3APIError(body) : null;
   if (apiError) throw new Error(apiError.message);
   const base = body.base_resp;
   // /v1 always wraps the create response in a base_resp envelope; /v2 returns a
   // bare task_id and only adds base_resp when the call is rejected.
   if (base) {
     if (base.status_code !== 0) throw new Error(base.status_msg || "hailuo submit failed");
-  } else if (!isH3(ctx.upstreamModel)) {
+  } else if (!h3) {
     throw new Error("hailuo submit failed");
   }
   if (!body.task_id) throw new Error("missing task_id");
@@ -689,8 +757,9 @@ export function extractUsage(ctx) {
   if (ctx.usagePurpose === "billing_ratios") return null;
   const req = ctx.requestBody || {};
   const model = ctx.upstreamModel || req.model;
-  if (isH3(model)) {
-    const h3 = h3Request(req);
+  const h3Model = resolveH3Model(ctx);
+  if (h3Model) {
+    const h3 = h3Request(req, h3Model);
     const content = h3.content;
     return {
       seconds: h3.duration,
@@ -716,7 +785,7 @@ export function buildQueryRequest(ctx) {
   // persisted task properties.
   const taskID = encodeURIComponent(ctx.taskId);
   let path = "/v1/query/video_generation?task_id=" + taskID;
-  if (isH3(ctx.upstreamModel || ctx.model)) path = "/v2/query/video_generation/" + taskID;
+  if (resolveH3Model(ctx)) path = "/v2/query/video_generation/" + taskID;
   else if (viaGateway(ctx)) path = "/v1/query/video_generation/" + taskID;
   return {
     url: apiRoot(ctx) + path,
@@ -819,15 +888,16 @@ export function buildContentRequest(ctx) {
   return { url: url, method: "GET", credentialless: true };
 }
 
-export function extractUsageOnComplete(_task, _taskResult, body) {
+export function extractUsageOnComplete(task, _taskResult, body) {
   const h3Task = h3QueryTask(body);
   if (h3Task) {
+    const spec = h3Spec(task && task.upstreamModel) || h3Spec(task && task.model) || DEFAULT_H3_SPEC;
     const resolution = trimmed(h3Task.resolution).toUpperCase();
     const facts = {};
-    if (resolution === "2K" || resolution === "768P") facts.resolution = resolution;
+    if (spec.resolutions.includes(resolution)) facts.resolution = resolution;
     const usage = h3Task.usage && typeof h3Task.usage === "object" && !Array.isArray(h3Task.usage) ? h3Task.usage : {};
     const fields = [
-      { key: "seconds", value: usage.output_seconds, minimum: H3_MIN_DURATION, maximum: H3_MAX_DURATION, integer: false },
+      { key: "seconds", value: usage.output_seconds, minimum: spec.minDuration, maximum: spec.maxDuration, integer: false },
       { key: "input_images", value: usage.input_image_count, minimum: 0, maximum: H3_MAX_REFERENCE_IMAGES, integer: true },
       { key: "input_video_seconds", value: usage.input_seconds, minimum: 0, maximum: H3_MAX_INPUT_VIDEO_SECONDS, integer: false },
     ];

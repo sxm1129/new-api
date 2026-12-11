@@ -27,8 +27,15 @@ var (
 		"wanx2.1-t2i-plus",
 		"wanx2.0-t2i-turbo",
 		"prefix:imagen-",
+		"gemini-nano-banana-3",
+		"gemini-3.1-flash-image",
+		"gemini-3-pro-image",
+		"gemini-2.5-flash-image",
+		"minimax-h3-image",
+		"doubao-seedream",
 		"flux-",
 		"flux.1-",
+		"flux3",
 	}
 )
 

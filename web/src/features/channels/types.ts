@@ -124,6 +124,7 @@ export interface ChannelSettings {
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
+  cost_multiplier?: number
 }
 
 export interface ChannelOtherSettings {
@@ -143,6 +144,7 @@ export interface ChannelOtherSettings {
   claude_beta_query?: boolean
   ollama_openai_chat?: boolean
   disable_task_polling_sleep?: boolean
+  skip_balance_sync?: boolean
   upstream_model_update_check_enabled?: boolean
   upstream_model_update_auto_sync_enabled?: boolean
   upstream_model_update_ignored_models?: string[]
@@ -427,4 +429,56 @@ export interface AddChannelRequest {
   multi_key_mode?: 'random' | 'polling'
   batch_add_set_key_prefix_2_name?: boolean
   channel: Partial<Channel>
+}
+
+// ============================================================================
+// VolcEngine Asset Library Types
+// ============================================================================
+
+export type VolcAssetProviderFlavor = '' | 'volcengine' | 'shanhai'
+
+export interface VolcAssetConfig {
+  configured: boolean
+  base_url: string
+  access_key_id: string
+  has_secret_key: boolean
+  project_name: string
+  default_group: string
+  provider_flavor: VolcAssetProviderFlavor
+  updated_time: number
+}
+
+export interface UpsertVolcAssetRequest {
+  base_url: string
+  access_key_id: string
+  secret_key?: string
+  project_name?: string
+  default_group?: string
+  provider_flavor?: VolcAssetProviderFlavor
+}
+
+export interface VolcAssetResponse {
+  success: boolean
+  message?: string
+  data?: VolcAssetConfig
+}
+
+export interface VolcAssetTestRequest {
+  base_url?: string
+  access_key_id?: string
+  secret_key?: string
+  project_name?: string
+  default_group?: string
+  provider_flavor?: VolcAssetProviderFlavor
+}
+
+export interface VolcAssetTestResponse {
+  success: boolean
+  message?: string
+  time?: number
+  data?: {
+    ok?: boolean
+    latency_ms?: number
+    message?: string
+  }
 }

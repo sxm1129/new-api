@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 
@@ -21,6 +22,7 @@ import (
 const (
 	ginKeySmartRouteDecision       = "smart_route_decision"
 	ginKeySmartRouteAffinityBroken = "smart_route_affinity_broken"
+	maxCircuitBreakerTierDescent   = 64
 )
 
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
@@ -171,15 +173,14 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			candidates, _ := model.GetCandidateChannels(
+			var routeDecision string
+			channel, routeDecision, _ = selectChannelWithCircuitBreakerDescent(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
 				filters,
 				excludeIDs,
 			)
-			var routeDecision string
-			channel, routeDecision = SelectSmartChannel(candidates, param.ModelName)
 			if channel != nil && param.Ctx != nil && routeDecision != "" {
 				param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
 			}
@@ -223,8 +224,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			break
 		}
 	} else {
-		var candidates []*model.Channel
-		candidates, err = model.GetCandidateChannels(
+		var routeDecision string
+		channel, routeDecision, err = selectChannelWithCircuitBreakerDescent(
 			param.TokenGroup,
 			param.ModelName,
 			max(param.GetRetry()-affinityRetryOffset, 0),
@@ -234,13 +235,88 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
-		var routeDecision string
-		channel, routeDecision = SelectSmartChannel(candidates, param.ModelName)
 		if channel != nil && param.Ctx != nil && routeDecision != "" {
 			param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
 		}
 	}
 	return channel, selectGroup, nil
+}
+
+// selectChannelWithCircuitBreakerDescent selects from the target priority tier and,
+// when circuit breaking is enabled and the entire tier is cooling down (fail_open),
+// iteratively excludes the open tier's channels to descend to the next healthy priority
+// tier. If every priority tier is open or exhausted, it falls back to the original
+// fail_open channel.
+func selectChannelWithCircuitBreakerDescent(
+	group string,
+	modelName string,
+	priorityRetry int,
+	filters []dto.ChannelFilter,
+	baseExcludeIDs map[int]struct{},
+) (*model.Channel, string, error) {
+	candidates, err := model.GetCandidateChannels(group, modelName, priorityRetry, filters, baseExcludeIDs)
+	if err != nil || len(candidates) == 0 {
+		return nil, "", err
+	}
+	selected, decision := SelectSmartChannel(candidates, modelName)
+	if selected == nil || !operation_setting.GetSmartRoutingSetting().CircuitBreakerEnabled || decision != smartRouteTagFailOpen {
+		return selected, decision, nil
+	}
+
+	fallbackChannel, fallbackDecision := selected, decision
+	tierExclude := make(map[int]struct{}, len(baseExcludeIDs)+len(candidates))
+	maps.Copy(tierExclude, baseExcludeIDs)
+	for _, cand := range candidates {
+		if cand != nil {
+			tierExclude[cand.Id] = struct{}{}
+		}
+	}
+
+	for range maxCircuitBreakerTierDescent {
+		nextCandidates, nextErr := model.GetCandidateChannels(group, modelName, 0, filters, tierExclude)
+		if nextErr != nil || len(nextCandidates) == 0 {
+			break
+		}
+		// GetCandidateChannels falls back to the full candidate set once every channel
+		// is excluded; stop as soon as no unvisited channel remains.
+		hasFresh := false
+		for _, cand := range nextCandidates {
+			if cand == nil {
+				continue
+			}
+			if _, excluded := tierExclude[cand.Id]; !excluded {
+				hasFresh = true
+				break
+			}
+		}
+		if !hasFresh {
+			break
+		}
+
+		nextCh, nextDecision := SelectSmartChannel(nextCandidates, modelName)
+		if nextCh == nil {
+			break
+		}
+		if nextDecision != smartRouteTagFailOpen {
+			return nextCh, nextDecision, nil
+		}
+
+		added := false
+		for _, cand := range nextCandidates {
+			if cand == nil {
+				continue
+			}
+			if _, exists := tierExclude[cand.Id]; !exists {
+				tierExclude[cand.Id] = struct{}{}
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+
+	return fallbackChannel, fallbackDecision, nil
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {
@@ -334,6 +410,14 @@ type ChannelSelectError struct {
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
+		volcAssetPinned := constraints.HasPinSource(dto.PinSourceVolcAsset)
+		if volcAssetPinned && len(overridden) > 0 {
+			return nil, "", &ChannelSelectError{
+				StatusCode: http.StatusBadRequest,
+				Code:       "volc_asset_channel_conflict",
+				Message:    "referenced asset channel conflicts with another channel constraint",
+			}
+		}
 		for _, lost := range overridden {
 			logger.LogWarn(c, common.LogText(
 				"channel pin overridden: winning_source=%s winning_channel_id=%d overridden_source=%s overridden_channel_id=%d",
@@ -347,6 +431,25 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if channel.Status != common.ChannelStatusEnabled {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
+		selectGroup := ""
+		if volcAssetPinned {
+			usingGroup := ""
+			if retry != nil {
+				usingGroup = retry.TokenGroup
+			}
+			if usingGroup == "" {
+				usingGroup = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+			}
+			var allowed bool
+			selectGroup, allowed = matchPinnedChannelGroupModel(c, usingGroup, modelName, channel.Id)
+			if !allowed {
+				return nil, "", &ChannelSelectError{
+					StatusCode: http.StatusForbidden,
+					Code:       "volc_asset_channel_forbidden",
+					Message:    "referenced asset channel is not enabled for the requested group or model",
+				}
+			}
+		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,
@@ -354,7 +457,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
-		return channel, "", nil
+		return channel, selectGroup, nil
 	}
 
 	usingGroup := retry.TokenGroup
@@ -433,11 +536,34 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	return channel, selectGroup, nil
 }
 
+func matchPinnedChannelGroupModel(c *gin.Context, usingGroup, modelName string, channelID int) (string, bool) {
+	if modelName == "" || channelID <= 0 {
+		return "", false
+	}
+	if usingGroup == "auto" {
+		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		for _, g := range GetRequestAutoGroups(c, userGroup) {
+			if model.IsChannelEnabledForGroupModel(g, modelName, channelID) {
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+				return g, true
+			}
+		}
+		return "", false
+	}
+	if model.IsChannelEnabledForGroupModel(usingGroup, modelName, channelID) {
+		return usingGroup, true
+	}
+	return "", false
+}
+
 // Origin-task pins report a fixed code so task polling can tell a retired
 // channel from a malformed request.
 func pinnedChannelUnavailable(pin dto.ChannelPin, statusCode int, messageID string) *ChannelSelectError {
 	if pin.Source == dto.PinSourceOriginTask {
 		return &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: "origin_task_channel_disabled", Message: "origin_task_channel_disabled"}
+	}
+	if pin.Source == dto.PinSourceVolcAsset {
+		return &ChannelSelectError{StatusCode: http.StatusBadRequest, Code: "asset_channel_unavailable", Message: "asset_channel_unavailable"}
 	}
 	return &ChannelSelectError{StatusCode: statusCode, MessageID: messageID}
 }

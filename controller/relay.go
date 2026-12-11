@@ -81,6 +81,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		ws          *websocket.Conn
 	)
 
+	// Track the active attempt's channel/model so early failures, panics, or
+	// StreamStatus.ResponseFailed() release any in-flight half-open circuit probe.
+	activeChannelID := c.GetInt("channel_id")
+	activeModelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	attemptSettled := false
+	defer func() {
+		if !attemptSettled && activeChannelID > 0 && activeModelName != "" {
+			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+		}
+	}()
+
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
@@ -161,6 +172,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	if relayInfo.OriginModelName != "" {
+		activeModelName = relayInfo.OriginModelName
+	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
 	defer func() {
@@ -211,6 +225,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = channelErr
 			break
 		}
+		activeChannelID = channel.Id
+		activeModelName = relayInfo.OriginModelName
+		attemptSettled = false
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
@@ -259,7 +276,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					}
 				}
 				service.RecordRouteSuccess(channel.Id, relayInfo.OriginModelName, ttftMs, tps)
+			} else {
+				service.ReleaseHalfOpenProbe(channel.Id, relayInfo.OriginModelName)
 			}
+			attemptSettled = true
 			relayInfo.LastError = nil
 			return
 		}
@@ -267,6 +287,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 		service.RecordRouteFailure(channel.Id, relayInfo.OriginModelName, newAPIError)
+		attemptSettled = true
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
@@ -356,12 +377,36 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
 		return channel, nil
 	}
-	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
-	if err != nil {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-	}
-	if channel == nil {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	var channel *model.Channel
+	var selectGroup string
+	if pin, found, _ := service.GetChannelConstraints(c).ResolvedPin(); found {
+		if pin.RetryMode == taskdto.PinRetrySingleAttempt {
+			return nil, types.NewError(errors.New("pinned channel does not allow cross-channel retry"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+		var selectErr *service.ChannelSelectError
+		channel, selectGroup, selectErr = service.SelectChannelForRequest(c, info.OriginModelName, retryParam)
+		if selectErr != nil {
+			msg := selectErr.Message
+			if msg == "" && selectErr.MessageID != "" {
+				msg = i18n.T(c, selectErr.MessageID, selectErr.Params)
+			}
+			if msg == "" {
+				msg = "pinned channel is unavailable"
+			}
+			return nil, types.NewErrorWithStatusCode(errors.New(msg), types.ErrorCodeGetChannelFailed, selectErr.StatusCode, types.ErrOptionWithSkipRetry())
+		}
+		if selectGroup == "" {
+			selectGroup = info.UsingGroup
+		}
+	} else {
+		var err error
+		channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(retryParam)
+		if err != nil {
+			return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+		if channel == nil {
+			return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
 	}
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
@@ -369,6 +414,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
 	if newAPIError != nil {
+		service.ReleaseHalfOpenProbe(channel.Id, info.OriginModelName)
 		return nil, newAPIError
 	}
 	return channel, nil
@@ -554,6 +600,16 @@ type taskSubmissionOutcome struct {
 func RelayTask(c *gin.Context) {
 	var relayInfo *relaycommon.RelayInfo
 	var taskErr *taskdto.TaskError
+	taskSubmissionStarted := false
+	defer func() {
+		if !taskSubmissionStarted {
+			if chID := c.GetInt("channel_id"); chID > 0 {
+				if modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel); modelName != "" {
+					service.ReleaseHalfOpenProbe(chID, modelName)
+				}
+			}
+		}
+	}()
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the submission once the client has the response.
 	defer func() {
@@ -581,6 +637,7 @@ func RelayTask(c *gin.Context) {
 		return
 	}
 
+	taskSubmissionStarted = true
 	var outcome *taskSubmissionOutcome
 	outcome, taskErr = executeTaskSubmission(c, relayInfo)
 	if taskErr != nil {
@@ -626,6 +683,16 @@ func executeTaskSubmissionWith(
 	var taskErr *taskdto.TaskError
 	durable := false
 	stage := "start"
+	activeChannelID := c.GetInt("channel_id")
+	activeModelName := relayInfo.OriginModelName
+	if activeModelName == "" {
+		activeModelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	defer func() {
+		if activeChannelID > 0 && activeModelName != "" {
+			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+		}
+	}()
 	defer func() {
 		// The client of a relayed event stream already holds the vendor's
 		// work, so the submission is billed instead of refunded.
@@ -711,6 +778,10 @@ func executeTaskSubmissionWith(
 			}
 		}
 		diagnostics.attempt(retryParam.GetRetry()+1, channel, relayInfo.LockedChannel != nil)
+		activeChannelID = channel.Id
+		if relayInfo.OriginModelName != "" {
+			activeModelName = relayInfo.OriginModelName
+		}
 
 		service.AppendUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
@@ -755,6 +826,10 @@ func executeTaskSubmissionWith(
 
 		willRetry := decision.Action == "retry"
 		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
+		if activeChannelID > 0 && activeModelName != "" {
+			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+			activeChannelID = 0
+		}
 		if !willRetry {
 			break
 		}

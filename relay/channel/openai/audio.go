@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,11 +19,50 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const (
+	ttsBillableCharsHeader = "X-New-API-TTS-Billable-Chars"
+	maxTTSBillableChars    = 10_000_000
+)
+
 func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.TotalTokens = info.GetEstimatePromptTokens()
+
+	var billableCharsHeader string
+	if resp != nil && resp.Header != nil {
+		billableCharsHeader = strings.TrimSpace(resp.Header.Get(ttsBillableCharsHeader))
+		for k, vals := range resp.Header {
+			if strings.EqualFold(k, ttsBillableCharsHeader) {
+				if billableCharsHeader == "" && len(vals) > 0 {
+					billableCharsHeader = strings.TrimSpace(vals[0])
+				}
+				delete(resp.Header, k)
+			}
+		}
+	}
+	allowPluginBillableChars := info == nil || !info.HasChannelMeta() || info.ChannelType == constant.ChannelTypeTaskPlugin
+	if allowPluginBillableChars && billableCharsHeader != "" {
+		if chars, err := strconv.Atoi(billableCharsHeader); err == nil && chars >= 1 && chars <= maxTTSBillableChars {
+			usage.PromptTokens = chars
+			usage.TotalTokens = chars
+		} else {
+			logger.LogWarn(c, common.LogText("ignoring invalid %s header value %q", ttsBillableCharsHeader, billableCharsHeader))
+		}
+	}
+	// When COUNT_TOKEN=false, pre-consume estimation leaves EstimatePromptTokens at 0.
+	// Fall back to counting the parsed AudioRequest input so character-billed TTS
+	// expressions (e.g. `p * rate`) still settle non-zero prompt tokens on both JSON
+	// and multipart /v1/audio/speech requests.
+	if usage.PromptTokens <= 0 && info != nil {
+		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq != nil && audioReq.Input != "" {
+			if tokens, err := service.CountRequestToken(c, audioReq.GetTokenCountMeta(), info); err == nil && tokens > 0 {
+				usage.PromptTokens = tokens
+				usage.TotalTokens = tokens
+			}
+		}
+	}
 
 	if info.IsStream {
 		for k, v := range resp.Header {
@@ -71,9 +111,26 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 
 		// 计算音频时长并更新 usage
-		audioFormat := "mp3" // 默认格式
-		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
-			audioFormat = audioReq.ResponseFormat
+		audioFormat := ""
+		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq != nil && strings.TrimSpace(audioReq.ResponseFormat) != "" {
+			audioFormat = strings.ToLower(strings.TrimSpace(audioReq.ResponseFormat))
+		}
+		if audioFormat == "" {
+			mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+			switch strings.ToLower(strings.TrimSpace(mediaType)) {
+			case "audio/wav", "audio/x-wav", "audio/wave":
+				audioFormat = "wav"
+			case "audio/ogg", "audio/opus":
+				audioFormat = "opus"
+			case "audio/flac", "audio/x-flac":
+				audioFormat = "flac"
+			case "audio/aac", "audio/x-aac":
+				audioFormat = "aac"
+			case "audio/pcm", "audio/l16":
+				audioFormat = "pcm"
+			default:
+				audioFormat = "mp3"
+			}
 		}
 
 		var duration float64
@@ -98,13 +155,19 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			logger.LogWarn(c, common.LogText("failed to get audio duration: %v", durationErr))
 			// 如果无法获取时长，则设置保底的 CompletionTokens，根据body大小计算
 			sizeInKB := float64(len(bodyBytes)) / 1000.0
-			estimatedTokens := int(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
+			estimatedTokens, clamp := common.QuotaFromFloatChecked(math.Ceil(sizeInKB)) // 粗略估算每KB约等于1 token
+			if clamp != nil && info != nil && info.QuotaClamp == nil {
+				info.QuotaClamp = clamp
+			}
 			usage.CompletionTokens = estimatedTokens
 			usage.CompletionTokenDetails.AudioTokens = estimatedTokens
 		} else if duration > 0 {
 			// 计算 token: ceil(duration) / 60.0 * 1000，即每分钟 1000 tokens。
 			// duration 解析自上游返回的音频元数据，饱和转换防止 int 回绕。
-			completionTokens := common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+			completionTokens, clamp := common.QuotaRoundChecked(math.Ceil(duration) / 60.0 * 1000)
+			if clamp != nil && info != nil && info.QuotaClamp == nil {
+				info.QuotaClamp = clamp
+			}
 			usage.CompletionTokens = completionTokens
 			usage.CompletionTokenDetails.AudioTokens = completionTokens
 		}
@@ -128,6 +191,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		Duration *float64          `json:"duration"`
 		Usage    common.RawMessage `json:"usage"`
 	}
+	var usageDurationSeconds float64
 	if err := common.Unmarshal(responseBody, &responseMeta); err == nil {
 		var upstreamDuration float64
 		if len(responseMeta.Usage) > 0 {
@@ -142,6 +206,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				!math.IsInf(*usageDur.Seconds, 0) &&
 				*usageDur.Seconds > 0 {
 				upstreamDuration = *usageDur.Seconds
+				usageDurationSeconds = *usageDur.Seconds
 			}
 		}
 		if upstreamDuration <= 0 &&
@@ -169,6 +234,15 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	}
 
 	usage := &dto.Usage{}
+	if usageDurationSeconds > 0 {
+		promptTokens, clamp := common.QuotaRoundChecked(math.Ceil(usageDurationSeconds) / 60.0 * 1000)
+		if clamp != nil && info != nil && info.QuotaClamp == nil {
+			info.QuotaClamp = clamp
+		}
+		usage.PromptTokens = promptTokens
+		usage.TotalTokens = promptTokens
+		return nil, usage
+	}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.CompletionTokens = 0
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens

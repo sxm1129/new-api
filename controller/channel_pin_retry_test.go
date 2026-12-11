@@ -136,13 +136,20 @@ func TestChannelAffinityRetryPriorities(t *testing.T) {
 			previousRetryTimes := common.RetryTimes
 			previousGroups := setting.UserUsableGroups2JSONString()
 			previousMaxGroups := setting.GetMaxTokenAutoGroups()
+			previousGroupRatios := ratio_setting.GroupRatio2JSONString()
 			affinity := operation_setting.GetChannelAffinitySetting()
 			previousAffinity := *affinity
+			smartRouting := operation_setting.GetSmartRoutingSetting()
+			previousSmartRouting := *smartRouting
+			service.ResetSmartRouterForTest()
 			t.Cleanup(func() {
 				common.RetryTimes = previousRetryTimes
 				*affinity = previousAffinity
+				*smartRouting = previousSmartRouting
+				service.ResetSmartRouterForTest()
 				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousGroups))
 				require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprint(previousMaxGroups)))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
 			})
 			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","empty":"Empty"}`))
 			require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
@@ -164,77 +171,298 @@ func TestChannelAffinityRetryPriorities(t *testing.T) {
 			for _, cached := range []bool{false, true} {
 				common.MemoryCacheEnabled = cached
 				model.InitChannelCache()
-				for _, tc := range []struct {
-					name, mode string
-					binding    int
-					retries    int
-					autoGroups []string
-					crossGroup bool
-					want       []int
-				}{
-					{name: "ordinary routing", mode: "off", retries: 2, want: []int{24, 27, 30}},
-					{name: "affinity miss", mode: "prefer", retries: 2, want: []int{24, 27, 30}},
-					{name: "affinity hit", mode: "prefer", binding: 27, retries: 2, want: []int{27, 24, 27}},
-					{name: "no retry budget", mode: "prefer", binding: 27, want: []int{27}},
-					{name: "one retry", mode: "prefer", binding: 27, retries: 1, want: []int{27, 24}},
-					{name: "strict session", mode: "strict", binding: 27, retries: 2, want: []int{27}},
-					{name: "auto group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, want: []int{27, 24}},
-					{name: "cross group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, crossGroup: true, want: []int{27, 24, 34, 37}},
-					{name: "skip empty group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"empty", "default"}, want: []int{27, 24, 27}},
-				} {
-					t.Run(fmt.Sprintf("cache=%t/%s", cached, tc.name), func(t *testing.T) {
-						common.RetryTimes = tc.retries
+				for _, excludeFailed := range []bool{false, true} {
+					for _, tc := range []struct {
+						name, mode  string
+						binding     int
+						retries     int
+						autoGroups  []string
+						crossGroup  bool
+						want        []int
+						wantExclude []int
+					}{
+						{name: "ordinary routing", mode: "off", retries: 2, want: []int{24, 27, 30}},
+						{name: "affinity miss", mode: "prefer", retries: 2, want: []int{24, 27, 30}},
+						{name: "affinity hit", mode: "prefer", binding: 27, retries: 2, want: []int{27, 24, 27}, wantExclude: []int{27, 24, 30}},
+						{name: "no retry budget", mode: "prefer", binding: 27, want: []int{27}},
+						{name: "one retry", mode: "prefer", binding: 27, retries: 1, want: []int{27, 24}},
+						{name: "strict session", mode: "strict", binding: 27, retries: 2, want: []int{27}},
+						{name: "auto group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, want: []int{27, 24}},
+						{name: "cross group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, crossGroup: true, want: []int{27, 24, 34, 37}},
+						{name: "skip empty group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"empty", "default"}, want: []int{27, 24, 27}, wantExclude: []int{27, 24, 30}},
+						{name: "fail open all excluded", mode: "off", retries: 3, want: []int{24, 27, 30, 30}},
+					} {
+						t.Run(fmt.Sprintf("cache=%t/exclude=%t/%s", cached, excludeFailed, tc.name), func(t *testing.T) {
+							common.RetryTimes = tc.retries
+							*smartRouting = operation_setting.SmartRoutingSetting{
+								Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+								ExcludeFailedChannels: excludeFailed,
+								CircuitBreakerEnabled: true,
+								FailureThreshold:      3,
+								BaseCooldownSeconds:   15,
+								MaxCooldownSeconds:    300,
+								EwmaAlpha:             0.2,
+								MinExploreFloor:       0.05,
+								DegradedSuccessRate:   0.5,
+							}
+							*affinity = operation_setting.ChannelAffinitySetting{
+								Enabled: true, DefaultTTLSeconds: 60, MaxEntries: 100,
+								Rules: []operation_setting.ChannelAffinityRule{{
+									Name: t.Name(), ModelRegex: []string{"^" + modelName + "$"}, SessionMode: tc.mode,
+									KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+								}},
+							}
+							ctx := newPinRetryContext()
+							ctx.Request.Header.Set("X-Session", t.Name())
+							group := "default"
+							common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+							if tc.autoGroups != nil {
+								group = "auto"
+								common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, tc.autoGroups)
+								common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, tc.crossGroup)
+							}
+							if tc.binding != 0 {
+								_, found := service.GetPreferredChannelByAffinity(ctx, modelName, group)
+								require.False(t, found)
+								service.RecordChannelAffinity(ctx, tc.binding)
+								t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(ctx) })
+							}
+							want := tc.want
+							if excludeFailed && tc.wantExclude != nil {
+								want = tc.wantExclude
+							}
+							attempts := runRetryPrioritySequence(t, ctx, modelName, group, len(want), nil)
+							assert.Equal(t, want, attempts)
+						})
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRetryPriorityExcludeFailedEdgeCases(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			dsn := ""
+			if dialect.env != "" {
+				dsn = os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skipf("%s not configured", dialect.env)
+				}
+			}
+			db := modelManagementDB(t, dialect.kind, dsn)
+			previousRetryTimes := common.RetryTimes
+			previousGroups := setting.UserUsableGroups2JSONString()
+			previousMaxGroups := setting.GetMaxTokenAutoGroups()
+			previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+			affinity := operation_setting.GetChannelAffinitySetting()
+			previousAffinity := *affinity
+			smartRouting := operation_setting.GetSmartRoutingSetting()
+			previousSmartRouting := *smartRouting
+			service.ResetSmartRouterForTest()
+			t.Cleanup(func() {
+				common.RetryTimes = previousRetryTimes
+				*affinity = previousAffinity
+				*smartRouting = previousSmartRouting
+				service.ResetSmartRouterForTest()
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousGroups))
+				require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprint(previousMaxGroups)))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
+			})
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+			require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+
+			for _, spec := range []struct {
+				id       int
+				priority int64
+				group    string
+				model    string
+			}{
+				// 4-tier ladder
+				{101, 4, "default", "ladder-4-test"},
+				{102, 3, "default", "ladder-4-test"},
+				{103, 2, "default", "ladder-4-test"},
+				{104, 1, "default", "ladder-4-test"},
+				// Same-tier multi-channel
+				{201, 4, "default", "same-tier-test"},
+				{202, 4, "default", "same-tier-test"},
+				{203, 3, "default", "same-tier-test"},
+				// Cross-group 3-tier ladder
+				{301, 4, "default", "cross-3-test"},
+				{302, 3, "default", "cross-3-test"},
+				{303, 2, "default", "cross-3-test"},
+				{311, 4, "vip", "cross-3-test"},
+				{312, 3, "vip", "cross-3-test"},
+				{313, 2, "vip", "cross-3-test"},
+				// Mid-retry auto-disable
+				{401, 4, "default", "auto-disable-test"},
+				{402, 3, "default", "auto-disable-test"},
+				{403, 2, "default", "auto-disable-test"},
+			} {
+				channel := model.Channel{
+					Id: spec.id, Name: fmt.Sprintf("channel-%d", spec.id), Type: constant.ChannelTypeOpenAI,
+					Key: "test-only", Status: common.ChannelStatusEnabled, Models: spec.model, Group: spec.group,
+					Priority: common.GetPointer(spec.priority), Weight: common.GetPointer(uint(1)),
+				}
+				require.NoError(t, db.Create(&channel).Error)
+				require.NoError(t, channel.AddAbilities(db))
+			}
+
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				model.InitChannelCache()
+
+				t.Run(fmt.Sprintf("cache=%t/four_tier_ladder", cached), func(t *testing.T) {
+					common.RetryTimes = 3
+					*smartRouting = operation_setting.SmartRoutingSetting{
+						Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+						ExcludeFailedChannels: true,
+						CircuitBreakerEnabled: true,
+					}
+					*affinity = operation_setting.ChannelAffinitySetting{Enabled: false}
+					ctx := newPinRetryContext()
+					common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+					attempts := runRetryPrioritySequence(t, ctx, "ladder-4-test", "default", 4, nil)
+					assert.Equal(t, []int{101, 102, 103, 104}, attempts)
+				})
+
+				for _, excludeFailed := range []bool{false, true} {
+					t.Run(fmt.Sprintf("cache=%t/exclude=%t/four_tier_affinity_hit", cached, excludeFailed), func(t *testing.T) {
+						common.RetryTimes = 2
+						*smartRouting = operation_setting.SmartRoutingSetting{
+							Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+							ExcludeFailedChannels: excludeFailed,
+							CircuitBreakerEnabled: true,
+						}
 						*affinity = operation_setting.ChannelAffinitySetting{
 							Enabled: true, DefaultTTLSeconds: 60, MaxEntries: 100,
 							Rules: []operation_setting.ChannelAffinityRule{{
-								Name: t.Name(), ModelRegex: []string{"^" + modelName + "$"}, SessionMode: tc.mode,
+								Name: t.Name(), ModelRegex: []string{"^ladder-4-test$"}, SessionMode: "prefer",
 								KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
 							}},
 						}
 						ctx := newPinRetryContext()
 						ctx.Request.Header.Set("X-Session", t.Name())
-						group := "default"
 						common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
-						if tc.autoGroups != nil {
-							group = "auto"
-							common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, tc.autoGroups)
-							common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, tc.crossGroup)
+						_, found := service.GetPreferredChannelByAffinity(ctx, "ladder-4-test", "default")
+						require.False(t, found)
+						service.RecordChannelAffinity(ctx, 102)
+						t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(ctx) })
+
+						attempts := runRetryPrioritySequence(t, ctx, "ladder-4-test", "default", 3, nil)
+						if excludeFailed {
+							assert.Equal(t, []int{102, 101, 103}, attempts)
+						} else {
+							assert.Equal(t, []int{102, 101, 102}, attempts)
 						}
-						if tc.binding != 0 {
-							_, found := service.GetPreferredChannelByAffinity(ctx, modelName, group)
-							require.False(t, found)
-							service.RecordChannelAffinity(ctx, tc.binding)
-							t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(ctx) })
-						}
-						// HTTP distribution and the relay loop use separate RetryParam values.
-						channel, _, selectionErr := service.SelectChannelForRequest(ctx, modelName, &service.RetryParam{Ctx: ctx, TokenGroup: group, ModelName: modelName})
-						require.Nil(t, selectionErr)
-						require.NotNil(t, channel)
-						retry := &service.RetryParam{Ctx: ctx, TokenGroup: group, ModelName: modelName}
-						upstreamErr := types.NewOpenAIError(errors.New("upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
-						var attempts []int
-						for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
-							if len(attempts) > 0 {
-								var err error
-								channel, _, err = service.CacheGetRandomSatisfiedChannel(retry)
-								require.NoError(t, err)
-								if channel == nil {
-									break
-								}
-							}
-							service.AppendUsedChannel(ctx, channel.Id)
-							attempts = append(attempts, channel.Id)
-							require.LessOrEqual(t, len(attempts), len(tc.want), "retry budget must not increase")
-							if service.DecideRelayRetry(ctx, upstreamErr, common.RetryTimes-retry.GetRetry()).Action != "retry" {
-								break
-							}
-						}
-						assert.Equal(t, tc.want, attempts)
 					})
 				}
+
+				for _, excludeFailed := range []bool{false, true} {
+					t.Run(fmt.Sprintf("cache=%t/exclude=%t/same_tier_multi_channel", cached, excludeFailed), func(t *testing.T) {
+						*smartRouting = operation_setting.SmartRoutingSetting{
+							Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+							ExcludeFailedChannels: excludeFailed,
+							CircuitBreakerEnabled: true,
+						}
+						*affinity = operation_setting.ChannelAffinitySetting{Enabled: false}
+						ctx := newPinRetryContext()
+						common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+						if excludeFailed {
+							common.RetryTimes = 3
+							attempts := runRetryPrioritySequence(t, ctx, "same-tier-test", "default", 4, nil)
+							require.Len(t, attempts, 4)
+							assert.ElementsMatch(t, []int{201, 202}, attempts[:2], "top tier must be exhausted before descending")
+							assert.Equal(t, 203, attempts[2])
+							assert.Equal(t, 203, attempts[3], "fail-open clamps to lowest priority tier")
+						} else {
+							common.RetryTimes = 2
+							attempts := runRetryPrioritySequence(t, ctx, "same-tier-test", "default", 3, nil)
+							require.Len(t, attempts, 3)
+							assert.Contains(t, []int{201, 202}, attempts[0])
+							assert.Equal(t, 203, attempts[1])
+							assert.Equal(t, 203, attempts[2])
+						}
+					})
+				}
+
+				t.Run(fmt.Sprintf("cache=%t/cross_group_three_tier", cached), func(t *testing.T) {
+					common.RetryTimes = 2
+					*smartRouting = operation_setting.SmartRoutingSetting{
+						Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+						ExcludeFailedChannels: true,
+						CircuitBreakerEnabled: true,
+					}
+					*affinity = operation_setting.ChannelAffinitySetting{Enabled: false}
+					ctx := newPinRetryContext()
+					common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+					common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+					attempts := runRetryPrioritySequence(t, ctx, "cross-3-test", "auto", 6, nil)
+					assert.Equal(t, []int{301, 302, 303, 311, 312, 313}, attempts)
+				})
+
+				t.Run(fmt.Sprintf("cache=%t/auto_disable_mid_retry", cached), func(t *testing.T) {
+					common.RetryTimes = 2
+					*smartRouting = operation_setting.SmartRoutingSetting{
+						Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+						ExcludeFailedChannels: true,
+						CircuitBreakerEnabled: true,
+					}
+					*affinity = operation_setting.ChannelAffinitySetting{Enabled: false}
+					t.Cleanup(func() {
+						require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 401).Update("status", common.ChannelStatusEnabled).Error)
+						require.NoError(t, model.UpdateAbilityStatus(401, true))
+						model.InitChannelCache()
+					})
+					ctx := newPinRetryContext()
+					common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+					attempts := runRetryPrioritySequence(t, ctx, "auto-disable-test", "default", 3, func(attemptIndex, channelID int) {
+						if attemptIndex == 0 && channelID == 401 {
+							require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 401).Update("status", common.ChannelStatusAutoDisabled).Error)
+							require.NoError(t, model.UpdateAbilityStatus(401, false))
+							model.CacheUpdateChannelStatus(401, common.ChannelStatusAutoDisabled)
+						}
+					})
+					assert.Equal(t, []int{401, 402, 403}, attempts)
+				})
 			}
 		})
 	}
+}
+
+func runRetryPrioritySequence(t *testing.T, ctx *gin.Context, modelName, group string, maxAttempts int, onAttempt func(attemptIndex, channelID int)) []int {
+	t.Helper()
+	// HTTP distribution and the relay loop use separate RetryParam values.
+	channel, _, selectionErr := service.SelectChannelForRequest(ctx, modelName, &service.RetryParam{Ctx: ctx, TokenGroup: group, ModelName: modelName})
+	require.Nil(t, selectionErr)
+	require.NotNil(t, channel)
+	retry := &service.RetryParam{Ctx: ctx, TokenGroup: group, ModelName: modelName}
+	upstreamErr := types.NewOpenAIError(errors.New("upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
+	var attempts []int
+	for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
+		if len(attempts) > 0 {
+			var err error
+			channel, _, err = service.CacheGetRandomSatisfiedChannel(retry)
+			require.NoError(t, err)
+			if channel == nil {
+				break
+			}
+		}
+		service.AppendUsedChannel(ctx, channel.Id)
+		attemptIndex := len(attempts)
+		attempts = append(attempts, channel.Id)
+		if onAttempt != nil {
+			onAttempt(attemptIndex, channel.Id)
+		}
+		require.LessOrEqual(t, len(attempts), maxAttempts, "retry budget must not increase")
+		if service.DecideRelayRetry(ctx, upstreamErr, common.RetryTimes-retry.GetRetry()).Action != "retry" {
+			break
+		}
+	}
+	return attempts
 }
 
 func TestRequestPolicyRoutingDatabaseMatrix(t *testing.T) {

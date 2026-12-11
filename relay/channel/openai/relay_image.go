@@ -40,7 +40,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	info.UpdateImageCount(OpenAIImageResponseCount(responseBody))
 
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
@@ -50,7 +50,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	return &usageResp.Usage, nil
 }
 
-// openaiImageResponseCount counts billable images in an OpenAI-format image
+// OpenAIImageResponseCount counts billable images in an OpenAI-format image
 // response body. An object-shaped data is one image when it carries url or
 // b64_json. For arrays the count is the larger of the url-bearing and the
 // b64_json-bearing entry counts: a standard response uses one response_format
@@ -58,7 +58,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 // entry and a b64_json entry bills once, and entries without any image payload
 // bill nothing. A zero result leaves the requested quantity in place because
 // UpdateImageCount ignores non-positive counts.
-func openaiImageResponseCount(responseBody []byte) int64 {
+func OpenAIImageResponseCount(responseBody []byte) int64 {
 	data := ojson.GetBytesNoCopy(responseBody, "data")
 	if data.IsObject() {
 		if openaiImageDataHasField(data, "url") || openaiImageDataHasField(data, "b64_json") {
@@ -280,7 +280,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	info.UpdateImageCount(OpenAIImageResponseCount(responseBody))
 
 	helper.SetEventStreamHeaders(c)
 	c.Status(http.StatusOK)

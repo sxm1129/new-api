@@ -1,0 +1,859 @@
+const THREE_D_MODELS = ["tripo-h3.1", "tripo-p1.0"];
+const TTS_MODELS = ["cosyvoice-v3.5-flash", "qwen-audio-3.1-tts-plus", "qwen3-tts-flash"];
+const ASR_MODELS = ["qwen3-asr-flash"];
+
+const MAX_THREE_D_IMAGE_URLS = 8;
+const MAX_THREE_D_COUNT = 128;
+const MAX_TTS_BILLABLE_CHARS = 10000000;
+const MAX_ASR_DURATION_SECONDS = 86400;
+const CJK_WEIGHTED_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/;
+const ALLOWED_ASR_RESPONSE_FORMATS = ["json", "verbose_json", "text", "srt", "vtt"];
+
+const THREE_D_COUNT_SCHEMA = {
+  type: "number",
+  unit: "count",
+  unitLabel: { en: "model", zh: "个", "zh-TW": "個" },
+  description: { en: "3D model generation unit price", zh: "3D 模型生成单价" },
+};
+
+export const meta = {
+  apiVersion: 1,
+  key: "dashscope-extra",
+  name: "DashScope Extra",
+  description: {
+    en: "Aliyun DashScope TTS, ASR, and Tripo 3D generation extension",
+    zh: "阿里云百炼语音合成、语音识别与 Tripo 3D 生成扩展",
+  },
+  version: "1.0.0",
+  author: { name: "QuantumNous" },
+  baseUrl: "https://dashscope.aliyuncs.com",
+  models: THREE_D_MODELS,
+  fetchMode: "per_task",
+  routes: [
+    { method: "POST", path: "/v1/3d/generations", type: "submit", decode: "create3DTask", render: "taskCreated" },
+    { method: "GET", path: "/v1/3d/jobs/:task_id", type: "query", render: "taskStatus" },
+  ],
+  relay: [
+    {
+      incoming_path: "/v1/audio/speech",
+      upstream_path: "/api/v1/services/aigc/multimodal-generation/generation",
+      converter: "plugin",
+      models: TTS_MODELS,
+      // Use signRequest so Authorization is attached only on same-origin DashScope requests
+      // and never leaked to pre-signed Aliyun OSS audio download URLs on chained GET steps.
+      auth: { type: "none" },
+    },
+    {
+      incoming_path: "/v1/audio/transcriptions",
+      upstream_path: "/compatible-mode/v1/chat/completions",
+      converter: "plugin",
+      models: ASR_MODELS,
+      auth: { type: "none" },
+    },
+  ],
+  usageSchema: {
+    count: THREE_D_COUNT_SCHEMA,
+  },
+};
+
+const DASHSCOPE_VOICE_MAP = {
+  alloy: "Cherry",
+  nova: "Cherry",
+  shimmer: "Cherry",
+  echo: "Ethan",
+  fable: "Ethan",
+  onyx: "Ethan",
+  hugo: "Ethan",
+  longxiaochun: "Cherry",
+  longlaotie: "Ethan",
+  longshu: "Ethan",
+  longshuo: "Ethan",
+  longjing: "Cherry",
+  longmiao: "Cherry",
+  longyue: "Cherry",
+};
+
+const OPENAI_PRESET_VOICES = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
+
+const AUDIO_CONTENT_TYPE_BY_FORMAT = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  opus: "audio/opus",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  pcm: "audio/pcm",
+};
+
+const SUPPORTED_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp);base64,/i;
+const UNSUPPORTED_MEDIA_EXT_RE =
+  /\.(?:svg|gif|bmp|tiff?|ico|pdf|mp4|mov|avi|mkv|webm|mp3|wav|ogg|flac|m4a|glb|gltf|obj|fbx|stl|zip|tar|gz|json|txt|csv)$/i;
+
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function plainObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+function parseJsonBody(raw) {
+  if (plainObject(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      return plainObject(JSON.parse(raw));
+    } catch (e) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function getHeaderCI(headers, name) {
+  const obj = plainObject(headers);
+  if (!obj) return "";
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(obj)) {
+    if (key.toLowerCase() === lower) return String(obj[key] || "");
+  }
+  return "";
+}
+
+/**
+ * Extracts normalized "scheme://host:port" origin without relying on global URL.
+ */
+function normalizedOrigin(rawUrl) {
+  const match = /^(https?):\/\/([^/?#\s]+)(?:[/?#]|$)/i.exec(trimmed(rawUrl));
+  if (!match) return "";
+  const scheme = match[1].toLowerCase();
+  let authority = match[2].toLowerCase();
+  const atIdx = authority.lastIndexOf("@");
+  if (atIdx >= 0) authority = authority.slice(atIdx + 1);
+  if (scheme === "https" && authority.endsWith(":443")) {
+    authority = authority.slice(0, -4);
+  } else if (scheme === "http" && authority.endsWith(":80")) {
+    authority = authority.slice(0, -3);
+  }
+  return scheme + "://" + authority;
+}
+
+/**
+ * Counts DashScope Qwen-Audio-TTS billable characters: 1 CJK/fullwidth character = 2,
+ * ASCII/other Unicode code points = 1, including optional instruction text.
+ */
+function estimateWeightedTtsChars(text, instruction) {
+  const countWeighted = function (raw) {
+    if (typeof raw !== "string" || !raw) return 0;
+    let total = 0;
+    for (const ch of Array.from(raw)) {
+      total += CJK_WEIGHTED_CHAR_RE.test(ch) ? 2 : 1;
+    }
+    return total;
+  };
+  const total = countWeighted(text) + countWeighted(instruction);
+  return total > 0 ? Math.min(total, MAX_TTS_BILLABLE_CHARS) : 0;
+}
+
+/**
+ * Restricts chained audio download URLs to HTTPS URLs on DashScope / Aliyun OSS
+ * host suffixes to prevent SSRF via untrusted upstream URLs.
+ */
+function isAllowedDashScopeAudioUrl(rawUrl) {
+  const s = trimmed(rawUrl);
+  if (!s || s.indexOf("\\") >= 0) return false;
+  const match = /^https:\/\/([^/?#\s]+)(?:[/?#]|$)/i.exec(s);
+  if (!match) return false;
+  const authority = match[1];
+  if (!authority || authority.indexOf("@") >= 0) return false;
+  let host = authority.toLowerCase();
+  if (host.charAt(0) === "[") return false;
+  const colon = host.lastIndexOf(":");
+  if (colon >= 0) {
+    const port = host.slice(colon + 1);
+    if (port !== "443") return false;
+    host = host.slice(0, colon);
+  }
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+    return false;
+  }
+  return host.endsWith(".aliyuncs.com") || host.endsWith(".dashscope.aliyuncs.com");
+}
+
+function formatSubtitleTimestamp(totalSeconds, separator) {
+  const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? totalSeconds : 0;
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const sec = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const min = totalMin % 60;
+  const hr = Math.floor(totalMin / 60);
+  const pad2 = function (n) { return n < 10 ? "0" + n : String(n); };
+  const pad3 = function (n) { return n < 10 ? "00" + n : n < 100 ? "0" + n : String(n); };
+  return pad2(hr) + ":" + pad2(min) + ":" + pad2(sec) + separator + pad3(ms);
+}
+
+function extractUpstreamBillableChars(parsed, output) {
+  const topUsage = plainObject(parsed && parsed.usage);
+  const outUsage = plainObject(output && output.usage);
+  for (const cand of [topUsage && topUsage.characters, outUsage && outUsage.characters]) {
+    if (cand === undefined || cand === null || cand === "") continue;
+    const n = Number(cand);
+    if (Number.isFinite(n) && n > 0) {
+      return Math.min(Math.ceil(n), MAX_TTS_BILLABLE_CHARS);
+    }
+  }
+  return 0;
+}
+
+function dashscopeApiV1Base(baseUrl) {
+  const base = trimmed(baseUrl || meta.baseUrl).replace(/\/+$/, "");
+  if (base.indexOf("/compatible-mode/v1") >= 0) {
+    return base.replace("/compatible-mode/v1", "/api/v1");
+  }
+  if (base.endsWith("/api/v1")) return base;
+  return base.replace(/\/v1$/, "") + "/api/v1";
+}
+
+/**
+ * Attaches DashScope Bearer authorization strictly to requests targeting the channel's
+ * own origin. Chained GET downloads to external Aliyun OSS pre-signed URLs receive no
+ * Authorization header, avoiding both credential leakage and OSS HTTP 400 errors.
+ */
+export function signRequest(ctx, request) {
+  const apiKey = trimmed(ctx && ctx.apiKey);
+  if (!apiKey) return {};
+  const baseOrigin = normalizedOrigin((ctx && ctx.baseUrl) || meta.baseUrl);
+  const reqOrigin = normalizedOrigin(request && request.url);
+  if (baseOrigin && reqOrigin && baseOrigin === reqOrigin) {
+    return { headers: { Authorization: "Bearer " + apiKey } };
+  }
+  return {};
+}
+
+function convertTtsRequest(modelName, body) {
+  const text = trimmed(body.input !== undefined ? body.input : body.text);
+  if (!text) throw new Error("input is required");
+
+  const responseFormat = trimmed(body.response_format || "mp3").toLowerCase() || "mp3";
+  const rawVoice = trimmed(body.voice);
+
+  // 1. Qwen-Audio TTS (e.g. qwen-audio-3.1-tts-plus)
+  if (/^qwen-audio-/i.test(modelName)) {
+    const defaultVoice = "longanhuan_v3.1";
+    let resolvedVoice = defaultVoice;
+    if (rawVoice) {
+      resolvedVoice = OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) ? defaultVoice : rawVoice;
+    }
+    const qwenAudioInput = {
+      text: text,
+      voice: resolvedVoice,
+      format: responseFormat,
+    };
+    if (body.speed !== undefined && body.speed !== null) qwenAudioInput.rate = body.speed;
+    else if (body.rate !== undefined && body.rate !== null) qwenAudioInput.rate = body.rate;
+    const rawInstruction = body.instruction !== undefined ? body.instruction : body.instructions;
+    if (typeof rawInstruction === "string" && rawInstruction.trim()) {
+      qwenAudioInput.instruction = rawInstruction.trim();
+    }
+    const qwenAudioOptional = [
+      "sample_rate",
+      "bit_rate",
+      "volume",
+      "pitch",
+      "enable_ssml",
+      "seed",
+      "language_type",
+      "language_hints",
+      "enable_markdown_filter",
+      "hot_fix",
+      "enable_aigc_tag",
+      "aigc_propagator",
+      "aigc_propagate_id",
+    ];
+    for (const key of qwenAudioOptional) {
+      if (body[key] !== undefined && body[key] !== null) {
+        qwenAudioInput[key] = body[key];
+      }
+    }
+    const fallbackChars = estimateWeightedTtsChars(text, qwenAudioInput.instruction);
+    return {
+      method: "POST",
+      path: "/api/v1/services/audio/tts/SpeechSynthesizer",
+      body: { model: modelName, input: qwenAudioInput },
+      state: { kind: "tts", step: "submit", format: responseFormat, isQwenAudio: true, fallbackChars: fallbackChars },
+    };
+  }
+
+  let mappedVoice = "Cherry";
+  if (rawVoice) {
+    const lowerVoice = rawVoice.toLowerCase();
+    mappedVoice = Object.prototype.hasOwnProperty.call(DASHSCOPE_VOICE_MAP, lowerVoice)
+      ? DASHSCOPE_VOICE_MAP[lowerVoice]
+      : rawVoice;
+  }
+
+  const isCosyVoiceCloned = /^cosyvoice-/i.test(mappedVoice);
+  const isCosyVoiceModel = /cosyvoice/i.test(modelName);
+  const isQwenCloned = /^(?:qwen-tts-vc-|qwen3-tts-vc-)/i.test(mappedVoice);
+
+  // 2. CosyVoice cloned voice or explicit CosyVoice custom voice on SpeechSynthesizer
+  if (isCosyVoiceCloned || (isCosyVoiceModel && rawVoice && !OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) && mappedVoice === rawVoice)) {
+    const cosyModel = isCosyVoiceModel ? modelName : "cosyvoice-v3.5-flash";
+    const parameters = {
+      text_type: "PlainText",
+      voice: mappedVoice,
+      format: responseFormat,
+    };
+    if (body.speed !== undefined && body.speed !== null) parameters.rate = body.speed;
+    return {
+      method: "POST",
+      path: "/api/v1/services/audio/tts/SpeechSynthesizer",
+      body: {
+        model: cosyModel,
+        input: {
+          text: text,
+          voice: mappedVoice,
+          format: responseFormat,
+        },
+        parameters: parameters,
+      },
+      state: { kind: "tts", step: "submit", format: responseFormat },
+    };
+  }
+
+  // 3. Qwen-TTS voice cloning
+  if (isQwenCloned) {
+    const vcModel = modelName && modelName.indexOf("vc") >= 0 ? modelName : "qwen3-tts-vc-2026-01-22";
+    const inputObj = { text: text, voice: mappedVoice };
+    if (typeof body.instructions === "string" && body.instructions.trim()) {
+      inputObj.instructions = body.instructions.trim();
+    }
+    return {
+      method: "POST",
+      path: "/api/v1/services/aigc/multimodal-generation/generation",
+      body: { model: vcModel, input: inputObj },
+      state: { kind: "tts", step: "submit", format: responseFormat },
+    };
+  }
+
+  // 4. Standard system voices (qwen3-tts-flash / preset voices on multimodal-generation)
+  const effectiveModel = modelName && /^qwen/i.test(modelName) && modelName.indexOf("vc") < 0 ? modelName : "qwen3-tts-flash";
+  const stdInput = { text: text, voice: mappedVoice };
+  if (typeof body.instructions === "string" && body.instructions.trim()) {
+    stdInput.instructions = body.instructions.trim();
+  }
+  if (typeof body.language_type === "string" && body.language_type.trim()) {
+    stdInput.language_type = body.language_type.trim();
+  }
+  return {
+    method: "POST",
+    path: "/api/v1/services/aigc/multimodal-generation/generation",
+    body: { model: effectiveModel, input: stdInput },
+    state: { kind: "tts", step: "submit", format: responseFormat },
+  };
+}
+
+function convertAsrRequest(modelName, req) {
+  const form = req && req.form;
+  if (!form || !Array.isArray(form.files) || form.files.length === 0) {
+    throw new Error("Multipart audio file is required for transcription");
+  }
+  const rawFields = plainObject(form.fields) || {};
+  const fields = {};
+  for (const key of Object.keys(rawFields)) {
+    const val = rawFields[key];
+    fields[key] = Array.isArray(val) ? val[0] : val;
+  }
+
+  let targetFile = null;
+  let targetFrom = "";
+  const seen = {};
+  for (const file of form.files) {
+    if (!file || typeof file.field !== "string") continue;
+    const idx = seen[file.field] || 0;
+    seen[file.field] = idx + 1;
+    if (file.field === "file" || file.field === "audio") {
+      targetFile = file;
+      targetFrom = idx === 0 ? file.field : file.field + "#" + idx;
+      break;
+    }
+  }
+  if (!targetFile) {
+    throw new Error("Multipart audio field 'file' is required");
+  }
+
+  const asrOptions = { enable_itn: false };
+  const language = trimmed(fields.language);
+  if (language) asrOptions.language = language;
+
+  const effectiveModel = trimmed(modelName || fields.model) || "qwen3-asr-flash";
+  const responseFormat = trimmed(fields.response_format || "json").toLowerCase() || "json";
+  if (!ALLOWED_ASR_RESPONSE_FORMATS.includes(responseFormat)) {
+    throw new Error("Unsupported response_format: " + responseFormat);
+  }
+
+  return {
+    method: "POST",
+    path: "/compatible-mode/v1/chat/completions",
+    body: {
+      model: effectiveModel,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_audio",
+              input_audio: {
+                data: { $file: targetFrom, encoding: "dataUrl" },
+              },
+            },
+          ],
+        },
+      ],
+      stream: false,
+      asr_options: asrOptions,
+    },
+    state: {
+      kind: "asr",
+      responseFormat: responseFormat,
+    },
+  };
+}
+
+export function convertRequest(ctx, req) {
+  const path = trimmed((ctx && ctx.path) || (req && req.path));
+  if (path === "/v1/audio/transcriptions") {
+    return convertAsrRequest(trimmed(req && req.model), req);
+  }
+  if (path === "/v1/audio/speech") {
+    const body = parseJsonBody(req && req.body) || {};
+    const modelName = trimmed((req && req.model) || body.model);
+    return convertTtsRequest(modelName, body);
+  }
+  throw new Error("Unsupported relay endpoint: " + path);
+}
+
+function resolveExplicitAsrSeconds(raw, message) {
+  const usage = plainObject(raw && raw.usage) || {};
+  const candidates = [usage.audio_duration, usage.seconds, usage.duration, usage.input_audio_seconds, raw && raw.duration];
+  if (Array.isArray(message && message.annotations)) {
+    for (const ann of message.annotations) {
+      const obj = plainObject(ann);
+      if (obj && obj.type === "audio_info") {
+        candidates.push(obj.duration, obj.audio_duration, obj.seconds);
+      }
+    }
+  }
+  for (const cand of candidates) {
+    if (cand === undefined || cand === null || cand === "") continue;
+    const n = Number(cand);
+    if (Number.isFinite(n) && n > 0 && n <= MAX_ASR_DURATION_SECONDS) return n;
+  }
+  return null;
+}
+
+function convertAsrResponse(res, st) {
+  const raw = parseJsonBody(res && res.body);
+  if (!raw) {
+    return { error: { status: 502, message: "Invalid DashScope ASR response payload" } };
+  }
+
+  let text = "";
+  let language = "";
+  let message = null;
+  if (Array.isArray(raw.choices) && raw.choices.length > 0) {
+    message = plainObject(raw.choices[0] && raw.choices[0].message) || {};
+    const content = message.content;
+    if (typeof content === "string") {
+      text = content;
+    } else if (Array.isArray(content)) {
+      const parts = [];
+      for (const part of content) {
+        if (typeof part === "string") parts.push(part);
+        else if (plainObject(part) && typeof part.text === "string") parts.push(part.text);
+      }
+      text = parts.join("");
+    }
+    if (Array.isArray(message.annotations)) {
+      for (const ann of message.annotations) {
+        const obj = plainObject(ann);
+        if (obj && obj.type === "audio_info" && trimmed(obj.language)) {
+          language = trimmed(obj.language);
+          break;
+        }
+      }
+    }
+  } else if (typeof raw.text === "string") {
+    text = raw.text;
+    language = trimmed(raw.language);
+  }
+
+  const seconds = resolveExplicitAsrSeconds(raw, message);
+  const responseFormat = trimmed(st && st.responseFormat).toLowerCase() || "json";
+
+  if (responseFormat === "text") {
+    return {
+      body: text,
+      contentType: "text/plain; charset=utf-8",
+    };
+  }
+  if (responseFormat === "srt") {
+    const endSec = seconds !== null ? seconds : 1;
+    return {
+      body: "1\n" + formatSubtitleTimestamp(0, ",") + " --> " + formatSubtitleTimestamp(endSec, ",") + "\n" + text + "\n",
+      contentType: "text/plain; charset=utf-8",
+    };
+  }
+  if (responseFormat === "vtt") {
+    const endSec = seconds !== null ? seconds : 1;
+    return {
+      body: "WEBVTT\n\n" + formatSubtitleTimestamp(0, ".") + " --> " + formatSubtitleTimestamp(endSec, ".") + "\n" + text + "\n",
+      contentType: "text/vtt; charset=utf-8",
+    };
+  }
+
+  const out = { text: text };
+  if (responseFormat === "verbose_json") {
+    out.task = "transcribe";
+  }
+  if (language) out.language = language;
+  if (seconds !== null) {
+    out.duration = seconds;
+    out.usage = {
+      type: "duration",
+      seconds: seconds,
+    };
+  }
+  if (responseFormat === "verbose_json") {
+    out.segments = text ? [{ id: 0, start: 0, end: seconds !== null ? seconds : 0, text: text }] : [];
+  }
+  return {
+    body: out,
+    contentType: "application/json",
+  };
+}
+
+function convertTtsResponse(res, st) {
+  const format = trimmed(st.format || "mp3").toLowerCase();
+  const fallbackCT = AUDIO_CONTENT_TYPE_BY_FORMAT[format] || "audio/mpeg";
+  const upstreamCT = trimmed(getHeaderCI(res && res.headers, "content-type")).split(";")[0].toLowerCase();
+  const resolvedCT = upstreamCT.startsWith("audio/") ? upstreamCT : fallbackCT;
+
+  if (st.step === "download") {
+    const b64 = trimmed(res && res.bodyBase64);
+    if (!b64) {
+      return { error: { status: 502, message: "Upstream returned empty audio download" } };
+    }
+    const out = { bodyBase64: b64, contentType: resolvedCT };
+    const chars = Number(st.billableChars || 0);
+    if (Number.isInteger(chars) && chars > 0 && chars <= MAX_TTS_BILLABLE_CHARS) {
+      out.headers = { "X-New-API-TTS-Billable-Chars": String(chars) };
+    }
+    return out;
+  }
+
+  // Direct binary response (if DashScope returned audio bytes directly)
+  if (trimmed(res && res.bodyBase64)) {
+    const out = { bodyBase64: trimmed(res.bodyBase64), contentType: resolvedCT };
+    const fallbackChars = st.isQwenAudio ? Number(st.fallbackChars || 0) : 0;
+    if (Number.isInteger(fallbackChars) && fallbackChars > 0 && fallbackChars <= MAX_TTS_BILLABLE_CHARS) {
+      out.headers = { "X-New-API-TTS-Billable-Chars": String(fallbackChars) };
+    }
+    return out;
+  }
+
+  // Standard DashScope JSON envelope containing output.audio.url
+  const parsed = parseJsonBody(res && res.body);
+  if (!parsed) {
+    return { error: { status: 502, message: "Invalid DashScope TTS response payload" } };
+  }
+  const output = plainObject(parsed.output) || {};
+  const audioObj = plainObject(output.audio) || {};
+  const audioUrl = trimmed(audioObj.url || output.audio_url || parsed.audio_url);
+  if (!audioUrl) {
+    const errMsg = trimmed(parsed.message || parsed.code) || "DashScope TTS response missing audio url";
+    return { error: { status: 502, message: errMsg } };
+  }
+  if (!isAllowedDashScopeAudioUrl(audioUrl)) {
+    return { error: { status: 502, message: "Upstream returned disallowed audio download URL" } };
+  }
+
+  let billableChars = extractUpstreamBillableChars(parsed, output);
+  if (billableChars <= 0 && st.isQwenAudio) {
+    const fallbackChars = Number(st.fallbackChars || 0);
+    if (Number.isInteger(fallbackChars) && fallbackChars > 0) {
+      billableChars = Math.min(fallbackChars, MAX_TTS_BILLABLE_CHARS);
+    }
+  }
+  const nextState = {
+    kind: "tts",
+    step: "download",
+    format: format,
+  };
+  if (billableChars > 0) {
+    nextState.billableChars = billableChars;
+  }
+  return {
+    next: {
+      method: "GET",
+      url: audioUrl,
+    },
+    state: nextState,
+  };
+}
+
+export function convertResponse(ctx, res) {
+  const status = Number((res && res.status) || 0);
+  const st = plainObject(ctx && ctx.state) || {};
+
+  if (status < 200 || status >= 300) {
+    const errBody = parseJsonBody(res && res.body);
+    const errObj = plainObject(errBody && errBody.error);
+    const msg =
+      trimmed(errObj && errObj.message) ||
+      trimmed(errBody && errBody.message) ||
+      trimmed(errBody && errBody.code) ||
+      (typeof (res && res.body) === "string" ? res.body.slice(0, 300) : "") ||
+      "DashScope upstream request failed";
+    return {
+      error: {
+        status: status >= 400 ? status : 502,
+        message: msg,
+      },
+    };
+  }
+
+  if (st.kind === "asr") {
+    return convertAsrResponse(res, st);
+  }
+  return convertTtsResponse(res, st);
+}
+
+export function convertStreamEvent(_ctx, _event) {
+  return { error: { status: 400, message: "Streaming is not supported for this endpoint" } };
+}
+
+// ── Task Part (DashScope Tripo 3D: tripo-h3.1, tripo-p1.0) ────────────────────
+
+function assertSupported3DImageInput(rawUrl, param) {
+  const s = trimmed(rawUrl);
+  if (!s) throw new Error(param + " must be a non-empty image URL or data URI");
+  if (/^data:/i.test(s)) {
+    if (!SUPPORTED_DATA_IMAGE_RE.test(s)) {
+      throw new Error("Unsupported reference image format in " + param + ". Supported formats: PNG, JPEG, WEBP.");
+    }
+    return;
+  }
+  if (!/^https?:\/\//i.test(s)) {
+    throw new Error(param + " must be an HTTP(S) URL or supported data URI");
+  }
+  const cleanPath = s.split(/[?#]/)[0] || "";
+  if (UNSUPPORTED_MEDIA_EXT_RE.test(cleanPath)) {
+    throw new Error("Unsupported reference image format in " + param + ". Supported formats: PNG, JPEG, WEBP.");
+  }
+}
+
+function normalize3DInput(req) {
+  const nestedInput = plainObject(req.input) || {};
+  const input = Object.assign({}, nestedInput);
+
+  if (input.prompt === undefined && typeof req.prompt === "string" && req.prompt.trim()) {
+    input.prompt = req.prompt.trim();
+  }
+  if (input.image_url === undefined && typeof req.image_url === "string" && req.image_url.trim()) {
+    input.image_url = req.image_url.trim();
+  }
+  if (input.image_urls === undefined && Array.isArray(req.image_urls)) {
+    input.image_urls = req.image_urls;
+  }
+
+  if (input.image_url !== undefined) {
+    assertSupported3DImageInput(input.image_url, "input.image_url");
+  }
+  if (input.image_urls !== undefined) {
+    if (!Array.isArray(input.image_urls) || input.image_urls.length === 0) {
+      throw new Error("input.image_urls must be a non-empty array");
+    }
+    if (input.image_urls.length > MAX_THREE_D_IMAGE_URLS) {
+      throw new Error("input.image_urls supports at most " + MAX_THREE_D_IMAGE_URLS + " images");
+    }
+    for (let i = 0; i < input.image_urls.length; i++) {
+      assertSupported3DImageInput(input.image_urls[i], "input.image_urls[" + i + "]");
+    }
+  }
+
+  const hasPrompt = typeof input.prompt === "string" && input.prompt.trim().length > 0;
+  const hasImage = Boolean(input.image_url) || (Array.isArray(input.image_urls) && input.image_urls.length > 0);
+  if (!hasPrompt && !hasImage) {
+    throw new Error("3D generation requires input.prompt, input.image_url, or input.image_urls");
+  }
+
+  return input;
+}
+
+export function buildSubmitRequest(ctx) {
+  const req = plainObject(ctx.requestBody) || {};
+  const input = normalize3DInput(req);
+  const body = {
+    model: trimmed(ctx.upstreamModel || ctx.model),
+    input: input,
+  };
+  const params = plainObject(req.parameters);
+  if (params && Object.keys(params).length > 0) {
+    body.parameters = params;
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    "X-DashScope-Async": "enable",
+  };
+  if (trimmed(ctx.apiKey)) {
+    headers.Authorization = "Bearer " + trimmed(ctx.apiKey);
+  }
+  const hasImage = Boolean(input.image_url) || (Array.isArray(input.image_urls) && input.image_urls.length > 0);
+  return {
+    url: dashscopeApiV1Base(ctx.baseUrl) + "/services/aigc/video-generation/3d-generation",
+    method: "POST",
+    headers: headers,
+    body: body,
+    action: hasImage ? "image_to_3d" : "text_to_3d",
+  };
+}
+
+export function parseSubmitResponse(_ctx, resp) {
+  const body = plainObject(resp && resp.body) || {};
+  const output = plainObject(body.output) || {};
+  const taskId = trimmed(output.task_id || body.task_id);
+  if (!taskId) {
+    throw new Error(trimmed(body.message || output.message || body.code) || "DashScope 3D response missing task_id");
+  }
+  return {
+    taskId: taskId,
+    taskData: body,
+  };
+}
+
+export function buildQueryRequest(ctx) {
+  const headers = {};
+  if (trimmed(ctx.apiKey)) headers.Authorization = "Bearer " + trimmed(ctx.apiKey);
+  return {
+    url: dashscopeApiV1Base(ctx.baseUrl) + "/tasks/" + encodeURIComponent(trimmed(ctx.taskId)),
+    method: "GET",
+    headers: headers,
+  };
+}
+
+function extract3DModelUrl(output) {
+  if (!output) return "";
+  if (trimmed(output.model_url)) return trimmed(output.model_url);
+  const modelUrls = plainObject(output.model_urls);
+  if (modelUrls) {
+    for (const key of ["glb", "pbr_model", "model", "obj", "fbx", "usdz", "stl"]) {
+      if (trimmed(modelUrls[key])) return trimmed(modelUrls[key]);
+    }
+    for (const key of Object.keys(modelUrls)) {
+      if (trimmed(modelUrls[key])) return trimmed(modelUrls[key]);
+    }
+  }
+  if (Array.isArray(output.results) && output.results.length > 0) {
+    const first = plainObject(output.results[0]);
+    if (first) {
+      const cand = trimmed(first.pbr_model_url || first.model_url || first.url);
+      if (cand) return cand;
+    }
+  }
+  return "";
+}
+
+export function parseTaskResult(_ctx, body) {
+  const obj = plainObject(body) || {};
+  const output = plainObject(obj.output) || {};
+  const status = trimmed(output.task_status || obj.task_status).toUpperCase();
+  if (status === "PENDING" || status === "QUEUED") return { status: "QUEUED" };
+  if (status === "RUNNING" || status === "PROCESSING") return { status: "IN_PROGRESS" };
+  if (status === "SUCCEEDED" || status === "COMPLETED" || status === "SUCCESS") {
+    const modelUrl = extract3DModelUrl(output);
+    const result = { status: "SUCCESS", progress: "100%" };
+    if (modelUrl) result.url = modelUrl;
+    return result;
+  }
+  if (status === "FAILED" || status === "CANCELLED" || status === "CANCELED" || status === "ERROR") {
+    return {
+      status: "FAILURE",
+      reason: trimmed(output.message || obj.message || output.code || obj.code) || "3D generation task failed",
+    };
+  }
+  return { status: "UNKNOWN", reason: "unrecognized status: " + status };
+}
+
+export function extractUsage(_ctx) {
+  return { count: 1 };
+}
+
+export function extractUsageOnComplete(_task, _taskResult, body) {
+  const obj = plainObject(body) || {};
+  const usage = plainObject(obj.usage) || {};
+  const rawCount = Number(usage.count);
+  if (Number.isInteger(rawCount) && rawCount > 0 && rawCount <= MAX_THREE_D_COUNT) {
+    return { count: rawCount };
+  }
+  return { count: 1 };
+}
+
+export const native = {
+  create3DTask: function (ctx) {
+    if (!ctx.body || ctx.body.kind !== "json") {
+      throw new Error("JSON body required");
+    }
+    const req = plainObject(ctx.body.value);
+    if (!req) throw new Error("request body must be an object");
+    const model = trimmed(req.model);
+    if (!model) throw new Error("model is required");
+    const input = normalize3DInput(req);
+    const requestBody = Object.assign({}, req, { model: model, input: input });
+    const hasImage = Boolean(input.image_url) || (Array.isArray(input.image_urls) && input.image_urls.length > 0);
+    return {
+      kind: "submit",
+      model: model,
+      action: hasImage ? "image_to_3d" : "text_to_3d",
+      requestBody: requestBody,
+    };
+  },
+  taskCreated: function (_ctx, task) {
+    return {
+      id: task.task_id,
+      task_id: task.task_id,
+      object: "3d.generation.job",
+      status: "queued",
+      created_at: Number(task.created_at || 0),
+    };
+  },
+  taskStatus: function (_ctx, task) {
+    const statuses = {
+      NOT_START: "queued",
+      SUBMITTED: "queued",
+      QUEUED: "queued",
+      IN_PROGRESS: "processing",
+      SUCCESS: "succeeded",
+      FAILURE: "failed",
+    };
+    const data = plainObject(task.data) || {};
+    const output = plainObject(data.output) || {};
+    const out = {
+      id: task.task_id,
+      task_id: task.task_id,
+      object: "3d.generation.job",
+      status: statuses[task.status] || "unknown",
+      progress: task.progress || "0%",
+      created_at: Number(task.created_at || 0),
+    };
+    if (Number(task.finished_at || 0) > 0) out.finished_at = Number(task.finished_at);
+    const modelUrl = extract3DModelUrl(output);
+    if (modelUrl) out.model_url = modelUrl;
+    if (plainObject(output.model_urls)) out.model_urls = output.model_urls;
+    if (Array.isArray(output.render_urls)) out.render_urls = output.render_urls;
+    if (task.status === "FAILURE") {
+      out.error = { message: task.fail_reason || "3D generation task failed" };
+    }
+    return out;
+  },
+};

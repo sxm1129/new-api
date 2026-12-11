@@ -395,6 +395,30 @@ func TestInitChannelMetaResetsPerAttemptStreamStateAndPreservesRequestState(t *t
 	assert.Equal(t, "message_start", responses[0].Type)
 }
 
+func TestRelayInfoToStringSanitizesRequestURLPath(t *testing.T) {
+	info := &RelayInfo{
+		RequestURLPath: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-secret-user-key&alt=sse",
+	}
+
+	got := info.ToString()
+	assert.NotContains(t, got, "sk-secret-user-key")
+	assert.Contains(t, got, "alt=sse")
+	assert.Contains(t, got, "masked")
+}
+
+func TestSanitizeURLForLogHandlesInvalidPercentEncoding(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://example.test/v1beta/models/gemini:generateContent?key=sk-secret%ZZ&alt=sse",
+		"https://example.test/v1beta/models/gemini:generateContent?%6bey=sk-secret%ZZ&alt=sse",
+		"https://example.test/bad%ZZpath?key=sk-secret&alt=sse#frag",
+	} {
+		got := SanitizeURLForLog(rawURL)
+		assert.NotContains(t, got, "sk-secret", rawURL)
+		assert.Contains(t, got, "alt=sse", rawURL)
+		assert.Contains(t, got, "masked", rawURL)
+	}
+}
+
 func ptr[T any](value T) *T {
 	return &value
 }

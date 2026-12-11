@@ -1,0 +1,1233 @@
+package plugins
+
+import (
+	"bytes"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func callPluginMap(t *testing.T, plugin *jsplugin.LoadedPlugin, hook string, args ...any) map[string]any {
+	t.Helper()
+	value, err := plugin.Engine.Call(t.Context(), hook, args...)
+	require.NoError(t, err, hook)
+	encoded, err := common.Marshal(value)
+	require.NoError(t, err, hook)
+	var decoded map[string]any
+	require.NoError(t, common.Unmarshal(encoded, &decoded), hook)
+	return decoded
+}
+
+func executeDescriptorHTTP(t *testing.T, client *http.Client, descriptor map[string]any) (int, map[string]any) {
+	t.Helper()
+	method, _ := descriptor["method"].(string)
+	if method == "" {
+		method = http.MethodPost
+	}
+	targetURL, _ := descriptor["url"].(string)
+	require.NotEmpty(t, targetURL)
+
+	var bodyReader io.Reader
+	if bodyVal, ok := descriptor["body"]; ok && bodyVal != nil {
+		encoded, err := common.Marshal(bodyVal)
+		require.NoError(t, err)
+		bodyReader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, targetURL, bodyReader)
+	require.NoError(t, err)
+	if headers, ok := descriptor["headers"].(map[string]any); ok {
+		for name, val := range headers {
+			if text, ok := val.(string); ok {
+				req.Header.Set(name, text)
+			}
+		}
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	var decoded map[string]any
+	if len(raw) > 0 {
+		require.NoError(t, common.Unmarshal(raw, &decoded))
+	}
+	return resp.StatusCode, decoded
+}
+
+func TestDolphinCustomPluginsRegisterWithoutConflicts(t *testing.T) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	require.NotNil(t, generation)
+
+	seenModels := make(map[string]string)
+	for _, key := range expectedKeys {
+		existing, ok := generation.Get(key)
+		require.True(t, ok, "built-in plugin %s missing", key)
+		for _, modelName := range existing.Meta.Models {
+			folded := strings.ToLower(modelName)
+			if prev, exists := seenModels[folded]; exists {
+				assert.Equal(t, prev, modelName, "existing case collision for model %q", modelName)
+			}
+			seenModels[folded] = modelName
+		}
+	}
+	for _, key := range customMediaPluginKeys {
+		t.Run(key, func(t *testing.T) {
+			plugin, found := generation.Get(key)
+			require.True(t, found, "custom plugin %s missing from DefaultRegistry", key)
+
+			source, err := Source(key)
+			require.NoError(t, err)
+			compiled, err := jsplugin.CompilePlugin(source, jsplugin.Options{Key: key})
+			require.NoError(t, err)
+			require.NoError(t, jsplugin.PreflightRoutingConflict(generation, compiled))
+
+			assert.True(t, plugin.Engine.HasExport("extractUsage"))
+			assert.True(t, plugin.Engine.HasExport("extractUsageOnComplete"))
+			require.NotEmpty(t, plugin.Meta.UsageSchema)
+			for fieldName, field := range plugin.Meta.UsageSchema {
+				assert.NotEmpty(t, field.Description, fieldName)
+			}
+			for _, modelName := range plugin.Meta.Models {
+				assert.NotContains(t, modelName, "/", "canonical task model must not contain slash")
+				folded := strings.ToLower(modelName)
+				if prev, exists := seenModels[folded]; exists {
+					assert.Equal(t, prev, modelName, "case collision for model %q", modelName)
+				}
+				seenModels[folded] = modelName
+			}
+			if len(plugin.Meta.Relay) > 0 {
+				relayCfg := plugin.Meta.RelayConfig()
+				require.NoError(t, relayCfg.Validate())
+				for _, route := range plugin.Meta.Relay {
+					for _, modelName := range route.Models {
+						assert.NotContains(t, modelName, "/", "canonical relay model must not contain slash")
+						folded := strings.ToLower(modelName)
+						if prev, exists := seenModels[folded]; exists {
+							assert.Equal(t, prev, modelName, "case collision for relay model %q", modelName)
+						}
+						seenModels[folded] = modelName
+					}
+				}
+			}
+		})
+	}
+
+	// h100-cluster relay-only models must never appear in task meta.models.
+	h100, found := generation.Get("h100-cluster")
+	require.True(t, found)
+	for _, relayOnly := range []string{"flux3", "minimax-h3-image", "indextts", "indextts-2.5", "voxcpm2"} {
+		assert.False(t, slices.Contains(h100.Meta.Models, relayOnly), "h100-cluster task models must not include %s", relayOnly)
+	}
+	require.NotEmpty(t, h100.Meta.Relay)
+	require.NotNil(t, h100.Meta.Relay[0].Auth)
+	assert.Equal(t, "header", h100.Meta.Relay[0].Auth.Type)
+	assert.Equal(t, "X-Api-Key", h100.Meta.Relay[0].Auth.Name)
+	assert.Equal(t, "{api_key}", h100.Meta.Relay[0].Auth.Value)
+
+	// Native routes are registered without exposing internal cluster names or colliding with alibaba.
+	extractSubmit, ok := generation.LookupDeclaredRoute(http.MethodPost, "/v1/extract/html")
+	require.True(t, ok)
+	assert.Equal(t, "h100-cluster", extractSubmit.Plugin.Meta.Key)
+	extractQuery, ok := generation.LookupDeclaredRoute(http.MethodGet, "/v1/extract/jobs/:task_id")
+	require.True(t, ok)
+	assert.Equal(t, "h100-cluster", extractQuery.Plugin.Meta.Key)
+
+	threeDSubmit, ok := generation.LookupDeclaredRoute(http.MethodPost, "/v1/3d/generations")
+	require.True(t, ok)
+	assert.Equal(t, "dashscope-extra", threeDSubmit.Plugin.Meta.Key)
+	threeDQuery, ok := generation.LookupDeclaredRoute(http.MethodGet, "/v1/3d/jobs/:task_id")
+	require.True(t, ok)
+	assert.Equal(t, "dashscope-extra", threeDQuery.Plugin.Meta.Key)
+
+	aliTaskQuery, ok := generation.LookupDeclaredRoute(http.MethodGet, "/api/v1/tasks/:task_id")
+	require.True(t, ok)
+	assert.Equal(t, "alibaba", aliTaskQuery.Plugin.Meta.Key)
+}
+
+func TestLinkmodelPluginSubmitPollAndSettlement(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("linkmodel")
+	require.True(t, found)
+
+	var receivedSubmit map[string]any
+	var receivedAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/images/generations":
+			receivedAuth = r.Header.Get("Authorization")
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, common.Unmarshal(raw, &receivedSubmit))
+			_, _ = w.Write([]byte(`{"code":0,"data":{"task_id":"lm_task_001"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/images/generations/lm_task_001":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"status":"succeeded","output_images":[{"url":"https://cdn.example/1.png"},{"url":""},{"b64_json":"QUJD"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	submitCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "sk-linkmodel-test",
+		"model":         "gemini-3-pro-image",
+		"upstreamModel": "gemini-3-pro-image",
+		"requestBody": map[string]any{
+			"prompt":          "alpine sunrise",
+			"size":            "16:9",
+			"quality":         "2K",
+			"n":               2,
+			"image":           "https://cdn.example/ref.png",
+			"response_format": "url",
+		},
+	}
+	submitDesc := callPluginMap(t, plugin, "buildSubmitRequest", submitCtx)
+	status, submitRespBody := executeDescriptorHTTP(t, server.Client(), submitDesc)
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "Bearer sk-linkmodel-test", receivedAuth)
+	assert.Equal(t, "16x9", receivedSubmit["size"])
+	assert.Equal(t, "2K", receivedSubmit["quality"])
+	assert.Equal(t, float64(2), receivedSubmit["max_images"])
+	assert.Equal(t, []any{"https://cdn.example/ref.png"}, receivedSubmit["images"])
+	_, hasRespFmt := receivedSubmit["response_format"]
+	assert.False(t, hasRespFmt)
+
+	parsedSubmit := callPluginMap(t, plugin, "parseSubmitResponse", submitCtx, map[string]any{"status": status, "body": submitRespBody})
+	require.Equal(t, "lm_task_001", parsedSubmit["taskId"])
+
+	queryCtx := map[string]any{
+		"baseUrl": server.URL,
+		"apiKey":  "sk-linkmodel-test",
+		"taskId":  "lm_task_001",
+	}
+	queryDesc := callPluginMap(t, plugin, "buildQueryRequest", queryCtx)
+	status, queryRespBody := executeDescriptorHTTP(t, server.Client(), queryDesc)
+	require.Equal(t, http.StatusOK, status)
+
+	result := callPluginMap(t, plugin, "parseTaskResult", queryCtx, queryRespBody)
+	assert.Equal(t, "SUCCESS", result["status"])
+	assert.Equal(t, "https://cdn.example/1.png", result["url"])
+
+	settled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image"}, result, queryRespBody)
+	assert.Equal(t, float64(1), settled["image_count"], "split url+b64_json entry bills once via max(urlCount, b64Count)")
+
+	// Multiple URL entries bill by URL count; object-shaped data bills 1 when non-empty and {} when empty.
+	multiSettled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image"}, result, map[string]any{
+		"code": 0,
+		"data": map[string]any{"output_images": []any{map[string]any{"url": "https://cdn.example/1.png"}, map[string]any{"url": "https://cdn.example/2.png"}}},
+	})
+	assert.Equal(t, float64(2), multiSettled["image_count"])
+
+	objSettled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image"}, result, map[string]any{
+		"code": 0,
+		"data": map[string]any{"url": "https://cdn.example/single.png"},
+	})
+	assert.Equal(t, float64(1), objSettled["image_count"])
+
+	// Missing/empty outputs must return {} to preserve reservation rather than settling to 0.
+	emptySettled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image"}, result, map[string]any{
+		"code": 0,
+		"data": map[string]any{"output_images": []any{map[string]any{"url": ""}}},
+	})
+	assert.Empty(t, emptySettled)
+
+	// Terminal succeeded status without output URL must return UNKNOWN (never IN_PROGRESS).
+	missingURLRes := callPluginMap(t, plugin, "parseTaskResult", queryCtx, map[string]any{
+		"code": 0,
+		"data": map[string]any{"status": "succeeded", "output_images": []any{}},
+	})
+	assert.Equal(t, "UNKNOWN", missingURLRes["status"])
+	assert.Contains(t, missingURLRes["reason"], "without output url")
+
+	// gpt-image-2 rejects unknown quality and aligns size:"4k" with upstream quality:"high".
+	_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "sk-linkmodel-test",
+		"model":       "gpt-image-2",
+		"requestBody": map[string]any{"prompt": "lamp", "quality": "ultra"},
+	})
+	require.Error(t, err)
+
+	gpt4kCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "sk-linkmodel-test",
+		"model":         "gpt-image-2",
+		"upstreamModel": "gpt-image-2",
+		"requestBody":   map[string]any{"prompt": "lamp", "size": "4k"},
+	}
+	gpt4kDesc := callPluginMap(t, plugin, "buildSubmitRequest", gpt4kCtx)
+	assert.Equal(t, "high", gpt4kDesc["body"].(map[string]any)["quality"])
+	gpt4kUsage := callPluginMap(t, plugin, "extractUsage", gpt4kCtx)
+	assert.Equal(t, "4K", gpt4kUsage["quality"])
+
+	// Multipart decode guards empty string numeric fields instead of converting "" -> 0.
+	mpDecoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+		"model": "gpt-image-2",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"lamp"}, "n": {""}, "seed": {""}},
+			"files":  []any{},
+		},
+	})
+	require.NoError(t, err)
+	mpBytes, err := common.Marshal(mpDecoded)
+	require.NoError(t, err)
+	var mpMap map[string]any
+	require.NoError(t, common.Unmarshal(mpBytes, &mpMap))
+	mpReqBody := mpMap["requestBody"].(map[string]any)
+	assert.Equal(t, float64(1), mpReqBody["n"])
+	_, hasEmptySeed := mpReqBody["seed"]
+	assert.False(t, hasEmptySeed)
+
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+		"model": "gpt-image-2",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"lamp"}, "seed": {"abc"}},
+			"files":  []any{},
+		},
+	})
+	require.Error(t, err)
+
+	// n > 128 must be rejected.
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "sk-linkmodel-test",
+		"model":       "gemini-3-pro-image",
+		"requestBody": map[string]any{"prompt": "overflow", "n": 129},
+	})
+	require.Error(t, err)
+}
+
+func TestVisionularPluginImageLifecycle(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("visionular")
+	require.True(t, found)
+	assert.False(t, slices.Contains(plugin.Meta.Models, "visionular-video"), "unused visionular-video must not be declared")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/image-generation":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"task_id":"vis_img_1"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/query/image-generation" && r.URL.Query().Get("task_id") == "vis_img_1":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"status":"succeeded","output_images":["https://cdn.example/vis.png"]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	imgSubmitCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "vk-test",
+		"model":         "gemini-3-pro-image-preview",
+		"upstreamModel": "gemini-3-pro-image-preview",
+		"requestBody":   map[string]any{"prompt": "neon owl", "size": "1:1", "quality": "4K", "n": 1},
+	}
+	imgSubmitDesc := callPluginMap(t, plugin, "buildSubmitRequest", imgSubmitCtx)
+	status, imgSubmitBody := executeDescriptorHTTP(t, server.Client(), imgSubmitDesc)
+	require.Equal(t, http.StatusOK, status)
+	imgParsed := callPluginMap(t, plugin, "parseSubmitResponse", imgSubmitCtx, map[string]any{"status": status, "body": imgSubmitBody})
+	assert.Equal(t, "vis_img_1", imgParsed["taskId"])
+
+	imgQueryCtx := map[string]any{"baseUrl": server.URL, "apiKey": "vk-test", "taskId": "vis_img_1"}
+	status, imgQueryBody := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildQueryRequest", imgQueryCtx))
+	require.Equal(t, http.StatusOK, status)
+	imgResult := callPluginMap(t, plugin, "parseTaskResult", imgQueryCtx, imgQueryBody)
+	assert.Equal(t, "SUCCESS", imgResult["status"])
+
+	// Split image and object-shaped data follow Math.max(urlCount, b64Count).
+	splitSettled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image-preview"}, imgResult, map[string]any{
+		"code": 0,
+		"data": map[string]any{"output_images": []any{map[string]any{"url": "https://cdn.example/vis.png"}, map[string]any{"url": ""}, map[string]any{"b64_json": "QUJD"}}},
+	})
+	assert.Equal(t, float64(1), splitSettled["image_count"])
+
+	objSettled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "gemini-3-pro-image-preview"}, imgResult, map[string]any{
+		"code": 0,
+		"data": map[string]any{"b64_json": "QUJD"},
+	})
+	assert.Equal(t, float64(1), objSettled["image_count"])
+
+	// Terminal succeeded status without output URL must return UNKNOWN.
+	missingURL := callPluginMap(t, plugin, "parseTaskResult", imgQueryCtx, map[string]any{
+		"code": 0,
+		"data": map[string]any{"status": "succeeded", "output_images": []any{}},
+	})
+	assert.Equal(t, "UNKNOWN", missingURL["status"])
+	assert.Contains(t, missingURL["reason"], "without output url")
+
+	// gpt-image-2 rejects unknown quality and aligns size:"4k" with upstream quality:"high".
+	_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "vk-test",
+		"model":       "gpt-image-2",
+		"requestBody": map[string]any{"prompt": "owl", "quality": "bogus"},
+	})
+	require.Error(t, err)
+
+	gpt4kCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "vk-test",
+		"model":         "gpt-image-2",
+		"upstreamModel": "gpt-image-2",
+		"requestBody":   map[string]any{"prompt": "owl", "size": "4k"},
+	}
+	gpt4kDesc := callPluginMap(t, plugin, "buildSubmitRequest", gpt4kCtx)
+	assert.Equal(t, "high", gpt4kDesc["body"].(map[string]any)["quality"])
+	gpt4kUsage := callPluginMap(t, plugin, "extractUsage", gpt4kCtx)
+	assert.Equal(t, "4K", gpt4kUsage["quality"])
+
+	// Multipart decode guards empty string numeric fields instead of converting "" -> 0.
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+		"model": "gpt-image-2",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"owl"}, "n": {""}, "seed": {""}},
+			"files":  []any{},
+		},
+	})
+	require.NoError(t, err)
+
+	imgSchema, _ := plugin.Meta.UsageForModel("gemini-3-pro-image-preview")
+	assert.Contains(t, imgSchema, "image_count")
+	assert.NotContains(t, imgSchema, "seconds")
+}
+
+func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("qihu360-media")
+	require.True(t, found)
+
+	var lastImageBody map[string]any
+	var lastVideoBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		switch {
+		case r.Method == http.MethodPost && (r.URL.Path == "/v1/images/generations" || r.URL.Path == "/v1/images/edits"):
+			require.NoError(t, common.Unmarshal(raw, &lastImageBody))
+			_, _ = w.Write([]byte(`{"created":1700000000,"data":[{"url":"https://cdn.360.cn/out.png"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/videos/async_generations":
+			require.NoError(t, common.Unmarshal(raw, &lastVideoBody))
+			_, _ = w.Write([]byte(`{"data":{"id":"q360_vid_9"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/async_generations/q360_vid_9":
+			_, _ = w.Write([]byte(`{"data":{"id":"q360_vid_9","status":"succeeded","url":"https://cdn.360.cn/out.mp4","duration":6,"resolution":"768P"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	// 1. gpt-image-2 sends explicit response_format:"" and style:"", quality:"auto", sync immediate completion.
+	gptCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "gpt-image-2",
+		"upstreamModel": "openai/gpt-image-2",
+		"publicTaskId":  "pub_q360_gpt",
+		"requestBody":   map[string]any{"prompt": "minimalist lamp", "size": "16:9"},
+	}
+	status, gptBody := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildSubmitRequest", gptCtx))
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, "openai/gpt-image-2", lastImageBody["model"])
+	assert.Equal(t, "", lastImageBody["response_format"])
+	assert.Equal(t, "", lastImageBody["style"])
+	assert.Equal(t, "auto", lastImageBody["quality"])
+	assert.Equal(t, "1536x1024", lastImageBody["size"])
+
+	gptParsed := callPluginMap(t, plugin, "parseSubmitResponse", gptCtx, map[string]any{"status": status, "body": gptBody})
+	imm, ok := gptParsed["immediate"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "SUCCESS", imm["status"])
+	assert.Equal(t, "https://cdn.360.cn/out.png", imm["url"])
+
+	// 2. doubao-seedream-5.5 moves size into extra_body.size and routes single reference to extra_body.image.
+	seedreamDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "doubao-seedream-5.5",
+		"upstreamModel": "bytedance/doubao-seedream-5.5",
+		"requestBody":   map[string]any{"prompt": "castle", "size": "2K", "image": "https://cdn.example/base.png"},
+	})
+	assert.Equal(t, server.URL+"/v1/images/edits", seedreamDesc["url"])
+	seedreamBody, _ := seedreamDesc["body"].(map[string]any)
+	_, hasTopSize := seedreamBody["size"]
+	assert.False(t, hasTopSize)
+	seedreamExtra, _ := seedreamBody["extra_body"].(map[string]any)
+	assert.Equal(t, "2K", seedreamExtra["size"])
+	assert.Equal(t, "https://cdn.example/base.png", seedreamExtra["image"])
+
+	// 3. MiniMax-H3 reference mode sets extra_body.role="reference" and rejects asset://.
+	h3Ctx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "MiniMax-H3",
+		"upstreamModel": "minimax/MiniMax-H3",
+		"requestBody": map[string]any{
+			"prompt":           "dancer",
+			"duration":         6,
+			"resolution":       "768P",
+			"ratio":            "16:9",
+			"reference_images": []any{"https://cdn.example/ref.png"},
+		},
+	}
+	status, h3SubmitResp := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildSubmitRequest", h3Ctx))
+	require.Equal(t, http.StatusOK, status)
+	h3Extra, _ := lastVideoBody["extra_body"].(map[string]any)
+	assert.Equal(t, "reference", h3Extra["role"])
+	assert.Equal(t, float64(6), h3Extra["duration"])
+	assert.Equal(t, "768P", h3Extra["resolution"])
+	h3Parsed := callPluginMap(t, plugin, "parseSubmitResponse", h3Ctx, map[string]any{"status": status, "body": h3SubmitResp})
+	assert.Equal(t, "q360_vid_9", h3Parsed["taskId"])
+
+	queryCtx := map[string]any{"baseUrl": server.URL, "apiKey": "k360-test", "taskId": "q360_vid_9"}
+	status, pollBody := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildQueryRequest", queryCtx))
+	require.Equal(t, http.StatusOK, status)
+	pollRes := callPluginMap(t, plugin, "parseTaskResult", queryCtx, pollBody)
+	assert.Equal(t, "SUCCESS", pollRes["status"])
+	assert.Equal(t, "https://cdn.360.cn/out.mp4", pollRes["url"])
+
+	_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "MiniMax-H3",
+		"upstreamModel": "minimax/MiniMax-H3",
+		"requestBody":   map[string]any{"prompt": "bad", "duration": 6, "resolution": "768P", "image": "asset://private-id"},
+	})
+	require.Error(t, err)
+
+	// 4. wan3.0-video nests DashScope input & parameters inside extra_body.
+	wanDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "wan3.0-video",
+		"upstreamModel": "alibaba/wan3.0-video",
+		"requestBody":   map[string]any{"prompt": "harbor", "duration": 5, "resolution": "1080p", "generate_audio": true},
+	})
+	wanBody, _ := wanDesc["body"].(map[string]any)
+	wanExtra, _ := wanBody["extra_body"].(map[string]any)
+	wanInput, _ := wanExtra["input"].(map[string]any)
+	wanParams, _ := wanExtra["parameters"].(map[string]any)
+	assert.Equal(t, "harbor", wanInput["prompt"])
+	assert.Equal(t, "1080P", wanParams["resolution"])
+	assert.Equal(t, true, wanParams["audio"])
+
+	// 5. Unified gpt-image-2 quality.enum = ["1K","2K","4K"] and mapping + unknown quality rejection.
+	gptSchema, _ := plugin.Meta.UsageForModel("gpt-image-2")
+	assert.Equal(t, []string{"1K", "2K", "4K"}, gptSchema["quality"].Enum)
+	for _, tc := range []struct {
+		inputQ, wantUpQ, wantBillQ string
+	}{
+		{"", "auto", "1K"},
+		{"auto", "auto", "1K"},
+		{"low", "low", "1K"},
+		{"medium", "medium", "1K"},
+		{"1k", "medium", "1K"},
+		{"high", "high", "2K"},
+		{"hd", "high", "2K"},
+		{"2k", "high", "2K"},
+		{"4k", "high", "4K"},
+		{"xhigh", "high", "4K"},
+		{"max", "high", "4K"},
+	} {
+		reqBody := map[string]any{"prompt": "lamp"}
+		if tc.inputQ != "" {
+			reqBody["quality"] = tc.inputQ
+		}
+		ctx := map[string]any{
+			"baseUrl": server.URL, "apiKey": "k360-test",
+			"model": "gpt-image-2", "upstreamModel": "openai/gpt-image-2",
+			"requestBody": reqBody,
+		}
+		desc := callPluginMap(t, plugin, "buildSubmitRequest", ctx)
+		assert.Equal(t, tc.wantUpQ, desc["body"].(map[string]any)["quality"], tc.inputQ)
+		usage := callPluginMap(t, plugin, "extractUsage", ctx)
+		assert.Equal(t, tc.wantBillQ, usage["quality"], tc.inputQ)
+	}
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "gpt-image-2", "upstreamModel": "openai/gpt-image-2",
+		"requestBody": map[string]any{"prompt": "lamp", "quality": "ultra"},
+	})
+	require.Error(t, err)
+
+	// 6. Seedream 5.5 & 5.0-pro billing derives strictly from final outbound size (no extra_body.size bypass) and maps WxH.
+	for _, modelName := range []string{"doubao-seedream-5.5", "doubao-seedream-5.0-pro"} {
+		bypassCtx := map[string]any{
+			"baseUrl": server.URL, "apiKey": "k360-test",
+			"model": modelName, "upstreamModel": "bytedance/" + modelName,
+			"requestBody": map[string]any{"prompt": "castle", "size": "1K", "quality": "1K", "extra_body": map[string]any{"size": "4K"}},
+		}
+		bypassUsage := callPluginMap(t, plugin, "extractUsage", bypassCtx)
+		assert.Equal(t, "4K", bypassUsage["quality"], modelName+" extra_body.size=4K must not be undercut by outer 1K")
+	}
+	for _, tc := range []struct{ size, wantTier string }{
+		{"4096x4096", "4K"},
+		{"3072x2048", "4K"},
+		{"2048x2048", "2K"},
+		{"1537x1024", "2K"},
+		{"1536x1536", "1K"},
+		{"1024x1024", "1K"},
+	} {
+		wxhUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+			"model": "doubao-seedream-5.5", "upstreamModel": "bytedance/doubao-seedream-5.5",
+			"requestBody": map[string]any{"prompt": "castle", "size": tc.size},
+		})
+		assert.Equal(t, tc.wantTier, wxhUsage["quality"], tc.size)
+	}
+
+	// 7. Image payload counting (split + object data) and upstreamModel lookup in extractUsageOnComplete.
+	splitUsage := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "my-img-alias", "upstreamModel": "doubao-seedream-5.5"},
+		map[string]any{},
+		map[string]any{"data": []any{map[string]any{"url": "https://cdn.360.cn/1.png"}, map[string]any{"url": ""}, map[string]any{"b64_json": "QUJD"}}},
+	)
+	assert.Equal(t, float64(1), splitUsage["image_count"])
+
+	objUsage := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "doubao-seedream-5.5", "upstreamModel": "bytedance/doubao-seedream-5.5"},
+		map[string]any{},
+		map[string]any{"data": map[string]any{"url": "https://cdn.360.cn/solo.png"}},
+	)
+	assert.Equal(t, float64(1), objUsage["image_count"])
+
+	// 8. Missing output URL on terminal succeeded returns UNKNOWN (never IN_PROGRESS).
+	missingVideoURL := callPluginMap(t, plugin, "parseTaskResult", queryCtx, map[string]any{
+		"data": map[string]any{"id": "q360_vid_9", "status": "succeeded"},
+	})
+	assert.Equal(t, "UNKNOWN", missingVideoURL["status"])
+	assert.Contains(t, missingVideoURL["reason"], "without output url")
+
+	// 9. buildVideoSubmitRequest hasMedia inspects rebuilt body.content for MiniMax-H3.
+	h3RebuildDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "MiniMax-H3", "upstreamModel": "minimax/MiniMax-H3",
+		"requestBody": map[string]any{
+			"content":          []any{map[string]any{"type": "text", "text": "dancer"}},
+			"reference_images": []any{"https://cdn.example/ref.png"},
+			"duration":         5,
+			"resolution":       "768P",
+		},
+	})
+	assert.Equal(t, "image_to_video", h3RebuildDesc["action"])
+
+	// 10. Gemini aspect_ratio + resolution normalization and multipart empty n guard.
+	gemCtx := map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "gemini-3-pro-image-preview", "upstreamModel": "google/gemini-3-pro-image-preview",
+		"requestBody": map[string]any{"prompt": "mountain", "aspect_ratio": "16:9", "resolution": "4K"},
+	}
+	gemDesc := callPluginMap(t, plugin, "buildSubmitRequest", gemCtx)
+	assert.Equal(t, "1536x1024", gemDesc["body"].(map[string]any)["size"])
+	gemUsage := callPluginMap(t, plugin, "extractUsage", gemCtx)
+	assert.Equal(t, "4K", gemUsage["quality"])
+
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+		"model": "gpt-image-2",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"lamp"}, "n": {""}},
+			"files":  []any{},
+		},
+	})
+	require.NoError(t, err)
+}
+
+func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("h100-cluster")
+	require.True(t, found)
+
+	pngBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
+	mp3Bytes := []byte("ID3\x03\x00\x00\x00\x00\x00\x00audio")
+	var imgPolls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "h100-secret", r.Header.Get("X-Api-Key"))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/jobs/json":
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			var reqBody map[string]any
+			require.NoError(t, common.Unmarshal(raw, &reqBody))
+			w.Header().Set("Content-Type", "application/json")
+			svc, _ := reqBody["service"].(string)
+			_, _ = w.Write([]byte(`{"job_id":"job_` + svc + `_1","service":"` + svc + `","status":"queued"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_h3image_1":
+			w.Header().Set("Content-Type", "application/json")
+			if imgPolls.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"job_id":"job_h3image_1","status":"processing"}`))
+			} else {
+				_, _ = w.Write([]byte(`{"job_id":"job_h3image_1","status":"completed"}`))
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_h3image_1/result":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_voxcpm_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"job_id":"job_voxcpm_1","status":"completed"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_voxcpm_1/result":
+			assert.Equal(t, "mp3", r.URL.Query().Get("format"))
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(mp3Bytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	runRelayChain := func(path, model string, payload []byte) ([]time.Duration, jsplugin.ConvertedResponse) {
+		hookCtx := jsplugin.HookContext{BaseURL: server.URL, Path: path}
+		firstReq, err := plugin.CallConvertRequest(t.Context(), hookCtx, jsplugin.ConvertInput{
+			Path:  path,
+			Model: model,
+			Body:  payload,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "/v1/jobs/json", firstReq.Path)
+
+		var delays []time.Duration
+		currentReq := firstReq
+		state := firstReq.State
+		for range 8 {
+			method := currentReq.Method
+			if method == "" {
+				method = http.MethodPost
+			}
+			var reader io.Reader
+			if len(currentReq.Body) > 0 {
+				reader = bytes.NewReader(currentReq.Body)
+			}
+			httpReq, reqErr := http.NewRequestWithContext(t.Context(), method, server.URL+currentReq.Path, reader)
+			require.NoError(t, reqErr)
+			httpReq.Header.Set("X-Api-Key", "h100-secret")
+			if len(currentReq.Body) > 0 {
+				httpReq.Header.Set("Content-Type", "application/json")
+			}
+			resp, doErr := server.Client().Do(httpReq)
+			require.NoError(t, doErr)
+			rawBody, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, readErr)
+
+			headers := map[string]string{"Content-Type": resp.Header.Get("Content-Type")}
+			converted, upErr, callErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{
+				BaseURL: server.URL,
+				Path:    path,
+				State:   state,
+			}, resp.StatusCode, headers, rawBody)
+			require.NoError(t, callErr)
+			require.Nil(t, upErr)
+			if converted.Next == nil {
+				return delays, converted
+			}
+			if converted.Next.Delay > 0 {
+				delays = append(delays, converted.Next.Delay)
+			}
+			currentReq = *converted.Next
+			state = converted.State
+		}
+		t.Fatalf("relay chain for %s did not terminate", model)
+		return nil, jsplugin.ConvertedResponse{}
+	}
+
+	// 1. Image relay multi-step chain: exponential backoff + binary bodyBase64 -> OpenAI b64_json.
+	imgDelays, imgFinal := runRelayChain("/v1/images/generations", "minimax-h3-image", []byte(`{"prompt":"tokyo rain","size":"16:9","quality":"auto","num_inference_steps":6}`))
+	assert.Equal(t, []time.Duration{1 * time.Second, 2 * time.Second}, imgDelays)
+	var imgOut struct {
+		Created int64 `json:"created"`
+		Data    []struct {
+			B64JSON string `json:"b64_json"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(imgFinal.Body, &imgOut))
+	require.Len(t, imgOut.Data, 1)
+	decodedPNG, err := base64.StdEncoding.DecodeString(imgOut.Data[0].B64JSON)
+	require.NoError(t, err)
+	assert.Equal(t, pngBytes, decodedPNG)
+
+	// 2. TTS relay multi-step chain: voxcpm2 -> binary audio response.
+	ttsDelays, ttsFinal := runRelayChain("/v1/audio/speech", "voxcpm2", []byte(`{"input":"hello","response_format":"mp3","instructions":"calm"}`))
+	assert.Equal(t, []time.Duration{1 * time.Second}, ttsDelays)
+	assert.Equal(t, "audio/mpeg", ttsFinal.ContentType)
+	assert.Equal(t, mp3Bytes, ttsFinal.Body)
+
+	// 3. Multipart /v1/images/edits for flux3 converts to multipart /v1/jobs.
+	editReq, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: server.URL, Path: "/v1/images/edits"}, jsplugin.ConvertInput{
+		Path:  "/v1/images/edits",
+		Model: "flux3",
+		Form: &jsplugin.RequestForm{
+			Fields: map[string][]string{"prompt": {"snowy rooftops"}},
+			Files:  []jsplugin.RequestFile{{Field: "image", Filename: "src.png", ContentType: "image/png", Size: 256}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "/v1/jobs", editReq.Path)
+	require.NotNil(t, editReq.Form)
+	assert.Equal(t, []string{"flux3"}, editReq.Form.Fields["service"])
+	require.Len(t, editReq.Form.Files, 1)
+	assert.Equal(t, "input_image", editReq.Form.Files[0].Field)
+	assert.Equal(t, "image", editReq.Form.Files[0].From)
+
+	// 4. Task part: native /v1/extract/html, video content proxy with X-Api-Key, SSRF guard on user media URL.
+	extractDecodedVal, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createExtract"}, map[string]any{
+		"body": map[string]any{"kind": "json", "value": map[string]any{"html": "<article>Hi</article>", "output_format": "md"}},
+	})
+	require.NoError(t, err)
+	extBytes, err := common.Marshal(extractDecodedVal)
+	require.NoError(t, err)
+	var extDecoded map[string]any
+	require.NoError(t, common.Unmarshal(extBytes, &extDecoded))
+	assert.Equal(t, "mineru-html", extDecoded["model"])
+
+	contentReq := callPluginMap(t, plugin, "buildContentRequest", map[string]any{
+		"baseUrl":        server.URL,
+		"apiKey":         "h100-secret",
+		"upstreamTaskId": "job_ltx_5",
+		"artifactKey":    "video",
+		"clientRequest":  map[string]any{"method": "GET"},
+	})
+	assert.Equal(t, server.URL+"/v1/jobs/job_ltx_5/result", contentReq["url"])
+	contentHeaders, _ := contentReq["headers"].(map[string]any)
+	assert.Equal(t, "h100-secret", contentHeaders["X-Api-Key"])
+
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "h100-secret",
+		"model":       "ltx-2.3",
+		"requestBody": map[string]any{"prompt": "test", "image_url": "http://127.0.0.1/private.png"},
+	})
+	require.Error(t, err)
+
+	// 5. minimax-h3-image rejects n !== 1 and convertResponse rejects ZIP payloads with 502.
+	for _, badN := range []string{`{"prompt":"cat","n":2}`, `{"prompt":"cat","n":0}`} {
+		_, err = plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: server.URL, Path: "/v1/images/generations"}, jsplugin.ConvertInput{
+			Path: "/v1/images/generations", Model: "minimax-h3-image", Body: []byte(badN),
+		})
+		require.Error(t, err, badN)
+	}
+	zipState := []byte(`{"kind":"image","service":"h3image","step":"result","jobId":"job_zip"}`)
+	zipBytes := []byte{'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00}
+	for _, tc := range []struct {
+		name string
+		ct   string
+		body []byte
+	}{
+		{"zip content-type", "application/zip", []byte("not-png")},
+		{"zip magic bytes", "application/octet-stream", zipBytes},
+	} {
+		_, upErr, callErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: server.URL, Path: "/v1/images/generations", State: zipState}, http.StatusOK, map[string]string{"Content-Type": tc.ct}, tc.body)
+		require.NoError(t, callErr, tc.name)
+		require.NotNil(t, upErr, tc.name)
+		assert.Equal(t, http.StatusBadGateway, upErr.Status, tc.name)
+	}
+
+	// 6. mineru-html createExtract rejects multipart file upload without JSON html text.
+	_, err = plugin.Engine.CallPath(t.Context(), "native", []string{"createExtract"}, map[string]any{
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{},
+			"files":  []any{map[string]any{"field": "file", "ref": "request_file:file", "filename": "page.html"}},
+		},
+	})
+	require.Error(t, err)
+
+	// 7. Video billing safety: ltx-2.3 num_frames/frame_rate reserve, flashvsr/latentsync duration validation, extractUsageOnComplete upstreamModel.
+	ltxUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
+		"requestBody": map[string]any{"prompt": "city timelapse", "num_frames": 720, "frame_rate": 24},
+	})
+	assert.Equal(t, float64(30), ltxUsage["seconds"])
+
+	for _, vidModel := range []string{"flashvsr", "latentsync-1.6"} {
+		for _, badDur := range []any{-5, 0, 31, "abc"} {
+			_, err = plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+				"model": vidModel, "upstreamModel": vidModel,
+				"requestBody": map[string]any{"duration": badDur},
+			})
+			require.Error(t, err, "%s duration=%v", vidModel, badDur)
+		}
+	}
+
+	extractDoneUsage := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "custom-alias", "upstreamModel": "mineru-html"},
+		map[string]any{},
+		map[string]any{"status": "completed"},
+	)
+	assert.Equal(t, float64(1), extractDoneUsage["count"])
+
+	// 8. Multipart /v1/images/edits parses numeric/boolean fields cleanly, omits seed:-1, rejects seed<-1 & steps outside 4..12.
+	h3EditReq, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: server.URL, Path: "/v1/images/edits"}, jsplugin.ConvertInput{
+		Path:  "/v1/images/edits",
+		Model: "minimax-h3-image",
+		Form: &jsplugin.RequestForm{
+			Fields: map[string][]string{
+				"prompt":              {"portrait"},
+				"width":               {"1024"},
+				"height":              {"1024"},
+				"guidance_scale":      {"3.5"},
+				"seed":                {"-1"},
+				"num_inference_steps": {"8"},
+				"enhance_prompt":      {"false"},
+				"output_quality":      {""},
+			},
+			Files: []jsplugin.RequestFile{{Field: "image", Filename: "src.png", ContentType: "image/png", Size: 128}},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, h3EditReq.Form)
+	var h3EditParams map[string]any
+	require.NoError(t, common.Unmarshal([]byte(h3EditReq.Form.Fields["params"][0]), &h3EditParams))
+	assert.Equal(t, float64(1024), h3EditParams["width"])
+	assert.Equal(t, 3.5, h3EditParams["guidance_scale"])
+	assert.Equal(t, float64(8), h3EditParams["num_inference_steps"])
+	assert.Equal(t, false, h3EditParams["enhance_prompt"])
+	_, hasOmittedSeed := h3EditParams["seed"]
+	assert.False(t, hasOmittedSeed, "seed: -1 must be omitted")
+	_, hasEmptyOutQ := h3EditParams["output_quality"]
+	assert.False(t, hasEmptyOutQ, "empty string must not convert to 0")
+
+	for _, badFields := range []map[string][]string{
+		{"prompt": {"p"}, "seed": {"-2"}},
+		{"prompt": {"p"}, "seed": {"abc"}},
+		{"prompt": {"p"}, "num_inference_steps": {"3"}},
+		{"prompt": {"p"}, "num_inference_steps": {"13"}},
+	} {
+		_, err = plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: server.URL, Path: "/v1/images/edits"}, jsplugin.ConvertInput{
+			Path:  "/v1/images/edits",
+			Model: "minimax-h3-image",
+			Form: &jsplugin.RequestForm{
+				Fields: badFields,
+				Files:  []jsplugin.RequestFile{{Field: "image", Filename: "src.png", ContentType: "image/png", Size: 128}},
+			},
+		})
+		require.Error(t, err, badFields)
+	}
+}
+
+func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("dashscope-extra")
+	require.True(t, found)
+
+	audioBytes := []byte("ID3\x03\x00dashscope-audio")
+	const allowedOSSAudioURL = "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3?Signature=abc"
+
+	var dsSawAuth string
+	dsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dsSawAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/services/aigc/multimodal-generation/generation":
+			_, _ = w.Write([]byte(`{"output":{"audio":{"url":"` + allowedOSSAudioURL + `"}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/services/aigc/video-generation/3d-generation":
+			assert.Equal(t, "enable", r.Header.Get("X-DashScope-Async"))
+			_, _ = w.Write([]byte(`{"output":{"task_id":"tripo_task_7"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks/tripo_task_7":
+			_, _ = w.Write([]byte(`{"output":{"task_status":"SUCCEEDED","model_url":"https://oss.example/chair.glb"},"usage":{"count":1}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer dsServer.Close()
+
+	// 1. signRequest attaches Bearer ONLY to same-origin DashScope URLs and never to external OSS URLs.
+	credCtx := jsplugin.CredentialContext{BaseURL: dsServer.URL, APIKey: "sk-ds-test"}
+	sameOriginSign, err := plugin.CallSignRequest(t.Context(), credCtx, http.MethodPost, dsServer.URL+"/api/v1/services/aigc/multimodal-generation/generation", nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer sk-ds-test", sameOriginSign.Headers["Authorization"])
+
+	ossSign, err := plugin.CallSignRequest(t.Context(), credCtx, http.MethodGet, allowedOSSAudioURL, nil, "")
+	require.NoError(t, err)
+	assert.Empty(t, ossSign.Headers)
+
+	// 2. TTS chain: DashScope JSON -> chained GET OSS (HTTPS allowlisted, without Authorization) -> binary audio.
+	ttsFirst, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech"}, jsplugin.ConvertInput{
+		Path:  "/v1/audio/speech",
+		Model: "qwen3-tts-flash",
+		Body:  []byte(`{"input":"hello","voice":"alloy","response_format":"mp3"}`),
+	})
+	require.NoError(t, err)
+	dsReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, dsServer.URL+ttsFirst.Path, bytes.NewReader(ttsFirst.Body))
+	require.NoError(t, err)
+	dsReq.Header.Set("Content-Type", "application/json")
+	for k, v := range sameOriginSign.Headers {
+		dsReq.Header.Set(k, v)
+	}
+	dsResp, err := dsServer.Client().Do(dsReq)
+	require.NoError(t, err)
+	dsRaw, err := io.ReadAll(dsResp.Body)
+	dsResp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer sk-ds-test", dsSawAuth)
+
+	ttsNext, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: ttsFirst.State}, dsResp.StatusCode, map[string]string{"Content-Type": "application/json"}, dsRaw)
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	require.NotNil(t, ttsNext.Next)
+	assert.Equal(t, allowedOSSAudioURL, ttsNext.Next.URL)
+
+	ttsFinal, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: ttsNext.State}, http.StatusOK, map[string]string{"Content-Type": "audio/mpeg"}, audioBytes)
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	assert.Equal(t, "audio/mpeg", ttsFinal.ContentType)
+	assert.Equal(t, audioBytes, ttsFinal.Body)
+
+	// 2b. Chained audioUrl SSRF guard rejects non-HTTPS and non-Aliyun-OSS hosts.
+	for _, badURL := range []string{
+		"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3",
+		"https://169.254.169.254/latest/meta-data",
+		"https://evil.example.com/audio.mp3",
+		"https://aliyuncs.com.evil.com/audio.mp3",
+		"https://user:pass@dashscope-result.oss-cn-beijing.aliyuncs.com/audio.mp3",
+	} {
+		_, ssrfErr, callErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: ttsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+badURL+`"}}}`))
+		require.NoError(t, callErr, badURL)
+		require.NotNil(t, ssrfErr, badURL)
+		assert.Equal(t, http.StatusBadGateway, ssrfErr.Status, badURL)
+	}
+
+	// 2c. qwen-audio-3.1-tts-plus propagates X-New-API-TTS-Billable-Chars from usage.characters and CJK-weighted fallback.
+	qwenTtsFirst, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech"}, jsplugin.ConvertInput{
+		Path:  "/v1/audio/speech",
+		Model: "qwen-audio-3.1-tts-plus",
+		Body:  []byte(`{"input":"你好hi","instruction":"快","response_format":"mp3"}`),
+	})
+	require.NoError(t, err)
+
+	qwenNextExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+allowedOSSAudioURL+`"}},"usage":{"characters":42}}`))
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	require.NotNil(t, qwenNextExplicit.Next)
+
+	qwenFinalExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextExplicit.State}, http.StatusOK, map[string]string{"Content-Type": "audio/mpeg"}, audioBytes)
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	assert.Equal(t, "42", qwenFinalExplicit.Headers["X-New-API-TTS-Billable-Chars"])
+
+	qwenNextFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+allowedOSSAudioURL+`"}}}`))
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	qwenFinalFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextFallback.State}, http.StatusOK, map[string]string{"Content-Type": "audio/mpeg"}, audioBytes)
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	// "你好hi" (2*2 + 2) + instruction "快" (2) = 8 billable chars.
+	assert.Equal(t, "8", qwenFinalFallback.Headers["X-New-API-TTS-Billable-Chars"])
+
+	// 3. ASR transcription emits duration usage ONLY when upstream reports explicit duration, never fabricates tokens, and honors response_format.
+	asrReq, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions"}, jsplugin.ConvertInput{
+		Path:  "/v1/audio/transcriptions",
+		Model: "qwen3-asr-flash",
+		Form: &jsplugin.RequestForm{
+			Fields: map[string][]string{"language": {"zh"}},
+			Files:  []jsplugin.RequestFile{{Field: "file", Filename: "clip.mp3", ContentType: "audio/mpeg", Size: 32000}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "/compatible-mode/v1/chat/completions", asrReq.Path)
+	var asrPayload struct {
+		Messages []struct {
+			Content []struct {
+				InputAudio struct {
+					Data map[string]any `json:"data"`
+				} `json:"input_audio"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, common.Unmarshal(asrReq.Body, &asrPayload))
+	require.Len(t, asrPayload.Messages, 1)
+	require.Len(t, asrPayload.Messages[0].Content, 1)
+	assert.Equal(t, "file", asrPayload.Messages[0].Content[0].InputAudio.Data["$file"])
+	assert.Equal(t, "dataUrl", asrPayload.Messages[0].Content[0].InputAudio.Data["encoding"])
+
+	asrFinal, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions", State: asrReq.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"choices":[{"message":{"content":"你好世界","annotations":[{"type":"audio_info","language":"zh","duration":12.4}]}}]}`))
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	var asrOut struct {
+		Text     string `json:"text"`
+		Language string `json:"language"`
+		Usage    struct {
+			Type         string  `json:"type"`
+			Seconds      float64 `json:"seconds"`
+			PromptTokens int     `json:"prompt_tokens"`
+			TotalTokens  int     `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	require.NoError(t, common.Unmarshal(asrFinal.Body, &asrOut))
+	assert.Equal(t, "你好世界", asrOut.Text)
+	assert.Equal(t, "zh", asrOut.Language)
+	assert.Equal(t, "duration", asrOut.Usage.Type)
+	assert.Equal(t, 12.4, asrOut.Usage.Seconds)
+	assert.Equal(t, 0, asrOut.Usage.PromptTokens, "must not fabricate prompt_tokens")
+	assert.Equal(t, 0, asrOut.Usage.TotalTokens, "must not fabricate total_tokens")
+
+	// When upstream omits explicit audio duration (even with prompt_tokens), usage must be omitted so OpenaiSTTHandler runs file-header estimation.
+	asrNoDur, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions", State: asrReq.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":500,"total_tokens":510}}`))
+	require.NoError(t, err)
+	require.Nil(t, upErr)
+	var asrNoDurOut map[string]any
+	require.NoError(t, common.Unmarshal(asrNoDur.Body, &asrNoDurOut))
+	assert.Equal(t, "hello", asrNoDurOut["text"])
+	_, hasUsage := asrNoDurOut["usage"]
+	assert.False(t, hasUsage)
+
+	// response_format honors text, srt, vtt, verbose_json.
+	for _, tc := range []struct {
+		format, wantCT, wantSubstr string
+	}{
+		{"text", "text/plain; charset=utf-8", "你好世界"},
+		{"srt", "text/plain; charset=utf-8", "00:00:00,000 --> 00:00:12,400"},
+		{"vtt", "text/vtt; charset=utf-8", "WEBVTT"},
+		{"verbose_json", "application/json", `"task":"transcribe"`},
+	} {
+		fmtReq, fmtErr := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions"}, jsplugin.ConvertInput{
+			Path:  "/v1/audio/transcriptions",
+			Model: "qwen3-asr-flash",
+			Form: &jsplugin.RequestForm{
+				Fields: map[string][]string{"response_format": {tc.format}},
+				Files:  []jsplugin.RequestFile{{Field: "file", Filename: "clip.mp3", ContentType: "audio/mpeg", Size: 1024}},
+			},
+		})
+		require.NoError(t, fmtErr, tc.format)
+		fmtResp, fmtUpErr, fmtCallErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions", State: fmtReq.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"choices":[{"message":{"content":"你好世界","annotations":[{"type":"audio_info","language":"zh","duration":12.4}]}}]}`))
+		require.NoError(t, fmtCallErr, tc.format)
+		require.Nil(t, fmtUpErr, tc.format)
+		assert.Equal(t, tc.wantCT, fmtResp.ContentType, tc.format)
+		assert.Contains(t, string(fmtResp.Body), tc.wantSubstr, tc.format)
+	}
+
+	// 4. Task part: Tripo 3D submit + poll.
+	subCtx := map[string]any{
+		"baseUrl":       dsServer.URL,
+		"apiKey":        "sk-ds-test",
+		"model":         "tripo-h3.1",
+		"upstreamModel": "Tripo/Tripo-H3.1",
+		"requestBody":   map[string]any{"input": map[string]any{"prompt": "wooden chair"}},
+	}
+	status, subBody := executeDescriptorHTTP(t, dsServer.Client(), callPluginMap(t, plugin, "buildSubmitRequest", subCtx))
+	require.Equal(t, http.StatusOK, status)
+	parsed3D := callPluginMap(t, plugin, "parseSubmitResponse", subCtx, map[string]any{"status": status, "body": subBody})
+	assert.Equal(t, "tripo_task_7", parsed3D["taskId"])
+
+	qCtx := map[string]any{"baseUrl": dsServer.URL, "apiKey": "sk-ds-test", "taskId": "tripo_task_7"}
+	status, pollBody := executeDescriptorHTTP(t, dsServer.Client(), callPluginMap(t, plugin, "buildQueryRequest", qCtx))
+	require.Equal(t, http.StatusOK, status)
+	res3D := callPluginMap(t, plugin, "parseTaskResult", qCtx, pollBody)
+	assert.Equal(t, "SUCCESS", res3D["status"])
+	assert.Equal(t, "https://oss.example/chair.glb", res3D["url"])
+	usage3D := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "tripo-h3.1"}, res3D, pollBody)
+	assert.Equal(t, float64(1), usage3D["count"])
+}
+
+func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("shanhai-wan")
+	require.True(t, found)
+
+	var receivedSubmit map[string]any
+	var receivedIdempotencyKey string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/open/v1/videos/generations":
+			receivedIdempotencyKey = r.Header.Get("Idempotency-Key")
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, common.Unmarshal(raw, &receivedSubmit))
+			_, _ = w.Write([]byte(`{"id":"sh_vid_42"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/open/v1/videos/generations/sh_vid_42":
+			_, _ = w.Write([]byte(`{"id":"sh_vid_42","status":"succeeded","duration":8,"resolution":"720P","content":{"video_url":"https://cdn.shanhaix.com/out.mp4"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	submitCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "sh-secret",
+		"model":         "wan3.0-video",
+		"upstreamModel": "wan-3.0",
+		"requestBody": map[string]any{
+			"prompt":         "dragon soaring over clouds",
+			"duration":       10,
+			"resolution":     "1080p",
+			"ratio":          "16:9",
+			"first_frame":    "https://cdn.example/frame.png",
+			"generate_audio": true,
+		},
+	}
+	status, submitResp := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildSubmitRequest", submitCtx))
+	require.Equal(t, http.StatusOK, status)
+	assert.NotEmpty(t, receivedIdempotencyKey)
+	assert.Equal(t, "wan-3.0", receivedSubmit["model"])
+	assert.Equal(t, "10", receivedSubmit["duration"])
+	assert.Equal(t, "1080P", receivedSubmit["resolution"])
+	assert.Equal(t, "https://cdn.example/frame.png", receivedSubmit["firstFrame"])
+	assert.Equal(t, true, receivedSubmit["generateAudio"])
+
+	parsed := callPluginMap(t, plugin, "parseSubmitResponse", submitCtx, map[string]any{"status": status, "body": submitResp})
+	assert.Equal(t, "sh_vid_42", parsed["taskId"])
+
+	queryCtx := map[string]any{"baseUrl": server.URL + "/api/v3", "apiKey": "sh-secret", "taskId": "sh_vid_42"}
+	status, pollResp := executeDescriptorHTTP(t, server.Client(), callPluginMap(t, plugin, "buildQueryRequest", queryCtx))
+	require.Equal(t, http.StatusOK, status)
+	pollRes := callPluginMap(t, plugin, "parseTaskResult", queryCtx, pollResp)
+	assert.Equal(t, "SUCCESS", pollRes["status"])
+	assert.Equal(t, "https://cdn.shanhaix.com/out.mp4", pollRes["url"])
+
+	// duration: -1 reserves maximum allowed length (30s) and settles actual duration (8s).
+	reserved := callPluginMap(t, plugin, "extractUsage", map[string]any{"requestBody": map[string]any{"duration": -1, "resolution": "720p"}})
+	assert.Equal(t, float64(30), reserved["seconds"])
+	assert.Equal(t, "720P", reserved["resolution"])
+	settled := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "wan3.0-video"}, pollRes, pollResp)
+	assert.Equal(t, float64(8), settled["seconds"])
+	assert.Equal(t, "720P", settled["resolution"])
+
+	contentReq := callPluginMap(t, plugin, "buildContentRequest", map[string]any{
+		"artifactKey":   "video",
+		"data":          pollResp,
+		"clientRequest": map[string]any{"method": "GET"},
+	})
+	assert.Equal(t, "https://cdn.shanhaix.com/out.mp4", contentReq["url"])
+	assert.Equal(t, true, contentReq["credentialless"])
+
+	// Out-of-schema resolution and fractional duration must be rejected.
+	_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "sh-secret",
+		"model":       "wan3.0-video",
+		"requestBody": map[string]any{"prompt": "bad res", "resolution": "4K"},
+	})
+	require.Error(t, err)
+
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"baseUrl":     server.URL,
+		"apiKey":      "sh-secret",
+		"model":       "wan3.0-video",
+		"requestBody": map[string]any{"prompt": "fractional", "duration": 5.5},
+	})
+	require.Error(t, err)
+
+	// Reference video reserves maximum allowed duration (30s) in extractUsage.
+	refReserved := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"requestBody": map[string]any{"prompt": "edit clip", "duration": 5, "resolution": "720p", "refVideos": []any{"https://cdn.example/ref.mp4"}},
+	})
+	assert.Equal(t, float64(30), refReserved["seconds"])
+
+	// Terminal succeeded status without output URL must return UNKNOWN (never IN_PROGRESS).
+	missingURL := callPluginMap(t, plugin, "parseTaskResult", queryCtx, map[string]any{
+		"id": "sh_vid_42", "status": "succeeded",
+	})
+	assert.Equal(t, "UNKNOWN", missingURL["status"])
+	assert.Contains(t, missingURL["reason"], "without output url")
+}

@@ -650,6 +650,13 @@ export function convertStreamEvent(ctx, input) {
 		`{"body":"x","contentType":"a\r\nb"}`: "contentType is invalid",
 		`{}`:                                  "body is required",
 		`{"body":"x","extra":1}`:              `unknown member "extra"`,
+		`{"body":"x","headers":{"Content-Type":"text/plain"}}`:   "not allowed",
+		`{"body":"x","headers":{"Set-Cookie":"a=1"}}`:            "not allowed",
+		`{"body":"x","headers":{"Transfer-Encoding":"chunked"}}`: "not allowed",
+		`{"body":"x","headers":{"Bad\r\nHeader":"1"}}`:           "invalid",
+		`{"body":"x","headers":{"X-Test":"bad\r\nval"}}`:         "invalid",
+		`{"body":"x","headers":{"X-Test":1}}`:                    "must be a string",
+		`{"next":{"path":"/p"},"headers":{"X-Test":"1"}}`:        "with next has no headers",
 	} {
 		_, _, err := plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(result))
 		require.ErrorContains(t, err, want, result)
@@ -657,6 +664,18 @@ export function convertStreamEvent(ctx, input) {
 	reply, _, err = plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(`{"body":"x","contentType":"text/plain"}`))
 	require.NoError(t, err)
 	assert.Equal(t, ConvertedResponse{Body: []byte("x"), ContentType: "text/plain"}, reply)
+
+	reply, _, err = plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(`{"body":"x","contentType":"text/plain","headers":{}}`))
+	require.NoError(t, err)
+	assert.Equal(t, ConvertedResponse{Body: []byte("x"), ContentType: "text/plain"}, reply)
+
+	reply, _, err = plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(`{"bodyBase64":"eA==","contentType":"audio/mpeg","headers":{"X-New-API-TTS-Billable-Chars":"42"}}`))
+	require.NoError(t, err)
+	assert.Equal(t, ConvertedResponse{
+		Body:        []byte("x"),
+		ContentType: "audio/mpeg",
+		Headers:     map[string]string{"X-New-API-TTS-Billable-Chars": "42"},
+	}, reply)
 
 	events, state, upstreamErr, err := plugin.CallConvertStreamEvent(ctx, HookContext{BaseURL: "b", Path: "/p"}, &StreamEvent{Event: "delta", Data: "hi"}, false)
 	require.NoError(t, err)

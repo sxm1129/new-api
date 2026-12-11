@@ -43,7 +43,7 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 	})
 
 	t.Run("selects image and video usage profiles for every declared model", func(t *testing.T) {
-		require.Len(t, plugin.Meta.UsageProfiles, 9)
+		require.Len(t, plugin.Meta.UsageProfiles, 10)
 		covered := make(map[string]bool)
 		for _, profile := range plugin.Meta.UsageProfiles {
 			for _, name := range profile.Models {
@@ -71,6 +71,14 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
 				assert.Equal(t, []string{"720P", "1080P"}, schema["resolution"].Enum, name)
 				assert.Equal(t, "boolean", schema["audio"].Type, name)
+			case name == "happywan-prime":
+				assert.ElementsMatch(t, []string{"seconds", "resolution", "input_video_seconds"}, keysOf(schema), name)
+				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
+				assert.Equal(t, []string{"480P", "720P", "1080P"}, schema["resolution"].Enum, name)
+				assert.Equal(t, "number", schema["input_video_seconds"].Type, name)
+				assert.Equal(t, "second", schema["input_video_seconds"].Unit, name)
+				assert.Equal(t, "Input video unit price", schema["input_video_seconds"].Description["en"], name)
+				assert.Equal(t, "输入视频单价", schema["input_video_seconds"].Description["zh"], name)
 			default:
 				assert.ElementsMatch(t, []string{"seconds", "resolution"}, keysOf(schema), name)
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
@@ -366,11 +374,22 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 	}{
 		{"wan3.0-video", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan3.0-video-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happywan", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happywan-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happyhorse-1.0-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
+		{"happyhorse-1.0-i2v", map[string]any{"prompt": "a cat", "media": []any{map[string]any{"type": "first_frame", "url": "https://cdn.example/first.png"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
+		{"happyhorse-1.0-r2v", map[string]any{"prompt": "a cat", "media": []any{map[string]any{"type": "reference_image", "url": "https://cdn.example/ref.png"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
+		{"happyhorse-1.0-video-edit", map[string]any{"prompt": "restyle", "media": []any{map[string]any{"type": "video", "url": "https://cdn.example/src.mp4"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
+		{"happyhorse-1.1-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "16:9", "video-generation", 5},
+		{"happyhorse-1.1-i2v", map[string]any{"prompt": "a cat", "media": []any{map[string]any{"type": "first_frame", "url": "https://cdn.example/first.png"}}}, "1080P", []string{"480P", "720P", "1080P"}, "", "", "video-generation", 5},
+		{"happyhorse-1.1-r2v", map[string]any{"prompt": "a cat", "media": []any{map[string]any{"type": "reference_image", "url": "https://cdn.example/ref.png"}}}, "1080P", []string{"480P", "720P", "1080P"}, "", "", "video-generation", 5},
 		{"wan2.7-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-04-25", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-06-12", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-i2v", map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": "https://cdn.example/first.png"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
 		{"wan2.7-i2v-2026-04-25", map[string]any{"media": []any{map[string]any{"type": "first_clip", "url": "https://cdn.example/first.mp4"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
+		{"wan2.7-r2v", map[string]any{"prompt": "a cat", "media": []any{map[string]any{"type": "reference_video", "url": "https://cdn.example/ref.mp4"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
+		{"wan2.7-videoedit", map[string]any{"prompt": "restyle", "media": []any{map[string]any{"type": "video", "url": "https://cdn.example/src.mp4"}}}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
 		{"wan2.6-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "1920*1080", "", "video-generation", 5},
 		{"wan2.6-t2v-us", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "1920*1080", "", "video-generation", 5},
 		{"wan2.6-i2v", map[string]any{"img_url": "https://cdn.example/first.png"}, "1080P", []string{"720P", "1080P"}, "", "", "video-generation", 5},
@@ -402,6 +421,9 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 			wantFacts := map[string]any{"seconds": tc.seconds, "resolution": tc.resolution}
 			if tc.model == "wan2.6-i2v-flash" {
 				wantFacts["audio"] = true // priced separately for silent output; defaults to audio
+			}
+			if tc.model == "happywan-prime" {
+				wantFacts["input_video_seconds"] = float64(0)
 			}
 			assert.Equal(t, wantFacts, facts)
 			assert.Equal(t, tc.input, body["input"])
@@ -552,7 +574,13 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 		invalid []any
 	}{
 		{"wan3.0-video", []int{-1, 2, 30}, []any{0, 1, 31, 2.5}},
+		{"happywan", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
+		{"happywan-prime", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
+		{"happyhorse-1.0-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
+		{"happyhorse-1.1-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
 		{"wan2.7-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
+		{"wan2.7-r2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
+		{"wan2.7-videoedit", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
 		{"wan2.6-i2v", []int{2, 15}, []any{1, 16}},
 		{"wan2.6-t2v-us", []int{5, 10, 15}, []any{2, 6, 16}},
 		{"wan2.5-t2v-preview", []int{5, 10}, []any{6, 15}},
@@ -565,6 +593,9 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 			request := map[string]any{"model": tc.model, "prompt": "a cat", "image": "https://cdn.example/first.png"}
 			if tc.model == "wan2.2-s2v" {
 				request["audio_url"] = "https://cdn.example/audio.mp3"
+			}
+			if tc.model == "wan2.7-videoedit" {
+				request["video_url"] = "https://cdn.example/src.mp4"
 			}
 			ctx := map[string]any{"requestBody": request, "upstreamModel": tc.model}
 			for _, duration := range tc.valid {
@@ -599,6 +630,23 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 	body, facts, _ = submitAlibabaRequest(t, plugin, "wan3.0-video", decoded)
 	assert.Equal(t, float64(-1), body["parameters"].(map[string]any)["duration"])
 	assert.Equal(t, float64(30), facts["seconds"])
+
+	// HappyWan family reads profile.maxDuration (45s) for duration -1 instead of hardcoded 30s.
+	for _, hwModel := range []string{"happywan", "happywan-prime"} {
+		hwReq := map[string]any{"model": hwModel, "prompt": "a cat", "seconds": -1, "resolution": "480P"}
+		val, callErr := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": hwModel, "body": map[string]any{"kind": "json", "value": hwReq},
+		})
+		require.NoError(t, callErr, hwModel)
+		hwDecoded := alibabaObject(t, val)["requestBody"].(map[string]any)
+		hwBody, hwFacts, _ := submitAlibabaRequest(t, plugin, hwModel, hwDecoded)
+		assert.Equal(t, float64(-1), hwBody["parameters"].(map[string]any)["duration"], hwModel)
+		wantFacts := map[string]any{"seconds": float64(45), "resolution": "480P"}
+		if hwModel == "happywan-prime" {
+			wantFacts["input_video_seconds"] = float64(0)
+		}
+		assert.Equal(t, wantFacts, hwFacts, hwModel)
+	}
 }
 
 func TestAlibabaWanMediaInputs(t *testing.T) {
@@ -621,6 +669,13 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"2.7 continuation counts total duration", "wan2.7-i2v", map[string]any{"duration": 15, "metadata": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "last_frame", "url": last}}}}}, map[string]any{"media": []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "last_frame", "url": last}}}, 15},
 		{"Wan3 reference video reserves input and output", "wan3.0-video", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, 30},
 		{"Wan3 frame pair", "wan3.0-video-prime", map[string]any{"images": []string{first, last}, "audio": false}, map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "last_frame", "url": last}}}, 5},
+		{"HappyWan multimodal references reserve maxDuration", "happywan", map[string]any{"prompt": "dance", "duration": 5, "reference_images": []string{first}, "reference_videos": []string{clip}, "reference_audios": []string{audio}}, map[string]any{"prompt": "dance", "media": []any{map[string]any{"type": "reference_image", "url": first}, map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, 45},
+		{"HappyWan-Prime separates requested output seconds from max input video reserve", "happywan-prime", map[string]any{"prompt": "dance", "duration": 5, "reference_videos": []string{clip}}, map[string]any{"prompt": "dance", "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 5},
+		{"HappyHorse 1.1 i2v keeps single first_frame", "happyhorse-1.1-i2v", map[string]any{"prompt": "run", "images": []string{first, last}}, map[string]any{"prompt": "run", "media": []any{map[string]any{"type": "first_frame", "url": first}}}, 5},
+		{"HappyHorse 1.1 r2v assembles reference_image", "happyhorse-1.1-r2v", map[string]any{"prompt": "style", "reference_images": []string{first, last}, "ratio": "1:1"}, map[string]any{"prompt": "style", "media": []any{map[string]any{"type": "reference_image", "url": first}, map[string]any{"type": "reference_image", "url": last}}}, 5},
+		{"Wan 2.7 r2v assembles reference image and reference video", "wan2.7-r2v", map[string]any{"prompt": "follow", "reference_images": []string{first}, "video_url": clip}, map[string]any{"prompt": "follow", "media": []any{map[string]any{"type": "reference_image", "url": first}, map[string]any{"type": "reference_video", "url": clip}}}, 5},
+		{"HappyHorse 1.0 video-edit assembles video and reference_image", "happyhorse-1.0-video-edit", map[string]any{"prompt": "aurora", "video_url": clip, "reference_images": []string{first}}, map[string]any{"prompt": "aurora", "media": []any{map[string]any{"type": "video", "url": clip}, map[string]any{"type": "reference_image", "url": first}}}, 5},
+		{"Wan 2.7 videoedit assembles source video", "wan2.7-videoedit", map[string]any{"prompt": "restyle", "video_url": clip}, map[string]any{"prompt": "restyle", "media": []any{map[string]any{"type": "video", "url": clip}}}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := maps.Clone(tc.request)
@@ -628,8 +683,14 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 			body, facts, _ := submitAlibabaRequest(t, plugin, tc.model, request)
 			assert.Equal(t, tc.input, body["input"])
 			assert.Equal(t, tc.seconds, facts["seconds"])
+			if tc.model == "happywan-prime" {
+				assert.Equal(t, float64(45), facts["input_video_seconds"])
+			}
 			if request["audio"] == false {
 				assert.Equal(t, false, body["parameters"].(map[string]any)["audio"])
+			}
+			if ratio, ok := request["ratio"]; ok {
+				assert.Equal(t, ratio, body["parameters"].(map[string]any)["ratio"])
 			}
 		})
 	}
@@ -643,10 +704,15 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"continuation with driving audio", "wan2.7-i2v", []any{map[string]any{"type": "first_clip", "url": clip}, map[string]any{"type": "driving_audio", "url": audio}}},
 		{"mixed frames and references", "wan3.0-video", []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "reference_video", "url": clip}}},
 		{"unknown media type", "wan3.0-video", []any{map[string]any{"type": "first_clip", "url": clip}}},
+		{"HappyWan rejects file media type", "happywan", []any{map[string]any{"type": "file", "url": "https://cdn.example/doc.pdf"}}},
+		{"HappyHorse i2v rejects last_frame", "happyhorse-1.0-i2v", []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "last_frame", "url": last}}},
+		{"HappyHorse r2v rejects reference_video", "happyhorse-1.1-r2v", []any{map[string]any{"type": "reference_video", "url": clip}}},
+		{"Wan 2.7 r2v rejects first_frame alone", "wan2.7-r2v", []any{map[string]any{"type": "first_frame", "url": first}}},
+		{"Wan 2.7 videoedit rejects missing video", "wan2.7-videoedit", []any{map[string]any{"type": "reference_image", "url": first}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"requestBody": map[string]any{
-				"model": tc.model, "metadata": map[string]any{"input": map[string]any{"media": tc.media}},
+				"model": tc.model, "prompt": "a cat", "metadata": map[string]any{"input": map[string]any{"media": tc.media}},
 			}})
 			require.Error(t, err)
 		})
@@ -665,6 +731,17 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		{"Wan3 input plus output", "wan3.0-video", map[string]any{"input_video_duration": 4.25, "output_video_duration": 6.5, "duration": 6.5, "SR": 720}, map[string]any{"seconds": 10.75, "resolution": "720P"}},
 		{"Wan3 without reference video", "wan3.0-video-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 8, "SR": 1080}, map[string]any{"seconds": float64(8), "resolution": "1080P"}},
 		{"Wan3 missing input duration preserves reserved seconds", "wan3.0-video", map[string]any{"output_video_duration": 6, "SR": 720}, map[string]any{"resolution": "720P"}},
+		{"HappyWan input plus output", "happywan", map[string]any{"input_video_duration": 6.5, "output_video_duration": 12.5, "SR": 720}, map[string]any{"seconds": float64(19), "resolution": "720P"}},
+		{"HappyWan-Prime without reference video", "happywan-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 20, "SR": 1080}, map[string]any{"seconds": float64(20), "input_video_seconds": float64(0), "resolution": "1080P"}},
+		{"HappyWan-Prime separates input and output seconds", "happywan-prime", map[string]any{"input_video_duration": 10, "output_video_duration": 15, "SR": 720}, map[string]any{"seconds": float64(15), "input_video_seconds": float64(10), "resolution": "720P"}},
+		{"HappyWan-Prime missing input preserves reservation", "happywan-prime", map[string]any{"output_video_duration": 15, "SR": 720}, map[string]any{"resolution": "720P"}},
+		{"HappyWan-Prime zero output preserves reservation", "happywan-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 0, "SR": 720}, map[string]any{"resolution": "720P"}},
+		{"HappyWan-Prime negative input rejected by host", "happywan-prime", map[string]any{"input_video_duration": -3, "output_video_duration": 10}, nil},
+		{"HappyWan missing input duration preserves reserved seconds", "happywan", map[string]any{"output_video_duration": 10, "SR": 480}, map[string]any{"resolution": "480P"}},
+		{"HappyWan negative input cannot reduce charge", "happywan", map[string]any{"input_video_duration": -3, "output_video_duration": 10}, nil},
+		{"HappyHorse 1.1 r2v settles actual duration", "happyhorse-1.1-r2v", map[string]any{"duration": 8, "SR": 480}, map[string]any{"seconds": float64(8), "resolution": "480P"}},
+		{"Wan 2.7 r2v settles actual duration", "wan2.7-r2v", map[string]any{"duration": 7, "SR": 1080}, map[string]any{"seconds": float64(7), "resolution": "1080P"}},
+		{"Wan 2.7 videoedit settles actual duration", "wan2.7-videoedit", map[string]any{"duration": 5, "SR": 720}, map[string]any{"seconds": float64(5), "resolution": "720P"}},
 		{"2.7 continuation uses total duration", "wan2.7-i2v", map[string]any{"duration": 15, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(15), "resolution": "1080P"}},
 		{"flash silent output settles as silent", "wan2.6-i2v-flash", map[string]any{"duration": 5, "SR": 720, "audio": false}, map[string]any{"seconds": float64(5), "resolution": "720P", "audio": false}},
 		{"flash without audio flag keeps the estimate", "wan2.6-i2v-flash", map[string]any{"duration": 5, "SR": 1080}, map[string]any{"seconds": float64(5), "resolution": "1080P"}},

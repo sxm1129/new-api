@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,9 +87,33 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 
 func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, error) {
 	audioRequest := &dto.AudioRequest{}
-	err := common.UnmarshalBodyReusableNoCopy(c, audioRequest)
-	if err != nil {
-		return nil, err
+	if relayMode == relayconstant.RelayModeAudioSpeech &&
+		c != nil && c.Request != nil &&
+		strings.Contains(strings.ToLower(c.Request.Header.Get("Content-Type")), "multipart/form-data") {
+		form, err := common.ParseMultipartFormReusable(c)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse audio speech form request: %w", err)
+		}
+		defer form.RemoveAll()
+		formData := url.Values(form.Value)
+		audioRequest.Model = formData.Get("model")
+		audioRequest.Input = cmp.Or(formData.Get("input"), formData.Get("text"))
+		audioRequest.Voice = formData.Get("voice")
+		audioRequest.ResponseFormat = formData.Get("response_format")
+		audioRequest.Instructions = formData.Get("instructions")
+		audioRequest.StreamFormat = formData.Get("stream_format")
+		if speedValue := strings.TrimSpace(formData.Get("speed")); speedValue != "" {
+			speed, err := strconv.ParseFloat(speedValue, 64)
+			if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) {
+				return nil, fmt.Errorf("invalid speed value: %q", speedValue)
+			}
+			audioRequest.Speed = &speed
+		}
+	} else {
+		err := common.UnmarshalBodyReusableNoCopy(c, audioRequest)
+		if err != nil {
+			return nil, err
+		}
 	}
 	switch relayMode {
 	case relayconstant.RelayModeAudioSpeech:

@@ -255,3 +255,147 @@ func TestOpenaiAdaptorMaaSMaxTokensAndAudioHandlers(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyUsagePostProcessingOpenAIAndNewAPICachedTokens(t *testing.T) {
+	tests := []struct {
+		name        string
+		channelType int
+		usage       dto.Usage
+		body        string
+		wantCached  int
+	}{
+		{
+			name:        "newapi extracts prompt_cache_hit_tokens from struct",
+			channelType: constant.ChannelTypeNewAPI,
+			usage:       dto.Usage{PromptCacheHitTokens: 120},
+			wantCached:  120,
+		},
+		{
+			name:        "newapi extracts input_tokens_details cached_tokens",
+			channelType: constant.ChannelTypeNewAPI,
+			usage:       dto.Usage{InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 256}},
+			wantCached:  256,
+		},
+		{
+			name:        "openai extracts flat usage.cached_tokens from body",
+			channelType: constant.ChannelTypeOpenAI,
+			body:        `{"usage":{"prompt_tokens":500,"cached_tokens":300}}`,
+			wantCached:  300,
+		},
+		{
+			name:        "openai preserves llama.cpp timings.cache_n fallback",
+			channelType: constant.ChannelTypeOpenAI,
+			body:        `{"usage":{"prompt_tokens":500},"timings":{"cache_n":42}}`,
+			wantCached:  42,
+		},
+		{
+			name:        "existing prompt_tokens_details.cached_tokens is never overwritten",
+			channelType: constant.ChannelTypeNewAPI,
+			usage: dto.Usage{
+				PromptTokensDetails:  dto.InputTokenDetails{CachedTokens: 99},
+				PromptCacheHitTokens: 500,
+			},
+			wantCached: 99,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tt.channelType},
+			}
+			u := tt.usage
+			applyUsagePostProcessing(info, &u, []byte(tt.body))
+			assert.Equal(t, tt.wantCached, u.PromptTokensDetails.CachedTokens)
+		})
+	}
+}
+
+func TestOpenaiAudioDurationAndFormatInference(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("TTS infers pcm format from Content-Type when ResponseFormat is empty", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeAudioSpeech,
+			Request:   &dto.AudioRequest{Model: "tts-1", Input: "hello"},
+		}
+		info.SetEstimatePromptTokens(5)
+		// 48000 bytes of 24kHz 16-bit mono PCM = 1 second -> ceil(1)/60*1000 = 17 tokens
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"audio/pcm; rate=24000"}},
+			Body:       io.NopCloser(bytes.NewReader(make([]byte, 48000))),
+		}
+
+		usage, apiErr := OpenaiTTSHandler(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 17, usage.CompletionTokens)
+		assert.Equal(t, 22, usage.TotalTokens)
+	})
+
+	t.Run("TTS falls back to counting AudioRequest input when CountToken=false", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeAudioSpeech,
+			RelayFormat: types.RelayFormatOpenAIAudio,
+			Request:     &dto.AudioRequest{Model: "indextts-2.5", Input: "hello voice clone"},
+		}
+		info.SetEstimatePromptTokens(0)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"audio/pcm; rate=24000"}},
+			Body:       io.NopCloser(bytes.NewReader(make([]byte, 48000))),
+		}
+
+		usage, apiErr := OpenaiTTSHandler(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 17, usage.PromptTokens)
+		assert.Equal(t, 17, usage.CompletionTokens)
+		assert.Equal(t, 34, usage.TotalTokens)
+	})
+
+	t.Run("STT converts usage.type=duration seconds to tokens when CountToken=false", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+		info.SetEstimatePromptTokens(0)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"text":"hello","usage":{"type":"duration","seconds":18.75}}`)),
+		}
+
+		apiErr, usage := OpenaiSTTHandler(c, resp, info, "json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 317, usage.PromptTokens)
+		assert.Equal(t, 317, usage.TotalTokens)
+	})
+
+	t.Run("STT saturates oversized usage.seconds without overflow", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"text":"hello","usage":{"type":"duration","seconds":1e18}}`)),
+		}
+
+		apiErr, usage := OpenaiSTTHandler(c, resp, info, "json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, common.MaxQuota, usage.PromptTokens)
+		require.NotNil(t, info.QuotaClamp)
+		assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+	})
+}

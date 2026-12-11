@@ -54,7 +54,8 @@ func Distribute() func(c *gin.Context) {
 			modelRequest.Model = maasUpstreamModel
 		}
 		_, pinned, _ := constraints.ResolvedPin()
-		if !pinned {
+		volcAssetPinned := constraints.HasPinSource(taskdto.PinSourceVolcAsset)
+		if !pinned || volcAssetPinned {
 			// Select a channel for the user
 			// check token model mapping
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
@@ -551,7 +552,11 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/audio") {
 		relayMode := relayconstant.RelayModeAudioSpeech
 		if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/speech") {
-
+			if modelRequest.Model == "" && slices.Contains([]string{gin.MIMEPOSTForm, gin.MIMEMultipartPOSTForm}, c.ContentType()) {
+				if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
+					modelRequest.Model = req.Model
+				}
+			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "tts-1")
 		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
 			// 先尝试从请求读取
