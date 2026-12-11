@@ -643,6 +643,31 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
+
+	// 11. Multipart /v1/videos parses boolean string flags cleanly instead of rejecting "true"/"false".
+	mpVidVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"harbor"}, "duration": {"5"}, "resolution": {"720p"}, "generate_audio": {"false"}},
+			"files":  []any{},
+		},
+	})
+	require.NoError(t, err)
+	mpVidBytes, err := common.Marshal(mpVidVal)
+	require.NoError(t, err)
+	var mpVidDecoded map[string]any
+	require.NoError(t, common.Unmarshal(mpVidBytes, &mpVidDecoded))
+	mpVidDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "k360-test",
+		"model":         "wan3.0-video",
+		"upstreamModel": "alibaba/wan3.0-video",
+		"requestBody":   mpVidDecoded["requestBody"],
+	})
+	mpVidExtra := mpVidDesc["body"].(map[string]any)["extra_body"].(map[string]any)
+	mpVidParams := mpVidExtra["parameters"].(map[string]any)
+	assert.Equal(t, false, mpVidParams["audio"])
 }
 
 func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
@@ -983,21 +1008,61 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 	assert.Equal(t, "audio/mpeg", ttsFinal.ContentType)
 	assert.Equal(t, audioBytes, ttsFinal.Body)
 
-	// 2b. Chained audioUrl SSRF guard rejects non-HTTPS and non-Aliyun-OSS hosts.
+	// 2b. HTTP Aliyun OSS audio URLs (default or :80) are accepted and upgraded to HTTPS; signRequest omits Authorization.
+	for _, tc := range []struct {
+		name  string
+		inURL string
+		want  string
+	}{
+		{
+			name:  "http default port upgraded to https",
+			inURL: "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3?Signature=abc",
+			want:  allowedOSSAudioURL,
+		},
+		{
+			name:  "http explicit port 80 upgraded and stripped",
+			inURL: "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:80/audio.mp3?Signature=abc",
+			want:  allowedOSSAudioURL,
+		},
+		{
+			name:  "https explicit port 443 normalized",
+			inURL: "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:443/audio.mp3?Signature=abc",
+			want:  allowedOSSAudioURL,
+		},
+	} {
+		upgraded, upErr, callErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: ttsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"data":"","url":"`+tc.inURL+`"}}}`))
+		require.NoError(t, callErr, tc.name)
+		require.Nil(t, upErr, tc.name)
+		require.NotNil(t, upgraded.Next, tc.name)
+		assert.Equal(t, tc.want, upgraded.Next.URL, tc.name)
+
+		prodSign, signErr := plugin.CallSignRequest(t.Context(), jsplugin.CredentialContext{BaseURL: "https://dashscope.aliyuncs.com", APIKey: "sk-ds-prod"}, http.MethodGet, upgraded.Next.URL, nil, "")
+		require.NoError(t, signErr, tc.name)
+		assert.Empty(t, prodSign.Headers, tc.name)
+	}
+
+	// 2c. Chained audioUrl SSRF guard rejects non-Aliyun-OSS hosts, IP literals, non-standard ports, credentials, and other schemes.
 	for _, badURL := range []string{
-		"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3",
+		"http://127.0.0.1/audio.mp3",
 		"https://169.254.169.254/latest/meta-data",
-		"https://evil.example.com/audio.mp3",
+		"http://evil.com/audio.mp3",
+		"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:8080/audio.mp3",
+		"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:443/audio.mp3",
+		"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:80/audio.mp3",
 		"https://aliyuncs.com.evil.com/audio.mp3",
-		"https://user:pass@dashscope-result.oss-cn-beijing.aliyuncs.com/audio.mp3",
+		"https://user:pass@dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3",
+		"file:///etc/passwd",
+		`https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com\\@evil.com/audio.mp3`,
 	} {
 		_, ssrfErr, callErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: ttsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+badURL+`"}}}`))
 		require.NoError(t, callErr, badURL)
 		require.NotNil(t, ssrfErr, badURL)
 		assert.Equal(t, http.StatusBadGateway, ssrfErr.Status, badURL)
+		assert.Contains(t, ssrfErr.Message, "disallowed audio download URL", badURL)
 	}
 
-	// 2c. qwen-audio-3.1-tts-plus propagates X-New-API-TTS-Billable-Chars from usage.characters and CJK-weighted fallback.
+	// 2d. qwen-audio-3.1-tts-plus propagates X-New-API-TTS-Billable-Chars from usage.characters and CJK-weighted fallback,
+	// including live DashScope payload shape (audio.data == "", http:// audio.url, audio/x-wav download response).
 	qwenTtsFirst, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech"}, jsplugin.ConvertInput{
 		Path:  "/v1/audio/speech",
 		Model: "qwen-audio-3.1-tts-plus",
@@ -1005,22 +1070,29 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	qwenNextExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+allowedOSSAudioURL+`"}},"usage":{"characters":42}}`))
+	qwenNextExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"data":"","url":"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/prod/qwen3-tts/out.wav?Signature=abc"}},"usage":{"characters":42}}`))
 	require.NoError(t, err)
 	require.Nil(t, upErr)
 	require.NotNil(t, qwenNextExplicit.Next)
+	assert.Equal(t, "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/prod/qwen3-tts/out.wav?Signature=abc", qwenNextExplicit.Next.URL)
 
-	qwenFinalExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextExplicit.State}, http.StatusOK, map[string]string{"Content-Type": "audio/mpeg"}, audioBytes)
+	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+	qwenFinalExplicit, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextExplicit.State}, http.StatusOK, map[string]string{"Content-Type": "audio/x-wav"}, wavBytes)
 	require.NoError(t, err)
 	require.Nil(t, upErr)
+	assert.Equal(t, "audio/x-wav", qwenFinalExplicit.ContentType)
+	assert.Equal(t, wavBytes, qwenFinalExplicit.Body)
 	assert.Equal(t, "42", qwenFinalExplicit.Headers["X-New-API-TTS-Billable-Chars"])
 
-	qwenNextFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"url":"`+allowedOSSAudioURL+`"}}}`))
+	qwenNextFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenTtsFirst.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"output":{"audio":{"data":"","url":"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3?Signature=abc"}}}`))
 	require.NoError(t, err)
 	require.Nil(t, upErr)
-	qwenFinalFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextFallback.State}, http.StatusOK, map[string]string{"Content-Type": "audio/mpeg"}, audioBytes)
+	require.NotNil(t, qwenNextFallback.Next)
+	assert.Equal(t, allowedOSSAudioURL, qwenNextFallback.Next.URL)
+	qwenFinalFallback, upErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech", State: qwenNextFallback.State}, http.StatusOK, map[string]string{"Content-Type": "audio/x-wav"}, wavBytes)
 	require.NoError(t, err)
 	require.Nil(t, upErr)
+	assert.Equal(t, "audio/x-wav", qwenFinalFallback.ContentType)
 	// "你好hi" (2*2 + 2) + instruction "快" (2) = 8 billable chars.
 	assert.Equal(t, "8", qwenFinalFallback.Headers["X-New-API-TTS-Billable-Chars"])
 
@@ -1230,4 +1302,27 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	})
 	assert.Equal(t, "UNKNOWN", missingURL["status"])
 	assert.Contains(t, missingURL["reason"], "without output url")
+
+	// Multipart /v1/videos parses generate_audio="false" as boolean false (never Boolean("false") === true).
+	mpShVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body": map[string]any{
+			"kind":   "multipart",
+			"fields": map[string][]string{"prompt": {"dragon"}, "duration": {"5"}, "resolution": {"720p"}, "generate_audio": {"false"}},
+			"files":  []any{},
+		},
+	})
+	require.NoError(t, err)
+	mpShBytes, err := common.Marshal(mpShVal)
+	require.NoError(t, err)
+	var mpShDecoded map[string]any
+	require.NoError(t, common.Unmarshal(mpShBytes, &mpShDecoded))
+	mpShDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "sh-secret",
+		"model":         "wan3.0-video",
+		"upstreamModel": "wan-3.0",
+		"requestBody":   mpShDecoded["requestBody"],
+	})
+	assert.Equal(t, false, mpShDesc["body"].(map[string]any)["generateAudio"])
 }

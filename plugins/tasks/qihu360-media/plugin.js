@@ -1421,6 +1421,28 @@ export const protocols = {
           if (fields[name].length > 1) throw new Error(name + " must be provided once");
           req[name] = fields[name][0];
         }
+        for (const boolKey of ["generate_audio", "prompt_extend", "enable_prompt_expansion", "watermark"]) {
+          if (req[boolKey] === undefined) continue;
+          const lower = trimmed(String(req[boolKey])).toLowerCase();
+          if (lower === "") delete req[boolKey];
+          else if (lower === "true") req[boolKey] = true;
+          else if (lower === "false") req[boolKey] = false;
+          else throw new Error("Invalid 360 video boolean flag: " + boolKey);
+        }
+        if (typeof req.audio === "string") {
+          const lowerAudio = req.audio.trim().toLowerCase();
+          if (lowerAudio === "") delete req.audio;
+          else if (lowerAudio === "true") req.audio = true;
+          else if (lowerAudio === "false") req.audio = false;
+        }
+        if (req.seed !== undefined) {
+          if (typeof req.seed === "string" && req.seed.trim() === "") delete req.seed;
+          else {
+            const parsedSeed = Number(req.seed);
+            if (!Number.isFinite(parsedSeed)) throw new Error("seed must be a valid number");
+            req.seed = parsedSeed;
+          }
+        }
         for (const file of ctx.body.files || []) {
           if (file.field === "input_reference" || file.field === "image") {
             const mimeType = trimmed(file.mimeType).toLowerCase();

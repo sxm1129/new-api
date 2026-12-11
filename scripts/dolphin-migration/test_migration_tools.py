@@ -1758,3 +1758,53 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
     assert by_name["dlp-chemcloud-domestic-t1-low"].priority > by_name["dlp-dashscope-t1-thirdparty"].priority
     assert by_name["dlp-dashscope-t1-thirdparty"].priority > by_name["dlp-logicuary-glm"].priority
     assert by_name["dlp-logicuary-glm"].priority > by_name["dlp-qihu360-text-t3-high"].priority
+
+    # Live smoke-test routing fix: deepseek-v4-* removed from dlp-volcengine-t1-low (closed Ark endpoints)
+    volc_t1 = by_name["dlp-volcengine-t1-low"]
+    assert "deepseek-v4-flash" not in volc_t1.models
+    assert "deepseek-v4-pro" not in volc_t1.models
+    assert "deepseek-v4-flash" not in volc_t1.model_mapping
+    assert "deepseek-v4-pro" not in volc_t1.model_mapping
+    assert volc_t1.models == [
+        "doubao-seedream-4.0",
+        "doubao-seedream-5.0",
+        "doubao-seedream-5.0-flash",
+        "doubao-seedream-5.0-pro",
+        "doubao-seedance-2.0-mini",
+    ]
+    assert {p.name for p in plans if "deepseek-v4-flash" in p.models} == {
+        "dlp-qihu360-text-t1-low",
+        "dlp-logicuary-deepseek",
+        "dlp-ant-deepseek",
+        "dlp-dashscope-t1-thirdparty",
+    }
+    assert {p.name for p in plans if "deepseek-v4-pro" in p.models} == {
+        "dlp-logicuary-deepseek",
+        "dlp-ant-deepseek",
+        "dlp-qihu360-text-t2-mid",
+        "dlp-dashscope-t1-thirdparty",
+    }
+
+    # Disabling dlp-ant-gemini (prod status=2 awaiting Covect stock) leaves 0 orphaned models
+    served_without_ant_gemini = {m for p in plans if p.name != "dlp-ant-gemini" for m in p.models}
+    assert set(ssot["models"].keys()) - served_without_ant_gemini == set()
+    for gem_model in by_name["dlp-ant-gemini"].models:
+        backups = {p.name for p in plans if p.name != "dlp-ant-gemini" and gem_model in p.models}
+        assert backups, f"{gem_model} must have at least one backup channel when dlp-ant-gemini is disabled"
+
+    # Global zero K-inversion invariant across all canonical models
+    routes_by_model: dict[str, list[ic.ChannelPlan]] = {}
+    for p in plans:
+        for mod in p.models:
+            routes_by_model.setdefault(mod, []).append(p)
+    for mod, routes in routes_by_model.items():
+        for i, a in enumerate(routes):
+            for b in routes[i + 1 :]:
+                assert not (a.priority > b.priority and a.cost_multiplier > b.cost_multiplier), (
+                    f"K-inversion on {mod}: {a.name}(P={a.priority},K={a.cost_multiplier}) vs "
+                    f"{b.name}(P={b.priority},K={b.cost_multiplier})"
+                )
+                assert not (b.priority > a.priority and b.cost_multiplier > a.cost_multiplier), (
+                    f"K-inversion on {mod}: {b.name}(P={b.priority},K={b.cost_multiplier}) vs "
+                    f"{a.name}(P={a.priority},K={a.cost_multiplier})"
+                )

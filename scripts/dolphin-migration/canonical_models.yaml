@@ -1182,6 +1182,10 @@ channels:
       doubao-seedance-2.5: doubao-seedance-2-5
 
   # 8. ant_gemini (Text ONLY; OpenAI(1) converts /v1beta/models/* cleanly; lacks gemini_native)
+  # PROD STATUS NOTE: Currently disabled (`status=2`) in production awaiting Covect upstream
+  # Gemini pool stock (`503 all groups exhausted`). All 3 models remain covered without orphans:
+  # `gemini-2.5-flash` & `gemini-2.5-pro` via `dlp-qihu360-gemini-t4-fallback`, and
+  # `gemini-3.5-flash` via `dlp-gemini-official` + `dlp-qihu360-gemini-t4-fallback`.
   - name: dlp-ant-gemini
     provider_code: ant_gemini
     type: 1
@@ -1966,6 +1970,10 @@ channels:
     model_mapping: {}
 
   # 23. volcengine (split into 2 mutually exclusive tiers)
+  # Note: `deepseek-v4-flash` (`deepseek-v4-flash-260425`) and `deepseek-v4-pro`
+  # (`deepseek-v4-pro-260425`) were removed from `dlp-volcengine-t1-low` after live smoke
+  # tests confirmed Ark returns HTTP 400 "endpoint is currently closed or temporarily unavailable".
+  # Both models remain served by 4 healthy providers at higher/equal priority.
   - name: dlp-volcengine-t1-low
     provider_code: volcengine
     type: 45
@@ -1975,18 +1983,14 @@ channels:
     cost_multiplier: 0.62
     weight: 100
     is_primary_balance_channel: true
-    remark: "VolcEngine Ark Tier 1 low-cost & Seedream 5.0/4.0 (34%-62% K / absolute)"
+    remark: "VolcEngine Ark Tier 1 Seedream 5.0/4.0 & Seedance 2.0-mini (62% K / absolute; deepseek-v4-* removed: Ark endpoint closed)"
     models:
-      - deepseek-v4-flash
-      - deepseek-v4-pro
       - doubao-seedream-4.0
       - doubao-seedream-5.0
       - doubao-seedream-5.0-flash
       - doubao-seedream-5.0-pro
       - doubao-seedance-2.0-mini
     model_mapping:
-      deepseek-v4-flash: deepseek-v4-flash-260425
-      deepseek-v4-pro: deepseek-v4-pro-260425
       doubao-seedream-4.0: doubao-seedream-4-0-250828
       doubao-seedream-5.0: doubao-seedream-5-0-260128
       doubao-seedream-5.0-flash: doubao-seedream-5-0-flash-260915

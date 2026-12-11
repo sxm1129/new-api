@@ -154,28 +154,44 @@ function estimateWeightedTtsChars(text, instruction) {
 }
 
 /**
- * Restricts chained audio download URLs to HTTPS URLs on DashScope / Aliyun OSS
+ * Validates and normalizes chained audio download URLs on DashScope / Aliyun OSS
  * host suffixes to prevent SSRF via untrusted upstream URLs.
+ * Accepts https:// (default or :443) and http:// (default or :80), rejects
+ * credentials, backslashes, IP literals, fragments, whitespace/control chars,
+ * non-standard ports, and disallowed schemes/domains, and upgrades validated
+ * http:// URLs (stripping :80) to https:// so OSS pre-signed downloads stay
+ * TLS-encrypted while preserving the Aliyun OSS signature.
  */
-function isAllowedDashScopeAudioUrl(rawUrl) {
+function normalizeAndValidateDashScopeAudioUrl(rawUrl) {
   const s = trimmed(rawUrl);
-  if (!s || s.indexOf("\\") >= 0) return false;
-  const match = /^https:\/\/([^/?#\s]+)(?:[/?#]|$)/i.exec(s);
-  if (!match) return false;
-  const authority = match[1];
-  if (!authority || authority.indexOf("@") >= 0) return false;
+  if (!s || s.indexOf("\\") >= 0 || /[\s\u0000-\u001F\u007F]/.test(s)) return "";
+  const match = /^(https?):\/\/([^/?#\s]+)([/?#].*)?$/i.exec(s);
+  if (!match) return "";
+  const scheme = match[1].toLowerCase();
+  const authority = match[2];
+  const rest = match[3] || "";
+  if (!authority || authority.indexOf("@") >= 0) return "";
+  if (rest.indexOf("#") >= 0) return "";
   let host = authority.toLowerCase();
-  if (host.charAt(0) === "[") return false;
-  const colon = host.lastIndexOf(":");
+  if (host.charAt(0) === "[") return "";
+  const colon = host.indexOf(":");
   if (colon >= 0) {
+    if (host.indexOf(":", colon + 1) >= 0) return "";
     const port = host.slice(colon + 1);
-    if (port !== "443") return false;
+    if (scheme === "https" && port !== "443") return "";
+    if (scheme === "http" && port !== "80") return "";
     host = host.slice(0, colon);
   }
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
-    return false;
+    return "";
   }
-  return host.endsWith(".aliyuncs.com") || host.endsWith(".dashscope.aliyuncs.com");
+  if (/^\d+(?:\.\d+)+$/.test(host)) {
+    return "";
+  }
+  if (!host.endsWith(".aliyuncs.com") && !host.endsWith(".dashscope.aliyuncs.com")) {
+    return "";
+  }
+  return "https://" + host + rest;
 }
 
 function formatSubtitleTimestamp(totalSeconds, separator) {
@@ -562,22 +578,13 @@ function convertTtsResponse(res, st) {
     return out;
   }
 
-  // Standard DashScope JSON envelope containing output.audio.url
+  // Standard DashScope JSON envelope containing output.audio.url (and optionally empty output.audio.data)
   const parsed = parseJsonBody(res && res.body);
   if (!parsed) {
     return { error: { status: 502, message: "Invalid DashScope TTS response payload" } };
   }
   const output = plainObject(parsed.output) || {};
   const audioObj = plainObject(output.audio) || {};
-  const audioUrl = trimmed(audioObj.url || output.audio_url || parsed.audio_url);
-  if (!audioUrl) {
-    const errMsg = trimmed(parsed.message || parsed.code) || "DashScope TTS response missing audio url";
-    return { error: { status: 502, message: errMsg } };
-  }
-  if (!isAllowedDashScopeAudioUrl(audioUrl)) {
-    return { error: { status: 502, message: "Upstream returned disallowed audio download URL" } };
-  }
-
   let billableChars = extractUpstreamBillableChars(parsed, output);
   if (billableChars <= 0 && st.isQwenAudio) {
     const fallbackChars = Number(st.fallbackChars || 0);
@@ -585,6 +592,25 @@ function convertTtsResponse(res, st) {
       billableChars = Math.min(fallbackChars, MAX_TTS_BILLABLE_CHARS);
     }
   }
+
+  const rawAudioUrl = trimmed(audioObj.url || output.audio_url || parsed.audio_url);
+  if (!rawAudioUrl) {
+    const inlineAudioB64 = trimmed(audioObj.data);
+    if (inlineAudioB64) {
+      const out = { bodyBase64: inlineAudioB64, contentType: fallbackCT };
+      if (billableChars > 0) {
+        out.headers = { "X-New-API-TTS-Billable-Chars": String(billableChars) };
+      }
+      return out;
+    }
+    const errMsg = trimmed(parsed.message || parsed.code) || "DashScope TTS response missing audio url";
+    return { error: { status: 502, message: errMsg } };
+  }
+  const audioUrl = normalizeAndValidateDashScopeAudioUrl(rawAudioUrl);
+  if (!audioUrl) {
+    return { error: { status: 502, message: "Upstream returned disallowed audio download URL" } };
+  }
+
   const nextState = {
     kind: "tts",
     step: "download",
