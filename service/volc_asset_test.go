@@ -525,14 +525,17 @@ func TestVolcAssetProxyTenantIsolationDefaultGroupTruncateShanhaiAndRollback(t *
 func TestDisableChannelCascadesLinkedDlpSplitTierSiblings(t *testing.T) {
 	db := setupVolcAssetTestDB(t)
 
-	tag := "dlp:chemcloud-domestic"
-	otherTag := "plain-group"
+	tag := "鲸彩"
+	otherTag := "360商中"
+	sharedKey := "sk-shared-supplier-key"
 	chPrimary := seedVolcAssetChannel(t, db, 201, "default", "gpt-5", 100, nil)
-	chSibling := seedVolcAssetChannel(t, db, 202, "default", "claude-opus-4.7", 90, nil)
-	chUnrelated := seedVolcAssetChannel(t, db, 203, "default", "gemini-2.5-pro", 80, nil)
+	chSiblingSameKey := seedVolcAssetChannel(t, db, 202, "default", "claude-opus-4.7", 90, nil)
+	chSiblingDiffKey := seedVolcAssetChannel(t, db, 203, "default", "gemini-2.5-pro", 85, nil)
+	chUnrelatedTagSameKey := seedVolcAssetChannel(t, db, 204, "default", "deepseek-v4", 80, nil)
 
-	require.NoError(t, db.Model(&model.Channel{}).Where("id IN ?", []int{chPrimary.Id, chSibling.Id}).Update("tag", tag).Error)
-	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", chUnrelated.Id).Update("tag", otherTag).Error)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id IN ?", []int{chPrimary.Id, chSiblingSameKey.Id}).Updates(map[string]any{"tag": tag, "key": sharedKey}).Error)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", chSiblingDiffKey.Id).Updates(map[string]any{"tag": tag, "key": "sk-independent-gemini-key"}).Error)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", chUnrelatedTagSameKey.Id).Updates(map[string]any{"tag": otherTag, "key": sharedKey}).Error)
 	model.InitChannelCache()
 
 	DisableChannel(types.ChannelError{
@@ -545,13 +548,97 @@ func TestDisableChannelCascadesLinkedDlpSplitTierSiblings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedPrimary.Status)
 
-	reloadedSibling, err := model.GetChannelById(chSibling.Id, false)
+	reloadedSameKey, err := model.GetChannelById(chSiblingSameKey.Id, false)
 	require.NoError(t, err)
-	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedSibling.Status)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedSameKey.Status)
 
-	reloadedUnrelated, err := model.GetChannelById(chUnrelated.Id, false)
+	// Same Chinese supplier tag with an independent physical API key must stay enabled.
+	reloadedDiffKey, err := model.GetChannelById(chSiblingDiffKey.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, reloadedDiffKey.Status)
+
+	// Different supplier tag must stay enabled even with matching key.
+	reloadedUnrelated, err := model.GetChannelById(chUnrelatedTagSameKey.Id, false)
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusEnabled, reloadedUnrelated.Status)
+
+	// Multi-key single-key failure (source stays enabled) must cascade ONLY to siblings containing that exact key.
+	weight := uint(100)
+	priority := int64(100)
+	autoBan := 1
+	multiTag := "芯化和云海外"
+	mkSource := &model.Channel{
+		Id:       210,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-mk-bad\nsk-mk-good",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "mk-source",
+		Models:   "gpt-5",
+		Group:    "default",
+		Tag:      &multiTag,
+		Priority: &priority,
+		Weight:   &weight,
+		AutoBan:  &autoBan,
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 2,
+		},
+	}
+	mkSiblingShared := &model.Channel{
+		Id:       211,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-mk-bad\nsk-mk-other",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "mk-sibling-shared",
+		Models:   "claude-opus-4.8",
+		Group:    "default",
+		Tag:      &multiTag,
+		Priority: &priority,
+		Weight:   &weight,
+		AutoBan:  &autoBan,
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 2,
+		},
+	}
+	mkSiblingDisjoint := &model.Channel{
+		Id:       212,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-mk-completely-different",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "mk-sibling-disjoint",
+		Models:   "gemini-2.5-pro",
+		Group:    "default",
+		Tag:      &multiTag,
+		Priority: &priority,
+		Weight:   &weight,
+		AutoBan:  &autoBan,
+	}
+	require.NoError(t, db.Create(mkSource).Error)
+	require.NoError(t, db.Create(mkSiblingShared).Error)
+	require.NoError(t, db.Create(mkSiblingDisjoint).Error)
+	model.InitChannelCache()
+
+	DisableChannel(types.ChannelError{
+		ChannelId:   mkSource.Id,
+		ChannelName: mkSource.Name,
+		UsingKey:    "sk-mk-bad",
+		AutoBan:     true,
+	}, "HTTP/1.1 401 invalid_api_key")
+
+	reloadedMKSource, err := model.GetChannelById(mkSource.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, reloadedMKSource.Status)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedMKSource.ChannelInfo.MultiKeyStatusList[0])
+
+	reloadedMKSiblingShared, err := model.GetChannelById(mkSiblingShared.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, reloadedMKSiblingShared.Status)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedMKSiblingShared.ChannelInfo.MultiKeyStatusList[0])
+
+	reloadedMKSiblingDisjoint, err := model.GetChannelById(mkSiblingDisjoint.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, reloadedMKSiblingDisjoint.Status)
 }
 
 func TestVolcAssetHardeningAuthSSRFUpsertSessionAndCleanup(t *testing.T) {

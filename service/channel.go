@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,13 +51,11 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 		if common.IsMasterNode && channel != nil {
 			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
 		}
-		if channel != nil && channel.Status != common.ChannelStatusEnabled {
+		if channel != nil && (channel.Status != common.ChannelStatusEnabled || (channel.ChannelInfo.IsMultiKey && strings.TrimSpace(channelError.UsingKey) != "")) {
 			disableLinkedSplitTierChannels(channel, channelError.UsingKey, reason)
 		}
 	}
 }
-
-const linkedSplitTierTagPrefix = "dlp:"
 
 var explicitAccountStatusCodeRe = regexp.MustCompile(`\b(?:status[_\s-]*code\s*[:=]\s*|status\s+code\s+|http(?:/[0-9.]+)?\s+)(?:401|402)\b`)
 
@@ -102,10 +101,17 @@ func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reas
 		return
 	}
 	tag := strings.TrimSpace(source.GetTag())
-	if !strings.HasPrefix(tag, linkedSplitTierTagPrefix) || !isAccountLevelDisableReason(reason) {
+	if tag == "" || !isAccountLevelDisableReason(reason) {
 		return
 	}
-	siblings, err := model.GetChannelsByTag(tag, false, false)
+	failedKey := strings.TrimSpace(usingKey)
+	if failedKey == "" && !source.ChannelInfo.IsMultiKey {
+		failedKey = strings.TrimSpace(source.Key)
+	}
+	if failedKey == "" {
+		return
+	}
+	siblings, err := model.GetChannelsByTag(tag, false, true)
 	if err != nil {
 		common.SysError(common.LogText("failed to list linked split-tier channels for tag %q triggered by channel #%d: %v", tag, source.Id, err))
 		return
@@ -118,9 +124,14 @@ func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reas
 		if sibling.AutoBan != nil && !sibling.GetAutoBan() {
 			continue
 		}
+		if !slices.ContainsFunc(sibling.GetKeys(), func(k string) bool {
+			return strings.TrimSpace(k) == failedKey
+		}) {
+			continue
+		}
 		siblingUsingKey := ""
 		if sibling.ChannelInfo.IsMultiKey {
-			siblingUsingKey = usingKey
+			siblingUsingKey = failedKey
 		}
 		if model.UpdateChannelStatus(sibling.Id, siblingUsingKey, common.ChannelStatusAutoDisabled, siblingReason) {
 			if closeWS, _ := shouldCloseActiveWebSocketsAfterDisable(sibling.Id); closeWS {

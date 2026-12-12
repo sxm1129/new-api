@@ -291,20 +291,31 @@ def test_ssot_validates_cleanly_and_matches_locked_contract() -> None:
         if "doubao-seed-2.1-lite" in p.models:
             assert p.group == "authorized,internal"
 
-    # Secondary sub-channels automatically set skip_balance_sync=True.
-    by_tag: dict[str, list[ic.ChannelPlan]] = {}
+    # Secondary sub-channels sharing the same physical provider_code automatically set skip_balance_sync=True.
+    by_provider: dict[str, list[ic.ChannelPlan]] = {}
     for p in plans:
-        by_tag.setdefault(p.tag, []).append(p)
-    for tag, sub in by_tag.items():
+        by_provider.setdefault(p.provider_code, []).append(p)
+    for provider_code, sub in by_provider.items():
         if len(sub) > 1:
             primaries = [p for p in sub if not p.settings.get("skip_balance_sync", False)]
             secondaries = [p for p in sub if p.settings.get("skip_balance_sync") is True]
-            assert len(primaries) == 1, f"tag {tag} must have exactly 1 primary balance channel"
+            assert len(primaries) == 1, f"provider {provider_code} must have exactly 1 primary balance channel"
             assert len(secondaries) == len(sub) - 1
+
+    # Merged Chinese supplier tags keep independent physical accounts synced.
+    distinct_tags = {p.tag for p in plans}
+    assert len(distinct_tags) == 16
+    assert all(not t.startswith("dlp:") for t in distinct_tags)
+    jingcai_plans = [p for p in plans if p.tag == "鲸彩"]
+    assert len(jingcai_plans) == 9
+    assert len([p for p in jingcai_plans if not p.settings.get("skip_balance_sync", False)]) == 8
+    logicuary_plans = [p for p in plans if p.tag == "Logicuary"]
+    assert len(logicuary_plans) == 3
+    assert all(not p.settings.get("skip_balance_sync", False) for p in logicuary_plans)
 
     # VolcAsset credentials exist ONLY on shanhai-seedance & volcengine-yutao and NEVER in settings/setting.
     volc_channels = [p.name for p in plans if p.volc_asset_payload is not None]
-    assert sorted(volc_channels) == ["dlp-shanhai-seedance", "dlp-volcengine-yutao"]
+    assert sorted(volc_channels) == ["山海Nova-Seedance专线", "火山引擎玉涛-Seedance"]
     for p in plans:
         assert "volc_asset" not in p.settings
         assert "secret_key" not in p.settings
@@ -1727,16 +1738,16 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
             assert not gem_models, f"NewAPI(60) channel {p.name} must not serve Gemini models: {gem_models}"
 
     # Gemini-only aggregators switched to OpenAI(1) keeping exact priorities
-    assert by_name["dlp-ant-gemini"].channel_type == ic.CHANNEL_TYPE_OPENAI
-    assert by_name["dlp-ant-gemini"].priority == 600
-    assert by_name["dlp-yunqi"].channel_type == ic.CHANNEL_TYPE_OPENAI
-    assert by_name["dlp-yunqi"].priority == 450
+    assert by_name["鲸彩-Gemini专线"].channel_type == ic.CHANNEL_TYPE_OPENAI
+    assert by_name["鲸彩-Gemini专线"].priority == 600
+    assert by_name["云启-Gemini"].channel_type == ic.CHANNEL_TYPE_OPENAI
+    assert by_name["云启-Gemini"].priority == 450
 
     # Mixed Claude+Gemini aggregators split cleanly: Claude on NewAPI(60), Gemini on OpenAI(1) with skip_balance_sync=True
     for claude_ch, gemini_ch, expected_tag in (
-        ("dlp-chemcloud-overseas-t2-claude", "dlp-chemcloud-overseas-t2-gemini", "dlp:chemcloud-overseas"),
-        ("dlp-qihu360-text-t3-high", "dlp-qihu360-gemini-t3-high", "dlp:qihu360"),
-        ("dlp-qihu360-text-t4-fallback", "dlp-qihu360-gemini-t4-fallback", "dlp:qihu360"),
+        ("芯化和云海外-Claude档", "芯化和云海外-Gemini档", "芯化和云海外"),
+        ("360商中-文本高价档", "360商中-Gemini高价档", "360商中"),
+        ("360商中-文本兜底档", "360商中-Gemini兜底档", "360商中"),
     ):
         assert by_name[claude_ch].channel_type == ic.CHANNEL_TYPE_NEWAPI
         assert by_name[gemini_ch].channel_type == ic.CHANNEL_TYPE_OPENAI
@@ -1746,21 +1757,21 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
         assert all(m.startswith("gemini-") for m in by_name[gemini_ch].models)
 
     # Inversion fix #1: doubao-seedance-2.0-mini (shanhai > ant-mini K=0.45 > yutao K=0.49 > volc-t1)
-    assert by_name["dlp-shanhai-seedance"].priority > by_name["dlp-ant-seedance-2.0-mini-rp"].priority
-    assert by_name["dlp-ant-seedance-2.0-mini-rp"].priority > by_name["dlp-volcengine-yutao"].priority
-    assert by_name["dlp-volcengine-yutao"].priority > by_name["dlp-volcengine-t1-low"].priority
-    assert by_name["dlp-ant-seedance-2.0-mini-rp"].settings.get("skip_balance_sync") is True
-    assert "doubao-seedance-2.0-mini" not in by_name["dlp-ant-seedance-2.0-fast-rp"].models
+    assert by_name["山海Nova-Seedance专线"].priority > by_name["鲸彩-Seedance2.0Mini专线"].priority
+    assert by_name["鲸彩-Seedance2.0Mini专线"].priority > by_name["火山引擎玉涛-Seedance"].priority
+    assert by_name["火山引擎玉涛-Seedance"].priority > by_name["火山引擎-低价档"].priority
+    assert by_name["鲸彩-Seedance2.0Mini专线"].settings.get("skip_balance_sync") is True
+    assert "doubao-seedance-2.0-mini" not in by_name["鲸彩-Seedance2.0Fast专线"].models
 
     # Inversion fix #2: glm-5.3-flash (chemcloud-t1 K=0.42 > dashscope-t1 K=0.64 > logicuary-glm K=0.67 > qihu360-t3 K=0.67)
-    assert "glm-5.3-flash" not in by_name["dlp-qihu360-text-t2-mid"].models
-    assert "glm-5.3-flash" in by_name["dlp-qihu360-text-t3-high"].models
-    assert by_name["dlp-chemcloud-domestic-t1-low"].priority > by_name["dlp-dashscope-t1-thirdparty"].priority
-    assert by_name["dlp-dashscope-t1-thirdparty"].priority > by_name["dlp-logicuary-glm"].priority
-    assert by_name["dlp-logicuary-glm"].priority > by_name["dlp-qihu360-text-t3-high"].priority
+    assert "glm-5.3-flash" not in by_name["360商中-文本中价档"].models
+    assert "glm-5.3-flash" in by_name["360商中-文本高价档"].models
+    assert by_name["芯化和云国内-低价档"].priority > by_name["阿里云百炼-三方模型档"].priority
+    assert by_name["阿里云百炼-三方模型档"].priority > by_name["Logicuary-智谱GLM"].priority
+    assert by_name["Logicuary-智谱GLM"].priority > by_name["360商中-文本高价档"].priority
 
     # Live smoke-test routing fix: deepseek-v4-* removed from dlp-volcengine-t1-low (closed Ark endpoints)
-    volc_t1 = by_name["dlp-volcengine-t1-low"]
+    volc_t1 = by_name["火山引擎-低价档"]
     assert "deepseek-v4-flash" not in volc_t1.models
     assert "deepseek-v4-pro" not in volc_t1.models
     assert "deepseek-v4-flash" not in volc_t1.model_mapping
@@ -1773,23 +1784,23 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
         "doubao-seedance-2.0-mini",
     ]
     assert {p.name for p in plans if "deepseek-v4-flash" in p.models} == {
-        "dlp-qihu360-text-t1-low",
-        "dlp-logicuary-deepseek",
-        "dlp-ant-deepseek",
-        "dlp-dashscope-t1-thirdparty",
+        "360商中-文本低价档",
+        "Logicuary-DeepSeek",
+        "鲸彩-DeepSeek专线",
+        "阿里云百炼-三方模型档",
     }
     assert {p.name for p in plans if "deepseek-v4-pro" in p.models} == {
-        "dlp-logicuary-deepseek",
-        "dlp-ant-deepseek",
-        "dlp-qihu360-text-t2-mid",
-        "dlp-dashscope-t1-thirdparty",
+        "Logicuary-DeepSeek",
+        "鲸彩-DeepSeek专线",
+        "360商中-文本中价档",
+        "阿里云百炼-三方模型档",
     }
 
     # Disabling dlp-ant-gemini (prod status=2 awaiting Covect stock) leaves 0 orphaned models
-    served_without_ant_gemini = {m for p in plans if p.name != "dlp-ant-gemini" for m in p.models}
+    served_without_ant_gemini = {m for p in plans if p.name != "鲸彩-Gemini专线" for m in p.models}
     assert set(ssot["models"].keys()) - served_without_ant_gemini == set()
-    for gem_model in by_name["dlp-ant-gemini"].models:
-        backups = {p.name for p in plans if p.name != "dlp-ant-gemini" and gem_model in p.models}
+    for gem_model in by_name["鲸彩-Gemini专线"].models:
+        backups = {p.name for p in plans if p.name != "鲸彩-Gemini专线" and gem_model in p.models}
         assert backups, f"{gem_model} must have at least one backup channel when dlp-ant-gemini is disabled"
 
     # Global zero K-inversion invariant across all canonical models

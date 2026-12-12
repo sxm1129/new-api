@@ -42,7 +42,7 @@
 --
 -- External Supplier Rate Table Schema (for exact finance-close `provider_model_unit_cost` join):
 --   supplier_cost_rates(
---     provider_tag TEXT,          -- e.g. 'dlp:qihu360'
+--     provider_tag TEXT,          -- e.g. '360商中'
 --     upstream_model_name TEXT,   -- e.g. 'deepseek/deepseek-v4-flash'
 --     input_usd_per_1m NUMERIC,
 --     output_usd_per_1m NUMERIC,

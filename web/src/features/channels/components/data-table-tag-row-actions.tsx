@@ -39,7 +39,7 @@ import type { Channel } from '../types'
 import { useChannels } from './channels-provider'
 
 interface DataTableTagRowActionsProps {
-  row: Row<Channel & { tag?: string }>
+  row: Pick<Row<Channel & { tag?: string }>, 'original'>
 }
 
 export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {

@@ -225,6 +225,7 @@ func GetAllChannels(c *gin.Context) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
+	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
 	statusParam := c.Query("status")
 	// statusFilter: -1 all, 1 enabled, 0 disabled (include auto & manual)
@@ -241,16 +242,30 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
+		taggedTotal, err := model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		if err != nil {
+			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
+			common.ApiErrorT(c, "Failed to count tags. Please try again later")
+			return
+		}
+		total = taggedTotal
+		hasUntagged := false
+		if includeUntagged {
+			hasUntagged, err = model.HasUntaggedChannels(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+			if err != nil {
+				common.SysError(common.LogText("failed to check untagged channels: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to count tags. Please try again later")
+				return
+			}
+			if hasUntagged {
+				total++
+			}
+		}
+
 		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
-			return
-		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
-		if err != nil {
-			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to count tags. Please try again later")
 			return
 		}
 		for _, tag := range tags {
@@ -267,6 +282,19 @@ func GetAllChannels(c *gin.Context) {
 				return
 			}
 			channelData = append(channelData, tagChannels...)
+		}
+		untaggedIdx := int(taggedTotal)
+		if hasUntagged && untaggedIdx >= pageInfo.GetStartIdx() && untaggedIdx < pageInfo.GetStartIdx()+pageInfo.GetPageSize() {
+			var untaggedChannels []*model.Channel
+			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag IS NULL OR tag = ''")).
+				Omit("key").
+				Find(&untaggedChannels).Error
+			if err != nil {
+				common.SysError(common.LogText("failed to get untagged channels: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
+				return
+			}
+			channelData = append(channelData, untaggedChannels...)
 		}
 	} else {
 		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
@@ -400,33 +428,11 @@ func SearchChannels(c *gin.Context) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
-	channelData := make([]*model.Channel, 0)
-	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		for _, tag := range tags {
-			if tag != nil && *tag != "" {
-				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
-					Omit("key").
-					Find(&tagChannels).Error
-				if err != nil {
-					common.ApiError(c, err)
-					return
-				}
-				channelData = append(channelData, tagChannels...)
-			}
-		}
-	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		channelData = channels
+	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
+	channelData, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	if statusFilter == common.ChannelStatusEnabled || statusFilter == 0 {
@@ -476,11 +482,45 @@ func SearchChannels(c *gin.Context) {
 		pageSize = 20
 	}
 
-	total := len(channelData)
-	startIdx := min((page-1)*pageSize, total)
-	endIdx := min(startIdx+pageSize, total)
-
-	pagedData := channelData[startIdx:endIdx]
+	var total int
+	var pagedData []*model.Channel
+	if enableTagMode {
+		grouped := make(map[string][]*model.Channel)
+		nonEmptyTags := make([]string, 0)
+		hasUntagged := false
+		for _, ch := range channelData {
+			tag := strings.TrimSpace(ch.GetTag())
+			if tag == "" {
+				if !includeUntagged {
+					continue
+				}
+				hasUntagged = true
+				grouped[""] = append(grouped[""], ch)
+				continue
+			}
+			if _, exists := grouped[tag]; !exists {
+				nonEmptyTags = append(nonEmptyTags, tag)
+			}
+			grouped[tag] = append(grouped[tag], ch)
+		}
+		slices.Sort(nonEmptyTags)
+		tagOrder := nonEmptyTags
+		if hasUntagged {
+			tagOrder = append(tagOrder, "")
+		}
+		total = len(tagOrder)
+		startIdx := min((page-1)*pageSize, total)
+		endIdx := min(startIdx+pageSize, total)
+		pagedData = make([]*model.Channel, 0)
+		for _, tag := range tagOrder[startIdx:endIdx] {
+			pagedData = append(pagedData, grouped[tag]...)
+		}
+	} else {
+		total = len(channelData)
+		startIdx := min((page-1)*pageSize, total)
+		endIdx := min(startIdx+pageSize, total)
+		pagedData = channelData[startIdx:endIdx]
+	}
 
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)

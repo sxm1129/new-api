@@ -326,6 +326,7 @@ export interface GetChannelsParams {
   group?: string
   id_sort?: boolean
   tag_mode?: boolean
+  include_untagged?: boolean
   sort_by?: ChannelSortBy
   sort_order?: ChannelSortOrder
 }
@@ -338,10 +339,71 @@ export interface SearchChannelsParams {
   type?: number
   id_sort?: boolean
   tag_mode?: boolean
+  include_untagged?: boolean
   sort_by?: ChannelSortBy
   sort_order?: ChannelSortOrder
   p?: number
   page_size?: number
+}
+
+export type ModelRoutingTierRole =
+  | 'primary'
+  | 'co_primary'
+  | 'backup'
+  | 'fallback'
+  | 'disabled'
+
+export interface ModelRoutingChannel {
+  id: number
+  name: string
+  tag: string
+  type: number
+  task_plugin_key?: string
+  status: number
+  status_reason?: string
+  priority: number
+  weight: number
+  cost_multiplier: number
+  group: string
+  response_time: number
+  test_time: number
+  upstream_model?: string
+  tier_rank: number
+  tier_role: ModelRoutingTierRole
+  estimated_share: number
+}
+
+export interface ModelRoutingItem {
+  model: string
+  enabled_count: number
+  total_count: number
+  min_cost_multiplier: number
+  groups: string[]
+  channels: ModelRoutingChannel[]
+}
+
+export interface ModelRoutingSummary {
+  total_models: number
+  active_models: number
+  single_point_models: number
+  disabled_only_models: number
+}
+
+export interface GetModelRoutingParams {
+  keyword?: string
+  group?: string
+  status?: string
+  type?: number
+  single_point_only?: boolean
+}
+
+export interface GetModelRoutingResponse {
+  success: boolean
+  message?: string
+  data?: {
+    summary: ModelRoutingSummary
+    items: ModelRoutingItem[]
+  }
 }
 
 export interface ChannelTestParams {

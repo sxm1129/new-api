@@ -462,9 +462,11 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	}
 
 	baseURLCol := "`base_url`"
+	tagCol := "`tag`"
 	// 如果是 PostgreSQL，使用双引号
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		baseURLCol = `"base_url"`
+		tagCol = `"tag"`
 	}
 
 	order := resolveChannelSortOptions(idSort, sortOptions)
@@ -473,8 +475,8 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 
 	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
+	whereClause := "(id = ? OR name LIKE ? OR " + tagCol + " LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
+	args := []any{common.String2Int(keyword), "%" + keyword + "%", "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 
 	// 执行查询
@@ -1428,6 +1430,12 @@ func CountChannelTags(query *gorm.DB) (int64, error) {
 	var total int64
 	err := query.Where("tag is not null AND tag != ''").Distinct("tag").Count(&total).Error
 	return total, err
+}
+
+func HasUntaggedChannels(query *gorm.DB) (bool, error) {
+	var count int64
+	err := query.Where("tag IS NULL OR tag = ''").Limit(1).Count(&count).Error
+	return count > 0, err
 }
 
 // Get channels of specified type with pagination

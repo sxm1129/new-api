@@ -20,38 +20,41 @@ import { flexRender, type Row } from '@tanstack/react-table'
 import { memo } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { GroupBadge } from '@/components/group-badge'
-import { StatusBadgeTypeContext } from '@/components/status-badge'
+import { StatusBadge, StatusBadgeTypeContext } from '@/components/status-badge'
 
 import { CHANNEL_STATUS } from '../constants'
-import { isTagAggregateRow, parseGroupsList } from '../lib'
+import {
+  getChannelCostMultiplier,
+  isTagAggregateRow,
+  parseChannelSettings,
+  parseGroupsList,
+  parseModelsList,
+} from '../lib'
 import type { Channel } from '../types'
+import { ChannelCostBadge } from './channel-cost-badge'
+import { ChannelGroupBadge } from './channel-group-badge'
+import { ChannelModelsPreview } from './channel-models-preview'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
+import { ChannelProtocolTag } from './channel-type-badge'
 import { useChannels } from './channels-provider'
 
 const SENSITIVE_MASK = '••••'
 
 /**
- * Bespoke channel card for the card view. Reuses every column's existing cell
- * renderer via `flexRender`, so the table's information and interactions are
- * preserved: row selection, provider/multi-key/IO.NET type badge, id,
- * name/remark + warning icons, status (with tooltips), groups, inline
- * priority/weight spinners, balance refresh, response/test times, tag
- * expand-collapse, and the per-row (or per-tag) actions menu.
+ * Upgraded channel card prioritizing business supplier, channel name, cost
+ * discount, supported model preview, and friendly visibility groups while
+ * keeping technical wire protocol as a compact secondary badge.
  */
-function ChannelCardComponent({
-  row,
-  isSelected,
-  reorderEnabled = false,
-}: {
+function ChannelCardComponent(props: {
   row: Row<Channel>
   isSelected: boolean
   reorderEnabled?: boolean
 }) {
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
-  const isTagRow = isTagAggregateRow(row.original)
-  const cells = row.getAllCells()
+  const channel = props.row.original
+  const isTagRow = isTagAggregateRow(channel)
+  const cells = props.row.getAllCells()
 
   const renderCell = (id: string) => {
     const cell = cells.find((c) => c.column.id === id)
@@ -61,11 +64,14 @@ function ChannelCardComponent({
     return flexRender(cell.column.columnDef.cell, cell.getContext())
   }
 
-  const groups = parseGroupsList(row.original.group ?? '')
+  const groups = parseGroupsList(channel.group ?? '')
+  const models = parseModelsList(channel.models ?? '')
+  const supplierTag = (channel.tag ?? '').trim()
+  const settings = parseChannelSettings(channel.setting)
+  const costMultiplier = getChannelCostMultiplier(channel)
 
-  const reorderCell = reorderEnabled ? renderCell('reorder') : null
+  const reorderCell = props.reorderEnabled ? renderCell('reorder') : null
   const selectCell = renderCell('select')
-  const typeCell = renderCell('type')
   const nameCell = renderCell('name')
   const statusCell = renderCell('status')
   const actionsCell = renderCell('actions')
@@ -77,28 +83,36 @@ function ChannelCardComponent({
 
   const labelClass = 'text-muted-foreground text-[11px] font-medium select-none'
 
-  // In card view the enable/disable state is already conveyed by the inline
-  // power toggle, so the plain "Enabled"/"Disabled" badge is redundant. Keep
-  // only the informative states (e.g. auto-disabled, unknown) and tag rows.
   const showStatusBadge =
     isTagRow ||
-    (row.original.status !== CHANNEL_STATUS.ENABLED &&
-      row.original.status !== CHANNEL_STATUS.MANUAL_DISABLED)
+    (channel.status !== CHANNEL_STATUS.ENABLED &&
+      channel.status !== CHANNEL_STATUS.MANUAL_DISABLED)
 
   return (
     <ChannelRowActionsLayoutContext.Provider value='card'>
       <div
-        data-state={isSelected ? 'selected' : undefined}
+        data-state={props.isSelected ? 'selected' : undefined}
         className='flex min-w-0 flex-col gap-3'
       >
-        {/* Row 1: selection + type, with status badge + actions menu */}
+        {/* Row 1: selection + supplier tag + cost multiplier, with status + actions */}
         <div className='flex items-center justify-between gap-2'>
-          <div className='flex min-w-0 flex-1 items-center gap-2'>
+          <div className='flex min-w-0 flex-1 flex-wrap items-center gap-1.5'>
             {reorderCell}
             {!isTagRow && selectCell && (
               <span className='shrink-0'>{selectCell}</span>
             )}
-            <div className='min-w-0 overflow-hidden'>{typeCell}</div>
+            {!isTagRow && (
+              <StatusBadge
+                label={supplierTag || t('Untagged')}
+                autoColor={supplierTag || undefined}
+                variant={supplierTag ? undefined : 'neutral'}
+                size='sm'
+                copyable={false}
+                showDot={false}
+                className='max-w-[160px]'
+              />
+            )}
+            {!isTagRow && <ChannelCostBadge multiplier={costMultiplier} />}
           </div>
           <div className='flex shrink-0 items-center gap-1.5'>
             {showStatusBadge && statusCell}
@@ -106,14 +120,19 @@ function ChannelCardComponent({
           </div>
         </div>
 
-        {/* Both rows share their columns: identity/balance on the left,
-          priority/response and weight/last tested on the right. */}
+        {/* Row 2: identity (#ID + channel name + compact protocol) & Priority/Weight/Metrics */}
         <StatusBadgeTypeContext.Provider value='text'>
           <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
-            <div className='min-w-0 overflow-hidden text-sm'>
+            <div className='min-w-0 space-y-1 overflow-hidden text-sm'>
               {!isTagRow && (
-                <div className={labelClass}>
-                  #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <span className={labelClass}>
+                    #{sensitiveVisible ? channel.id : SENSITIVE_MASK}
+                  </span>
+                  <ChannelProtocolTag
+                    type={channel.type}
+                    pluginKey={settings.task_plugin_key}
+                  />
                 </div>
               )}
               {nameCell}
@@ -156,15 +175,26 @@ function ChannelCardComponent({
           </div>
         </StatusBadgeTypeContext.Provider>
 
-        {/* Groups retain their compact, full-width footer. */}
+        {/* Row 3: supported models preview */}
+        {!isTagRow && models.length > 0 && (
+          <div className='border-border/60 border-t pt-2'>
+            <ChannelModelsPreview
+              models={models}
+              modelMapping={channel.model_mapping}
+              maxVisible={3}
+            />
+          </div>
+        )}
+
+        {/* Row 4: friendly visibility groups footer */}
         <div className='min-w-0'>
           {groups.length > 0 ? (
             <div className='-ml-1.5 flex min-w-0 flex-wrap gap-1'>
               {groups.map((g) => (
-                <GroupBadge
+                <ChannelGroupBadge
                   key={g}
                   group={g}
-                  label={sensitiveVisible ? undefined : SENSITIVE_MASK}
+                  sensitiveVisible={sensitiveVisible}
                   size='sm'
                 />
               ))}
@@ -178,9 +208,4 @@ function ChannelCardComponent({
   )
 }
 
-/**
- * Memoized so each card only re-renders when its own react-table row reference
- * changes, instead of every card re-rendering whenever the parent table state
- * (filters, pagination, sensitive toggle, etc.) updates.
- */
 export const ChannelCard = memo(ChannelCardComponent)

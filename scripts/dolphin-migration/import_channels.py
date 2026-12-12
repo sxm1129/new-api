@@ -9,8 +9,8 @@ Key guarantees:
     `17` strip `/compatible-mode/v1`, `35`/`24`/`61` strip trailing `/`).
   * Exact Decimal discrete Priority ladder: `max(10, 1000 - floor(K / 0.05) * 50)`.
   * Weight >= 100 and `setting.cost_multiplier = K`.
-  * Strict mutual exclusion of `models` across sub-channels sharing a provider, tag, or API key.
-  * Automatic `settings.skip_balance_sync = true` on secondary sub-channels.
+  * Strict mutual exclusion of `models` across sub-channels sharing a provider_code or API key.
+  * Automatic `settings.skip_balance_sync = true` on secondary sub-channels sharing a physical account.
   * Model name hygiene, visibility group isolation, reasoning-suffix blacklist check,
     cross-layer topology (`relay` vs `task_plugin`) pollution check, JSON & cycle check on
     `model_mapping`, and `remark <= 255`.
@@ -835,12 +835,12 @@ def build_and_validate_channel_plans(
         )
         plans.append(plan)
         subchannels_by_provider.setdefault(provider_code, []).append(plan)
-        subchannels_by_tag.setdefault(tag, []).append(plan)
         if api_key:
             subchannels_by_key.setdefault(api_key, []).append(plan)
 
-    # Enforce strict mutual exclusion (disjoint models) across same-provider, same-tag,
-    # and same-physical-key sub-channels.
+    # Enforce strict mutual exclusion (disjoint models) across same-provider
+    # and same-physical-key sub-channels. Business display `tag` may group
+    # multiple independent upstream accounts (e.g. 鲸彩 / Logicuary).
     def _assert_disjoint(group_label: str, group_key: str, group_plans: list[ChannelPlan]) -> None:
         if len(group_plans) <= 1:
             return
@@ -856,25 +856,29 @@ def build_and_validate_channel_plans(
 
     for prov, group_plans in subchannels_by_provider.items():
         _assert_disjoint("provider_code", prov, group_plans)
-    for tag_name, group_plans in subchannels_by_tag.items():
-        _assert_disjoint("tag", tag_name, group_plans)
     for key_val, group_plans in subchannels_by_key.items():
         _assert_disjoint("api_key", mask_secret(key_val), group_plans)
 
-    # Enforce secondary sub-channels automatically get `settings.skip_balance_sync = True`.
-    for tag_name, group_plans in subchannels_by_tag.items():
+    # Enforce secondary sub-channels sharing a physical provider_code or api_key
+    # automatically get `settings.skip_balance_sync = True`.
+    def _enforce_single_balance_primary(group_label: str, group_key: str, group_plans: list[ChannelPlan]) -> None:
         if len(group_plans) <= 1:
-            continue
+            return
         primaries = [p for p in group_plans if p.is_primary_balance_channel]
         if len(primaries) > 1:
             raise ValidationError(
-                f"tag {tag_name!r} has multiple primary balance channels: {[p.name for p in primaries]}"
+                f"{group_label} {group_key!r} has multiple primary balance channels: {[p.name for p in primaries]}"
             )
         if not primaries:
             group_plans[0].is_primary_balance_channel = True
         for plan in group_plans:
             if not plan.is_primary_balance_channel:
                 plan.settings["skip_balance_sync"] = True
+
+    for prov, group_plans in subchannels_by_provider.items():
+        _enforce_single_balance_primary("provider_code", prov, group_plans)
+    for key_val, group_plans in subchannels_by_key.items():
+        _enforce_single_balance_primary("api_key", mask_secret(key_val), group_plans)
 
     # Apply optional CLI subset filters AFTER full cross-channel validation.
     filtered: list[ChannelPlan] = []

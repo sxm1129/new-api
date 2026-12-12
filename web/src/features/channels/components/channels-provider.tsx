@@ -36,6 +36,25 @@ import type { Channel } from '../types'
 // Types
 // ============================================================================
 
+export type ProviderLayoutMode = 'tree' | 'table' | 'card'
+
+const PROVIDER_LAYOUT_STORAGE_KEY = 'channels:provider-layout:v2'
+
+function readStoredProviderLayout(): ProviderLayoutMode {
+  if (typeof window === 'undefined') {
+    return 'tree'
+  }
+  try {
+    const raw = window.localStorage.getItem(PROVIDER_LAYOUT_STORAGE_KEY)
+    if (raw === 'tree' || raw === 'table' || raw === 'card') {
+      return raw
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return 'tree'
+}
+
 type DialogType =
   | 'create-channel'
   | 'update-channel'
@@ -59,6 +78,8 @@ type ChannelsContextType = {
   setCurrentRow: (row: Channel | null) => void
   currentTag: string | null
   setCurrentTag: (tag: string | null) => void
+  providerLayout: ProviderLayoutMode
+  setProviderLayout: (layout: ProviderLayoutMode) => void
   enableTagMode: boolean
   setEnableTagMode: (enabled: boolean) => void
   sorting: SortingState
@@ -88,9 +109,25 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
-  const [enableTagMode, setEnableTagMode] = useState(() => {
-    return localStorage.getItem('enable-tag-mode') === 'true'
-  })
+  const [providerLayout, setProviderLayoutState] = useState<ProviderLayoutMode>(
+    readStoredProviderLayout
+  )
+  const setProviderLayout = useCallback((layout: ProviderLayoutMode) => {
+    setProviderLayoutState(layout)
+    if (typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(PROVIDER_LAYOUT_STORAGE_KEY, layout)
+    } catch {
+      // Ignore storage write errors in private mode.
+    }
+  }, [])
+  const enableTagMode = providerLayout === 'tree'
+  const setEnableTagMode = useCallback(
+    (enabled: boolean) => {
+      setProviderLayout(enabled ? 'tree' : 'table')
+    },
+    [setProviderLayout]
+  )
   const [sorting, setSorting] = useState<SortingState>(() => [
     {
       id:
@@ -114,9 +151,6 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   }, [queryClient])
   const upstream = useChannelUpstreamUpdates(refreshChannels)
 
-  // useState setters are stable, so the context value only needs to change when
-  // an actual state value changes. Memoizing avoids handing every consumer
-  // (including all channel cards/cells) a brand-new object on each render.
   const value = useMemo<ChannelsContextType>(
     () => ({
       open,
@@ -125,6 +159,8 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       setCurrentRow,
       currentTag,
       setCurrentTag,
+      providerLayout,
+      setProviderLayout,
       enableTagMode,
       setEnableTagMode,
       sorting,
@@ -141,7 +177,10 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       open,
       currentRow,
       currentTag,
+      providerLayout,
+      setProviderLayout,
       enableTagMode,
+      setEnableTagMode,
       sorting,
       batchMode,
       sensitiveVisible,

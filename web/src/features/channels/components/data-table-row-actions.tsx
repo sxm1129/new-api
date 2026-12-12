@@ -76,7 +76,7 @@ import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { useChannels } from './channels-provider'
 
 interface DataTableRowActionsProps {
-  row: Row<Channel>
+  row: Pick<Row<Channel>, 'original'>
 }
 
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {

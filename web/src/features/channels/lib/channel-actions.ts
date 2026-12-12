@@ -56,6 +56,9 @@ export const channelsQueryKeys = {
   lists: () => [...channelsQueryKeys.all, 'list'] as const,
   list: (params: Record<string, unknown>) =>
     [...channelsQueryKeys.lists(), params] as const,
+  modelRoutings: () => [...channelsQueryKeys.all, 'model-routing'] as const,
+  modelRouting: (params: Record<string, unknown>) =>
+    [...channelsQueryKeys.modelRoutings(), params] as const,
   details: () => [...channelsQueryKeys.all, 'detail'] as const,
   detail: (id: number) => [...channelsQueryKeys.details(), id] as const,
   pluginCredentials: (id: number) =>

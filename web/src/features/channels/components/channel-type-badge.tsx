@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { ProviderBadge } from '@/components/provider-badge'
 import { StatusBadge } from '@/components/status-badge'
+import { Badge } from '@/components/ui/badge'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { getLobeIcon } from '@/lib/lobe-icon'
@@ -28,7 +29,7 @@ import { cn } from '@/lib/utils'
 
 import { CHANNEL_TYPE_OPTIONS, CHANNEL_TYPE_TASK_PLUGIN } from '../constants'
 import { useTaskPluginOption } from '../hooks/use-task-plugin-option'
-import { getChannelTypeIcon } from '../lib/channel-utils'
+import { getChannelTypeIcon, getChannelTypeLabel } from '../lib/channel-utils'
 
 export function ChannelTypeLogo(props: {
   type: number
@@ -101,5 +102,43 @@ export function TaskPluginChannelBadge(props: { pluginKey?: string }) {
         />
       )}
     </div>
+  )
+}
+
+/**
+ * Compact, muted protocol badge used in secondary positions (supplier tree
+ * rows, upgraded cards, and model routing nodes) so technical wire protocols
+ * stay visible without overshadowing the business supplier or channel name.
+ */
+export function ChannelProtocolTag(props: {
+  type: number
+  pluginKey?: string
+  className?: string
+}) {
+  const { t } = useTranslation()
+  const plugin = useTaskPluginOption(
+    props.type === CHANNEL_TYPE_TASK_PLUGIN ? props.pluginKey : undefined
+  )
+  const label =
+    props.type === CHANNEL_TYPE_TASK_PLUGIN
+      ? plugin?.name || props.pluginKey || t('Task Plugin')
+      : t(getChannelTypeLabel(props.type))
+  const iconInput =
+    props.type === CHANNEL_TYPE_TASK_PLUGIN
+      ? (plugin ?? (props.pluginKey ? { key: props.pluginKey } : undefined))
+      : undefined
+
+  return (
+    <Badge
+      variant='secondary'
+      className={cn(
+        'text-muted-foreground h-5 max-w-[160px] gap-1 px-1.5 text-[11px] font-normal',
+        props.className
+      )}
+      title={label}
+    >
+      <ChannelTypeLogo type={props.type} plugin={iconInput} size={12} />
+      <span className='truncate'>{label}</span>
+    </Badge>
   )
 }

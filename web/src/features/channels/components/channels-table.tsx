@@ -25,8 +25,15 @@ import type {
   Row,
   ColumnDef,
 } from '@tanstack/react-table'
-import { Eye, EyeOff, RefreshCw } from 'lucide-react'
-import { useState, useMemo, useEffect } from 'react'
+import {
+  Eye,
+  EyeOff,
+  FolderTree,
+  LayoutGrid,
+  RefreshCw,
+  Table2,
+} from 'lucide-react'
+import { useState, useMemo, useEffect, useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -34,10 +41,12 @@ import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
   DataTablePage,
+  DataTablePagination,
+  DataTableToolbar,
   useDebouncedColumnFilter,
   useDataTable,
-  useDataTableViewMode,
 } from '@/components/data-table'
+import { PageFooterPortal } from '@/components/layout/components/page-footer'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -62,7 +71,7 @@ import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
 import {
   channelsQueryKeys,
-  aggregateChannelsByTag,
+  getChannelGroupFilterOptionLabel,
   getChannelTableRowId,
   isTagAggregateRow,
   getChannelTypeLabel,
@@ -78,13 +87,13 @@ import {
 import { ChannelPriorityDropHint } from './channel-priority-drop-hint'
 import { ChannelTypeLogo } from './channel-type-badge'
 import { useChannelsColumns } from './channels-columns'
-import { useChannels } from './channels-provider'
+import { useChannels, type ProviderLayoutMode } from './channels-provider'
 import { DataTableBulkActions } from './data-table-bulk-actions'
+import { ProviderGroupTree } from './provider-group-tree'
 
 const route = getRouteApi('/_authenticated/channels/')
-const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
+const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility:v2'
 const CHANNELS_COLUMN_SIZING_STORAGE_KEY = 'channels:column-sizing'
-const CHANNELS_VIEW_MODE_STORAGE_KEY = 'channels:view-mode'
 const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
 
 const CHANNEL_SORTABLE_COLUMNS = new Set<ChannelSortBy>([
@@ -105,6 +114,8 @@ function isDisabledChannelRow(channel: Channel) {
 export function ChannelsTable() {
   const { t } = useTranslation()
   const {
+    providerLayout,
+    setProviderLayout,
     enableTagMode,
     sorting,
     setSorting,
@@ -116,6 +127,7 @@ export function ChannelsTable() {
   const isMobile = useMediaQuery('(max-width: 640px)')
 
   const idSort = sorting[0]?.id === 'id'
+  const isTreeLayout = providerLayout === 'tree'
 
   // URL state management
   const {
@@ -225,10 +237,10 @@ export function ChannelsTable() {
   const groupOptions = useMemo(
     () =>
       (groupsData?.data || []).map((g) => ({
-        label: g,
+        label: getChannelGroupFilterOptionLabel(g, t),
         value: g,
       })),
-    [groupsData]
+    [groupsData, t]
   )
 
   // Fetch channels data
@@ -250,6 +262,7 @@ export function ChannelsTable() {
           ? Number(typeFilter[0])
           : undefined,
       tag_mode: enableTagMode,
+      include_untagged: isTreeLayout,
       id_sort: idSort,
       ...sortParams,
       p: pagination.pageIndex + 1,
@@ -274,28 +287,7 @@ export function ChannelsTable() {
                 ? Number(typeFilter[0])
                 : undefined,
             tag_mode: enableTagMode,
-            id_sort: idSort,
-            ...sortParams,
-            p: pagination.pageIndex + 1,
-            page_size: pagination.pageSize,
-          })
-        )
-      } else {
-        return requireServerSuccess(
-          await getChannels({
-            group:
-              groupFilter.length > 0 && !groupFilter.includes('all')
-                ? groupFilter[0]
-                : undefined,
-            status:
-              statusFilter.length > 0 && !statusFilter.includes('all')
-                ? statusFilter[0]
-                : undefined,
-            type:
-              typeFilter.length > 0 && !typeFilter.includes('all')
-                ? Number(typeFilter[0])
-                : undefined,
-            tag_mode: enableTagMode,
+            include_untagged: isTreeLayout,
             id_sort: idSort,
             ...sortParams,
             p: pagination.pageIndex + 1,
@@ -303,28 +295,36 @@ export function ChannelsTable() {
           })
         )
       }
+      return requireServerSuccess(
+        await getChannels({
+          group:
+            groupFilter.length > 0 && !groupFilter.includes('all')
+              ? groupFilter[0]
+              : undefined,
+          status:
+            statusFilter.length > 0 && !statusFilter.includes('all')
+              ? statusFilter[0]
+              : undefined,
+          type:
+            typeFilter.length > 0 && !typeFilter.includes('all')
+              ? Number(typeFilter[0])
+              : undefined,
+          tag_mode: enableTagMode,
+          include_untagged: isTreeLayout,
+          id_sort: idSort,
+          ...sortParams,
+          p: pagination.pageIndex + 1,
+          page_size: pagination.pageSize,
+        })
+      )
     },
     placeholderData: (previousData) => previousData,
   })
 
-  // Apply tag aggregation if tag mode is enabled
-  const channels = useMemo(() => {
-    const rawChannels = data?.data?.items || []
-
-    if (enableTagMode && rawChannels.length > 0) {
-      return aggregateChannelsByTag(rawChannels)
-    }
-
-    return rawChannels
-  }, [data, enableTagMode])
-
+  const rawChannels = useMemo(() => data?.data?.items || [], [data])
   const totalCount = data?.data?.total || 0
   const typeCounts = data?.data?.type_counts
 
-  const [viewMode, setViewMode] = useDataTableViewMode({
-    storageKey: CHANNELS_VIEW_MODE_STORAGE_KEY,
-    defaultMode: 'card',
-  })
   const user = useAuthStore((state) => state.auth.user)
   const sortField = (sorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
@@ -332,14 +332,14 @@ export function ChannelsTable() {
   const [reorderEnabled, setReorderEnabled] = useState(false)
   const canReorder =
     sortField === 'priority' &&
-    !enableTagMode &&
+    !isTreeLayout &&
     hasPermission(user, 'channel', 'write')
   const reorderActive = reorderEnabled && canReorder
   useEffect(() => {
     if (!canReorder) setReorderEnabled(false)
   }, [canReorder])
   const reorderScope = JSON.stringify([
-    viewMode,
+    providerLayout,
     reorderActive,
     sorting,
     idSort,
@@ -347,16 +347,16 @@ export function ChannelsTable() {
     columnFilters,
     globalFilter,
     pagination,
-    channels.map((channel) => [channel.id, channel.priority]),
+    rawChannels.map((channel) => [channel.id, channel.priority]),
   ])
   const priorityOrder = useChannelPriorityOrder({
-    channels,
+    channels: rawChannels,
     desc: sortDesc,
     scope: reorderScope,
     enabled: reorderActive,
   })
   const drag = useChannelPriorityDrag({
-    items: channels,
+    items: rawChannels,
     desc: sortDesc,
     enabled: reorderActive && !priorityOrder.saving && !isFetching,
     scope: reorderScope,
@@ -368,7 +368,7 @@ export function ChannelsTable() {
   })
   let dragReason: 'sort' | 'tag' | 'permission' | 'busy' | null = null
   if (sortField !== 'priority') dragReason = 'sort'
-  else if (enableTagMode) dragReason = 'tag'
+  else if (isTreeLayout) dragReason = 'tag'
   else if (!hasPermission(user, 'channel', 'write')) dragReason = 'permission'
   else if (priorityOrder.saving || isFetching) dragReason = 'busy'
 
@@ -401,15 +401,16 @@ export function ChannelsTable() {
     [baseColumns, reorderActive]
   )
 
-  // React Table instance
+  // React Table instance (also manages pagination, filters, and bulk selection for tree layout)
   const { table } = useDataTable({
     data: priorityOrder.items,
     columns,
     totalCount,
     sorting,
     initialColumnVisibility: {
-      models: false,
-      tag: false,
+      tag: true,
+      cost: true,
+      models: true,
     },
     columnVisibilityStorageKey: CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY,
     columnSizingStorageKey: isMobile
@@ -426,11 +427,9 @@ export function ChannelsTable() {
     onPaginationChange,
     onGlobalFilterChange,
     getRowId: getChannelTableRowId,
-    getSubRows: (row: Channel & { children?: Channel[] }) => row.children,
     manualPagination: true,
     manualSorting: true,
     manualFiltering: true,
-    withExpandedRowModel: true,
     enableColumnResizing: !isMobile,
     ensurePageInRange,
   })
@@ -440,6 +439,35 @@ export function ChannelsTable() {
       table.resetRowSelection()
     }
   }, [batchMode, table])
+
+  const rowSelectionState = table.getState().rowSelection
+  const selectedIds = useMemo(() => {
+    const ids = new Set<number>()
+    for (const [key, selected] of Object.entries(rowSelectionState)) {
+      if (!selected) continue
+      const match = /^channel:(\d+)$/.exec(key)
+      if (match) {
+        ids.add(Number(match[1]))
+      }
+    }
+    return ids
+  }, [rowSelectionState])
+
+  const handleToggleTreeSelect = useCallback(
+    (channelId: number, checked: boolean) => {
+      table.setRowSelection((prev) => {
+        const next = { ...prev }
+        const rowKey = `channel:${channelId}`
+        if (checked) {
+          next[rowKey] = true
+        } else {
+          delete next[rowKey]
+        }
+        return next
+      })
+    },
+    [table]
+  )
 
   // Prepare filter options from existing channel types only.
   const typeFilterOptions = useMemo(() => {
@@ -481,14 +509,12 @@ export function ChannelsTable() {
         value: 'all',
         count: totalTypes,
       },
-      ...typeIds.map((item) => {
-        return {
-          label: getChannelTypeLabel(item.type),
-          value: String(item.type),
-          count: item.count,
-          iconNode: <ChannelTypeLogo type={item.type} size={16} />,
-        }
-      }),
+      ...typeIds.map((item) => ({
+        label: getChannelTypeLabel(item.type),
+        value: String(item.type),
+        count: item.count,
+        iconNode: <ChannelTypeLogo type={item.type} size={16} />,
+      })),
     ]
   }, [t, typeCounts, typeFilter])
 
@@ -500,13 +526,148 @@ export function ChannelsTable() {
     })),
   ]
 
+  const handleLayoutChange = (next: ProviderLayoutMode) => {
+    setProviderLayout(next)
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
+
+  const layoutOptions: {
+    value: ProviderLayoutMode
+    label: string
+    icon: typeof FolderTree
+  }[] = [
+    { value: 'tree', label: t('Supplier Tree'), icon: FolderTree },
+    { value: 'card', label: t('Card view'), icon: LayoutGrid },
+    { value: 'table', label: t('Table view'), icon: Table2 },
+  ]
+
+  const layoutSwitcher = (
+    <div
+      role='group'
+      aria-label={t('View mode')}
+      className='inline-flex items-center rounded-md border p-0.5'
+    >
+      {layoutOptions.map((opt) => {
+        const Icon = opt.icon
+        const active = providerLayout === opt.value
+        return (
+          <Tooltip key={opt.value}>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  variant={active ? 'secondary' : 'ghost'}
+                  size='icon'
+                  aria-label={opt.label}
+                  aria-pressed={active}
+                  onClick={() => handleLayoutChange(opt.value)}
+                  className='size-7'
+                />
+              }
+            >
+              <Icon className='size-3.5' aria-hidden='true' />
+            </TooltipTrigger>
+            <TooltipContent>{opt.label}</TooltipContent>
+          </Tooltip>
+        )
+      })}
+    </div>
+  )
+
+  const toolbarNode = (
+    <DataTableToolbar
+      table={table}
+      collapsibleOnMobile
+      searchPlaceholder={t('Filter by supplier, name, ID, or key...')}
+      searchDebounceMs={500}
+      onReset={() => {
+        resetModelFilterInput()
+      }}
+      additionalSearch={
+        <Input
+          placeholder={t('Filter by model...')}
+          value={modelFilterInput}
+          onChange={onModelFilterInputChange}
+          onCompositionStart={onModelFilterCompositionStart}
+          onCompositionEnd={onModelFilterCompositionEnd}
+          className='w-full sm:w-[150px] lg:w-[180px]'
+        />
+      }
+      filters={[
+        {
+          columnId: 'status',
+          title: t('Status'),
+          options: [...CHANNEL_STATUS_OPTIONS],
+          singleSelect: true,
+        },
+        {
+          columnId: 'type',
+          title: t('Type'),
+          options: typeFilterOptions,
+          singleSelect: true,
+        },
+        {
+          columnId: 'group',
+          title: t('Group'),
+          options: groupFilterOptions,
+          singleSelect: true,
+        },
+      ]}
+      preActions={
+        <>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='ghost'
+                  size='icon'
+                  onClick={() => setSensitiveVisible(!sensitiveVisible)}
+                  aria-label={sensitiveVisible ? t('Hide') : t('Show')}
+                  className='text-muted-foreground hover:text-foreground size-8'
+                />
+              }
+            >
+              {sensitiveVisible ? <Eye aria-hidden /> : <EyeOff aria-hidden />}
+            </TooltipTrigger>
+            <TooltipContent>
+              {sensitiveVisible ? t('Hide') : t('Show')}
+            </TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='ghost'
+                  size='icon'
+                  onClick={() => void refetch()}
+                  aria-label={t('Refresh')}
+                  aria-busy={isFetching}
+                  className='text-muted-foreground hover:text-foreground size-8'
+                />
+              }
+            >
+              <RefreshCw
+                aria-hidden
+                className={cn(isFetching && 'animate-spin')}
+              />
+            </TooltipTrigger>
+            <TooltipContent>{t('Refresh')}</TooltipContent>
+          </Tooltip>
+          {layoutSwitcher}
+        </>
+      }
+    />
+  )
+
   return (
     <ChannelPriorityContext.Provider value={dragControls}>
       {priorityActionContainer &&
         createPortal(
           <ChannelPriorityModeToggle
             active={reorderActive}
-            viewMode={viewMode}
+            viewMode={providerLayout === 'card' ? 'card' : 'table'}
             reason={dragReason}
             onChange={() => setReorderEnabled((value) => !value)}
           />,
@@ -515,7 +676,7 @@ export function ChannelsTable() {
       <ChannelPriorityDropHint
         container={drag.feedbackContainer}
         order={priorityOrder}
-        channels={channels}
+        channels={rawChannels}
       />
       <div
         ref={drag.root}
@@ -524,126 +685,65 @@ export function ChannelsTable() {
         {...drag.rootEvents}
         className='relative h-full min-h-0 data-[priority-dragging=true]:select-none data-[priority-dragging=true]:[&_[data-sortable-id]]:pointer-events-none'
       >
-        <DataTablePage
-          table={table}
-          columns={columns}
-          isLoading={isLoading}
-          isFetching={isFetching}
-          emptyTitle={t('No Channels Found')}
-          emptyDescription={t(
-            'No channels available. Create your first channel to get started.'
-          )}
-          skeletonKeyPrefix='channel-skeleton'
-          enableCardView
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-          renderCard={(row, { isSelected }) => (
-            <ChannelCard
-              row={row}
-              isSelected={isSelected}
-              reorderEnabled={reorderActive}
-            />
-          )}
-          cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
-          applyHeaderSize
-          afterTable={<ChannelPriorityStatus order={priorityOrder} />}
-          toolbarProps={{
-            collapsibleOnMobile: true,
-            searchPlaceholder: t('Filter by name, ID, or key...'),
-            searchDebounceMs: 500,
-            onReset: () => {
-              resetModelFilterInput()
-            },
-            additionalSearch: (
-              <Input
-                placeholder={t('Filter by model...')}
-                value={modelFilterInput}
-                onChange={onModelFilterInputChange}
-                onCompositionStart={onModelFilterCompositionStart}
-                onCompositionEnd={onModelFilterCompositionEnd}
-                className='w-full sm:w-[150px] lg:w-[180px]'
+        {isTreeLayout ? (
+          <>
+            <div className='flex h-full min-h-0 flex-col gap-2.5 sm:gap-3'>
+              {toolbarNode}
+              <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
+                <ProviderGroupTree
+                  channels={rawChannels}
+                  isLoading={isLoading}
+                  isFetching={isFetching}
+                  autoExpand={shouldSearch}
+                  selectedIds={selectedIds}
+                  onToggleSelect={handleToggleTreeSelect}
+                  batchMode={batchMode}
+                />
+              </div>
+            </div>
+            <PageFooterPortal>
+              <DataTablePagination table={table} compact={isMobile} />
+            </PageFooterPortal>
+            {batchMode ? <DataTableBulkActions table={table} /> : null}
+          </>
+        ) : (
+          <DataTablePage
+            table={table}
+            columns={columns}
+            isLoading={isLoading}
+            isFetching={isFetching}
+            emptyTitle={t('No Channels Found')}
+            emptyDescription={t(
+              'No channels available. Create your first channel to get started.'
+            )}
+            skeletonKeyPrefix='channel-skeleton'
+            toolbar={toolbarNode}
+            enableCardView
+            viewMode={providerLayout === 'card' ? 'card' : 'table'}
+            renderCard={(row, { isSelected }) => (
+              <ChannelCard
+                row={row}
+                isSelected={isSelected}
+                reorderEnabled={reorderActive}
               />
-            ),
-            filters: [
-              {
-                columnId: 'status',
-                title: t('Status'),
-                options: [...CHANNEL_STATUS_OPTIONS],
-                singleSelect: true,
-              },
-              {
-                columnId: 'type',
-                title: t('Type'),
-                options: typeFilterOptions,
-                singleSelect: true,
-              },
-              {
-                columnId: 'group',
-                title: t('Group'),
-                options: groupFilterOptions,
-                singleSelect: true,
-              },
-            ],
-            preActions: (
-              <>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant='ghost'
-                        size='icon'
-                        onClick={() => setSensitiveVisible(!sensitiveVisible)}
-                        aria-label={sensitiveVisible ? t('Hide') : t('Show')}
-                        className='text-muted-foreground hover:text-foreground size-8'
-                      />
-                    }
-                  >
-                    {sensitiveVisible ? (
-                      <Eye aria-hidden />
-                    ) : (
-                      <EyeOff aria-hidden />
-                    )}
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {sensitiveVisible ? t('Hide') : t('Show')}
-                  </TooltipContent>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant='ghost'
-                        size='icon'
-                        onClick={() => void refetch()}
-                        aria-label={t('Refresh')}
-                        aria-busy={isFetching}
-                        className='text-muted-foreground hover:text-foreground size-8'
-                      />
-                    }
-                  >
-                    <RefreshCw
-                      aria-hidden
-                      className={cn(isFetching && 'animate-spin')}
-                    />
-                  </TooltipTrigger>
-                  <TooltipContent>{t('Refresh')}</TooltipContent>
-                </Tooltip>
-              </>
-            ),
-          }}
-          getRowClassName={(row, { isMobile }) => {
-            if (!isDisabledChannelRow(row.original)) {
-              return undefined
+            )}
+            cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
+            applyHeaderSize
+            afterTable={<ChannelPriorityStatus order={priorityOrder} />}
+            getRowClassName={(row, { isMobile: rowIsMobile }) => {
+              if (!isDisabledChannelRow(row.original)) {
+                return undefined
+              }
+              if (rowIsMobile) {
+                return DISABLED_ROW_MOBILE
+              }
+              return DISABLED_ROW_DESKTOP
+            }}
+            bulkActions={
+              batchMode ? <DataTableBulkActions table={table} /> : null
             }
-            if (isMobile) {
-              return DISABLED_ROW_MOBILE
-            }
-            return DISABLED_ROW_DESKTOP
-          }}
-          bulkActions={
-            batchMode ? <DataTableBulkActions table={table} /> : null
-          }
-        />
+          />
+        )}
       </div>
     </ChannelPriorityContext.Provider>
   )

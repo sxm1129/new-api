@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import { Settings2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -37,9 +37,14 @@ import { ChannelsDialogs } from './components/channels-dialogs'
 import { ChannelsPrimaryButtons } from './components/channels-primary-buttons'
 import { ChannelsProvider } from './components/channels-provider'
 import { ChannelsTable } from './components/channels-table'
+import { ModelRoutingView } from './components/model-routing-view'
+
+const route = getRouteApi('/_authenticated/channels/')
 
 export function Channels() {
   const { t } = useTranslation()
+  const search = route.useSearch()
+  const activeView = search.view ?? 'provider'
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
@@ -98,7 +103,11 @@ export function Channels() {
           <ChannelsPrimaryButtons />
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
-          <ChannelsTable />
+          {activeView === 'model-routing' ? (
+            <ModelRoutingView />
+          ) : (
+            <ChannelsTable />
+          )}
         </SectionPageLayout.Content>
       </SectionPageLayout>
 

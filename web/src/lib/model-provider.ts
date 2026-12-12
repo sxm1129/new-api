@@ -203,7 +203,7 @@ const MODEL_PROVIDER_RULES: readonly ModelProviderRule[] = [
   {
     name: 'Black Forest Labs',
     icon: 'Bfl',
-    keywords: ['black-forest-labs', 'flux.'],
+    keywords: ['black-forest-labs', 'flux.', 'flux-', 'flux3'],
   },
   {
     name: 'Microsoft',

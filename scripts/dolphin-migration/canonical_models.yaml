@@ -1035,11 +1035,11 @@ models:
 # Logical Channel Split Templates (46 logical channels across all 25 active upstream providers)
 channels:
   # 1. ant-claude-max-pool
-  - name: dlp-ant-claude-max-pool
+  - name: 鲸彩-Claude专线
     provider_code: ant-claude-max-pool
     type: 60
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant-claude-max-pool"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.39
     weight: 100
@@ -1069,11 +1069,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 2. ant-deepseek
-  - name: dlp-ant-deepseek
+  - name: 鲸彩-DeepSeek专线
     provider_code: ant-deepseek
     type: 1
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant-deepseek"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.48
     weight: 100
@@ -1086,11 +1086,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 3. ant-kimi
-  - name: dlp-ant-kimi
+  - name: 鲸彩-Kimi专线
     provider_code: ant-kimi
     type: 1
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant-kimi"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.71
     weight: 100
@@ -1102,11 +1102,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 4. ant-zipu
-  - name: dlp-ant-zipu
+  - name: 鲸彩-智谱GLM专线
     provider_code: ant-zipu
     type: 60
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant-zipu"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.48
     weight: 100
@@ -1119,11 +1119,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 5. ant_Seedance2.0-RP
-  - name: dlp-ant-seedance-2.0-rp
+  - name: 鲸彩-Seedance2.0专线
     provider_code: ant_Seedance2.0-RP
     type: 54
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant_Seedance2.0-RP"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.77
     weight: 100
@@ -1135,11 +1135,11 @@ channels:
       doubao-seedance-2.0: doubao-seedance-2-0/mno
 
   # 6. ant_Seedance2.0-fast-RP (split fast 52% K vs mini 45% K so mini outranks volcengine-yutao 49% K)
-  - name: dlp-ant-seedance-2.0-fast-rp
+  - name: 鲸彩-Seedance2.0Fast专线
     provider_code: ant_Seedance2.0-fast-RP
     type: 54
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant_Seedance2.0-fast-RP"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.52
     weight: 100
@@ -1150,11 +1150,11 @@ channels:
     model_mapping:
       doubao-seedance-2.0-fast: doubao-seedance-2-0-fast
 
-  - name: dlp-ant-seedance-2.0-mini-rp
+  - name: 鲸彩-Seedance2.0Mini专线
     provider_code: ant_Seedance2.0-fast-RP
     type: 54
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant_Seedance2.0-fast-RP"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.45
     weight: 100
@@ -1166,11 +1166,11 @@ channels:
       doubao-seedance-2.0-mini: doubao-seedance-2-0-mini
 
   # 7. ant_Seedance2.5-RP
-  - name: dlp-ant-seedance-2.5-rp
+  - name: 鲸彩-Seedance2.5专线
     provider_code: ant_Seedance2.5-RP
     type: 54
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant_Seedance2.5-RP"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.80
     weight: 100
@@ -1186,11 +1186,11 @@ channels:
   # Gemini pool stock (`503 all groups exhausted`). All 3 models remain covered without orphans:
   # `gemini-2.5-flash` & `gemini-2.5-pro` via `dlp-qihu360-gemini-t4-fallback`, and
   # `gemini-3.5-flash` via `dlp-gemini-official` + `dlp-qihu360-gemini-t4-fallback`.
-  - name: dlp-ant-gemini
+  - name: 鲸彩-Gemini专线
     provider_code: ant_gemini
     type: 1
     base_url: "https://api.covect.ai"
-    tag: "dlp:ant_gemini"
+    tag: "鲸彩"
     group: "default,authorized,internal"
     cost_multiplier: 0.41
     weight: 100
@@ -1204,11 +1204,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 9. chemcloud-domestic (split into 3 mutually exclusive tiers)
-  - name: dlp-chemcloud-domestic-t1-low
+  - name: 芯化和云国内-低价档
     provider_code: chemcloud-domestic
     type: 1
     base_url: "https://apihub.chem-cloud.cn"
-    tag: "dlp:chemcloud-domestic"
+    tag: "芯化和云国内"
     group: "default,authorized,internal"
     cost_multiplier: 0.42
     weight: 100
@@ -1223,11 +1223,11 @@ channels:
       deepseek-v4.1-flash: deepseek-v4.1-flash-1017
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-chemcloud-domestic-t2-mid
+  - name: 芯化和云国内-中价档
     provider_code: chemcloud-domestic
     type: 1
     base_url: "https://apihub.chem-cloud.cn"
-    tag: "dlp:chemcloud-domestic"
+    tag: "芯化和云国内"
     group: "default,authorized,internal"
     cost_multiplier: 0.52
     weight: 100
@@ -1241,11 +1241,11 @@ channels:
     model_mapping: {}
     param_override_template: kimi_k31_params
 
-  - name: dlp-chemcloud-domestic-t3-high
+  - name: 芯化和云国内-高价档
     provider_code: chemcloud-domestic
     type: 1
     base_url: "https://apihub.chem-cloud.cn"
-    tag: "dlp:chemcloud-domestic"
+    tag: "芯化和云国内"
     group: "default,authorized,internal"
     cost_multiplier: 0.77
     weight: 100
@@ -1258,11 +1258,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 10. chemcloud-overseas (split into 3 mutually exclusive tiers: GPT(60), Claude(60), Gemini(1))
-  - name: dlp-chemcloud-overseas-t1-gpt
+  - name: 芯化和云海外-GPT档
     provider_code: chemcloud-overseas
     type: 60
     base_url: "https://www.tokenfoundryx.com"
-    tag: "dlp:chemcloud-overseas"
+    tag: "芯化和云海外"
     group: "default,authorized,internal"
     cost_multiplier: 0.67
     weight: 100
@@ -1281,11 +1281,11 @@ channels:
     model_mapping: {}
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-chemcloud-overseas-t2-claude
+  - name: 芯化和云海外-Claude档
     provider_code: chemcloud-overseas
     type: 60
     base_url: "https://www.tokenfoundryx.com"
-    tag: "dlp:chemcloud-overseas"
+    tag: "芯化和云海外"
     group: "default,authorized,internal"
     cost_multiplier: 0.84
     weight: 100
@@ -1314,11 +1314,11 @@ channels:
       claude-sonnet-5.5: claude-sonnet-5-5
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-chemcloud-overseas-t2-gemini
+  - name: 芯化和云海外-Gemini档
     provider_code: chemcloud-overseas
     type: 1
     base_url: "https://www.tokenfoundryx.com"
-    tag: "dlp:chemcloud-overseas"
+    tag: "芯化和云海外"
     group: "default,authorized,internal"
     cost_multiplier: 0.82
     weight: 100
@@ -1332,11 +1332,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 11. dashscope (3 public Ali(17) tiers + 1 internal Ali(17) tier + 1 dashscope-extra(61))
-  - name: dlp-dashscope-t1-thirdparty
+  - name: 阿里云百炼-三方模型档
     provider_code: dashscope
     type: 17
     base_url: "https://dashscope.aliyuncs.com"
-    tag: "dlp:dashscope"
+    tag: "阿里云百炼"
     group: "default,authorized,internal"
     cost_multiplier: 0.64
     weight: 100
@@ -1355,11 +1355,11 @@ channels:
     header_override_template: dashscope_header
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-dashscope-t2-kimi
+  - name: 阿里云百炼-Kimi档
     provider_code: dashscope
     type: 17
     base_url: "https://dashscope.aliyuncs.com"
-    tag: "dlp:dashscope"
+    tag: "阿里云百炼"
     group: "default,authorized,internal"
     cost_multiplier: 0.72
     weight: 100
@@ -1379,11 +1379,11 @@ channels:
   # Cross-topology fallback note: DashScope also exposes `MiniMax/MiniMax-H3` (K=0.92),
   # intentionally excluded here because `Ali(17)` binds `alibaba` (not `hailuo`); served via
   # `dlp-minimax-t1-media` (K=0.62) and `dlp-qihu360-media-t3-fallback` (K=0.82).
-  - name: dlp-dashscope-t3-qwen-wan
+  - name: 阿里云百炼-千问与万相
     provider_code: dashscope
     type: 17
     base_url: "https://dashscope.aliyuncs.com"
-    tag: "dlp:dashscope"
+    tag: "阿里云百炼"
     group: "default,authorized,internal"
     cost_multiplier: 0.92
     weight: 100
@@ -1423,11 +1423,11 @@ channels:
     header_override_template: dashscope_header
     param_override_template: dashscope_qwen_and_kimi_k2_params
 
-  - name: dlp-dashscope-t3-internal
+  - name: 阿里云百炼-内部专用
     provider_code: dashscope
     type: 17
     base_url: "https://dashscope.aliyuncs.com"
-    tag: "dlp:dashscope"
+    tag: "阿里云百炼"
     group: "internal"
     cost_multiplier: 0.92
     weight: 100
@@ -1438,12 +1438,12 @@ channels:
     model_mapping: {}
     header_override_template: dashscope_header
 
-  - name: dlp-dashscope-extra
+  - name: 阿里云百炼-语音与3D扩展
     provider_code: dashscope
     type: 61
     task_plugin_key: dashscope-extra
     base_url: "https://dashscope.aliyuncs.com"
-    tag: "dlp:dashscope"
+    tag: "阿里云百炼"
     group: "default,authorized,internal"
     cost_multiplier: 0.92
     weight: 100
@@ -1465,11 +1465,11 @@ channels:
   # `gemini-3.1-flash-image` & `gemini-3.1-flash-image-preview` at K=0.90 are intentionally
   # excluded here to prevent relay/task_plugin billing pollution — served by TaskPlugin channels
   # `dlp-linkmodel` K=0.82, `dlp-qihu360-media-t2` K=0.77, and `dlp-visionular` K=0.82.)
-  - name: dlp-gemini-official
+  - name: Google官方-Gemini
     provider_code: gemini
     type: 24
     base_url: "https://guigu.aiapbot.com"
-    tag: "dlp:gemini"
+    tag: "Google官方"
     group: "default,authorized,internal"
     cost_multiplier: 0.90
     weight: 100
@@ -1487,12 +1487,12 @@ channels:
     model_mapping: {}
 
   # 13. h100_cluster
-  - name: dlp-h100-cluster
+  - name: H100自建集群
     provider_code: h100_cluster
     type: 61
     task_plugin_key: h100-cluster
     base_url: "http://117.148.167.104:18888"
-    tag: "dlp:h100_cluster"
+    tag: "H100自建"
     group: "default,authorized,internal"
     cost_multiplier: 0.50
     weight: 100
@@ -1511,12 +1511,12 @@ channels:
     model_mapping: {}
 
   # 14. linkmodel
-  - name: dlp-linkmodel
+  - name: LinkModel-多模态图像
     provider_code: linkmodel
     type: 61
     task_plugin_key: linkmodel
     base_url: "https://api.linkmodel.ai"
-    tag: "dlp:linkmodel"
+    tag: "LinkModel"
     group: "default,authorized,internal"
     cost_multiplier: 0.82
     weight: 100
@@ -1536,11 +1536,11 @@ channels:
     model_mapping: {}
 
   # 15. logicuary-deepseek
-  - name: dlp-logicuary-deepseek
+  - name: Logicuary-DeepSeek
     provider_code: logicuary-deepseek
     type: 1
     base_url: "https://api.logicuary.com"
-    tag: "dlp:logicuary-deepseek"
+    tag: "Logicuary"
     group: "default,authorized,internal"
     cost_multiplier: 0.47
     weight: 100
@@ -1554,11 +1554,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 16. logicuary-glm
-  - name: dlp-logicuary-glm
+  - name: Logicuary-智谱GLM
     provider_code: logicuary-glm
     type: 1
     base_url: "https://api.logicuary.com"
-    tag: "dlp:logicuary-glm"
+    tag: "Logicuary"
     group: "default,authorized,internal"
     cost_multiplier: 0.67
     weight: 100
@@ -1572,11 +1572,11 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 17. logicuary-kimi
-  - name: dlp-logicuary-kimi
+  - name: Logicuary-Kimi
     provider_code: logicuary-kimi
     type: 1
     base_url: "https://api.logicuary.com"
-    tag: "dlp:logicuary-kimi"
+    tag: "Logicuary"
     group: "default,authorized,internal"
     cost_multiplier: 0.67
     weight: 100
@@ -1590,11 +1590,11 @@ channels:
     param_override_template: kimi_k31_params
 
   # 18. minimax_provider (split into 2 mutually exclusive tiers: 62% media vs 95% text)
-  - name: dlp-minimax-t1-media
+  - name: MiniMax官方-图像视频
     provider_code: minimax_provider
     type: 35
     base_url: "https://api.minimaxi.com"
-    tag: "dlp:minimax_provider"
+    tag: "MiniMax官方"
     group: "default,authorized,internal"
     cost_multiplier: 0.62
     weight: 100
@@ -1611,11 +1611,11 @@ channels:
       minimax-h3-image: MiniMax-H3-Image
       minimax-h3-image-highspeed: MiniMax-H3-Image-Highspeed
 
-  - name: dlp-minimax-t2-text
+  - name: MiniMax官方-文本
     provider_code: minimax_provider
     type: 35
     base_url: "https://api.minimaxi.com"
-    tag: "dlp:minimax_provider"
+    tag: "MiniMax官方"
     group: "default,authorized,internal"
     cost_multiplier: 0.95
     weight: 100
@@ -1631,11 +1631,11 @@ channels:
       minimax-m4: MiniMax-M4
 
   # 19. qihu360 (text split into 4 NewAPI(60) tiers + 2 OpenAI(1) Gemini tiers + authorized + 3 media tiers)
-  - name: dlp-qihu360-text-t1-low
+  - name: 360商中-文本低价档
     provider_code: qihu360
     type: 60
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.33
     weight: 100
@@ -1647,11 +1647,11 @@ channels:
       deepseek-v4-flash: deepseek/deepseek-v4-flash
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-text-t2-mid
+  - name: 360商中-文本中价档
     provider_code: qihu360
     type: 60
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.58
     weight: 100
@@ -1685,11 +1685,11 @@ channels:
       claude-sonnet-5: anthropic/claude-sonnet-5
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-text-t3-high
+  - name: 360商中-文本高价档
     provider_code: qihu360
     type: 60
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.78
     weight: 100
@@ -1729,11 +1729,11 @@ channels:
       kimi-k3.1-pro: moonshotai/kimi-k3.1-pro
     param_override_template: kimi_k31_params
 
-  - name: dlp-qihu360-gemini-t3-high
+  - name: 360商中-Gemini高价档
     provider_code: qihu360
     type: 1
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.7978
     weight: 100
@@ -1747,11 +1747,11 @@ channels:
       gemini-3-flash-preview: google/gemini-3-flash-preview
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-text-t4-fallback
+  - name: 360商中-文本兜底档
     provider_code: qihu360
     type: 60
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 1.00
     weight: 100
@@ -1773,11 +1773,11 @@ channels:
       mimo-v2.6-pro: xiaomi/mimo-v2.6-pro
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-gemini-t4-fallback
+  - name: 360商中-Gemini兜底档
     provider_code: qihu360
     type: 1
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 1.00
     weight: 100
@@ -1799,11 +1799,11 @@ channels:
       gemini-2.5-pro: google/gemini-2.5-pro
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-text-authorized
+  - name: 360商中-授权文本
     provider_code: qihu360
     type: 60
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "authorized,internal"
     cost_multiplier: 1.00
     weight: 100
@@ -1815,12 +1815,12 @@ channels:
       doubao-seed-2.1-lite: bytedance/doubao-seed-2-1-lite
     param_override_template: openai_max_tokens_mutex
 
-  - name: dlp-qihu360-media-t1
+  - name: 360商中-媒体低价档
     provider_code: qihu360
     type: 61
     task_plugin_key: qihu360-media
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.67
     weight: 100
@@ -1833,12 +1833,12 @@ channels:
       wan3.0-video: alibaba/wan3.0-video
       doubao-seedream-5.5: bytedance/doubao-seedream-5.5
 
-  - name: dlp-qihu360-media-t2
+  - name: 360商中-媒体中价档
     provider_code: qihu360
     type: 61
     task_plugin_key: qihu360-media
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 0.77
     weight: 100
@@ -1853,12 +1853,12 @@ channels:
       gemini-3.1-flash-image-preview: google/gemini-3.1-flash-image-preview
       doubao-seedream-5.0-pro: bytedance/doubao-seedream-5.0-pro
 
-  - name: dlp-qihu360-media-t3-fallback
+  - name: 360商中-媒体兜底档
     provider_code: qihu360
     type: 61
     task_plugin_key: qihu360-media
     base_url: "https://api.360.cn"
-    tag: "dlp:qihu360"
+    tag: "360商中"
     group: "default,authorized,internal"
     cost_multiplier: 1.00
     weight: 100
@@ -1876,11 +1876,11 @@ channels:
       MiniMax-H3-Max: minimax/MiniMax-H3-Max
 
   # 20. shanhai (split into DoubaoVideo(54) + shanhai-wan(61))
-  - name: dlp-shanhai-seedance
+  - name: 山海Nova-Seedance专线
     provider_code: shanhai
     type: 54
     base_url: "https://nova.shanhaix.com"
-    tag: "dlp:shanhai"
+    tag: "山海Nova"
     group: "default,authorized,internal"
     cost_multiplier: 0.44
     weight: 100
@@ -1904,12 +1904,12 @@ channels:
       doubao-seedance-2.5: doubao-seedance-2-5-260628
       doubao-seedance-2.5-flash: doubao-seedance-2-5-flash-261115
 
-  - name: dlp-shanhai-wan
+  - name: 山海Nova-万相视频
     provider_code: shanhai
     type: 61
     task_plugin_key: shanhai-wan
     base_url: "https://nova.shanhaix.com"
-    tag: "dlp:shanhai"
+    tag: "山海Nova"
     group: "default,authorized,internal"
     cost_multiplier: 0.74
     weight: 100
@@ -1921,11 +1921,11 @@ channels:
       wan3.0-video: wan-3.0
 
   # 21. tokenhub
-  - name: dlp-tokenhub
+  - name: 智云TokenHub
     provider_code: tokenhub
     type: 1
     base_url: "https://aigw.telecomjs.com"
-    tag: "dlp:tokenhub"
+    tag: "智云TokenHub"
     group: "default,authorized,internal"
     cost_multiplier: 0.45
     weight: 100
@@ -1952,12 +1952,12 @@ channels:
     param_override_template: openai_max_tokens_mutex
 
   # 22. visionular
-  - name: dlp-visionular
+  - name: 微帧Visionular-图像
     provider_code: visionular
     type: 61
     task_plugin_key: visionular
     base_url: "https://api-auroraai.visionular.cn"
-    tag: "dlp:visionular"
+    tag: "微帧Visionular"
     group: "default,authorized,internal"
     cost_multiplier: 0.82
     weight: 100
@@ -1974,11 +1974,11 @@ channels:
   # (`deepseek-v4-pro-260425`) were removed from `dlp-volcengine-t1-low` after live smoke
   # tests confirmed Ark returns HTTP 400 "endpoint is currently closed or temporarily unavailable".
   # Both models remain served by 4 healthy providers at higher/equal priority.
-  - name: dlp-volcengine-t1-low
+  - name: 火山引擎-低价档
     provider_code: volcengine
     type: 45
     base_url: "https://ark.cn-beijing.volces.com"
-    tag: "dlp:volcengine"
+    tag: "火山引擎"
     group: "default,authorized,internal"
     cost_multiplier: 0.62
     weight: 100
@@ -1997,11 +1997,11 @@ channels:
       doubao-seedream-5.0-pro: doubao-seedream-5-0-pro-260628
       doubao-seedance-2.0-mini: doubao-seedance-2-0-mini-260615
 
-  - name: dlp-volcengine-t2-high
+  - name: 火山引擎-高价档
     provider_code: volcengine
     type: 45
     base_url: "https://ark.cn-beijing.volces.com"
-    tag: "dlp:volcengine"
+    tag: "火山引擎"
     group: "default,authorized,internal"
     cost_multiplier: 0.92
     weight: 100
@@ -2033,11 +2033,11 @@ channels:
 
   # 24. volcengine-yutao (P=500 at 0.50 so ant-seedance-2.0-mini-rp K=0.45 P=550 outranks on mini,
   # while yutao cm=0.50 still wins cost-first over ant-seedance-2.0-fast-rp cm=0.52 on fast)
-  - name: dlp-volcengine-yutao
+  - name: 火山引擎玉涛-Seedance
     provider_code: volcengine-yutao
     type: 54
     base_url: "https://ark.cn-beijing.volces.com"
-    tag: "dlp:volcengine-yutao"
+    tag: "火山引擎玉涛"
     group: "default,authorized,internal"
     cost_multiplier: 0.50
     weight: 100
@@ -2060,11 +2060,11 @@ channels:
       doubao-seedance-2.5: doubao-seedance-2-5-260628
 
   # 25. yunqi (OpenAI(1) converts /v1beta/models/* cleanly; lacks gemini_native)
-  - name: dlp-yunqi
+  - name: 云启-Gemini
     provider_code: yunqi
     type: 1
     base_url: "https://apisf.atom2any.com"
-    tag: "dlp:yunqi"
+    tag: "云启"
     group: "default,authorized,internal"
     cost_multiplier: 0.58
     weight: 100

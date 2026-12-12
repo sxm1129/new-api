@@ -183,7 +183,7 @@ beforeEach(() => {
 })
 
 async function mount(view: 'table' | 'card' = 'card', enabled = true) {
-  localStorage.setItem('channels:view-mode', view)
+  localStorage.setItem('channels:provider-layout:v2', view)
   const root = createRootRoute()
   const authenticated = createRoute({
     getParentRoute: () => root,
@@ -356,7 +356,7 @@ test('mobile view controls stay available with the filter panel collapsed', asyn
   const user = userEvent.setup()
   await user.click(screen.getByRole('button', { name: 'Collapse' }))
   expect(
-    screen.queryByPlaceholderText('Filter by name, ID, or key...')
+    screen.queryByPlaceholderText('Filter by supplier, name, ID, or key...')
   ).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Drag mode' })).toBeVisible()

@@ -47,6 +47,8 @@ import type {
   GetChannelResponse,
   GetChannelsParams,
   GetChannelsResponse,
+  GetModelRoutingParams,
+  GetModelRoutingResponse,
   MultiKeyManageParams,
   MultiKeyStatusResponse,
   SearchChannelsParams,
@@ -200,6 +202,16 @@ export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
   const res = await api.get('/api/channel/search', { params })
+  return res.data
+}
+
+/**
+ * Get model-centric routing overview across all matching channels
+ */
+export async function getChannelModelRouting(
+  params: GetModelRoutingParams = {}
+): Promise<GetModelRoutingResponse> {
+  const res = await api.get('/api/channel/model-routing', { params })
   return res.data
 }
 

@@ -33,7 +33,6 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { BadgeListCell } from '@/components/data-table'
-import { GroupBadge } from '@/components/group-badge'
 import { ProviderBadge } from '@/components/provider-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { TableId } from '@/components/table-id'
@@ -75,6 +74,7 @@ import {
   formatRelativeTime,
   formatResponseTime,
   getBalanceVariant,
+  getChannelCostMultiplier,
   getChannelTypeIcon,
   getChannelTypeLabel,
   getResponseTimeConfig,
@@ -96,6 +96,9 @@ import {
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
 import { ChannelBalanceDetails } from './channel-balance-details'
+import { ChannelCostBadge } from './channel-cost-badge'
+import { ChannelGroupBadge } from './channel-group-badge'
+import { ChannelModelsPreview } from './channel-models-preview'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
@@ -129,7 +132,7 @@ function parseIonetMeta(otherInfo: string | null | undefined): null | {
 /**
  * Upstream update tags (+N / -N) shown on channel name for model-fetchable channels
  */
-function UpstreamUpdateTags({ channel }: { channel: Channel }) {
+export function UpstreamUpdateTags({ channel }: { channel: Channel }) {
   const { upstream, setCurrentRow } = useChannels()
   const modelFetchable = useChannelModelFetchable(channel)
   if (!modelFetchable) {
@@ -194,7 +197,7 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
 /**
  * Priority cell component with inline editing
  */
-function PriorityCell({ channel }: { channel: Channel }) {
+export function PriorityCell({ channel }: { channel: Channel }) {
   if (isTagAggregateRow(channel)) {
     return <TagPriorityCell channel={channel} />
   }
@@ -215,8 +218,12 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   const priority = channel.priority
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
+  const tag = (channel.tag || '').trim()
   const channelCount = channel.children?.length || 0
+
+  if (!tag) {
+    return <span className='text-muted-foreground text-xs'>-</span>
+  }
 
   return (
     <>
@@ -283,7 +290,7 @@ function ChannelFieldCell({
 /**
  * Weight cell component with inline editing
  */
-function WeightCell({ channel }: { channel: Channel }) {
+export function WeightCell({ channel }: { channel: Channel }) {
   if (isTagAggregateRow(channel)) {
     return <TagWeightCell channel={channel} />
   }
@@ -304,8 +311,12 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   const weight = channel.weight
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
+  const tag = (channel.tag || '').trim()
   const channelCount = channel.children?.length || 0
+
+  if (!tag) {
+    return <span className='text-muted-foreground text-xs'>-</span>
+  }
 
   return (
     <>
@@ -746,7 +757,8 @@ export function useChannelsColumns(
 
           // Tag row with expand/collapse
           if (isTagRow) {
-            const tag = (row.original as TagRow).tag || name
+            const rawTag = ((row.original as TagRow).tag || '').trim()
+            const displayTag = rawTag || t('Untagged Channels')
             const childrenCount = (row.original as TagRow).children?.length || 0
 
             return (
@@ -756,6 +768,7 @@ export function useChannelsColumns(
                   size='sm'
                   className='h-6 w-6 p-0'
                   onClick={row.getToggleExpandedHandler()}
+                  aria-label={row.getIsExpanded() ? t('Collapse') : t('Expand')}
                 >
                   {row.getIsExpanded() ? (
                     <ChevronDown className='h-4 w-4' />
@@ -764,12 +777,13 @@ export function useChannelsColumns(
                   )}
                 </Button>
                 <div className='flex items-center gap-1.5'>
-                  <span className='font-semibold'>Tag：{tag}</span>
+                  <span className='font-semibold'>{displayTag}</span>
                   <StatusBadge
-                    label={`${childrenCount} channels`}
+                    label={t('{{count}} channels', { count: childrenCount })}
                     variant='blue'
                     size='sm'
                     copyable={false}
+                    showDot={false}
                   />
                 </div>
               </div>
@@ -1001,30 +1015,22 @@ export function useChannelsColumns(
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
+            const children = (row.original as TagRow).children || []
+            const enabledCount = children.filter((c) => c.status === 1).length
+            const hasEnabled = enabledCount > 0
 
-            if (hasEnabled) {
-              return (
-                <StatusBadge
-                  label={`Active (${childrenCount})`}
-                  variant='success'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            } else {
-              return (
-                <StatusBadge
-                  label={`Inactive (${childrenCount})`}
-                  variant='neutral'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            }
+            return (
+              <StatusBadge
+                label={t('{{enabled}}/{{total}} active', {
+                  enabled: enabledCount,
+                  total: children.length,
+                })}
+                variant={hasEnabled ? 'success' : 'neutral'}
+                size='sm'
+                copyable={false}
+                className='-ml-1.5'
+              />
+            )
           }
 
           // Regular channel row
@@ -1121,6 +1127,25 @@ export function useChannelsColumns(
         enableSorting: false,
       },
 
+      // Cost multiplier column
+      {
+        id: 'cost',
+        header: t('Cost'),
+        meta: { mobileHidden: true },
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) {
+            return <span className='text-muted-foreground text-xs'>-</span>
+          }
+          return (
+            <ChannelCostBadge
+              multiplier={getChannelCostMultiplier(row.original)}
+            />
+          )
+        },
+        size: 96,
+        enableSorting: false,
+      },
+
       // Models column
       {
         accessorKey: 'models',
@@ -1130,20 +1155,14 @@ export function useChannelsColumns(
           const models = row.getValue('models') as string
           const modelArray = parseModelsList(models)
           return (
-            <BadgeListCell
-              items={modelArray.map((model) => (
-                <StatusBadge
-                  key={model}
-                  label={model}
-                  autoColor={model}
-                  size='sm'
-                  className='font-mono'
-                />
-              ))}
+            <ChannelModelsPreview
+              models={modelArray}
+              modelMapping={row.original.model_mapping}
+              maxVisible={3}
             />
           )
         },
-        size: 200,
+        size: 280,
         enableSorting: false,
       },
 
@@ -1158,10 +1177,10 @@ export function useChannelsColumns(
           return (
             <BadgeListCell
               items={groupArray.map((g) => (
-                <GroupBadge
+                <ChannelGroupBadge
                   key={g}
                   group={g}
-                  label={sensitiveVisible ? undefined : SENSITIVE_MASK}
+                  sensitiveVisible={sensitiveVisible}
                   size='sm'
                 />
               ))}
@@ -1176,19 +1195,23 @@ export function useChannelsColumns(
           const groupArray = parseGroupsList(group)
           return groupArray.some((g) => value.includes(g))
         },
-        size: 150,
+        size: 160,
         enableSorting: false,
       },
 
-      // Tag column
+      // Supplier / Tag column
       {
         accessorKey: 'tag',
-        header: t('Tag'),
+        header: t('Supplier'),
         meta: { mobileHidden: true },
         cell: ({ row }) => {
-          const tag = row.getValue('tag') as string | null
+          const tag = (row.getValue('tag') as string | null)?.trim()
           if (!tag) {
-            return <span className='text-muted-foreground text-xs'>-</span>
+            return (
+              <span className='text-muted-foreground text-xs'>
+                {t('Untagged')}
+              </span>
+            )
           }
 
           return (
@@ -1196,11 +1219,12 @@ export function useChannelsColumns(
               label={tag}
               autoColor={tag}
               size='sm'
+              showDot={false}
               className='-ml-1.5'
             />
           )
         },
-        size: 120,
+        size: 130,
         enableSorting: false,
       },
 
