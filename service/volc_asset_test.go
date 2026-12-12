@@ -414,11 +414,17 @@ func TestVolcAssetProxyTenantIsolationDefaultGroupTruncateShanhaiAndRollback(t *
 	assert.NotContains(t, string(listResp), "asset-user2-secret")
 
 	// 5. DefaultGroup is strictly protected against UpdateAssetGroup / DeleteAssetGroup (403).
-	for _, action := range []string{"UpdateAssetGroup", "DeleteAssetGroup"} {
+	for _, tc := range []struct {
+		action string
+		body   map[string]any
+	}{
+		{action: "UpdateAssetGroup", body: map[string]any{"Id": "grp-shared-default", "Name": "hacked"}},
+		{action: "DeleteAssetGroup", body: map[string]any{"Id": "grp-shared-default"}},
+	} {
 		_, protErr := ProxyVolcAssetArkAction(ctxUser1, VolcAssetProxyRequest{
-			Action:  action,
+			Action:  tc.action,
 			Version: VolcAssetAPIVersion,
-			Body:    map[string]any{"Id": "grp-shared-default", "Name": "hacked"},
+			Body:    tc.body,
 		})
 		require.NotNil(t, protErr)
 		assert.Equal(t, http.StatusForbidden, protErr.StatusCode)

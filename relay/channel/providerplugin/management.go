@@ -33,8 +33,9 @@ type ManagementClient struct {
 // managementAdaptor is an adaptor for the management requests of the
 // channel described by info, outside any relay request.
 func managementAdaptor(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *relaycommon.RelayInfo) (*Adaptor, error) {
-	a := &Adaptor{plugin: plugin}
+	a := &Adaptor{}
 	a.Init(info)
+	a.plugin = plugin
 	if a.credential != nil && a.credential.Plugin != plugin.Meta.Key {
 		return nil, fmt.Errorf("channel credential belongs to plugin %s", a.credential.Plugin)
 	}
