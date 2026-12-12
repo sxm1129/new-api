@@ -372,15 +372,42 @@ task_resolved AS (
     )                                                                           AS channel_cost_multiplier,
     COALESCE(t.platform, 'unknown')                                             AS platform,
     COALESCE(t.status, 'LOG_ONLY')                                              AS task_status,
-    COALESCE(NULLIF(t.properties::jsonb->>'origin_model_name', ''), d.log_model_name) AS client_model_name,
     COALESCE(
-      NULLIF(t.properties::jsonb->>'upstream_model_name', ''),
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'origin_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
+      d.log_model_name
+    )                                                                           AS client_model_name,
+    COALESCE(
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'upstream_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
       NULLIF(d.log_upstream_model_name, ''),
-      NULLIF(t.properties::jsonb->>'origin_model_name', ''),
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'origin_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
       d.log_model_name
     )                                                                           AS effective_upstream_model,
     COALESCE(
-      NULLIF(t.private_data::jsonb->>'upstream_task_id', ''),
+      NULLIF(
+        CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+             THEN (t.private_data::jsonb)->>'upstream_task_id'
+             ELSE NULL
+        END,
+        ''
+      ),
       d.log_upstream_task_id,
       d.task_id
     )                                                                           AS upstream_task_id,
@@ -390,7 +417,10 @@ task_resolved AS (
     d.refund_log_rows,
     -- Authoritative terminal usage_facts: prefer tasks.private_data over submit-time logs.other.
     COALESCE(
-      t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}',
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+           THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
+           ELSE NULL
+      END,
       d.latest_log_usage_facts,
       '{}'::jsonb
     )                                                                           AS terminal_usage_facts
@@ -593,19 +623,56 @@ bucket_rows AS (
 
   UNION ALL
 
-  -- Bucket 6: task terminal usage_facts drifted from submit-time log (e.g. quotaDelta == 0)
+  -- Bucket 6: task terminal usage_facts drifted from latest log usage_facts (deduplicated per task_id,
+  -- preventing false positives on initial reserve rows of multi-row reserve+settle/refund tasks).
   SELECT
     'task_zero_delta_facts_drift' AS variance_bucket,
     t.channel_id,
-    COALESCE(NULLIF(t.properties::jsonb->>'upstream_model_name', ''), NULLIF(t.properties::jsonb->>'origin_model_name', ''), pl.model_name) AS effective_upstream_model,
-    pl.quota AS affected_quota
-  FROM parsed_logs pl
-  JOIN tasks t ON t.task_id = pl.other_json->>'task_id'
-  WHERE pl.type = 2
-    AND COALESCE(pl.other_json->>'is_task', 'false') = 'true'
-    AND t.status = 'SUCCESS'
-    AND (t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}') IS NOT NULL
-    AND (t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}') IS DISTINCT FROM (pl.other_json->'usage_facts')
+    COALESCE(
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'upstream_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'origin_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
+      td.log_model_name
+    ) AS effective_upstream_model,
+    td.net_quota AS affected_quota
+  FROM (
+    SELECT
+      pl.other_json->>'task_id' AS task_id,
+      MAX(pl.model_name) AS log_model_name,
+      SUM(CASE WHEN pl.type = 2 THEN pl.quota WHEN pl.type = 6 THEN -pl.quota ELSE 0 END) AS net_quota,
+      (ARRAY_AGG(pl.other_json->'usage_facts' ORDER BY pl.id DESC)
+         FILTER (WHERE pl.other_json ? 'usage_facts'))[1] AS latest_log_usage_facts
+    FROM parsed_logs pl
+    WHERE pl.type IN (2, 6)
+      AND COALESCE(pl.other_json->>'is_task', 'false') = 'true'
+      AND NULLIF(pl.other_json->>'task_id', '') IS NOT NULL
+    GROUP BY pl.other_json->>'task_id'
+  ) td
+  JOIN tasks t ON t.task_id = td.task_id
+  WHERE t.status = 'SUCCESS'
+    AND (
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+           THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
+           ELSE NULL
+      END
+    ) IS NOT NULL
+    AND (
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+           THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
+           ELSE NULL
+      END
+    ) IS DISTINCT FROM td.latest_log_usage_facts
 
   UNION ALL
 
@@ -616,7 +683,23 @@ bucket_rows AS (
   SELECT
     'failed_task_unrefunded' AS variance_bucket,
     t.channel_id,
-    COALESCE(NULLIF(t.properties::jsonb->>'upstream_model_name', ''), NULLIF(t.properties::jsonb->>'origin_model_name', ''), '') AS effective_upstream_model,
+    COALESCE(
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'upstream_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
+      NULLIF(
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+             THEN (t.properties::jsonb)->>'origin_model_name'
+             ELSE NULL
+        END,
+        ''
+      ),
+      ''
+    ) AS effective_upstream_model,
     lifecycle.net_quota AS affected_quota
   FROM (
     SELECT DISTINCT pl.other_json->>'task_id' AS task_id
@@ -750,7 +833,8 @@ CROSS JOIN params p
 GROUP BY rn.channel_id, rn.channel_name, rn.channel_tag, rn.client_model_name, rn.effective_upstream_model, rn.usage_semantic, p.quota_per_unit, p.fx_usd_cny
 ORDER BY net_revenue_usd DESC;
 
--- MySQL 8.0+ Task Deduplicated Reconciliation (preferring tasks.private_data usage_facts & deducting Type=6 refunds)
+-- MySQL 8.0+ Task Deduplicated Reconciliation (preferring tasks.private_data usage_facts,
+-- falling back to latest_log_usage_facts, deducting Type=6 refunds, and reporting all usage metrics)
 WITH params AS (
   SELECT
     UNIX_TIMESTAMP(DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)) AS start_ts,
@@ -758,39 +842,93 @@ WITH params AS (
     500000.0                                             AS quota_per_unit,
     7.3                                                  AS fx_usd_cny
 ),
-task_logs_dedup AS (
+task_log_rows AS (
   SELECT
+    l.id,
+    l.type,
+    l.channel_id,
+    l.model_name,
+    l.quota,
+    l.other,
+    JSON_VALID(l.other) AS other_valid,
     COALESCE(NULLIF(IF(JSON_VALID(l.other), JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.task_id')), NULL), ''), CONCAT('log_only_', l.id)) AS task_id,
-    MAX(l.channel_id) AS channel_id,
-    MAX(l.model_name) AS log_model_name,
-    MAX(NULLIF(IF(JSON_VALID(l.other), JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.upstream_model_name')), NULL), '')) AS log_upstream_model_name,
-    SUM(CASE WHEN l.type = 2 THEN l.quota WHEN l.type = 6 THEN -l.quota ELSE 0 END) AS net_quota
+    IF(JSON_VALID(l.other), JSON_EXTRACT(l.other, '$.usage_facts'), NULL) AS log_usage_facts
   FROM logs l
   CROSS JOIN params p
   WHERE l.created_at >= p.start_ts
     AND l.created_at <  p.end_ts
     AND l.type IN (2, 6)
     AND IF(JSON_VALID(l.other), JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.is_task')), 'false') = 'true'
-  GROUP BY task_id
+),
+latest_task_facts AS (
+  SELECT
+    task_id,
+    log_usage_facts AS latest_log_usage_facts
+  FROM (
+    SELECT
+      task_id,
+      log_usage_facts,
+      ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
+    FROM task_log_rows
+    WHERE log_usage_facts IS NOT NULL
+  ) ranked
+  WHERE rn = 1
+),
+task_logs_dedup AS (
+  SELECT
+    tl.task_id,
+    MAX(tl.channel_id) AS channel_id,
+    MAX(tl.model_name) AS log_model_name,
+    MAX(NULLIF(IF(tl.other_valid, JSON_UNQUOTE(JSON_EXTRACT(tl.other, '$.upstream_model_name')), NULL), '')) AS log_upstream_model_name,
+    SUM(CASE WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota ELSE 0 END) AS net_quota
+  FROM task_log_rows tl
+  GROUP BY tl.task_id
+),
+task_resolved AS (
+  SELECT
+    d.task_id,
+    COALESCE(t.channel_id, d.channel_id) AS channel_id,
+    COALESCE(t.status, 'LOG_ONLY') AS task_status,
+    COALESCE(
+      NULLIF(IF(JSON_VALID(t.properties), JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.upstream_model_name')), NULL), ''),
+      NULLIF(d.log_upstream_model_name, ''),
+      NULLIF(IF(JSON_VALID(t.properties), JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.origin_model_name')), NULL), ''),
+      d.log_model_name
+    ) AS effective_upstream_model,
+    d.net_quota,
+    COALESCE(
+      IF(JSON_VALID(t.private_data), JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL),
+      ltf.latest_log_usage_facts,
+      CAST('{}' AS JSON)
+    ) AS terminal_usage_facts
+  FROM task_logs_dedup d
+  LEFT JOIN latest_task_facts ltf ON ltf.task_id = d.task_id
+  LEFT JOIN tasks t ON t.task_id = d.task_id
 )
 SELECT
-  COALESCE(t.channel_id, d.channel_id) AS channel_id,
-  COALESCE(
-    NULLIF(IF(JSON_VALID(t.properties), JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.upstream_model_name')), NULL), ''),
-    NULLIF(d.log_upstream_model_name, ''),
-    d.log_model_name
-  ) AS effective_upstream_model,
+  tr.channel_id,
+  tr.effective_upstream_model,
   COUNT(*) AS total_tasks,
-  SUM(CASE WHEN COALESCE(t.status, '') <> 'FAILURE' OR d.net_quota > 0
-           THEN COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts.seconds')), '') AS DECIMAL(12,4)), 0)
+  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+           THEN COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.seconds')), '') AS DECIMAL(12,4)), 0)
            ELSE 0 END) AS total_video_seconds,
-  SUM(d.net_quota) AS net_revenue_quota,
-  ROUND(SUM(d.net_quota) / p.quota_per_unit, 6) AS net_revenue_usd,
-  ROUND((SUM(d.net_quota) / p.quota_per_unit) * p.fx_usd_cny, 4) AS net_revenue_cny
-FROM task_logs_dedup d
+  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+           THEN COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.tokens')), '') AS DECIMAL(18,4)), 0)
+           ELSE 0 END) AS total_seedance_tokens,
+  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+           THEN COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.image_count')), '') AS DECIMAL(12,4)), 0)
+              + COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_up_to_1_5k')), '') AS DECIMAL(12,4)), 0)
+              + COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_above_1_5k')), '') AS DECIMAL(12,4)), 0)
+           ELSE 0 END) AS total_task_images,
+  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+           THEN COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.count')), '') AS DECIMAL(12,4)), 0)
+           ELSE 0 END) AS total_task_count_units,
+  SUM(tr.net_quota) AS net_revenue_quota,
+  ROUND(SUM(tr.net_quota) / p.quota_per_unit, 6) AS net_revenue_usd,
+  ROUND((SUM(tr.net_quota) / p.quota_per_unit) * p.fx_usd_cny, 4) AS net_revenue_cny
+FROM task_resolved tr
 CROSS JOIN params p
-LEFT JOIN tasks t ON t.task_id = d.task_id
-GROUP BY channel_id, effective_upstream_model, p.quota_per_unit, p.fx_usd_cny
+GROUP BY tr.channel_id, tr.effective_upstream_model, p.quota_per_unit, p.fx_usd_cny
 ORDER BY net_revenue_usd DESC;
 
 -- MySQL 8.0+ Section 3: Anomaly & Variance Buckets (all 7 buckets, full-lifecycle Bucket 7)
@@ -883,28 +1021,53 @@ bucket_rows AS (
 
   UNION ALL
 
-  -- Bucket 6: task_zero_delta_facts_drift
+  -- Bucket 6: task_zero_delta_facts_drift (deduplicated per task_id comparing latest_log_usage_facts
+  -- against guarded tasks.private_data usage_facts, avoiding false positives on multi-row reserve rows)
   SELECT
     'task_zero_delta_facts_drift' AS variance_bucket,
     t.channel_id,
     COALESCE(
       NULLIF(IF(JSON_VALID(t.properties), JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.upstream_model_name')), NULL), ''),
       NULLIF(IF(JSON_VALID(t.properties), JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.origin_model_name')), NULL), ''),
-      pl.model_name
+      td.log_model_name
     ) AS effective_upstream_model,
-    pl.quota AS affected_quota
-  FROM parsed_logs pl
-  JOIN tasks t
-    ON pl.other_valid
-   AND t.task_id = JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id'))
-  WHERE pl.type = 2
-    AND JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.is_task')) = 'true'
-    AND t.status = 'SUCCESS'
-    AND JSON_VALID(t.private_data)
-    AND JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts') IS NOT NULL
+    td.net_quota AS affected_quota
+  FROM (
+    SELECT
+      JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')) AS task_id,
+      MAX(pl.model_name) AS log_model_name,
+      SUM(CASE WHEN pl.type = 2 THEN pl.quota WHEN pl.type = 6 THEN -pl.quota ELSE 0 END) AS net_quota
+    FROM parsed_logs pl
+    WHERE pl.type IN (2, 6)
+      AND pl.other_valid
+      AND JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.is_task')) = 'true'
+      AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')), '') IS NOT NULL
+    GROUP BY JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id'))
+  ) td
+  LEFT JOIN (
+    SELECT
+      task_id,
+      log_usage_facts AS latest_log_usage_facts
+    FROM (
+      SELECT
+        JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')) AS task_id,
+        JSON_EXTRACT(pl.other, '$.usage_facts') AS log_usage_facts,
+        ROW_NUMBER() OVER (PARTITION BY JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')) ORDER BY pl.id DESC) AS rn
+      FROM parsed_logs pl
+      WHERE pl.type IN (2, 6)
+        AND pl.other_valid
+        AND JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.is_task')) = 'true'
+        AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')), '') IS NOT NULL
+        AND JSON_EXTRACT(pl.other, '$.usage_facts') IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+  ) ltf ON ltf.task_id = td.task_id
+  JOIN tasks t ON t.task_id = td.task_id
+  WHERE t.status = 'SUCCESS'
+    AND IF(JSON_VALID(t.private_data), JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL) IS NOT NULL
     AND NOT (
-      JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')
-      <=> JSON_EXTRACT(pl.other, '$.usage_facts')
+      IF(JSON_VALID(t.private_data), JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL)
+      <=> ltf.latest_log_usage_facts
     )
 
   UNION ALL

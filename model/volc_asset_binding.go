@@ -13,7 +13,8 @@ const (
 	VolcAssetResourceTypeGroup   = "group"
 	VolcAssetResourceTypeSession = "session"
 
-	VolcAssetBindingStatusDeleted = "deleted"
+	VolcAssetBindingStatusDeleted  = "deleted"
+	volcAssetBindingQueryBatchSize = 200
 )
 
 var (
@@ -88,15 +89,21 @@ func GetVolcAssetBinding(resourceType, resourceId string) (*VolcAssetBinding, er
 }
 
 // GetVolcAssetBindingsByResourceIds loads bindings matching resourceType and any
-// of resourceIds from the primary database.
+// of resourceIds from the primary database, chunking IN clauses to stay safely
+// within SQLite (<=999) and PostgreSQL (<=65535) bind-parameter limits.
 func GetVolcAssetBindingsByResourceIds(resourceType string, resourceIds []string) ([]*VolcAssetBinding, error) {
 	resourceType = strings.TrimSpace(resourceType)
 	if resourceType == "" || len(resourceIds) == 0 {
 		return nil, nil
 	}
-	var bindings []*VolcAssetBinding
-	if err := DB.Where("resource_type = ? AND resource_id IN ?", resourceType, resourceIds).Find(&bindings).Error; err != nil {
-		return nil, err
+	bindings := make([]*VolcAssetBinding, 0, min(len(resourceIds), volcAssetBindingQueryBatchSize))
+	for start := 0; start < len(resourceIds); start += volcAssetBindingQueryBatchSize {
+		end := min(start+volcAssetBindingQueryBatchSize, len(resourceIds))
+		var batch []*VolcAssetBinding
+		if err := DB.Where("resource_type = ? AND resource_id IN ?", resourceType, resourceIds[start:end]).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		bindings = append(bindings, batch...)
 	}
 	return bindings, nil
 }
@@ -207,5 +214,11 @@ func DeleteVolcAssetBindingsByChannelIds(channelIds []int) error {
 	if len(channelIds) == 0 {
 		return nil
 	}
-	return DB.Where("channel_id IN ?", channelIds).Delete(&VolcAssetBinding{}).Error
+	for start := 0; start < len(channelIds); start += volcAssetBindingQueryBatchSize {
+		end := min(start+volcAssetBindingQueryBatchSize, len(channelIds))
+		if err := DB.Where("channel_id IN ?", channelIds[start:end]).Delete(&VolcAssetBinding{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }

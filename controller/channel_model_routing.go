@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -78,43 +79,62 @@ func extractChannelStatusReason(ch *model.Channel) string {
 	return ""
 }
 
-func assignRoutingTiers(channels []ModelRoutingChannel) {
-	slices.SortFunc(channels, func(a, b ModelRoutingChannel) int {
-		aEnabled := a.Status == common.ChannelStatusEnabled
-		bEnabled := b.Status == common.ChannelStatusEnabled
-		if aEnabled != bEnabled {
-			if aEnabled {
-				return -1
-			}
-			return 1
+func splitRoutingChannelGroups(raw string) map[string]struct{} {
+	groups := make(map[string]struct{})
+	for g := range strings.SplitSeq(raw, ",") {
+		trimmed := strings.TrimSpace(g)
+		if trimmed != "" {
+			groups[trimmed] = struct{}{}
 		}
-		if c := cmp.Compare(b.Priority, a.Priority); c != 0 {
-			return c
+	}
+	return groups
+}
+
+func channelGroupsOverlap(a, b map[string]struct{}) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	for g := range a {
+		if _, ok := b[g]; ok {
+			return true
 		}
+	}
+	return false
+}
+
+func compareRoutingChannelsByStrategy(a, b ModelRoutingChannel, strategy string) int {
+	if c := cmp.Compare(b.Priority, a.Priority); c != 0 {
+		return c
+	}
+	if strategy == operation_setting.SmartRoutingStrategyCostFirst {
 		if c := cmp.Compare(effectiveChannelCostMultiplier(a.CostMultiplier), effectiveChannelCostMultiplier(b.CostMultiplier)); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.ID, b.ID)
+	} else {
+		if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(effectiveChannelCostMultiplier(a.CostMultiplier), effectiveChannelCostMultiplier(b.CostMultiplier)); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(a.ID, b.ID)
+}
+
+func assignRoutingTiersForPool(channels []ModelRoutingChannel, indices []int, strategy string) {
+	slices.SortFunc(indices, func(ia, ib int) int {
+		return compareRoutingChannelsByStrategy(channels[ia], channels[ib], strategy)
 	})
 
 	tierRank := 0
-	for i := 0; i < len(channels); {
-		if channels[i].Status != common.ChannelStatusEnabled {
-			channels[i].TierRank = 0
-			channels[i].TierRole = "disabled"
-			channels[i].EstimatedShare = 0
-			i++
-			continue
-		}
+	for i := 0; i < len(indices); {
 		tierRank++
-		tierPriority := channels[i].Priority
+		tierPriority := channels[indices[i]].Priority
 		j := i + 1
-		for j < len(channels) &&
-			channels[j].Status == common.ChannelStatusEnabled &&
-			channels[j].Priority == tierPriority {
+		for j < len(indices) && channels[indices[j]].Priority == tierPriority {
 			j++
 		}
 		tierSize := j - i
@@ -129,13 +149,29 @@ func assignRoutingTiers(channels []ModelRoutingChannel) {
 			role = "backup"
 		}
 
+		useRawWeight := false
+		if strategy != operation_setting.SmartRoutingStrategyCostFirst {
+			for k := range tierSize {
+				if channels[indices[i+k]].Weight > 0 {
+					useRawWeight = true
+					break
+				}
+			}
+		}
+
 		totalScore := 0.0
 		scores := make([]float64, tierSize)
 		for k := range tierSize {
-			ch := channels[i+k]
-			wBase := float64(max(ch.Weight, 100))
-			cost := effectiveChannelCostMultiplier(ch.CostMultiplier)
-			scores[k] = wBase / cost
+			ch := channels[indices[i+k]]
+			if strategy == operation_setting.SmartRoutingStrategyCostFirst {
+				wBase := float64(max(ch.Weight, 100))
+				cost := effectiveChannelCostMultiplier(ch.CostMultiplier)
+				scores[k] = wBase / cost
+			} else if useRawWeight {
+				scores[k] = float64(max(ch.Weight, 0))
+			} else {
+				scores[k] = 1.0
+			}
 			totalScore += scores[k]
 		}
 		for k := range tierSize {
@@ -143,12 +179,81 @@ func assignRoutingTiers(channels []ModelRoutingChannel) {
 			if totalScore > 0 {
 				share = math.Round((scores[k]/totalScore)*10000) / 10000
 			}
-			channels[i+k].TierRank = tierRank
-			channels[i+k].TierRole = role
-			channels[i+k].EstimatedShare = share
+			idx := indices[i+k]
+			channels[idx].TierRank = tierRank
+			channels[idx].TierRole = role
+			channels[idx].EstimatedShare = share
 		}
 		i = j
 	}
+}
+
+func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupScoped bool) {
+	enabledIdx := make([]int, 0, len(channels))
+	for i := range channels {
+		if channels[i].Status != common.ChannelStatusEnabled {
+			channels[i].TierRank = 0
+			channels[i].TierRole = "disabled"
+			channels[i].EstimatedShare = 0
+			continue
+		}
+		enabledIdx = append(enabledIdx, i)
+	}
+
+	if groupScoped || len(enabledIdx) <= 1 {
+		if len(enabledIdx) > 0 {
+			assignRoutingTiersForPool(channels, enabledIdx, strategy)
+		}
+	} else {
+		// When viewing all groups, partition enabled channels into connected
+		// components by shared group so disjoint-group channels do not collapse
+		// into misleading cross-group primary/backup tiers.
+		groupSets := make([]map[string]struct{}, len(enabledIdx))
+		for i, chIdx := range enabledIdx {
+			groupSets[i] = splitRoutingChannelGroups(channels[chIdx].Group)
+		}
+		visited := make([]bool, len(enabledIdx))
+		for start := range enabledIdx {
+			if visited[start] {
+				continue
+			}
+			visited[start] = true
+			queue := []int{start}
+			comp := make([]int, 0, 4)
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				comp = append(comp, enabledIdx[cur])
+				for next := range enabledIdx {
+					if visited[next] {
+						continue
+					}
+					if channelGroupsOverlap(groupSets[cur], groupSets[next]) {
+						visited[next] = true
+						queue = append(queue, next)
+					}
+				}
+			}
+			assignRoutingTiersForPool(channels, comp, strategy)
+		}
+	}
+
+	slices.SortFunc(channels, func(a, b ModelRoutingChannel) int {
+		aEnabled := a.Status == common.ChannelStatusEnabled
+		bEnabled := b.Status == common.ChannelStatusEnabled
+		if aEnabled != bEnabled {
+			if aEnabled {
+				return -1
+			}
+			return 1
+		}
+		if aEnabled {
+			if c := cmp.Compare(a.TierRank, b.TierRank); c != 0 {
+				return c
+			}
+		}
+		return compareRoutingChannelsByStrategy(a, b, strategy)
+	})
 }
 
 func GetChannelModelRouting(c *gin.Context) {
@@ -165,8 +270,13 @@ func GetChannelModelRouting(c *gin.Context) {
 		}
 	}
 
+	strategy := operation_setting.SmartRoutingStrategyWeightedRandom
+	if routingSetting := operation_setting.GetSmartRoutingSetting(); routingSetting != nil && routingSetting.Strategy != "" {
+		strategy = routingSetting.Strategy
+	}
+
 	var channels []*model.Channel
-	if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Omit("key").Find(&channels).Error; err != nil {
+	if err := buildChannelListQuery(groupFilter, -1, typeFilter).Omit("key").Find(&channels).Error; err != nil {
 		common.SysError(common.LogText("failed to fetch channels for model routing: %s", err.Error()))
 		common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 		return
@@ -265,7 +375,7 @@ func GetChannelModelRouting(c *gin.Context) {
 	items := make([]ModelRoutingItem, 0, len(modelNames))
 	for _, modelName := range modelNames {
 		bucket := buckets[modelName]
-		assignRoutingTiers(bucket.channels)
+		assignRoutingTiers(bucket.channels, strategy, groupFilter != "")
 
 		enabledCount := 0
 		minCost := math.MaxFloat64
@@ -296,8 +406,41 @@ func GetChannelModelRouting(c *gin.Context) {
 			continue
 		}
 
-		groups := make([]string, 0, len(bucket.groups))
-		for g := range bucket.groups {
+		itemChannels := bucket.channels
+		itemEnabledCount := enabledCount
+		itemMinCost := minCost
+		itemGroupsMap := bucket.groups
+		if statusFilter == common.ChannelStatusEnabled || statusFilter == 0 {
+			filtered := make([]ModelRoutingChannel, 0, len(bucket.channels))
+			filteredGroups := make(map[string]struct{})
+			for _, ch := range bucket.channels {
+				if statusFilter == common.ChannelStatusEnabled && ch.Status != common.ChannelStatusEnabled {
+					continue
+				}
+				if statusFilter == 0 && ch.Status == common.ChannelStatusEnabled {
+					continue
+				}
+				filtered = append(filtered, ch)
+				for rawGroup := range strings.SplitSeq(ch.Group, ",") {
+					g := strings.TrimSpace(rawGroup)
+					if g != "" {
+						filteredGroups[g] = struct{}{}
+					}
+				}
+			}
+			if len(filtered) == 0 {
+				continue
+			}
+			itemChannels = filtered
+			itemGroupsMap = filteredGroups
+			if statusFilter == 0 {
+				itemEnabledCount = 0
+				itemMinCost = 0
+			}
+		}
+
+		groups := make([]string, 0, len(itemGroupsMap))
+		for g := range itemGroupsMap {
 			groups = append(groups, g)
 		}
 		slices.SortFunc(groups, func(a, b string) int {
@@ -312,11 +455,11 @@ func GetChannelModelRouting(c *gin.Context) {
 
 		items = append(items, ModelRoutingItem{
 			Model:             modelName,
-			EnabledCount:      enabledCount,
-			TotalCount:        len(bucket.channels),
-			MinCostMultiplier: minCost,
+			EnabledCount:      itemEnabledCount,
+			TotalCount:        len(itemChannels),
+			MinCostMultiplier: itemMinCost,
 			Groups:            groups,
-			Channels:          bucket.channels,
+			Channels:          itemChannels,
 		})
 	}
 

@@ -2,23 +2,31 @@ package providerplugin
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -26,7 +34,168 @@ import (
 
 // MaxFollowUps is how many requests a plugin may chain after the first one
 // of a client request, a model list fetch or a balance query.
-const MaxFollowUps = 32
+const (
+	MaxFollowUps = 32
+
+	internalTTSBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
+	internalSTTDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
+	maxPluginTTSBillableChars        = 10_000_000
+)
+
+func stripInternalBillingHeaders(header http.Header) {
+	if header == nil {
+		return
+	}
+	for key := range header {
+		if strings.EqualFold(key, internalTTSBillableCharsHeader) ||
+			strings.EqualFold(key, internalSTTDurationSecondsHeader) {
+			delete(header, key)
+		}
+	}
+}
+
+func consumePluginBillingHeader(c *gin.Context, info *relaycommon.RelayInfo, name, value string) bool {
+	trimmedName := strings.TrimSpace(name)
+	trimmedValue := strings.TrimSpace(value)
+	switch {
+	case strings.EqualFold(trimmedName, internalTTSBillableCharsHeader):
+		if chars, err := strconv.Atoi(trimmedValue); err == nil && chars >= 1 && chars <= maxPluginTTSBillableChars {
+			if info != nil {
+				info.PluginTTSBillableChars = chars
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalTTSBillableCharsHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTDurationSecondsHeader):
+		if secs, err := strconv.ParseFloat(trimmedValue, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+			if info != nil {
+				info.PluginSTTDurationSeconds = secs
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTDurationSecondsHeader, value))
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func sameOrigin(targetURL, baseURL string) bool {
+	target, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return false
+	}
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return false
+	}
+	return strings.EqualFold(target.Scheme, base.Scheme) &&
+		canonicalOriginHost(target) == canonicalOriginHost(base)
+}
+
+func canonicalOriginHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (port == "80" && strings.EqualFold(u.Scheme, "http")) || (port == "443" && strings.EqualFold(u.Scheme, "https")) {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func newCrossOriginSSRFClient(req *http.Request, tlsInsecureSkipVerify bool) *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	dialContext := dialer.DialContext
+	if envProxy, err := http.ProxyFromEnvironment(req); err == nil && envProxy != nil {
+		proxyFunc = http.ProxyURL(envProxy)
+	} else {
+		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			fetchSetting := system_setting.GetFetchSetting()
+			if !fetchSetting.EnableSSRFProtection {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			protection, err := common2.NewSSRFProtectionFromFetchSetting(
+				fetchSetting.AllowPrivateIp,
+				fetchSetting.DomainFilterMode,
+				fetchSetting.IpFilterMode,
+				fetchSetting.DomainList,
+				fetchSetting.IpList,
+				fetchSetting.AllowedPorts,
+				fetchSetting.ApplyIPFilterForDomain,
+			)
+			if err != nil {
+				return nil, err
+			}
+			host, portText, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid dial address %s: %w", addr, err)
+			}
+			port, err := strconv.Atoi(portText)
+			if err != nil {
+				return nil, fmt.Errorf("invalid port: %s", portText)
+			}
+			if err := protection.ValidateNetworkTarget(host, port); err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
+			}
+			if !protection.ApplyIPFilterForDomain {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("DNS resolution failed for %s: %v", host, err)
+			}
+			var candidateIPs []net.IP
+			for _, ipAddr := range resolved {
+				ip := ipAddr.IP
+				if ip == nil {
+					continue
+				}
+				if (network == "tcp4" && ip.To4() == nil) || (network == "tcp6" && ip.To4() != nil) {
+					continue
+				}
+				if err := protection.ValidateResolvedIP(host, ip); err != nil {
+					return nil, err
+				}
+				candidateIPs = append(candidateIPs, ip)
+			}
+			var lastDialErr error
+			for _, ip := range candidateIPs {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastDialErr = dialErr
+			}
+			if lastDialErr != nil {
+				return nil, lastDialErr
+			}
+			return nil, fmt.Errorf("DNS resolution for %s returned no usable IP addresses", host)
+		}
+	}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: true,
+		Proxy:             proxyFunc,
+		DialContext:       dialContext,
+	}
+	if tlsInsecureSkipVerify || common2.TLSInsecureSkipVerify {
+		transport.TLSClientConfig = common2.InsecureTLSConfig.Clone()
+	}
+	client := &http.Client{
+		Transport: transport,
+	}
+	if common2.RelayTimeout != 0 {
+		client.Timeout = time.Duration(common2.RelayTimeout) * time.Second
+	}
+	return client
+}
 
 // stepOutcome is what the response to one request of a chain led to: the
 // client response, or the next request with the state it carries.
@@ -165,9 +334,67 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
 		return nil, fmt.Errorf("sign request failed: %w", err)
 	}
-	resp, err := channel.DoRequest(c, req, info)
+	var resp *http.Response
+	if step.URL != "" && !sameOrigin(requestURL, info.ChannelBaseUrl) {
+		resp, err = a.doCrossOriginStepRequest(c, req, info)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		resp, err = channel.DoRequest(c, req, info)
+		if err != nil {
+			return nil, fmt.Errorf("do request failed: %w", err)
+		}
+	}
+	stripInternalBillingHeaders(resp.Header)
+	return resp, nil
+}
+
+func (a *Adaptor) doCrossOriginStepRequest(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) (*http.Response, error) {
+	if err := service.ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("plugin cross-origin request blocked: %w", err),
+			types.ErrorCodeDoRequestFailed,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
+		return channel.DoRequest(c, req, info)
+	}
+	client := service.GetSSRFProtectedHTTPClient()
+	var relayClient http.Client
+	if client != nil && !info.ChannelSetting.TLSInsecureSkipVerify {
+		relayClient = *client
+	} else {
+		relayClient = *newCrossOriginSSRFClient(req, info.ChannelSetting.TLSInsecureSkipVerify)
+	}
+	relayClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if c != nil && c.Request != nil {
+		req = req.WithContext(c.Request.Context())
+		common2.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	}
+	resp, err := relayClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("do request failed: %w", err)
+		reason := err.Error()
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, req.URL.Host, urlErr.Err)
+		}
+		if c != nil {
+			logger.LogError(c, common2.LogText("do cross-origin plugin request failed: %s", reason))
+		}
+		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
+	}
+	if resp == nil {
+		return nil, errors.New("resp is nil")
+	}
+	if c != nil {
+		if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
+			c.Set(common2.UpstreamRequestIdKey, upID)
+		}
 	}
 	return resp, nil
 }
@@ -202,6 +429,7 @@ func (a *Adaptor) applyStepHeaders(header http.Header, stepHeaders map[string]st
 // or when its content type is an event stream; its conversion is the client
 // response. Any other response goes to convertResponse.
 func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, step jsplugin.ConvertedRequest, state json.RawMessage, first bool) (stepOutcome, error) {
+	stripInternalBillingHeaders(resp.Header)
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if success && step.NativeResponse {
 		return stepOutcome{response: resp}, nil
@@ -215,7 +443,7 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 	header := resp.Header.Clone()
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
-	header.Del("X-New-API-TTS-Billable-Chars")
+	stripInternalBillingHeaders(header)
 	limit := maxBodyBytes()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -249,6 +477,9 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		return stepOutcome{}, err
 	}
 	for name, value := range converted.Headers {
+		if consumePluginBillingHeader(c, info, name, value) {
+			continue
+		}
 		header.Set(name, value)
 	}
 	header.Set("Content-Type", converted.ContentType)

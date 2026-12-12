@@ -431,7 +431,8 @@ func SearchChannels(c *gin.Context) {
 	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
 	channelData, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
 	if err != nil {
-		common.ApiError(c, err)
+		common.SysError(common.LogText("failed to search channels: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 		return
 	}
 
@@ -473,14 +474,9 @@ func SearchChannels(c *gin.Context) {
 		channelData = filtered
 	}
 
-	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	}
+	pageInfo := common.GetPageQuery(c)
+	page := max(pageInfo.GetPage(), 1)
+	pageSize := min(max(pageInfo.GetPageSize(), 1), 100)
 
 	var total int
 	var pagedData []*model.Channel
@@ -489,7 +485,7 @@ func SearchChannels(c *gin.Context) {
 		nonEmptyTags := make([]string, 0)
 		hasUntagged := false
 		for _, ch := range channelData {
-			tag := strings.TrimSpace(ch.GetTag())
+			tag := ch.GetTag()
 			if tag == "" {
 				if !includeUntagged {
 					continue
@@ -509,16 +505,14 @@ func SearchChannels(c *gin.Context) {
 			tagOrder = append(tagOrder, "")
 		}
 		total = len(tagOrder)
-		startIdx := min((page-1)*pageSize, total)
-		endIdx := min(startIdx+pageSize, total)
+		startIdx, endIdx := safePageSliceBounds(page, pageSize, total)
 		pagedData = make([]*model.Channel, 0)
 		for _, tag := range tagOrder[startIdx:endIdx] {
 			pagedData = append(pagedData, grouped[tag]...)
 		}
 	} else {
 		total = len(channelData)
-		startIdx := min((page-1)*pageSize, total)
-		endIdx := min(startIdx+pageSize, total)
+		startIdx, endIdx := safePageSliceBounds(page, pageSize, total)
 		pagedData = channelData[startIdx:endIdx]
 	}
 
@@ -536,6 +530,24 @@ func SearchChannels(c *gin.Context) {
 		},
 	})
 	return
+}
+
+func safePageSliceBounds(page, pageSize, total int) (int, int) {
+	if total <= 0 || page < 1 || pageSize <= 0 {
+		return 0, 0
+	}
+	if page-1 > total/pageSize {
+		return total, total
+	}
+	startIdx := (page - 1) * pageSize
+	if startIdx < 0 || startIdx >= total {
+		return total, total
+	}
+	endIdx := total
+	if pageSize < total-startIdx {
+		endIdx = startIdx + pageSize
+	}
+	return startIdx, endIdx
 }
 
 func GetChannel(c *gin.Context) {
@@ -1027,12 +1039,6 @@ func DeleteChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if credErr := model.DeleteVolcAssetCredentialByChannelId(id); credErr != nil {
-		common.SysError(common.LogText("failed to delete volc asset credential for channel #%d: %v", id, credErr))
-	}
-	if bindErr := model.DeleteVolcAssetBindingsByChannelId(id); bindErr != nil {
-		common.SysError(common.LogText("failed to delete volc asset bindings for channel #%d: %v", id, bindErr))
-	}
 	if !channelLookupFailed {
 		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
 	}
@@ -1211,12 +1217,6 @@ func DeleteChannelBatch(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
-	}
-	if credErr := model.DeleteVolcAssetCredentialsByChannelIds(channelBatch.Ids); credErr != nil {
-		common.SysError(common.LogText("failed to delete volc asset credentials for batch deleted channels: %v", credErr))
-	}
-	if bindErr := model.DeleteVolcAssetBindingsByChannelIds(channelBatch.Ids); bindErr != nil {
-		common.SysError(common.LogText("failed to delete volc asset bindings for batch deleted channels: %v", bindErr))
 	}
 	service.RevokeDeletedChannelCredentials(revoked)
 	model.InitChannelCache()

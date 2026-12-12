@@ -30,12 +30,14 @@ const (
 	volcAssetMaxMetadataStringBytes = 256 << 10
 	volcAssetMaxMultipartFieldBytes = 1 << 20
 	volcAssetMaxJSONScanDepth       = 128
+	maxVolcAssetIDsPerRequest       = 128
 )
 
 var (
 	errVolcAssetJSONDepthExceeded = errors.New("JSON nesting depth exceeded")
 	errVolcAssetMetadataTooLarge  = errors.New("metadata JSON string exceeds maximum allowed size")
 	errVolcAssetURITooLong        = errors.New("asset:// URI exceeds maximum allowed length")
+	errVolcAssetTooManyIDs        = errors.New("too many distinct asset:// references in one request")
 )
 
 // ResolveVolcAssetAffinity inspects incoming request media fields for decoded
@@ -76,6 +78,7 @@ func ResolveVolcAssetAffinity() gin.HandlerFunc {
 			if errors.Is(scanErr, errVolcAssetJSONDepthExceeded) ||
 				errors.Is(scanErr, errVolcAssetMetadataTooLarge) ||
 				errors.Is(scanErr, errVolcAssetURITooLong) ||
+				errors.Is(scanErr, errVolcAssetTooManyIDs) ||
 				len(assetIDs) > 0 {
 				abortWithOpenAiMessage(c, http.StatusBadRequest, scanErr.Error(), "invalid_volc_asset_request")
 				return
@@ -90,6 +93,10 @@ func ResolveVolcAssetAffinity() gin.HandlerFunc {
 		if len(assetIDs) == 0 {
 			c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
 			c.Next()
+			return
+		}
+		if len(assetIDs) > maxVolcAssetIDsPerRequest {
+			abortWithOpenAiMessage(c, http.StatusBadRequest, errVolcAssetTooManyIDs.Error(), "invalid_volc_asset_request")
 			return
 		}
 
@@ -161,16 +168,17 @@ func ValidateOutboundVolcAssets(c *gin.Context, body []byte) error {
 }
 
 // ValidateOutboundVolcAssetsReader streams an outbound body without copying it
-// into memory and asserts that every JSON asset:// reference outside pure
-// prompt/text fields appears in the verified whitelist recorded by
+// into memory and asserts that every JSON or multipart asset:// reference
+// outside pure prompt/text fields appears in the verified whitelist recorded by
 // ResolveVolcAssetAffinity. Fails closed on any scanner error (including depth
-// limits, malformed JSON, or oversized asset:// URIs). Callers reusing r must
-// pass an independent reader or seek back to start afterwards.
+// limits, malformed JSON/multipart, oversized asset:// URIs, or excessive IDs).
+// Callers reusing r must pass an independent reader or seek back to start afterwards.
 func ValidateOutboundVolcAssetsReader(c *gin.Context, r io.Reader) error {
 	if r == nil {
 		return nil
 	}
-	s := newJSONStreamScanner(r)
+	br := bufio.NewReaderSize(r, 8192)
+	s := &jsonStreamScanner{r: br}
 	b, err := s.peekByte()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -178,14 +186,28 @@ func ValidateOutboundVolcAssetsReader(c *gin.Context, r io.Reader) error {
 		}
 		return fmt.Errorf("failed to inspect outbound body for asset references: %w", err)
 	}
-	if b != '{' && b != '[' {
-		return nil
+
+	collector := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
+	if b == '{' || b == '[' {
+		if err := walkOutboundValue(s, "", &collector); err != nil {
+			return fmt.Errorf("failed to scan outbound JSON for asset references: %w", err)
+		}
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
+	} else {
+		boundary, stream := detectOutboundMultipartStream(c, br)
+		if boundary == "" {
+			return nil
+		}
+		if err := scanOutboundMultipart(stream, boundary, &collector); err != nil {
+			return fmt.Errorf("failed to scan outbound multipart body for asset references: %w", err)
+		}
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
 	}
 
-	var collector assetIDCollector
-	if err := walkOutboundValue(s, "", &collector); err != nil {
-		return fmt.Errorf("failed to scan outbound JSON for asset references: %w", err)
-	}
 	if len(collector.ids) == 0 {
 		return nil
 	}
@@ -202,6 +224,124 @@ func ValidateOutboundVolcAssetsReader(c *gin.Context, r io.Reader) error {
 		}
 	}
 	return nil
+}
+
+func isValidMultipartBoundaryToken(boundary string) bool {
+	if boundary == "" || len(boundary) > 200 {
+		return false
+	}
+	for i := range len(boundary) {
+		ch := boundary[i]
+		if ch <= 0x20 || ch >= 0x7f || ch == '"' {
+			return false
+		}
+	}
+	return true
+}
+
+func fallbackMultipartBoundary(c *gin.Context) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	ct := c.Request.Header.Get("Content-Type")
+	if !strings.Contains(strings.ToLower(ct), "multipart/") {
+		return ""
+	}
+	mediaType, params, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.HasPrefix(strings.ToLower(mediaType), "multipart/") {
+		return ""
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if !isValidMultipartBoundaryToken(boundary) {
+		return ""
+	}
+	return boundary
+}
+
+func detectOutboundMultipartStream(c *gin.Context, br *bufio.Reader) (string, io.Reader) {
+	if peek2, err := br.Peek(2); err == nil && len(peek2) == 2 && peek2[0] == '-' && peek2[1] == '-' {
+		line, readErr := br.ReadSlice('\n')
+		if readErr == nil && len(line) <= 256 {
+			lineCopy := append([]byte(nil), line...)
+			trimmed := strings.TrimRight(string(lineCopy), "\r\n")
+			if boundary, ok := strings.CutPrefix(trimmed, "--"); ok {
+				boundary = strings.TrimSpace(boundary)
+				boundary = strings.TrimSuffix(boundary, "--")
+				if isValidMultipartBoundaryToken(boundary) {
+					return boundary, io.MultiReader(bytes.NewReader(lineCopy), br)
+				}
+			}
+			return fallbackMultipartBoundary(c), io.MultiReader(bytes.NewReader(lineCopy), br)
+		}
+		if len(line) > 0 {
+			lineCopy := append([]byte(nil), line...)
+			return fallbackMultipartBoundary(c), io.MultiReader(bytes.NewReader(lineCopy), br)
+		}
+	}
+	return fallbackMultipartBoundary(c), br
+}
+
+func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDCollector) error {
+	mr := multipart.NewReader(r, boundary)
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Skip binary file uploads without buffering them into memory.
+		if part.FileName() != "" {
+			_ = part.Close()
+			continue
+		}
+		fieldName := strings.TrimSpace(part.FormName())
+		if fieldName == "text" || fieldName == "prompt" || fieldName == "negative_prompt" {
+			_ = part.Close()
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(part, volcAssetMaxMultipartFieldBytes+1))
+		_ = part.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if len(data) > volcAssetMaxMultipartFieldBytes {
+			prefix := string(data[:min(len(data), volcAssetMaxStringCaptureBytes)])
+			if hasVolcAssetPrefix(prefix) {
+				return errVolcAssetURITooLong
+			}
+			trimmedPrefix := strings.TrimSpace(prefix)
+			if strings.HasPrefix(trimmedPrefix, "{") || strings.HasPrefix(trimmedPrefix, "[") {
+				return errVolcAssetMetadataTooLarge
+			}
+			continue
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(trimmed), 0)
+			if parseErr != nil {
+				return parseErr
+			}
+			for _, id := range nested {
+				collector.add(id)
+				if collector.overflow {
+					return errVolcAssetTooManyIDs
+				}
+			}
+			continue
+		}
+		if len(trimmed) > volcAssetMaxStringCaptureBytes && hasVolcAssetPrefix(trimmed) {
+			return errVolcAssetURITooLong
+		}
+		collector.addURI(trimmed)
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
+	}
 }
 
 func extractVolcAssetIDsFromBodyStorage(c *gin.Context, storage common.BodyStorage) ([]string, error) {
@@ -233,7 +373,7 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 	}
 
 	mr := multipart.NewReader(reader, boundary)
-	var collector assetIDCollector
+	collector := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -260,6 +400,9 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			}
 			for _, id := range nested {
 				collector.add(id)
+				if collector.overflow {
+					return collector.ids, errVolcAssetTooManyIDs
+				}
 			}
 			continue
 		}
@@ -270,6 +413,9 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			if scanErr != nil {
 				return collector.ids, scanErr
 			}
+			if collector.overflow {
+				return collector.ids, errVolcAssetTooManyIDs
+			}
 			continue
 		}
 		if fieldName == "input" {
@@ -278,6 +424,9 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			_ = part.Close()
 			if scanErr != nil {
 				return collector.ids, scanErr
+			}
+			if collector.overflow {
+				return collector.ids, errVolcAssetTooManyIDs
 			}
 			continue
 		}
@@ -308,17 +457,26 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			}
 			for _, id := range nested {
 				collector.add(id)
+				if collector.overflow {
+					return collector.ids, errVolcAssetTooManyIDs
+				}
 			}
 		} else if strings.HasPrefix(trimmed, "[") {
 			s := newJSONStreamScanner(strings.NewReader(trimmed))
 			if scanErr := scanMediaFieldValue(s, &collector); scanErr != nil {
 				return collector.ids, scanErr
 			}
+			if collector.overflow {
+				return collector.ids, errVolcAssetTooManyIDs
+			}
 		} else {
 			if len(trimmed) > volcAssetMaxStringCaptureBytes && hasVolcAssetPrefix(trimmed) {
 				return collector.ids, errVolcAssetURITooLong
 			}
 			collector.addURI(trimmed)
+			if collector.overflow {
+				return collector.ids, errVolcAssetTooManyIDs
+			}
 		}
 	}
 	return collector.ids, nil
@@ -326,10 +484,13 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 
 func isMultipartAssetTextField(name string) bool {
 	switch name {
-	case "image", "images", "input_reference", "reference_images",
+	case "image", "image[]", "images", "images[]", "mask",
+		"video", "video[]", "audio", "audio[]",
+		"input_reference", "reference_images", "reference_images[]",
+		"reference_videos", "reference_audios",
 		"first_frame_image", "last_frame_image",
 		"image_url", "video_url", "audio_url",
-		"metadata", "content", "input":
+		"metadata", "extra_body", "content", "input":
 		return true
 	default:
 		return false
@@ -337,19 +498,25 @@ func isMultipartAssetTextField(name string) bool {
 }
 
 type assetIDCollector struct {
-	ids  []string
-	seen map[string]struct{}
+	ids      []string
+	seen     map[string]struct{}
+	maxCount int
+	overflow bool
 }
 
 func (c *assetIDCollector) add(id string) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if id == "" || c.overflow {
 		return
 	}
 	if c.seen == nil {
 		c.seen = make(map[string]struct{})
 	}
 	if _, exists := c.seen[id]; exists {
+		return
+	}
+	if c.maxCount > 0 && len(c.ids) >= c.maxCount {
+		c.overflow = true
 		return
 	}
 	c.seen[id] = struct{}{}
@@ -682,7 +849,7 @@ func extractVolcAssetIDsFromJSON(r io.Reader) ([]string, error) {
 func extractVolcAssetIDsFromJSONWithDepth(r io.Reader, initialDepth int) ([]string, error) {
 	s := newJSONStreamScanner(r)
 	s.depth = initialDepth
-	var collector assetIDCollector
+	collector := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
 	b, err := s.peekByte()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -694,6 +861,9 @@ func extractVolcAssetIDsFromJSONWithDepth(r io.Reader, initialDepth int) ([]stri
 		return nil, nil
 	}
 	err = scanTopLevelObject(s, &collector)
+	if err == nil && collector.overflow {
+		err = errVolcAssetTooManyIDs
+	}
 	return collector.ids, err
 }
 
@@ -702,13 +872,14 @@ func scanTopLevelObject(s *jsonStreamScanner, collector *assetIDCollector) error
 		switch key {
 		case "content":
 			return scanContentValue(s, collector)
-		case "image", "images", "input_reference", "reference_images",
+		case "image", "images", "mask", "video", "audio",
+			"input_reference", "reference_images", "reference_videos", "reference_audios",
 			"first_frame_image", "last_frame_image",
 			"image_url", "video_url", "audio_url":
 			return scanMediaFieldValue(s, collector)
 		case "input":
 			return scanInputValue(s, collector)
-		case "metadata":
+		case "metadata", "extra_body":
 			return scanMetadataValue(s, collector)
 		default:
 			return s.skipValue()
@@ -869,8 +1040,11 @@ func extractOutboundVolcAssetIDsFromJSONWithDepth(r io.Reader, initialDepth int)
 	if b != '{' && b != '[' {
 		return nil, nil
 	}
-	var collector assetIDCollector
+	collector := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
 	err = walkOutboundValue(s, "", &collector)
+	if err == nil && collector.overflow {
+		err = errVolcAssetTooManyIDs
+	}
 	return collector.ids, err
 }
 
@@ -885,7 +1059,7 @@ func walkOutboundValue(s *jsonStreamScanner, parentKey string, collector *assetI
 			_, _, err = s.readString(0, false)
 			return err
 		}
-		if parentKey == "metadata" {
+		if parentKey == "metadata" || parentKey == "extra_body" {
 			val, truncated, err := s.readString(volcAssetMaxMetadataStringBytes, true)
 			if err != nil {
 				return err

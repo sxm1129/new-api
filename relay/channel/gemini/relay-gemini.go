@@ -56,8 +56,8 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
 	estimated := service.ResponseText2Usage(c, responseText, modelName, usage.PromptTokens)
 	usage.CompletionTokens = estimated.CompletionTokens
-	if imageCount != 0 && usage.CompletionTokens == 0 {
-		usage.CompletionTokens = imageCount * 1400
+	if imageCount > 0 {
+		usage.CompletionTokens += imageCount * 1400
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	// Settlement prefers BillingUsage, so fill the missing completion in the
@@ -157,8 +157,8 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), modelName, info.GetEstimatePromptTokens())
-	if imageCount := geminiResponseInlineImageCount(response); imageCount > 0 && usage.CompletionTokens == 0 {
-		usage.CompletionTokens = imageCount * 1400
+	if imageCount := geminiResponseInlineImageCount(response); imageCount > 0 {
+		usage.CompletionTokens += imageCount * 1400
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
@@ -168,6 +168,29 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	return *usage
 }
 
+func geminiInlineImagePayload(part dto.GeminiPart) (string, bool) {
+	if part.Thought || part.InlineData == nil {
+		return "", false
+	}
+	mediaType, _, _ := strings.Cut(part.InlineData.MimeType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !strings.HasPrefix(mediaType, "image/") {
+		return "", false
+	}
+	rawData := strings.TrimSpace(part.InlineData.Data)
+	if rawData == "" {
+		return "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rawData)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(rawData)
+	}
+	if err != nil || len(decoded) == 0 {
+		return "", false
+	}
+	return rawData, true
+}
+
 func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
 	if response == nil {
 		return 0
@@ -175,12 +198,7 @@ func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
 	count := 0
 	for _, candidate := range response.Candidates {
 		for _, part := range candidate.Content.Parts {
-			if part.Thought || part.InlineData == nil {
-				continue
-			}
-			mediaType, _, _ := strings.Cut(part.InlineData.MimeType, ";")
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "image/") &&
-				strings.TrimSpace(part.InlineData.Data) != "" {
+			if _, ok := geminiInlineImagePayload(part); ok {
 				count++
 			}
 		}
@@ -262,13 +280,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		countGeminiBillableFunctionCalls(info, &geminiResponse)
 
 		// 统计图片数量
-		for _, candidate := range geminiResponse.Candidates {
-			for _, part := range candidate.Content.Parts {
-				if part.InlineData != nil && part.InlineData.MimeType != "" {
-					imageCount++
-				}
-			}
-		}
+		imageCount += geminiResponseInlineImageCount(&geminiResponse)
 		chunkText := geminiResponseUsageText(&geminiResponse)
 		if chunkText != "" || imageCount > 0 {
 			hasDeliveredOutput = true
@@ -332,10 +344,12 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		} else {
 			usage = &dto.Usage{}
 		}
-		if imageCount != 0 && usage.CompletionTokens == 0 {
-			usage.CompletionTokens = imageCount * 1400
+		if imageCount > 0 {
+			usage.CompletionTokens += imageCount * 1400
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			}
 		}
 		attachEstimatedGeminiBillingUsage(usage)
 	} else {
@@ -718,23 +732,8 @@ func GeminiGenerateContentImageHandler(c *gin.Context, info *relaycommon.RelayIn
 			}
 		}
 		for _, part := range candidate.Content.Parts {
-			if part.Thought || part.InlineData == nil {
-				continue
-			}
-			mediaType, _, _ := strings.Cut(part.InlineData.MimeType, ";")
-			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-			if !strings.HasPrefix(mediaType, "image/") {
-				continue
-			}
-			rawData := strings.TrimSpace(part.InlineData.Data)
-			if rawData == "" {
-				continue
-			}
-			decoded, err := base64.StdEncoding.DecodeString(rawData)
-			if err != nil {
-				decoded, err = base64.RawStdEncoding.DecodeString(rawData)
-			}
-			if err != nil || len(decoded) == 0 {
+			rawData, ok := geminiInlineImagePayload(part)
+			if !ok {
 				continue
 			}
 			openAIResponse.Data = append(openAIResponse.Data, dto.ImageData{

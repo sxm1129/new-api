@@ -1049,7 +1049,9 @@ export function extractUsage(ctx) {
   const stated = req.seconds || req.duration || metadata.duration;
   let seconds = typeof stated === "number" || typeof stated === "string" ? Number(stated) : 0;
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    const frames = Number(metadata.frames);
+    // sanitizeShanhaiSeedanceBody strips `frames` before sending to Shanhai Nova,
+    // so skip the frames fallback there and reserve profile.maxDuration.
+    const frames = isShanhaiNovaBaseUrl(ctx && ctx.baseUrl) ? NaN : Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : profile.maxDuration;
   }
   if (seconds <= 0) seconds = 5;

@@ -102,6 +102,14 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 	if !strings.HasPrefix(upstreamModel, "imagen") {
 		return convertGeminiNativeImageRequest(c, info, request)
 	}
+	if info != nil && info.RelayMode == constant.RelayModeImagesEdits {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("model %s does not support image edits", upstreamModel),
+			types.ErrorCodeInvalidRequest,
+			http.StatusBadRequest,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
 
 	// convert size to aspect ratio but allow user to specify aspect ratio
 	aspectRatio := "1:1" // default aspect ratio

@@ -39,13 +39,13 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CHANNEL_TYPE_DOUBAO, CHANNEL_TYPE_VOLCENGINE } from '../../constants'
+import { channelsQueryKeys } from '../../lib/channel-actions'
 import {
   buildVolcAssetPayload,
   isValidVolcAssetBaseUrl,
   validateVolcAssetDraft,
 } from '../../lib/volc-asset'
 import { channelSchema, type Channel, type VolcAssetConfig } from '../../types'
-import { channelsQueryKeys } from '../../lib/channel-actions'
 import { ChannelsProvider } from '../channels-provider'
 import { ChannelMutateDrawer } from '../drawers/channel-mutate-drawer'
 import { VolcAssetPanel } from '../drawers/volc-asset-panel'
@@ -524,12 +524,16 @@ describe('VolcAssetPanel interactions', () => {
     await user.click(trigger)
     expect(screen.getByText('Unsaved')).toBeVisible()
     await user.click(trigger)
-    await waitFor(() => expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(2))
+    await waitFor(() =>
+      expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+    )
     expect(screen.getByLabelText('Project Name')).toHaveValue('edited-project')
 
     // Invalidating queries must also keep the dirty draft intact.
     await client.invalidateQueries({ queryKey: channelsQueryKeys.all })
-    await waitFor(() => expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(3))
+    await waitFor(() =>
+      expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(3)
+    )
     expect(screen.getByLabelText('Project Name')).toHaveValue('edited-project')
     expect(screen.getByText('Unsaved')).toBeVisible()
   })

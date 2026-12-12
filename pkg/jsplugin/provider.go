@@ -16,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"golang.org/x/net/http/httpguts"
 )
 
 // CredentialType marks a channel key line that holds a plugin credential.
@@ -1815,15 +1816,56 @@ func responseHeadersMember(object map[string]any, name, subject string) (map[str
 	if err != nil || len(headers) == 0 {
 		return nil, err
 	}
-	if err = ValidateRequestHeaders(headers); err != nil {
-		return nil, fmt.Errorf("%s %s: %v", strings.TrimSpace(subject), name, err)
+	prefix := strings.TrimSpace(subject)
+	if len(headers) > 64 {
+		return nil, fmt.Errorf("%s %s: at most 64 response headers are allowed", prefix, name)
 	}
 	normalized := make(map[string]string, len(headers))
+	seen := make(map[string]struct{}, len(headers))
 	for key, value := range headers {
 		trimmed := strings.TrimSpace(key)
-		switch strings.ToLower(trimmed) {
-		case "content-type", "content-encoding", "proxy-authenticate", "set-cookie":
-			return nil, fmt.Errorf("%s %s: response header %q is not allowed", strings.TrimSpace(subject), name, trimmed)
+		if !httpguts.ValidHeaderFieldName(trimmed) {
+			return nil, fmt.Errorf("%s %s: response header name %q is invalid", prefix, name, trimmed)
+		}
+		if !httpguts.ValidHeaderFieldValue(value) || len(value) > 8192 {
+			return nil, fmt.Errorf("%s %s: response header %q has an invalid or oversized value", prefix, name, trimmed)
+		}
+		lower := strings.ToLower(trimmed)
+		if _, dup := seen[lower]; dup {
+			return nil, fmt.Errorf("%s %s: duplicate response header %q", prefix, name, trimmed)
+		}
+		seen[lower] = struct{}{}
+		if strings.HasPrefix(lower, "access-control-") {
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
+		}
+		if strings.HasPrefix(lower, "x-new-api-") &&
+			lower != "x-new-api-tts-billable-chars" &&
+			lower != "x-new-api-stt-duration-seconds" {
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
+		}
+		switch lower {
+		case "content-type",
+			"content-encoding",
+			"content-length",
+			"transfer-encoding",
+			"connection",
+			"proxy-connection",
+			"keep-alive",
+			"proxy-authenticate",
+			"proxy-authorization",
+			"te",
+			"trailer",
+			"upgrade",
+			"set-cookie",
+			"location",
+			"www-authenticate",
+			"content-security-policy",
+			"content-security-policy-report-only",
+			"strict-transport-security",
+			"clear-site-data",
+			"x-accel-redirect",
+			"x-sendfile":
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
 		}
 		normalized[trimmed] = value
 	}

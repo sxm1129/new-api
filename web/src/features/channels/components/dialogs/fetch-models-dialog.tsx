@@ -28,7 +28,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import { fetchUpstreamModels, updateChannel } from '../../api'
 import {
-  channelsQueryKeys,
+  invalidateChannelQueries,
   normalizeModelName,
   parseModelsString,
 } from '../../lib'
@@ -156,7 +156,7 @@ export function FetchModelsDialog({
       })
       if (response.success) {
         toast.success(t('Models updated successfully'))
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        void invalidateChannelQueries(queryClient)
         onOpenChange(false)
       } else {
         handleServerError(response, t('Failed to update models'))

@@ -1272,4 +1272,60 @@ func TestGeminiImageGenerationRoutingConvertAndResponse(t *testing.T) {
 		assert.True(t, types.IsSkipRetryError(safetyErr))
 		assert.True(t, info2.PerformanceBusinessRejection)
 	})
+
+	t.Run("mixed text and inline image fallback adds 1400 per valid base64 image without usageMetadata", func(t *testing.T) {
+		validB64 := base64.StdEncoding.EncodeToString([]byte("mixed-image-payload"))
+		payload := dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Text: "Here is your generated image."},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "%%%invalid-base64%%%"}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					},
+				},
+			}},
+		}
+		assert.Equal(t, 2, geminiResponseInlineImageCount(&payload))
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeImagesGenerations,
+			OriginModelName: "gemini-2.5-flash-image",
+		}
+		info.SetEstimatePromptTokens(20)
+
+		usage := buildUsageFromGeminiResponse(c, info, &payload)
+		assert.Equal(t, 20, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 2*1400, "mixed text+image fallback must include both text tokens and 1400/img")
+		assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+
+		patched := &dto.Usage{PromptTokens: 20}
+		patchGeminiZeroCompletionUsage(c, info, patched, "Here is your generated image.", 2)
+		assert.Greater(t, patched.CompletionTokens, 2*1400)
+		assert.Equal(t, patched.PromptTokens+patched.CompletionTokens, patched.TotalTokens)
+	})
+
+	t.Run("ConvertImageRequest rejects imagen models on RelayModeImagesEdits with 400 SkipRetry", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeImagesEdits,
+			OriginModelName: "imagen-3.0-generate-002",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "imagen-3.0-generate-002"},
+		}
+		_, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "imagen-3.0-generate-002",
+			Prompt: "edit sky",
+		})
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(apiErr))
+	})
 }

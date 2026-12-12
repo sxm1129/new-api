@@ -106,7 +106,7 @@ export function getCostMultiplierVariant(
 
 export function formatCostMultiplierLabel(
   multiplier: number | null | undefined,
-  locale: string,
+  locale: string | undefined,
   t: TranslateFn
 ): string {
   if (
@@ -117,12 +117,16 @@ export function formatCostMultiplierLabel(
   ) {
     return t('List Price')
   }
-  if (multiplier < 1 && locale.toLowerCase().startsWith('zh')) {
+  if (multiplier < 1 && locale?.toLowerCase().startsWith('zh')) {
     const discount = Math.round(multiplier * 100) / 10
-    const formatted = formatNumber(discount, locale)
-    return t('{{value}}折', { value: formatted })
+    if (discount > 0 && discount < 10) {
+      const formatted = formatNumber(discount, locale)
+      return t('{{value}}折', { value: formatted })
+    }
   }
-  const formatted = formatNumber(multiplier, locale)
+  const formatted = Intl.NumberFormat(locale, {
+    maximumFractionDigits: 3,
+  }).format(multiplier)
   return `${formatted}x`
 }
 

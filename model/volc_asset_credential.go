@@ -183,7 +183,13 @@ func DeleteVolcAssetCredentialsByChannelIds(channelIds []int) error {
 	if len(channelIds) == 0 {
 		return nil
 	}
-	return DB.Where("channel_id IN ?", channelIds).Delete(&VolcAssetCredential{}).Error
+	for start := 0; start < len(channelIds); start += volcAssetBindingQueryBatchSize {
+		end := min(start+volcAssetBindingQueryBatchSize, len(channelIds))
+		if err := DB.Where("channel_id IN ?", channelIds[start:end]).Delete(&VolcAssetCredential{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListVolcAssetCredentialsByChannelIds loads credentials for the given channel IDs
@@ -192,9 +198,14 @@ func ListVolcAssetCredentialsByChannelIds(channelIds []int) ([]*VolcAssetCredent
 	if len(channelIds) == 0 {
 		return nil, nil
 	}
-	var creds []*VolcAssetCredential
-	if err := DB.Where("channel_id IN ?", channelIds).Find(&creds).Error; err != nil {
-		return nil, err
+	creds := make([]*VolcAssetCredential, 0, min(len(channelIds), volcAssetBindingQueryBatchSize))
+	for start := 0; start < len(channelIds); start += volcAssetBindingQueryBatchSize {
+		end := min(start+volcAssetBindingQueryBatchSize, len(channelIds))
+		var batch []*VolcAssetCredential
+		if err := DB.Where("channel_id IN ?", channelIds[start:end]).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		creds = append(creds, batch...)
 	}
 	return creds, nil
 }

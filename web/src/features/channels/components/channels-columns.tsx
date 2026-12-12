@@ -758,7 +758,10 @@ export function useChannelsColumns(
           // Tag row with expand/collapse
           if (isTagRow) {
             const rawTag = ((row.original as TagRow).tag || '').trim()
-            const displayTag = rawTag || t('Untagged Channels')
+            let displayTag = t('Untagged Channels')
+            if (rawTag) {
+              displayTag = sensitiveVisible ? rawTag : SENSITIVE_MASK
+            }
             const childrenCount = (row.original as TagRow).children?.length || 0
 
             return (
@@ -836,22 +839,27 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
-                {channel.remark && (
-                  <TooltipProvider delay={200}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className='text-muted-foreground text-xs' />
-                        }
-                      >
-                        {truncateText(channel.remark, 40)}
-                      </TooltipTrigger>
-                      <TooltipContent side='bottom' className='max-w-xs'>
-                        {channel.remark}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
+                {channel.remark &&
+                  (sensitiveVisible ? (
+                    <TooltipProvider delay={200}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <span className='text-muted-foreground text-xs' />
+                          }
+                        >
+                          {truncateText(channel.remark, 40)}
+                        </TooltipTrigger>
+                        <TooltipContent side='bottom' className='max-w-xs'>
+                          {channel.remark}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  ) : (
+                    <span className='text-muted-foreground text-xs'>
+                      {SENSITIVE_MASK}
+                    </span>
+                  ))}
               </div>
             </div>
           )
@@ -1211,6 +1219,19 @@ export function useChannelsColumns(
               <span className='text-muted-foreground text-xs'>
                 {t('Untagged')}
               </span>
+            )
+          }
+
+          if (!sensitiveVisible) {
+            return (
+              <StatusBadge
+                label={SENSITIVE_MASK}
+                variant='neutral'
+                size='sm'
+                copyable={false}
+                showDot={false}
+                className='-ml-1.5'
+              />
             )
           }
 

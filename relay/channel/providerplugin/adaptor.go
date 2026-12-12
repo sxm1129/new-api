@@ -67,7 +67,14 @@ type Adaptor struct {
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.Adaptor.Init(info)
+	a.plugin = nil
 	a.route, a.credential, a.prepared = dto.AdvancedCustomRoute{}, nil, false
+	a.headerEffects = nil
+	a.contentType = ""
+	a.bodySHA256 = ""
+	a.config = nil
+	a.token = nil
+	a.tools = nil
 	credential, ok := jsplugin.ParseCredential(info.ApiKey)
 	if !ok {
 		return
@@ -354,6 +361,9 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // tool calls the plugin counted, which replace the handler's count of the
 // same tools.
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	if resp != nil {
+		stripInternalBillingHeaders(resp.Header)
+	}
 	usage, err := a.Adaptor.DoResponse(c, resp, info)
 	for name, count := range a.tools {
 		info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
@@ -728,13 +738,16 @@ func (a *Adaptor) renew(c *gin.Context, info *relaycommon.RelayInfo) error {
 // send relays the body over the matched route. A credential line is no API
 // key, so {api_key} in header overrides is empty while the request is built.
 func (a *Adaptor) send(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
-	if a.credential == nil {
-		return a.Adaptor.DoRequestWith(a, c, info, body)
+	if a.credential != nil {
+		line := info.ApiKey
+		info.ApiKey = ""
+		defer func() { info.ApiKey = line }()
 	}
-	line := info.ApiKey
-	info.ApiKey = ""
-	defer func() { info.ApiKey = line }()
-	return a.Adaptor.DoRequestWith(a, c, info, body)
+	resp, err := a.Adaptor.DoRequestWith(a, c, info, body)
+	if httpResp, ok := resp.(*http.Response); ok && httpResp != nil {
+		stripInternalBillingHeaders(httpResp.Header)
+	}
+	return resp, err
 }
 
 // protectedHeader reports the headers a header.patch effect must not touch

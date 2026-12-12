@@ -1,9 +1,9 @@
 package service
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +28,21 @@ func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channe
 	return channel.Status != common.ChannelStatusEnabled, channel
 }
 
+func afterChannelAutoDisabled(channelId int, channelName, usingKey, reason string) *model.Channel {
+	closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelId)
+	if closeWebSockets {
+		CloseActiveWebSocketsForChannel(channelId, ChannelDisabledCloseReason)
+	}
+	params := map[string]any{"Name": channelName, "Id": channelId, "Reason": reason}
+	NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
+		return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
+	})
+	if common.IsMasterNode && channel != nil {
+		scheduledPlugins.disabled(channel, usingKey, time.Now())
+	}
+	return channel
+}
+
 // disable & notify
 func DisableChannel(channelError types.ChannelError, reason string) {
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
@@ -40,17 +55,7 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
-		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
-		if closeWebSockets {
-			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
-		}
-		params := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reason}
-		NotifyChannelWatchers(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
-			return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
-		})
-		if common.IsMasterNode && channel != nil {
-			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
-		}
+		channel := afterChannelAutoDisabled(channelError.ChannelId, channelError.ChannelName, channelError.UsingKey, reason)
 		if channel != nil && (channel.Status != common.ChannelStatusEnabled || (channel.ChannelInfo.IsMultiKey && strings.TrimSpace(channelError.UsingKey) != "")) {
 			disableLinkedSplitTierChannels(channel, channelError.UsingKey, reason)
 		}
@@ -124,19 +129,24 @@ func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reas
 		if sibling.AutoBan != nil && !sibling.GetAutoBan() {
 			continue
 		}
-		if !slices.ContainsFunc(sibling.GetKeys(), func(k string) bool {
-			return strings.TrimSpace(k) == failedKey
-		}) {
+		matched := false
+		siblingUsingKey := ""
+		if !sibling.ChannelInfo.IsMultiKey {
+			matched = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(sibling.Key)), []byte(failedKey)) == 1
+		} else {
+			for _, k := range sibling.GetKeys() {
+				if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(k)), []byte(failedKey)) == 1 {
+					matched = true
+					siblingUsingKey = k
+					break
+				}
+			}
+		}
+		if !matched {
 			continue
 		}
-		siblingUsingKey := ""
-		if sibling.ChannelInfo.IsMultiKey {
-			siblingUsingKey = failedKey
-		}
 		if model.UpdateChannelStatus(sibling.Id, siblingUsingKey, common.ChannelStatusAutoDisabled, siblingReason) {
-			if closeWS, _ := shouldCloseActiveWebSocketsAfterDisable(sibling.Id); closeWS {
-				CloseActiveWebSocketsForChannel(sibling.Id, ChannelDisabledCloseReason)
-			}
+			afterChannelAutoDisabled(sibling.Id, sibling.Name, siblingUsingKey, siblingReason)
 			common.SysLog(common.LogText("cascade disabled linked split-tier channel %q (#%d) under tag %q triggered by channel #%d, reason: %s", sibling.Name, sibling.Id, tag, source.Id, common.LocalLogPreview(reason)))
 		}
 	}

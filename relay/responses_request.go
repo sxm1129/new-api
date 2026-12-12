@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -21,17 +23,26 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func shouldValidateOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo) bool {
-	if info != nil && (info.ChannelType == constant.ChannelTypeVolcEngine || info.ChannelType == constant.ChannelTypeDoubaoVideo) {
+	if info != nil && info.HasChannelMeta() && (info.ChannelType == constant.ChannelTypeVolcEngine || info.ChannelType == constant.ChannelTypeDoubaoVideo) {
 		return true
 	}
 	return service.GetChannelConstraints(c).HasPinSource(taskdto.PinSourceVolcAsset)
 }
 
+func canHaveVolcAssetCredential(info *relaycommon.RelayInfo) bool {
+	return info != nil && info.HasChannelMeta() && info.ChannelId > 0 && model.DB != nil
+}
+
 func validateRelayOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io.Reader, *types.NewAPIError) {
-	if body == nil || !shouldValidateOutboundVolcAssets(c, info) {
+	if body == nil {
+		return body, nil
+	}
+	alwaysValidate := shouldValidateOutboundVolcAssets(c, info)
+	if !alwaysValidate && !canHaveVolcAssetCredential(info) {
 		return body, nil
 	}
 	var validateErr error
@@ -63,6 +74,17 @@ func validateRelayOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo
 		validateErr = middleware.ValidateOutboundVolcAssets(c, raw)
 	}
 	if validateErr != nil {
+		if !alwaysValidate {
+			cred, credErr := model.GetVolcAssetCredentialByChannelId(info.ChannelId)
+			if errors.Is(credErr, gorm.ErrRecordNotFound) {
+				return body, nil
+			}
+			if credErr != nil {
+				validateErr = fmt.Errorf("failed to verify channel volc asset credential: %w", credErr)
+			} else if cred == nil {
+				return body, nil
+			}
+		}
 		return body, types.NewErrorWithStatusCode(
 			validateErr,
 			types.ErrorCode("volc_asset_unverified"),
@@ -74,7 +96,7 @@ func validateRelayOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo
 }
 
 func validateRelayOutboundVolcAssetsForRequest(c *gin.Context, info *relaycommon.RelayInfo, request any) *types.NewAPIError {
-	if !shouldValidateOutboundVolcAssets(c, info) {
+	if !shouldValidateOutboundVolcAssets(c, info) && !canHaveVolcAssetCredential(info) {
 		return nil
 	}
 	if storage, bodyErr := common.GetBodyStorage(c); bodyErr == nil && storage != nil && storage.Size() > 0 {

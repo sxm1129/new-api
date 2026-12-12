@@ -432,3 +432,124 @@ func TestVolcAssetScannerFailClosedDepthAndTruncationBypass(t *testing.T) {
 	largeBase64 := `{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 64<<10) + `"}},{"type":"image_url","image_url":{"url":"asset://asset-u1-owned"}}]}`
 	assert.NoError(t, ValidateOutboundVolcAssetsReader(cOut, strings.NewReader(largeBase64)))
 }
+
+func TestResolveVolcAssetAffinityCapsDistinctIDsAndChunksLookup(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	_, err := model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType: model.VolcAssetResourceTypeAsset,
+		ResourceId:   "asset-repeated-1",
+		ChannelId:    10,
+		UserId:       1,
+		Status:       "Active",
+	})
+	require.NoError(t, err)
+
+	// 1. Exceeding maxVolcAssetIDsPerRequest (128) distinct asset:// IDs returns HTTP 400.
+	items := make([]string, 0, maxVolcAssetIDsPerRequest+1)
+	for i := range maxVolcAssetIDsPerRequest + 1 {
+		items = append(items, fmt.Sprintf(`"asset://asset-many-%d"`, i))
+	}
+	tooManyBody := `{"model":"doubao-seedance-2.0","images":[` + strings.Join(items, ",") + `]}`
+	cTooMany, recTooMany := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", tooManyBody, 1)
+	ResolveVolcAssetAffinity()(cTooMany)
+	assert.True(t, cTooMany.IsAborted())
+	assert.Equal(t, http.StatusBadRequest, recTooMany.Code)
+	assert.Contains(t, recTooMany.Body.String(), "invalid_volc_asset_request")
+
+	// 2. Duplicate references to the same owned asset count as 1 distinct ID and pass.
+	dupItems := make([]string, 0, maxVolcAssetIDsPerRequest+20)
+	for range maxVolcAssetIDsPerRequest + 20 {
+		dupItems = append(dupItems, `"asset://asset-repeated-1"`)
+	}
+	dupBody := `{"model":"doubao-seedance-2.0","images":[` + strings.Join(dupItems, ",") + `]}`
+	cDup, recDup := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", dupBody, 1)
+	ResolveVolcAssetAffinity()(cDup)
+	assert.False(t, cDup.IsAborted(), recDup.Body.String())
+
+	// 3. Chunked DB lookup handles >200 resource IDs cleanly across batch boundaries.
+	ids := make([]string, 0, 250)
+	for i := range 250 {
+		id := fmt.Sprintf("asset-chunk-%d", i)
+		ids = append(ids, id)
+		if i == 0 || i == 205 || i == 249 {
+			_, bindErr := model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+				ResourceType: model.VolcAssetResourceTypeAsset,
+				ResourceId:   id,
+				ChannelId:    10,
+				UserId:       1,
+				Status:       "Active",
+			})
+			require.NoError(t, bindErr)
+		}
+	}
+	rows, queryErr := model.GetVolcAssetBindingsByResourceIds(model.VolcAssetResourceTypeAsset, ids)
+	require.NoError(t, queryErr)
+	assert.Len(t, rows, 3)
+}
+
+func TestVolcAssetMultipartFieldsAndOutboundMultipartGuard(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ok", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-secret", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	// 1. Inbound multipart scans image[], mask, video, audio, and extra_body fields.
+	fieldCases := []struct {
+		field string
+		value string
+	}{
+		{"image[]", "asset://asset-u2-secret"},
+		{"mask", "asset://asset-u2-secret"},
+		{"video", "asset://asset-u2-secret"},
+		{"audio", "asset://asset-u2-secret"},
+		{"extra_body", `{"image":"asset://asset-u2-secret"}`},
+	}
+	for _, tc := range fieldCases {
+		t.Run("inbound_"+tc.field, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			require.NoError(t, w.WriteField(tc.field, tc.value))
+			require.NoError(t, w.Close())
+
+			c, rec := newAffinityRequestContext(http.MethodPost, "/v1/images/edits", w.FormDataContentType(), buf.String(), 1)
+			ResolveVolcAssetAffinity()(c)
+			assert.True(t, c.IsAborted())
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Contains(t, rec.Body.String(), "asset_access_denied")
+		})
+	}
+
+	// 2. Outbound multipart guard blocks unverified asset:// and permits verified/prompt/binary parts.
+	cOut, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
+
+	var verifiedMP bytes.Buffer
+	vw := multipart.NewWriter(&verifiedMP)
+	filePart, err := vw.CreateFormFile("file", "img.png")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("raw-bytes-asset://asset-u2-secret"))
+	require.NoError(t, err)
+	require.NoError(t, vw.WriteField("prompt", "describe asset://asset-u2-secret literally"))
+	require.NoError(t, vw.WriteField("image[]", "asset://asset-u1-ok"))
+	require.NoError(t, vw.WriteField("extra_body", `{"mask":"asset://asset-u1-ok"}`))
+	require.NoError(t, vw.Close())
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(cOut, bytes.NewReader(verifiedMP.Bytes())))
+
+	var unverifiedMP bytes.Buffer
+	uw := multipart.NewWriter(&unverifiedMP)
+	require.NoError(t, uw.WriteField("image[]", "asset://asset-u2-secret"))
+	require.NoError(t, uw.Close())
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, bytes.NewReader(unverifiedMP.Bytes())))
+
+	var unverifiedCustomMP bytes.Buffer
+	cw := multipart.NewWriter(&unverifiedCustomMP)
+	require.NoError(t, cw.WriteField("extra_body", `{"nested_ref":"asset://asset-u2-secret"}`))
+	require.NoError(t, cw.Close())
+	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, bytes.NewReader(unverifiedCustomMP.Bytes())))
+}

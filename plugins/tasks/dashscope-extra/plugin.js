@@ -247,14 +247,30 @@ export function signRequest(ctx, request) {
 }
 
 function convertTtsRequest(modelName, body) {
+  const effectiveModelName = trimmed(modelName);
+  if (!effectiveModelName) throw new Error("model is required");
+
   const text = trimmed(body.input !== undefined ? body.input : body.text);
   if (!text) throw new Error("input is required");
 
   const responseFormat = trimmed(body.response_format || "mp3").toLowerCase() || "mp3";
   const rawVoice = trimmed(body.voice);
 
+  const isCosyVoiceModel = /cosyvoice/i.test(effectiveModelName);
+  const isQwenVcModel = /(?:^|-)vc(?:-|$)/i.test(effectiveModelName) || /^qwen3?-tts-vc/i.test(effectiveModelName);
+  const isCosyVoiceCloned = /^cosyvoice-/i.test(rawVoice);
+  const isQwenCloned = /^(?:qwen-tts-vc-|qwen3-tts-vc-)/i.test(rawVoice);
+
+  // Never allow a voice prefix to silently hijack the upstream model to a different tier.
+  if (isCosyVoiceCloned && !isCosyVoiceModel) {
+    throw new Error("Voice '" + rawVoice + "' requires a CosyVoice model");
+  }
+  if (isQwenCloned && !isQwenVcModel) {
+    throw new Error("Voice '" + rawVoice + "' requires a Qwen TTS VC model");
+  }
+
   // 1. Qwen-Audio TTS (e.g. qwen-audio-3.1-tts-plus)
-  if (/^qwen-audio-/i.test(modelName)) {
+  if (/^qwen-audio-/i.test(effectiveModelName)) {
     const defaultVoice = "longanhuan_v3.1";
     let resolvedVoice = defaultVoice;
     if (rawVoice) {
@@ -295,7 +311,7 @@ function convertTtsRequest(modelName, body) {
     return {
       method: "POST",
       path: "/api/v1/services/audio/tts/SpeechSynthesizer",
-      body: { model: modelName, input: qwenAudioInput },
+      body: { model: effectiveModelName, input: qwenAudioInput },
       state: { kind: "tts", step: "submit", format: responseFormat, isQwenAudio: true, fallbackChars: fallbackChars },
     };
   }
@@ -308,16 +324,12 @@ function convertTtsRequest(modelName, body) {
       : rawVoice;
   }
 
-  const isCosyVoiceCloned = /^cosyvoice-/i.test(mappedVoice);
-  const isCosyVoiceModel = /cosyvoice/i.test(modelName);
-  const isQwenCloned = /^(?:qwen-tts-vc-|qwen3-tts-vc-)/i.test(mappedVoice);
-
-  // 2. CosyVoice cloned voice or explicit CosyVoice custom voice on SpeechSynthesizer
-  if (isCosyVoiceCloned || (isCosyVoiceModel && rawVoice && !OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) && mappedVoice === rawVoice)) {
-    const cosyModel = isCosyVoiceModel ? modelName : "cosyvoice-v3.5-flash";
+  // 2. CosyVoice models stay strictly bound to the requested/mapped CosyVoice model on SpeechSynthesizer
+  if (isCosyVoiceModel) {
+    const cosyVoice = rawVoice && !OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) ? rawVoice : mappedVoice;
     const parameters = {
       text_type: "PlainText",
-      voice: mappedVoice,
+      voice: cosyVoice,
       format: responseFormat,
     };
     if (body.speed !== undefined && body.speed !== null) parameters.rate = body.speed;
@@ -325,10 +337,10 @@ function convertTtsRequest(modelName, body) {
       method: "POST",
       path: "/api/v1/services/audio/tts/SpeechSynthesizer",
       body: {
-        model: cosyModel,
+        model: effectiveModelName,
         input: {
           text: text,
-          voice: mappedVoice,
+          voice: cosyVoice,
           format: responseFormat,
         },
         parameters: parameters,
@@ -337,9 +349,8 @@ function convertTtsRequest(modelName, body) {
     };
   }
 
-  // 3. Qwen-TTS voice cloning
-  if (isQwenCloned) {
-    const vcModel = modelName && modelName.indexOf("vc") >= 0 ? modelName : "qwen3-tts-vc-2026-01-22";
+  // 3. Qwen-TTS voice cloning (strictly bound to requested/mapped VC model)
+  if (isQwenVcModel) {
     const inputObj = { text: text, voice: mappedVoice };
     if (typeof body.instructions === "string" && body.instructions.trim()) {
       inputObj.instructions = body.instructions.trim();
@@ -347,13 +358,12 @@ function convertTtsRequest(modelName, body) {
     return {
       method: "POST",
       path: "/api/v1/services/aigc/multimodal-generation/generation",
-      body: { model: vcModel, input: inputObj },
+      body: { model: effectiveModelName, input: inputObj },
       state: { kind: "tts", step: "submit", format: responseFormat },
     };
   }
 
-  // 4. Standard system voices (qwen3-tts-flash / preset voices on multimodal-generation)
-  const effectiveModel = modelName && /^qwen/i.test(modelName) && modelName.indexOf("vc") < 0 ? modelName : "qwen3-tts-flash";
+  // 4. Standard system voices (strictly bound to requested/mapped model on multimodal-generation)
   const stdInput = { text: text, voice: mappedVoice };
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     stdInput.instructions = body.instructions.trim();
@@ -364,7 +374,7 @@ function convertTtsRequest(modelName, body) {
   return {
     method: "POST",
     path: "/api/v1/services/aigc/multimodal-generation/generation",
-    body: { model: effectiveModel, input: stdInput },
+    body: { model: effectiveModelName, input: stdInput },
     state: { kind: "tts", step: "submit", format: responseFormat },
   };
 }
@@ -506,26 +516,33 @@ function convertAsrResponse(res, st) {
 
   const seconds = resolveExplicitAsrSeconds(raw, message);
   const responseFormat = trimmed(st && st.responseFormat).toLowerCase() || "json";
+  const durationHeaders = seconds !== null ? { "X-New-API-STT-Duration-Seconds": String(seconds) } : undefined;
 
   if (responseFormat === "text") {
-    return {
+    const out = {
       body: text,
       contentType: "text/plain; charset=utf-8",
     };
+    if (durationHeaders) out.headers = durationHeaders;
+    return out;
   }
   if (responseFormat === "srt") {
     const endSec = seconds !== null ? seconds : 1;
-    return {
+    const out = {
       body: "1\n" + formatSubtitleTimestamp(0, ",") + " --> " + formatSubtitleTimestamp(endSec, ",") + "\n" + text + "\n",
       contentType: "text/plain; charset=utf-8",
     };
+    if (durationHeaders) out.headers = durationHeaders;
+    return out;
   }
   if (responseFormat === "vtt") {
     const endSec = seconds !== null ? seconds : 1;
-    return {
+    const out = {
       body: "WEBVTT\n\n" + formatSubtitleTimestamp(0, ".") + " --> " + formatSubtitleTimestamp(endSec, ".") + "\n" + text + "\n",
       contentType: "text/vtt; charset=utf-8",
     };
+    if (durationHeaders) out.headers = durationHeaders;
+    return out;
   }
 
   const out = { text: text };

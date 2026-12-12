@@ -1372,6 +1372,39 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 			"ratio":    "16:9",
 			"duration": float64(5),
 		}, protoShanhai["body"])
+
+		// [P2-32] Shanhai strips `frames`, so extractUsage must skip the metadata.frames fallback
+		// on nova.shanhaix.com and reserve maxDuration tokens instead of 1s (24 frames).
+		framesIntent, err := call([]string{"native", "createTask"}, jsonBody(map[string]any{
+			"model":      seedance,
+			"content":    []any{map[string]any{"type": "text", "text": "sunrise"}},
+			"resolution": "720p",
+			"frames":     24,
+		}))
+		require.NoError(t, err)
+		shanhaiFramesUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": framesIntent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com",
+		})
+		require.NoError(t, err)
+		arkFramesUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": framesIntent["requestBody"],
+			"baseUrl": doubaoBaseURL,
+		})
+		require.NoError(t, err)
+		assert.Greater(t, shanhaiFramesUsage["tokens"].(float64), arkFramesUsage["tokens"].(float64), "Shanhai must ignore stripped frames and reserve maxDuration tokens")
+		maxDurIntent, err := call([]string{"native", "createTask"}, jsonBody(map[string]any{
+			"model":      seedance,
+			"content":    []any{map[string]any{"type": "text", "text": "sunrise"}},
+			"resolution": "720p",
+		}))
+		require.NoError(t, err)
+		shanhaiDefaultUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": maxDurIntent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, shanhaiDefaultUsage["tokens"], shanhaiFramesUsage["tokens"])
 	})
 
 	t.Run("openai_video merges top-level input_reference and image into content", func(t *testing.T) {

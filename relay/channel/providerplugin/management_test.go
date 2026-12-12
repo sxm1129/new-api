@@ -23,6 +23,8 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -365,7 +367,8 @@ export function convertStreamEvent() { return {}; }
 		require.NoError(t, doErr)
 		httpResp, ok := respAny.(*http.Response)
 		require.True(t, ok)
-		assert.Equal(t, "128", httpResp.Header.Get("X-New-API-TTS-Billable-Chars"))
+		assert.Empty(t, httpResp.Header.Get("X-New-API-TTS-Billable-Chars"), "internal billing header must be consumed in-process and stripped from HTTP headers")
+		assert.Equal(t, 128, info.PluginTTSBillableChars)
 
 		var sent map[string]any
 		require.NoError(t, common.Unmarshal(capturedBody, &sent))
@@ -382,38 +385,48 @@ export function convertStreamEvent() { return {}; }
 		assert.Empty(t, rec.Header().Get("X-New-API-TTS-Billable-Chars"), "internal billing header must not leak to client")
 	})
 
-	t.Run("OpenaiTTSHandler strips invalid or non-plugin X-New-API-TTS-Billable-Chars headers", func(t *testing.T) {
+	t.Run("OpenaiTTSHandler ignores spoofed HTTP header and validates in-process PluginTTSBillableChars", func(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			channelType int
+			nilMeta     bool
+			pluginChars int
 			headerVal   string
 			wantPrompt  int
 		}{
-			{name: "zero ignored", channelType: constant.ChannelTypeTaskPlugin, headerVal: "0", wantPrompt: 15},
-			{name: "negative ignored", channelType: constant.ChannelTypeTaskPlugin, headerVal: "-7", wantPrompt: 15},
-			{name: "oversized ignored", channelType: constant.ChannelTypeTaskPlugin, headerVal: "10000001", wantPrompt: 15},
-			{name: "non-numeric ignored", channelType: constant.ChannelTypeTaskPlugin, headerVal: "abc", wantPrompt: 15},
-			{name: "non-plugin openai upstream cannot spoof", channelType: constant.ChannelTypeOpenAI, headerVal: "1", wantPrompt: 15},
+			{name: "spoofed header on task plugin ignored", channelType: constant.ChannelTypeTaskPlugin, headerVal: "1", wantPrompt: 15},
+			{name: "spoofed header on openai ignored", channelType: constant.ChannelTypeOpenAI, headerVal: "1", wantPrompt: 15},
+			{name: "zero in-process ignored", channelType: constant.ChannelTypeTaskPlugin, pluginChars: 0, wantPrompt: 15},
+			{name: "negative in-process ignored", channelType: constant.ChannelTypeTaskPlugin, pluginChars: -7, wantPrompt: 15},
+			{name: "oversized in-process ignored", channelType: constant.ChannelTypeTaskPlugin, pluginChars: 10000001, wantPrompt: 15},
+			{name: "non-plugin channel ignores in-process chars", channelType: constant.ChannelTypeOpenAI, pluginChars: 42, wantPrompt: 15},
+			{name: "nil channel meta ignores in-process chars", nilMeta: true, pluginChars: 42, wantPrompt: 15},
+			{name: "valid task plugin in-process chars applied", channelType: constant.ChannelTypeTaskPlugin, pluginChars: 42, headerVal: "999", wantPrompt: 42},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
 				info := &relaycommon.RelayInfo{
-					RelayMode: relayconstant.RelayModeAudioSpeech,
-					Request:   &dto.AudioRequest{ResponseFormat: "pcm"},
-					ChannelMeta: &relaycommon.ChannelMeta{
+					RelayMode:              relayconstant.RelayModeAudioSpeech,
+					Request:                &dto.AudioRequest{ResponseFormat: "pcm"},
+					PluginTTSBillableChars: tc.pluginChars,
+				}
+				if !tc.nilMeta {
+					info.ChannelMeta = &relaycommon.ChannelMeta{
 						ChannelType: tc.channelType,
-					},
+					}
 				}
 				info.SetEstimatePromptTokens(15)
 				resp := &http.Response{
 					StatusCode: http.StatusOK,
 					Header: http.Header{
-						"Content-Type":                 {"audio/pcm"},
-						"X-New-API-TTS-Billable-Chars": {tc.headerVal},
+						"Content-Type": {"audio/pcm"},
 					},
 					Body: io.NopCloser(bytes.NewReader(make([]byte, 48000))),
+				}
+				if tc.headerVal != "" {
+					resp.Header.Set("X-New-API-TTS-Billable-Chars", tc.headerVal)
 				}
 				usage, apiErr := openai.OpenaiTTSHandler(c, resp, info)
 				require.Nil(t, apiErr)
@@ -422,5 +435,206 @@ export function convertStreamEvent() { return {}; }
 				assert.Empty(t, rec.Header().Get("X-New-API-TTS-Billable-Chars"))
 			})
 		}
+	})
+}
+
+func TestProviderPluginSTTDurationStripAndCrossOriginSSRFAndInitReset(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("extracts plugin STT duration in-process and strips spoofed upstream billing headers on NativeResponse", func(t *testing.T) {
+		sttPlugin, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "relay-stt-dur", name: "Relay STT Dur", version: "1.0.0", author: {name: "Test"},
+  relay: [
+    {incoming_path: "/v1/audio/transcriptions", upstream_path: "/asr", converter: "plugin"},
+    {incoming_path: "/v1/audio/speech", upstream_path: "/native-speech", converter: "plugin"},
+  ],
+};
+export function convertRequest(ctx, req) {
+  if (ctx.path === "/v1/audio/speech") {
+    return {body: req.body, nativeResponse: true};
+  }
+  return {body: {ok: true}, contentType: "application/json"};
+}
+export function convertResponse(ctx, res) {
+  return {
+    body: "transcribed text",
+    contentType: "text/plain",
+    headers: {"X-New-API-STT-Duration-Seconds": "12.5"},
+  };
+}
+export function convertStreamEvent() { return {}; }
+`, jsplugin.Options{})
+		require.NoError(t, err)
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-New-API-TTS-Billable-Chars", "1")
+			w.Header().Set("X-New-API-STT-Duration-Seconds", "0.01")
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = w.Write(make([]byte, 48000))
+		}))
+		t.Cleanup(upstream.Close)
+
+		// 1. Plugin STT duration header -> RelayInfo.PluginSTTDurationSeconds and stripped from HTTP response
+		var formBuf bytes.Buffer
+		mw := multipart.NewWriter(&formBuf)
+		require.NoError(t, mw.WriteField("model", "asr-1"))
+		part, err := mw.CreateFormFile("file", "clip.wav")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("fake-audio"))
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(formBuf.Bytes()))
+		c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+		common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: sttPlugin})
+		info := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIAudio,
+			RelayMode:       relayconstant.RelayModeAudioTranscription,
+			OriginModelName: "asr-1",
+			RequestURLPath:  "/v1/audio/transcriptions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       upstream.URL,
+				UpstreamModelName:    "asr-1",
+				ApiKey:               "sk-stt",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		info.SetEstimatePromptTokens(0)
+
+		adaptor := &Adaptor{}
+		adaptor.Init(info)
+		respAny, doErr := adaptor.DoRequest(c, info, http.NoBody)
+		require.NoError(t, doErr)
+		httpResp, ok := respAny.(*http.Response)
+		require.True(t, ok)
+		assert.Empty(t, httpResp.Header.Get("X-New-API-STT-Duration-Seconds"))
+		assert.Empty(t, httpResp.Header.Get("X-New-API-TTS-Billable-Chars"))
+		assert.InDelta(t, 12.5, info.PluginSTTDurationSeconds, 1e-9)
+
+		apiErr, usage := openai.OpenaiSTTHandler(c, httpResp, info, "text")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		// ceil(12.5) / 60 * 1000 = 13 / 60 * 1000 = 216.666... -> 217
+		assert.Equal(t, 217, usage.PromptTokens)
+		assert.Empty(t, rec.Header().Get("X-New-API-STT-Duration-Seconds"))
+
+		// 2. NativeResponse strips spoofed upstream billing headers
+		rec2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(rec2)
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"tts-1","input":"hello"}`))
+		c2.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c2, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: sttPlugin})
+		info2 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIAudio,
+			RelayMode:       relayconstant.RelayModeAudioSpeech,
+			OriginModelName: "tts-1",
+			RequestURLPath:  "/v1/audio/speech",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       upstream.URL,
+				UpstreamModelName:    "tts-1",
+				ApiKey:               "sk-tts",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		adaptor.Init(info2)
+		assert.Nil(t, adaptor.plugin, "Init must clear previous plugin binding")
+		respAny2, doErr2 := adaptor.DoRequest(c2, info2, strings.NewReader(`{"model":"tts-1","input":"hello"}`))
+		require.NoError(t, doErr2)
+		httpResp2, ok := respAny2.(*http.Response)
+		require.True(t, ok)
+		defer httpResp2.Body.Close()
+		assert.Empty(t, httpResp2.Header.Get("X-New-API-TTS-Billable-Chars"))
+		assert.Empty(t, httpResp2.Header.Get("X-New-API-STT-Duration-Seconds"))
+		assert.Zero(t, info2.PluginTTSBillableChars)
+	})
+
+	t.Run("cross-origin next.url blocks private loopback while same-origin next.url succeeds", func(t *testing.T) {
+		service.InitHttpClient()
+		fetchSettings := system_setting.GetFetchSetting()
+		previousFetch := *fetchSettings
+		fetchSettings.EnableSSRFProtection = true
+		fetchSettings.AllowPrivateIp = false
+		fetchSettings.AllowedPorts = []string{"80", "443", "8080", "8443"}
+		t.Cleanup(func() { *fetchSettings = previousFetch })
+
+		var secretHits atomic.Int32
+		secretServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secretHits.Add(1)
+			_, _ = w.Write([]byte(`{"secret":"leaked"}`))
+		}))
+		t.Cleanup(secretServer.Close)
+
+		var sameOriginFollowUpHits atomic.Int32
+		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/step2" {
+				sameOriginFollowUpHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"done":true}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"next":true}`))
+		}))
+		t.Cleanup(baseServer.Close)
+
+		runChainTest := func(t *testing.T, key, nextURL string) (*http.Response, error) {
+			p, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: %q, name: "Chain SSRF", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/step1", converter: "plugin"}],
+};
+export function convertRequest(ctx, req) { return {body: req.body, state: "first"}; }
+export function convertResponse(ctx, res) {
+  if (ctx.state === "first") {
+    return {next: {method: "GET", url: %q}, state: "second"};
+  }
+  return {body: JSON.parse(res.body)};
+}
+export function convertStreamEvent() { return {}; }
+`, key, nextURL), jsplugin.Options{})
+			require.NoError(t, err)
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: p})
+			info := &relaycommon.RelayInfo{
+				RelayFormat:     types.RelayFormatOpenAI,
+				RelayMode:       relayconstant.RelayModeChatCompletions,
+				OriginModelName: "m",
+				RequestURLPath:  "/v1/chat/completions",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:          constant.ChannelTypeTaskPlugin,
+					ChannelBaseUrl:       baseServer.URL,
+					UpstreamModelName:    "m",
+					ApiKey:               "sk-chain",
+					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+				},
+			}
+			a := &Adaptor{}
+			a.Init(info)
+			respAny, doErr := a.DoRequest(c, info, strings.NewReader(`{"model":"m"}`))
+			if doErr != nil {
+				return nil, doErr
+			}
+			return respAny.(*http.Response), nil
+		}
+
+		// Same-origin next.url succeeds even on loopback httptest.Server
+		sameResp, err := runChainTest(t, "chain-ssrf-same", baseServer.URL+"/step2")
+		require.NoError(t, err)
+		defer sameResp.Body.Close()
+		assert.Equal(t, int32(1), sameOriginFollowUpHits.Load())
+
+		// Cross-origin next.url to different loopback port is blocked before dialing
+		_, err = runChainTest(t, "chain-ssrf-cross", secretServer.URL+"/internal")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "blocked")
+		assert.Zero(t, secretHits.Load())
 	})
 }

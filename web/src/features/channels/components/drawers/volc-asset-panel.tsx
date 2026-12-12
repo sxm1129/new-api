@@ -321,7 +321,9 @@ export function VolcAssetPanel(props: VolcAssetPanelProps) {
         : t('Asset library connection test succeeded')
       setTestFeedback({
         status: 'success',
-        message: latencyLabel ? `${summaryText} (${latencyLabel})` : summaryText,
+        message: latencyLabel
+          ? `${summaryText} (${latencyLabel})`
+          : summaryText,
       })
       const toastDescription = [translatedDetail, latencyLabel]
         .filter(Boolean)

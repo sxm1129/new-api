@@ -32,7 +32,7 @@ export const meta = {
   },
   version: "1.0.0",
   author: { name: "QuantumNous" },
-  baseUrl: "http://117.148.167.104:18888",
+  baseUrl: "",
   models: TASK_MODELS,
   fetchMode: "per_task",
   protocols: [{ name: "openai_video", models: VIDEO_MODELS }],
@@ -182,7 +182,8 @@ function isZipPayload(contentType, b64, rawBody) {
 
 function normalizeBaseUrl(baseUrl) {
   const s = trimmed(baseUrl || meta.baseUrl).replace(/\/+$/, "");
-  return s || meta.baseUrl;
+  if (!s) throw new Error("channel baseUrl is required");
+  return s;
 }
 
 function isBlockedIPv4Octets(a, b, c) {
@@ -203,6 +204,7 @@ function parseIPv4Literal(host) {
   const octets = [];
   for (const part of parts) {
     if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.charAt(0) === "0") return null;
     const n = Number(part);
     if (!Number.isInteger(n) || n < 0 || n > 255) return null;
     octets.push(n);
@@ -211,26 +213,104 @@ function parseIPv4Literal(host) {
 }
 
 function isNumericHostNotation(host) {
-  // Reject alternative numeric IP encodings (single decimal integer, hex 0x..., octal 0177.0.0.1)
+  // Reject alternative numeric IP encodings: single integer/hex, < 4 dot-separated numeric parts
+  // (e.g. 127.1, 10.1, 169.254.43518, 2130706433), and octal/hex dotted forms (e.g. 0177.0.0.1).
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return true;
   const parts = host.split(".");
-  if (parts.length >= 2 && parts.length <= 4 && parts.every(function (p) { return /^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(p); })) {
-    return parts.some(function (p) { return /^0x/i.test(p) || (p.length > 1 && p.charAt(0) === "0"); });
+  if (
+    parts.length >= 2 &&
+    parts.length <= 4 &&
+    parts.every(function (p) {
+      return /^(?:0x[0-9a-f]+|\d+)$/i.test(p);
+    })
+  ) {
+    if (parts.length < 4) return true;
+    return parts.some(function (p) {
+      return /^0x/i.test(p) || (p.length > 1 && p.charAt(0) === "0");
+    });
   }
   return false;
 }
 
-function isBlockedIPv6Literal(host) {
-  const lower = host.toLowerCase();
-  if (lower === "::" || lower === "::1" || lower === "0:0:0:0:0:0:0:1" || lower === "0:0:0:0:0:0:0:0") return true;
-  if (/^fe[89ab][0-9a-f]:/i.test(lower) || /^fe[89ab][0-9a-f]$/i.test(lower)) return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(lower)) return true;
-  const mappedMatch = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(lower);
-  if (mappedMatch) {
-    const octets = parseIPv4Literal(mappedMatch[1]);
-    return !octets || isBlockedIPv4Octets(octets[0], octets[1], octets[2]);
+function parseIPv6Side(side, allowEmbeddedV4) {
+  if (!side) return [];
+  const tokens = side.split(":");
+  const groups = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) return null;
+    if (allowEmbeddedV4 && i === tokens.length - 1 && tok.indexOf(".") >= 0) {
+      const octets = parseIPv4Literal(tok);
+      if (!octets) return null;
+      groups.push((octets[0] << 8) | octets[1]);
+      groups.push((octets[2] << 8) | octets[3]);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+    groups.push(parseInt(tok, 16));
   }
-  if (/^::ffff:/i.test(lower)) return true;
+  return groups;
+}
+
+function parseIPv6Groups(host) {
+  if (!host || host.indexOf("%") >= 0) return null;
+  if ((host.startsWith(":") && !host.startsWith("::")) || (host.endsWith(":") && !host.endsWith("::"))) {
+    return null;
+  }
+  const halves = host.split("::");
+  if (halves.length > 2) return null;
+  if (halves.length === 1) {
+    const groups = parseIPv6Side(halves[0], true);
+    if (!groups || groups.length !== 8) return null;
+    return groups;
+  }
+  const left = parseIPv6Side(halves[0], false);
+  const right = parseIPv6Side(halves[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  const groups = left.slice();
+  for (let i = 0; i < missing; i++) groups.push(0);
+  for (let i = 0; i < right.length; i++) groups.push(right[i]);
+  return groups;
+}
+
+function isBlockedIPv6Literal(host) {
+  const g = parseIPv6Groups(host.toLowerCase());
+  if (!g) return true;
+  // Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::/96, e.g. ::127.0.0.1)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return true;
+  }
+  // IPv4-mapped (::ffff:0:0/96)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return isBlockedIPv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return isBlockedIPv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (g[0] === 0x0064 && g[1] === 0xff9b) {
+    if (g[2] === 0x0001) return true;
+    if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedIPv4Octets(g[6] >> 8, g[6] & 0xff, g[7] >> 8);
+    }
+  }
+  // Discard prefix (100::/64)
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  // 6to4 (2002::/16) — check embedded IPv4 in groups 1..2
+  if (g[0] === 0x2002) {
+    return isBlockedIPv4Octets(g[1] >> 8, g[1] & 0xff, g[2] >> 8);
+  }
+  // Teredo (2001:0000::/32), benchmarking (2001:0002::/48), documentation (2001:db8::/32)
+  if (g[0] === 0x2001 && (g[1] === 0 || g[1] === 0x0db8 || (g[1] === 0x0002 && g[2] === 0))) return true;
+  // ULA (fc00::/7)
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local (fe80::/10) and deprecated site-local (fec0::/10)
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+  // Multicast (ff00::/8)
+  if ((g[0] & 0xff00) === 0xff00) return true;
   return false;
 }
 
@@ -240,9 +320,12 @@ function isBlockedIPv6Literal(host) {
  * internal hostnames. Never applied to channel ctx.baseUrl.
  */
 function assertSafeMediaUrl(rawUrl, fieldName) {
-  const s = trimmed(rawUrl);
-  if (!s) throw new Error(fieldName + " must be a valid HTTP(S) URL");
-  const match = /^(https?):\/\/([^/?#\s]+)(?:[/?#]|$)/i.exec(s);
+  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f\\]/.test(rawUrl)) {
+    throw new Error(fieldName + " must be a valid HTTP(S) URL");
+  }
+  const s = rawUrl.trim();
+  if (!s || /\s/.test(s)) throw new Error(fieldName + " must be a valid HTTP(S) URL");
+  const match = /^(https?):\/\/([^/?#\s\\]+)(?:[/?#]|$)/i.exec(s);
   if (!match) throw new Error(fieldName + " must use http or https scheme");
   const authority = match[2];
   if (authority.indexOf("@") >= 0) {
@@ -253,17 +336,38 @@ function assertSafeMediaUrl(rawUrl, fieldName) {
   if (host.charAt(0) === "[") {
     const close = host.indexOf("]");
     if (close < 0) throw new Error(fieldName + " must be a valid HTTP(S) URL");
+    const rest = host.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) throw new Error(fieldName + " must be a valid HTTP(S) URL");
+      const portStr = rest.slice(1);
+      const portNum = Number(portStr);
+      if (!/^\d{1,5}$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(fieldName + " must be a valid HTTP(S) URL");
+      }
+    }
     host = host.slice(1, close);
     isBracketedV6 = true;
   } else {
+    if (host.indexOf("[") >= 0 || host.indexOf("]") >= 0) {
+      throw new Error(fieldName + " must be a valid HTTP(S) URL");
+    }
     const colon = host.lastIndexOf(":");
     if (colon >= 0) {
+      if (host.indexOf(":") !== colon) {
+        throw new Error(fieldName + " must be a valid HTTP(S) URL");
+      }
       const portStr = host.slice(colon + 1);
-      if (!/^\d{1,5}$/.test(portStr)) throw new Error(fieldName + " must be a valid HTTP(S) URL");
+      const portNum = Number(portStr);
+      if (!/^\d{1,5}$/.test(portStr) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(fieldName + " must be a valid HTTP(S) URL");
+      }
       host = host.slice(0, colon);
     }
   }
-  host = host.replace(/\.+$/, "").split("%")[0];
+  if (host.indexOf("%") >= 0) {
+    throw new Error(fieldName + " targets a disallowed or private network address");
+  }
+  host = host.replace(/\.+$/, "");
   if (
     !host ||
     host === "localhost" ||
@@ -1016,23 +1120,30 @@ function buildExtractSubmit(ctx) {
   return buildTaskJson(ctx.baseUrl, ctx.apiKey, "mineru", params, "extract");
 }
 
+const MAX_SETTLE_VIDEO_SECONDS = 3600;
+
 function resolveVideoBillingDuration(req, modelName) {
   const lower = trimmed(modelName).toLowerCase();
   const isFlashVsr = /flashvsr/i.test(lower);
   const isLatentSync = !isFlashVsr && /latentsync/i.test(lower);
+  if (isFlashVsr || isLatentSync) {
+    // flashvsr and latentsync-1.6 never forward duration to H100; actual video length
+    // comes from input media and settles from output frame/fps metadata on completion.
+    return { explicitSeconds: null, frameSeconds: null, reserveSeconds: MAX_VIDEO_SECONDS };
+  }
 
   const rawDuration = req.duration !== undefined ? req.duration : req.duration_seconds !== undefined ? req.duration_seconds : req.seconds;
   let explicitSeconds = null;
   if (!isEmptyField(rawDuration)) {
-    const d = parseStrictNumber(rawDuration, "duration");
-    if (d <= 0 || d > MAX_VIDEO_SECONDS) {
-      throw new Error("duration must be positive and at most " + MAX_VIDEO_SECONDS + " seconds");
+    const d = parseStrictInteger(rawDuration, "duration");
+    if (d < 1 || d > MAX_VIDEO_SECONDS) {
+      throw new Error("duration must be an integer between 1 and " + MAX_VIDEO_SECONDS + " seconds");
     }
     explicitSeconds = d;
   }
 
   let frameSeconds = null;
-  if (!isFlashVsr && !isLatentSync && !isEmptyField(req.num_frames)) {
+  if (!isEmptyField(req.num_frames)) {
     const numFrames = parseStrictInteger(req.num_frames, "num_frames");
     if (numFrames <= 0) {
       throw new Error("Parameter 'num_frames' must be a positive integer");
@@ -1042,8 +1153,8 @@ function resolveVideoBillingDuration(req, modelName) {
       throw new Error("Parameter 'frame_rate' must be positive");
     }
     frameSeconds = Math.round((numFrames / fps) * 100) / 100;
-    if (frameSeconds <= 0 || frameSeconds > MAX_VIDEO_SECONDS) {
-      throw new Error("num_frames / frame_rate exceeds maximum video duration of " + MAX_VIDEO_SECONDS + " seconds");
+    if (frameSeconds < 1 || frameSeconds > MAX_VIDEO_SECONDS) {
+      throw new Error("num_frames / frame_rate must be between 1 and " + MAX_VIDEO_SECONDS + " seconds");
     }
   }
 
@@ -1349,10 +1460,10 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   const fps = Number(plan.fps || params.frame_rate || 0);
   if (Number.isFinite(inputFrames) && inputFrames > 0 && Number.isFinite(fps) && fps > 0) {
     const derived = Math.round((inputFrames / fps) * 100) / 100;
-    if (derived > 0 && derived <= MAX_VIDEO_SECONDS) return { seconds: derived };
+    if (derived > 0) return { seconds: Math.min(derived, MAX_SETTLE_VIDEO_SECONDS) };
   }
   const paramDuration = Number(params.duration || 0);
-  if (Number.isFinite(paramDuration) && paramDuration > 0 && paramDuration <= MAX_VIDEO_SECONDS) {
+  if (Number.isFinite(paramDuration) && paramDuration > 0 && paramDuration <= MAX_SETTLE_VIDEO_SECONDS) {
     return { seconds: paramDuration };
   }
   return {};

@@ -5,7 +5,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,9 +19,21 @@ import (
 )
 
 const (
-	ttsBillableCharsHeader = "X-New-API-TTS-Billable-Chars"
-	maxTTSBillableChars    = 10_000_000
+	ttsBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
+	sttDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
+	maxTTSBillableChars      = 10_000_000
 )
+
+func stripInternalAudioHeaders(resp *http.Response) {
+	if resp == nil || resp.Header == nil {
+		return
+	}
+	for k := range resp.Header {
+		if strings.EqualFold(k, ttsBillableCharsHeader) || strings.EqualFold(k, sttDurationSecondsHeader) {
+			delete(resp.Header, k)
+		}
+	}
+}
 
 func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
@@ -30,26 +41,13 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.TotalTokens = info.GetEstimatePromptTokens()
 
-	var billableCharsHeader string
-	if resp != nil && resp.Header != nil {
-		billableCharsHeader = strings.TrimSpace(resp.Header.Get(ttsBillableCharsHeader))
-		for k, vals := range resp.Header {
-			if strings.EqualFold(k, ttsBillableCharsHeader) {
-				if billableCharsHeader == "" && len(vals) > 0 {
-					billableCharsHeader = strings.TrimSpace(vals[0])
-				}
-				delete(resp.Header, k)
-			}
-		}
-	}
-	allowPluginBillableChars := info == nil || !info.HasChannelMeta() || info.ChannelType == constant.ChannelTypeTaskPlugin
-	if allowPluginBillableChars && billableCharsHeader != "" {
-		if chars, err := strconv.Atoi(billableCharsHeader); err == nil && chars >= 1 && chars <= maxTTSBillableChars {
-			usage.PromptTokens = chars
-			usage.TotalTokens = chars
-		} else {
-			logger.LogWarn(c, common.LogText("ignoring invalid %s header value %q", ttsBillableCharsHeader, billableCharsHeader))
-		}
+	// Defense-in-depth: never trust or forward internal billing headers from HTTP responses.
+	stripInternalAudioHeaders(resp)
+
+	if info != nil && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin &&
+		info.PluginTTSBillableChars >= 1 && info.PluginTTSBillableChars <= maxTTSBillableChars {
+		usage.PromptTokens = info.PluginTTSBillableChars
+		usage.TotalTokens = info.PluginTTSBillableChars
 	}
 	// When COUNT_TOKEN=false, pre-consume estimation leaves EstimatePromptTokens at 0.
 	// Fall back to counting the parsed AudioRequest input so character-billed TTS
@@ -184,16 +182,26 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
+	// Defense-in-depth: strip internal billing headers before forwarding headers to client.
+	stripInternalAudioHeaders(resp)
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
+
+	var pluginDurationSeconds float64
+	if info != nil && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin &&
+		!math.IsNaN(info.PluginSTTDurationSeconds) && !math.IsInf(info.PluginSTTDurationSeconds, 0) &&
+		info.PluginSTTDurationSeconds > 0 {
+		pluginDurationSeconds = info.PluginSTTDurationSeconds
+	}
 
 	var responseMeta struct {
 		Duration *float64          `json:"duration"`
 		Usage    common.RawMessage `json:"usage"`
 	}
-	var usageDurationSeconds float64
-	if err := common.Unmarshal(responseBody, &responseMeta); err == nil {
-		var upstreamDuration float64
+	var jsonUsageDuration float64
+	var topLevelDuration float64
+	parsedJSON := common.Unmarshal(responseBody, &responseMeta) == nil
+	if parsedJSON {
 		if len(responseMeta.Usage) > 0 {
 			var usageDur struct {
 				Type    string   `json:"type"`
@@ -205,37 +213,44 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				!math.IsNaN(*usageDur.Seconds) &&
 				!math.IsInf(*usageDur.Seconds, 0) &&
 				*usageDur.Seconds > 0 {
-				upstreamDuration = *usageDur.Seconds
-				usageDurationSeconds = *usageDur.Seconds
+				jsonUsageDuration = *usageDur.Seconds
 			}
 		}
-		if upstreamDuration <= 0 &&
-			responseMeta.Duration != nil &&
+		if responseMeta.Duration != nil &&
 			!math.IsNaN(*responseMeta.Duration) &&
 			!math.IsInf(*responseMeta.Duration, 0) &&
 			*responseMeta.Duration > 0 {
-			upstreamDuration = *responseMeta.Duration
+			topLevelDuration = *responseMeta.Duration
 		}
-		if upstreamDuration > 0 && c != nil {
-			c.Set(service.MaaSUpstreamAudioDurationContextKey, upstreamDuration)
-		}
-		if len(responseMeta.Usage) > 0 {
-			var parsedUsage dto.Usage
-			if err := common.Unmarshal(responseMeta.Usage, &parsedUsage); err == nil && parsedUsage.TotalTokens > 0 {
-				if parsedUsage.PromptTokens == 0 {
-					parsedUsage.PromptTokens = parsedUsage.InputTokens
-				}
-				if parsedUsage.CompletionTokens == 0 {
-					parsedUsage.CompletionTokens = parsedUsage.OutputTokens
-				}
-				return nil, &parsedUsage
+	}
+
+	billingDurationSeconds := pluginDurationSeconds
+	if billingDurationSeconds <= 0 {
+		billingDurationSeconds = jsonUsageDuration
+	}
+	if billingDurationSeconds <= 0 {
+		billingDurationSeconds = topLevelDuration
+	}
+	if billingDurationSeconds > 0 && c != nil {
+		c.Set(service.MaaSUpstreamAudioDurationContextKey, billingDurationSeconds)
+	}
+
+	if parsedJSON && pluginDurationSeconds <= 0 && len(responseMeta.Usage) > 0 {
+		var parsedUsage dto.Usage
+		if err := common.Unmarshal(responseMeta.Usage, &parsedUsage); err == nil && parsedUsage.TotalTokens > 0 {
+			if parsedUsage.PromptTokens == 0 {
+				parsedUsage.PromptTokens = parsedUsage.InputTokens
 			}
+			if parsedUsage.CompletionTokens == 0 {
+				parsedUsage.CompletionTokens = parsedUsage.OutputTokens
+			}
+			return nil, &parsedUsage
 		}
 	}
 
 	usage := &dto.Usage{}
-	if usageDurationSeconds > 0 {
-		promptTokens, clamp := common.QuotaRoundChecked(math.Ceil(usageDurationSeconds) / 60.0 * 1000)
+	if billingDurationSeconds > 0 {
+		promptTokens, clamp := common.QuotaRoundChecked(math.Ceil(billingDurationSeconds) / 60.0 * 1000)
 		if clamp != nil && info != nil && info.QuotaClamp == nil {
 			info.QuotaClamp = clamp
 		}
@@ -244,6 +259,21 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		return nil, usage
 	}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
+	// When COUNT_TOKEN=false, pre-consume estimation leaves EstimatePromptTokens at 0.
+	// Fall back to measuring the uploaded audio duration so non-JSON responses
+	// (text/srt/vtt) never settle at $0.
+	if usage.PromptTokens <= 0 && info != nil && c != nil && c.Request != nil {
+		var tokenMeta *types.TokenCountMeta
+		if info.Request != nil {
+			tokenMeta = info.Request.GetTokenCountMeta()
+		}
+		if tokenMeta == nil {
+			tokenMeta = &types.TokenCountMeta{}
+		}
+		if tokens, countErr := service.CountRequestToken(c, tokenMeta, info); countErr == nil && tokens > 0 {
+			usage.PromptTokens = tokens
+		}
+	}
 	usage.CompletionTokens = 0
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return nil, usage

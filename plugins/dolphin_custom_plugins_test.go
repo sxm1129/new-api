@@ -123,9 +123,10 @@ func TestDolphinCustomPluginsRegisterWithoutConflicts(t *testing.T) {
 		})
 	}
 
-	// h100-cluster relay-only models must never appear in task meta.models.
+	// h100-cluster relay-only models must never appear in task meta.models, and meta.baseUrl must not hardcode a raw IP.
 	h100, found := generation.Get("h100-cluster")
 	require.True(t, found)
+	assert.Empty(t, h100.Meta.BaseURL, "h100-cluster must not hardcode a plaintext raw IP in meta.baseUrl")
 	for _, relayOnly := range []string{"flux3", "minimax-h3-image", "indextts", "indextts-2.5", "voxcpm2"} {
 		assert.False(t, slices.Contains(h100.Meta.Models, relayOnly), "h100-cluster task models must not include %s", relayOnly)
 	}
@@ -668,6 +669,94 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 	mpVidExtra := mpVidDesc["body"].(map[string]any)["extra_body"].(map[string]any)
 	mpVidParams := mpVidExtra["parameters"].(map[string]any)
 	assert.Equal(t, false, mpVidParams["audio"])
+
+	// 12. [P0-3] Gemini image rejects conflicting top-level vs extra_body quality/size/resolution and takes highest tier conservatively.
+	for _, badGemReq := range []map[string]any{
+		{"prompt": "cat", "quality": "4K", "extra_body": map[string]any{"quality": "1K"}},
+		{"prompt": "cat", "resolution": "4K", "extra_body": map[string]any{"size": "1K"}},
+		{"prompt": "cat", "size": "4096x4096", "extra_body": map[string]any{"resolution": "2K"}},
+		{"prompt": "cat", "extra_body": map[string]any{"size": "1K", "quality": "4K"}},
+	} {
+		_, err = plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": "gemini-3-pro-image-preview", "upstreamModel": "google/gemini-3-pro-image-preview",
+			"requestBody": badGemReq,
+		})
+		require.Error(t, err, "conflicting Gemini tier must be rejected: %v", badGemReq)
+	}
+	for _, tc := range []struct {
+		name string
+		req  map[string]any
+		want string
+	}{
+		{"size 1024x1024 + quality 4K bills 4K", map[string]any{"prompt": "cat", "size": "1024x1024", "quality": "4K"}, "4K"},
+		{"size 4096x4096 + quality 1K bills 4K", map[string]any{"prompt": "cat", "size": "4096x4096", "quality": "1K"}, "4K"},
+		{"extra_body 4K alone bills 4K", map[string]any{"prompt": "cat", "extra_body": map[string]any{"resolution": "4K"}}, "4K"},
+	} {
+		u := callPluginMap(t, plugin, "extractUsage", map[string]any{
+			"model": "gemini-3-pro-image-preview", "upstreamModel": "google/gemini-3-pro-image-preview",
+			"requestBody": tc.req,
+		})
+		assert.Equal(t, tc.want, u["quality"], tc.name)
+	}
+
+	// 13. [P1-18] Protected image-count extra_body fields are rejected with 400.
+	for _, field := range []string{
+		"n",
+		"max_images",
+		"sequential_image_generation",
+		"sequential_image_generation_options",
+		"layer_decomposition",
+		"layer_decomposition_options",
+	} {
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl": server.URL, "apiKey": "k360-test",
+			"model": "doubao-seedream-5.5", "upstreamModel": "bytedance/doubao-seedream-5.5",
+			"requestBody": map[string]any{"prompt": "castle", "extra_body": map[string]any{field: 4}},
+		})
+		require.Error(t, err, "extra_body.%s must be rejected", field)
+	}
+
+	// 14. [P1-19] wan3.0-video: default 1080P reserve, MAX_VIDEO_SECONDS reserve with reference video,
+	// input_video_duration + output_video_duration settlement, and early decodeRequest validation.
+	wanDefaultUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "harbor"},
+	})
+	assert.Equal(t, "1080P", wanDefaultUsage["resolution"])
+	assert.Equal(t, float64(5), wanDefaultUsage["seconds"])
+
+	wanRefVidUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "edit", "duration": 5, "reference_videos": []any{"https://cdn.example/ref.mp4"}},
+	})
+	assert.Equal(t, float64(30), wanRefVidUsage["seconds"])
+
+	wanSumSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"},
+		map[string]any{},
+		map[string]any{"data": map[string]any{"extra_data": map[string]any{"input_video_duration": 20, "output_video_duration": 15, "SR": 1080}}},
+	)
+	assert.Equal(t, float64(35), wanSumSettled["seconds"])
+	assert.Equal(t, "1080P", wanSumSettled["resolution"])
+
+	wanPartialSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"},
+		map[string]any{},
+		map[string]any{"data": map[string]any{"duration": 6}},
+	)
+	_, hasPartialSec := wanPartialSettled["seconds"]
+	assert.False(t, hasPartialSec, "missing input_video_duration must keep reservation")
+
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "bad", "duration": 5, "extra_body": map[string]any{"duration": 10}}},
+	})
+	require.Error(t, err, "conflicting duration must fail early in decodeRequest")
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "bad", "resolution": "2K"}},
+	})
+	require.Error(t, err, "unsupported wan3 resolution must fail early in decodeRequest")
 }
 
 func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
@@ -827,13 +916,49 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 	contentHeaders, _ := contentReq["headers"].(map[string]any)
 	assert.Equal(t, "h100-secret", contentHeaders["X-Api-Key"])
 
-	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
-		"baseUrl":     server.URL,
-		"apiKey":      "h100-secret",
-		"model":       "ltx-2.3",
-		"requestBody": map[string]any{"prompt": "test", "image_url": "http://127.0.0.1/private.png"},
-	})
-	require.Error(t, err)
+	// 4b. [P1-17] SSRF guard rejects backslashes, control chars, shorthand numeric/octal/hex hosts, and non-public/invalid IPv6 literals.
+	for _, ssrfURL := range []string{
+		"http://127.0.0.1/private.png",
+		"http://127.1/private.png",
+		"http://10.1/private.png",
+		"http://169.254.43518/meta-data",
+		"http://2130706433/private.png",
+		"http://0177.0.0.1/private.png",
+		"http://0x7f.0.0.1/private.png",
+		`http://cdn.example.com\@127.0.0.1/private.png`,
+		"http://cdn.example.com/\x00bad.png",
+		"http://cdn.example.com/\nbad.png",
+		"http://[::1]/private.png",
+		"http://[::]/private.png",
+		"http://[::127.0.0.1]/private.png",
+		"http://[0:0:0:0:0:ffff:7f00:0001]/private.png",
+		"http://[64:ff9b::127.0.0.1]/private.png",
+		"http://[fe80::1]/private.png",
+		"http://[fd12:3456::1]/private.png",
+		"http://[ff02::1]/private.png",
+		"http://[::1]junk/private.png",
+	} {
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl":     server.URL,
+			"apiKey":      "h100-secret",
+			"model":       "ltx-2.3",
+			"requestBody": map[string]any{"prompt": "test", "image_url": ssrfURL},
+		})
+		require.Error(t, err, "SSRF URL must be rejected: %q", ssrfURL)
+	}
+	// Public IPv6 literal and public domain remain allowed.
+	for _, safeURL := range []string{
+		"https://cdn.example.com/ok.png",
+		"http://[2606:4700:4700::1111]/ok.png",
+	} {
+		safeDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+			"baseUrl":     server.URL,
+			"apiKey":      "h100-secret",
+			"model":       "ltx-2.3",
+			"requestBody": map[string]any{"prompt": "test", "image_url": safeURL},
+		})
+		assert.Equal(t, safeURL, safeDesc["body"].(map[string]any)["params"].(map[string]any)["image_url"])
+	}
 
 	// 5. minimax-h3-image rejects n !== 1 and convertResponse rejects ZIP payloads with 502.
 	for _, badN := range []string{`{"prompt":"cat","n":2}`, `{"prompt":"cat","n":0}`} {
@@ -868,22 +993,54 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 	})
 	require.Error(t, err)
 
-	// 7. Video billing safety: ltx-2.3 num_frames/frame_rate reserve, flashvsr/latentsync duration validation, extractUsageOnComplete upstreamModel.
+	// 7. [P0-2] Video billing safety: ltx-2.3 enforces integer >= 1s; flashvsr/latentsync ignore client duration
+	// and always reserve MAX_VIDEO_SECONDS (30s); extractUsageOnComplete settles derived duration up to 3600s.
 	ltxUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
 		"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
 		"requestBody": map[string]any{"prompt": "city timelapse", "num_frames": 720, "frame_rate": 24},
 	})
 	assert.Equal(t, float64(30), ltxUsage["seconds"])
 
+	for _, badDur := range []any{-5, 0, 0.0001, 0.5, 1.5, 31, "abc"} {
+		_, err = plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
+			"requestBody": map[string]any{"prompt": "city", "duration": badDur},
+		})
+		require.Error(t, err, "ltx-2.3 duration=%v must be rejected", badDur)
+	}
+	ltxValidDur := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
+		"requestBody": map[string]any{"prompt": "city", "duration": "5"},
+	})
+	assert.Equal(t, float64(5), ltxValidDur["seconds"])
+
 	for _, vidModel := range []string{"flashvsr", "latentsync-1.6"} {
-		for _, badDur := range []any{-5, 0, 31, "abc"} {
-			_, err = plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+		for _, clientDur := range []any{nil, 0.0001, 1, 5, 45} {
+			reqBody := map[string]any{}
+			if clientDur != nil {
+				reqBody["duration"] = clientDur
+			}
+			res := callPluginMap(t, plugin, "extractUsage", map[string]any{
 				"model": vidModel, "upstreamModel": vidModel,
-				"requestBody": map[string]any{"duration": badDur},
+				"requestBody": reqBody,
 			})
-			require.Error(t, err, "%s duration=%v", vidModel, badDur)
+			assert.Equal(t, float64(30), res["seconds"], "%s must ignore client duration=%v and reserve 30s", vidModel, clientDur)
 		}
 	}
+
+	longSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "flashvsr", "upstreamModel": "flashvsr"},
+		map[string]any{},
+		map[string]any{"service": "flashvsr", "plan": map[string]any{"input_frames": 2880, "fps": 24}},
+	)
+	assert.Equal(t, float64(120), longSettled["seconds"], "derived duration > 30s must settle instead of falling back to reservation")
+
+	clampedSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "flashvsr", "upstreamModel": "flashvsr"},
+		map[string]any{},
+		map[string]any{"service": "flashvsr", "plan": map[string]any{"input_frames": 100000, "fps": 24}},
+	)
+	assert.Equal(t, float64(3600), clampedSettled["seconds"], "derived duration > 3600s must clamp to host ceiling 3600s")
 
 	extractDoneUsage := callPluginMap(t, plugin, "extractUsageOnComplete",
 		map[string]any{"model": "custom-alias", "upstreamModel": "mineru-html"},
@@ -1153,14 +1310,14 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 	_, hasUsage := asrNoDurOut["usage"]
 	assert.False(t, hasUsage)
 
-	// response_format honors text, srt, vtt, verbose_json.
+	// response_format honors text, srt, vtt, verbose_json and emits X-New-API-STT-Duration-Seconds for non-JSON formats [P1-15].
 	for _, tc := range []struct {
-		format, wantCT, wantSubstr string
+		format, wantCT, wantSubstr, wantDurHeader string
 	}{
-		{"text", "text/plain; charset=utf-8", "你好世界"},
-		{"srt", "text/plain; charset=utf-8", "00:00:00,000 --> 00:00:12,400"},
-		{"vtt", "text/vtt; charset=utf-8", "WEBVTT"},
-		{"verbose_json", "application/json", `"task":"transcribe"`},
+		{"text", "text/plain; charset=utf-8", "你好世界", "12.4"},
+		{"srt", "text/plain; charset=utf-8", "00:00:00,000 --> 00:00:12,400", "12.4"},
+		{"vtt", "text/vtt; charset=utf-8", "WEBVTT", "12.4"},
+		{"verbose_json", "application/json", `"task":"transcribe"`, ""},
 	} {
 		fmtReq, fmtErr := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions"}, jsplugin.ConvertInput{
 			Path:  "/v1/audio/transcriptions",
@@ -1176,7 +1333,41 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 		require.Nil(t, fmtUpErr, tc.format)
 		assert.Equal(t, tc.wantCT, fmtResp.ContentType, tc.format)
 		assert.Contains(t, string(fmtResp.Body), tc.wantSubstr, tc.format)
+		assert.Equal(t, tc.wantDurHeader, fmtResp.Headers["X-New-API-STT-Duration-Seconds"], tc.format)
+
+		// Without upstream duration, header must remain absent so host falls back to file-header estimation.
+		noDurResp, noDurUpErr, noDurCallErr := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/transcriptions", State: fmtReq.State}, http.StatusOK, map[string]string{"Content-Type": "application/json"}, []byte(`{"choices":[{"message":{"content":"你好世界"}}]}`))
+		require.NoError(t, noDurCallErr, tc.format)
+		require.Nil(t, noDurUpErr, tc.format)
+		assert.Empty(t, noDurResp.Headers["X-New-API-STT-Duration-Seconds"], tc.format)
 	}
+
+	// 3b. [P1-20] convertTtsRequest strictly binds upstream body.model to requested model and rejects incompatible cloned-voice prefixes.
+	for _, tc := range []struct {
+		model, voice string
+	}{
+		{"qwen3-tts-flash", "cosyvoice-v3.5-flash-custom"},
+		{"qwen3-tts-flash", "qwen3-tts-vc-myvoice"},
+		{"cosyvoice-v3.5-flash", "qwen3-tts-vc-myvoice"},
+		{"qwen-audio-3.1-tts-plus", "cosyvoice-v3.5-flash-custom"},
+	} {
+		_, err = plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech"}, jsplugin.ConvertInput{
+			Path:  "/v1/audio/speech",
+			Model: tc.model,
+			Body:  []byte(`{"input":"hello","voice":"` + tc.voice + `"}`),
+		})
+		require.Error(t, err, "incompatible voice %q on model %q must be rejected", tc.voice, tc.model)
+	}
+	cosyPresetReq, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{BaseURL: dsServer.URL, Path: "/v1/audio/speech"}, jsplugin.ConvertInput{
+		Path:  "/v1/audio/speech",
+		Model: "cosyvoice-v3.5-flash",
+		Body:  []byte(`{"input":"hello","voice":"alloy"}`),
+	})
+	require.NoError(t, err)
+	var cosyPayload map[string]any
+	require.NoError(t, common.Unmarshal(cosyPresetReq.Body, &cosyPayload))
+	assert.Equal(t, "cosyvoice-v3.5-flash", cosyPayload["model"], "preset voice must not hijack cosyvoice model")
+	assert.Equal(t, "/api/v1/services/audio/tts/SpeechSynthesizer", cosyPresetReq.Path)
 
 	// 4. Task part: Tripo 3D submit + poll.
 	subCtx := map[string]any{
@@ -1325,4 +1516,53 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 		"requestBody":   mpShDecoded["requestBody"],
 	})
 	assert.Equal(t, false, mpShDesc["body"].(map[string]any)["generateAudio"])
+
+	// [P2-31] Omitted resolution reserves 1080P, req.size WxH maps resolution+ratio, and decodeRequest derives action from media presence.
+	omittedUsage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"requestBody": map[string]any{"prompt": "sunset"},
+	})
+	assert.Equal(t, "1080P", omittedUsage["resolution"])
+
+	for _, tc := range []struct {
+		size, wantRes, wantRatio string
+	}{
+		{"1920x1080", "1080P", "16:9"},
+		{"1280x720", "720P", "16:9"},
+		{"832x480", "480P", "16:9"},
+		{"960x960", "720P", "1:1"},
+	} {
+		szCtx := map[string]any{
+			"baseUrl": server.URL, "apiKey": "sh-secret",
+			"model": "wan3.0-video", "upstreamModel": "wan-3.0",
+			"requestBody": map[string]any{"prompt": "sunset", "size": tc.size},
+		}
+		szDesc := callPluginMap(t, plugin, "buildSubmitRequest", szCtx)
+		szBody := szDesc["body"].(map[string]any)
+		assert.Equal(t, tc.wantRes, szBody["resolution"], tc.size)
+		assert.Equal(t, tc.wantRatio, szBody["ratio"], tc.size)
+		szUsage := callPluginMap(t, plugin, "extractUsage", szCtx)
+		assert.Equal(t, tc.wantRes, szUsage["resolution"], tc.size)
+	}
+
+	i2vVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "animate", "first_frame": "https://cdn.example/f.png"}},
+	})
+	require.NoError(t, err)
+	i2vBytes, err := common.Marshal(i2vVal)
+	require.NoError(t, err)
+	var i2vDecoded map[string]any
+	require.NoError(t, common.Unmarshal(i2vBytes, &i2vDecoded))
+	assert.Equal(t, "image_to_video", i2vDecoded["action"])
+
+	t2vVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "sunset"}},
+	})
+	require.NoError(t, err)
+	t2vBytes, err := common.Marshal(t2vVal)
+	require.NoError(t, err)
+	var t2vDecoded map[string]any
+	require.NoError(t, common.Unmarshal(t2vBytes, &t2vDecoded))
+	assert.Equal(t, "text_to_video", t2vDecoded["action"])
 }

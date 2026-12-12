@@ -157,7 +157,9 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	if c != nil && c.Request != nil {
 		channel.SetupApiRequestHeader(info, c, req)
 	}
-	if a.multipartContentType != "" {
+	if info.RelayMode == constant.RelayModeAudioSpeech {
+		req.Set("Content-Type", "application/json")
+	} else if a.multipartContentType != "" {
 		req.Set("Content-Type", a.multipartContentType)
 	}
 	req.Set("Authorization", "Bearer "+info.ApiKey)

@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"mime/multipart"
@@ -397,5 +398,131 @@ func TestOpenaiAudioDurationAndFormatInference(t *testing.T) {
 		assert.Equal(t, common.MaxQuota, usage.PromptTokens)
 		require.NotNil(t, info.QuotaClamp)
 		assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+	})
+
+	t.Run("STT bills PluginSTTDurationSeconds, verbose_json duration, and uploaded WAV fallback when CountToken=false", func(t *testing.T) {
+		// 1. PluginSTTDurationSeconds on plain text/srt/vtt response (TaskPlugin only)
+		for _, tc := range []struct {
+			name        string
+			channelType int
+			nilMeta     bool
+			wantPrompt  int
+		}{
+			{name: "task plugin uses PluginSTTDurationSeconds", channelType: constant.ChannelTypeTaskPlugin, wantPrompt: 217},
+			{name: "non-plugin ignores PluginSTTDurationSeconds", channelType: constant.ChannelTypeOpenAI, wantPrompt: 0},
+			{name: "nil ChannelMeta ignores PluginSTTDurationSeconds", nilMeta: true, wantPrompt: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayMode:                relayconstant.RelayModeAudioTranscription,
+					PluginSTTDurationSeconds: 12.5,
+				}
+				if !tc.nilMeta {
+					info.ChannelMeta = &relaycommon.ChannelMeta{ChannelType: tc.channelType}
+				}
+				info.SetEstimatePromptTokens(0)
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Content-Type":                   {"text/plain"},
+						"X-New-API-STT-Duration-Seconds": {"999"},
+					},
+					Body: io.NopCloser(strings.NewReader("1\n00:00:00,000 --> 00:00:12,500\nhello\n")),
+				}
+				apiErr, usage := OpenaiSTTHandler(c, resp, info, "srt")
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, tc.wantPrompt, usage.PromptTokens)
+				assert.Equal(t, tc.wantPrompt, usage.TotalTokens)
+				assert.Empty(t, recorder.Header().Get("X-New-API-STT-Duration-Seconds"))
+			})
+		}
+
+		// 2. verbose_json top-level duration billed when CountToken=false
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioTranscription}
+		info.SetEstimatePromptTokens(0)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"task":"transcribe","duration":42.3,"text":"hello"}`)),
+		}
+		apiErr, usage := OpenaiSTTHandler(c, resp, info, "verbose_json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		// ceil(42.3) / 60 * 1000 = 43 / 60 * 1000 = 716.666... -> 717
+		assert.Equal(t, 717, usage.PromptTokens)
+		assert.Equal(t, 717, usage.TotalTokens)
+
+		// 3. Plain text response with CountToken=false falls back to uploaded WAV duration
+		const pcmBytes = 16000 * 2 * 3 // 3 seconds of 16kHz 16-bit mono PCM
+		var wavBuf bytes.Buffer
+		wavBuf.WriteString("RIFF")
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint32(36+pcmBytes)))
+		wavBuf.WriteString("WAVEfmt ")
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint32(16)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint16(1)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint16(1)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint32(16000)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint32(32000)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint16(2)))
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint16(16)))
+		wavBuf.WriteString("data")
+		require.NoError(t, binary.Write(&wavBuf, binary.LittleEndian, uint32(pcmBytes)))
+		wavBuf.Write(make([]byte, pcmBytes))
+
+		var formBuf bytes.Buffer
+		mw := multipart.NewWriter(&formBuf)
+		require.NoError(t, mw.WriteField("model", "whisper-1"))
+		part, err := mw.CreateFormFile("file", "clip.wav")
+		require.NoError(t, err)
+		_, err = part.Write(wavBuf.Bytes())
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+
+		recFallback := httptest.NewRecorder()
+		cFallback, _ := gin.CreateTestContext(recFallback)
+		cFallback.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(formBuf.Bytes()))
+		cFallback.Request.Header.Set("Content-Type", mw.FormDataContentType())
+		t.Cleanup(func() { common.CleanupBodyStorage(cFallback) })
+		infoFallback := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeAudioTranscription,
+			RelayFormat: types.RelayFormatOpenAIAudio,
+		}
+		infoFallback.SetEstimatePromptTokens(0)
+		respFallback := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("plain transcript")),
+		}
+		apiErr, usage = OpenaiSTTHandler(cFallback, respFallback, infoFallback, "text")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		// ceil(3.0) / 60 * 1000 = 50
+		assert.Equal(t, 50, usage.PromptTokens)
+		assert.Equal(t, 50, usage.TotalTokens)
+	})
+
+	t.Run("SetupRequestHeader forces application/json for multipart /v1/audio/speech", func(t *testing.T) {
+		for _, channelType := range []int{constant.ChannelTypeOpenAI, constant.ChannelTypeAzure} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+			c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=client-boundary")
+			header := http.Header{}
+			info := &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeAudioSpeech,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType: channelType,
+					ApiKey:      "sk-test",
+				},
+			}
+			require.NoError(t, (&Adaptor{}).SetupRequestHeader(c, &header, info))
+			assert.Equal(t, "application/json", header.Get("Content-Type"))
+		}
 	})
 }

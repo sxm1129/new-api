@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -172,10 +173,28 @@ func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
 	assert.Equal(t, 1, kwResp.Data.Total)
 	require.Len(t, kwResp.Data.Items, 1)
 	assert.Equal(t, "鲸彩-Claude专线", kwResp.Data.Items[0].Name)
+
+	// 5. Extreme page values must never cause int-overflow slice panics, and huge page_size is capped.
+	for _, target := range []string{
+		"/api/channel/search?p=9223372036854775807&page_size=20",
+		"/api/channel/search?tag_mode=true&include_untagged=true&p=9223372036854775807&page_size=20",
+		"/api/channel/search?p=1&page_size=999999",
+	} {
+		recOverflow := httptest.NewRecorder()
+		reqOverflow := httptest.NewRequest(http.MethodGet, target, nil)
+		router.ServeHTTP(recOverflow, reqOverflow)
+		require.Equal(t, http.StatusOK, recOverflow.Code, target)
+	}
 }
 
 func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 	db := setupChannelRoutingTestDB(t)
+	routingSetting := operation_setting.GetSmartRoutingSetting()
+	origStrategy := routingSetting.Strategy
+	routingSetting.Strategy = operation_setting.SmartRoutingStrategyCostFirst
+	t.Cleanup(func() {
+		routingSetting.Strategy = origStrategy
+	})
 
 	tagJC := "鲸彩"
 	tag360 := "360商中"
@@ -328,4 +347,94 @@ func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 	assert.Equal(t, 1, singleResp.Data.Summary.SinglePointModels)
 	require.Len(t, singleResp.Data.Items, 1)
 	assert.Equal(t, "gpt-image-2", singleResp.Data.Items[0].Model)
+
+	// status=enabled filters items to active models/channels while keeping summary pre-statusFilter accurate.
+	recEnabled := httptest.NewRecorder()
+	reqEnabled := httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?status=enabled", nil)
+	router.ServeHTTP(recEnabled, reqEnabled)
+	require.Equal(t, http.StatusOK, recEnabled.Code)
+	var enabledResp struct {
+		Data struct {
+			Summary ModelRoutingSummary `json:"summary"`
+			Items   []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recEnabled.Body.Bytes(), &enabledResp))
+	assert.Equal(t, 4, enabledResp.Data.Summary.TotalModels)
+	assert.Equal(t, 3, enabledResp.Data.Summary.ActiveModels)
+	assert.Equal(t, 1, enabledResp.Data.Summary.SinglePointModels)
+	assert.Equal(t, 1, enabledResp.Data.Summary.DisabledOnlyModels)
+	assert.Len(t, enabledResp.Data.Items, 3)
+
+	// Under weighted_random, estimated_share is weight-proportional rather than divided by cost_multiplier.
+	routingSetting.Strategy = operation_setting.SmartRoutingStrategyWeightedRandom
+	recWeighted := httptest.NewRecorder()
+	reqWeighted := httptest.NewRequest(http.MethodGet, "/api/channel/model-routing", nil)
+	router.ServeHTTP(recWeighted, reqWeighted)
+	require.Equal(t, http.StatusOK, recWeighted.Code)
+	var weightedResp struct {
+		Data struct {
+			Items []ModelRoutingItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recWeighted.Body.Bytes(), &weightedResp))
+	var opusWeighted ModelRoutingItem
+	for _, item := range weightedResp.Data.Items {
+		if item.Model == "claude-opus-4.8" {
+			opusWeighted = item
+			break
+		}
+	}
+	require.Len(t, opusWeighted.Channels, 3)
+	// Channel 12 (w=200) sorts ahead of channel 10 (w=100) with ~66.67% vs ~33.33% share.
+	assert.Equal(t, 12, opusWeighted.Channels[0].ID)
+	assert.InDelta(t, 0.6667, opusWeighted.Channels[0].EstimatedShare, 0.001)
+	assert.Equal(t, 10, opusWeighted.Channels[1].ID)
+	assert.InDelta(t, 0.3333, opusWeighted.Channels[1].EstimatedShare, 0.001)
+
+	// Disjoint groups under empty group filter do not collapse into misleading cross-group tiers.
+	p900 := int64(900)
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       15,
+		Name:     "VIP-Only-Claude",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-top-secret-vip",
+		Models:   "claude-opus-4.8",
+		Group:    "vip",
+		Priority: &p900,
+		Weight:   &w100,
+	})
+	recDisjoint := httptest.NewRecorder()
+	reqDisjoint := httptest.NewRequest(http.MethodGet, "/api/channel/model-routing", nil)
+	router.ServeHTTP(recDisjoint, reqDisjoint)
+	require.Equal(t, http.StatusOK, recDisjoint.Code)
+	var disjointResp struct {
+		Data struct {
+			Items []ModelRoutingItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recDisjoint.Body.Bytes(), &disjointResp))
+	var opusDisjoint ModelRoutingItem
+	for _, item := range disjointResp.Data.Items {
+		if item.Model == "claude-opus-4.8" {
+			opusDisjoint = item
+			break
+		}
+	}
+	require.Len(t, opusDisjoint.Channels, 4)
+	byID := make(map[int]ModelRoutingChannel, len(opusDisjoint.Channels))
+	for _, ch := range opusDisjoint.Channels {
+		byID[ch.ID] = ch
+	}
+	assert.Equal(t, 1, byID[15].TierRank)
+	assert.Equal(t, "primary", byID[15].TierRole)
+	assert.InDelta(t, 1.0, byID[15].EstimatedShare, 0.001)
+	// Default group channels remain tier 1 co_primary (ch10, ch12) and tier 2 backup (ch11).
+	assert.Equal(t, 1, byID[10].TierRank)
+	assert.Equal(t, "co_primary", byID[10].TierRole)
+	assert.Equal(t, 1, byID[12].TierRank)
+	assert.Equal(t, "co_primary", byID[12].TierRole)
+	assert.Equal(t, 2, byID[11].TierRank)
+	assert.Equal(t, "backup", byID[11].TierRole)
 }

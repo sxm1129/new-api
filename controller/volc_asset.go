@@ -74,13 +74,14 @@ func respondVolcAssetProxyError(c *gin.Context, statusCode int, code, message st
 	})
 }
 
-func readStringMapField(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if raw, ok := m[k]; ok {
-			if s, ok := raw.(string); ok {
-				if trimmed := strings.TrimSpace(s); trimmed != "" {
-					return trimmed
-				}
+func readStringMapFieldFold(m map[string]any, targetKey string) string {
+	for k, raw := range m {
+		if !strings.EqualFold(strings.TrimSpace(k), targetKey) {
+			continue
+		}
+		if s, ok := raw.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
 			}
 		}
 	}
@@ -111,15 +112,23 @@ func ProxyVolcAssetArk(c *gin.Context) {
 	bodyMap := make(map[string]any)
 	trimmedBody := strings.TrimSpace(string(rawBody))
 	if trimmedBody != "" {
-		if err := common.Unmarshal(rawBody, &bodyMap); err != nil {
+		if trimmedBody[0] != '{' {
 			respondVolcAssetProxyError(c, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+			return
+		}
+		if err := common.Unmarshal(rawBody, &bodyMap); err != nil || bodyMap == nil {
+			respondVolcAssetProxyError(c, http.StatusBadRequest, "invalid_json", "request body must be a valid JSON object")
+			return
+		}
+		if dupErr := service.ValidateVolcAssetBodyKeyUniqueness(bodyMap); dupErr != nil {
+			respondVolcAssetProxyError(c, dupErr.StatusCode, dupErr.Code, dupErr.Message)
 			return
 		}
 	}
 
 	version := strings.TrimSpace(c.Query("Version"))
 	if version == "" {
-		version = readStringMapField(bodyMap, "Version", "version")
+		version = readStringMapFieldFold(bodyMap, "version")
 	}
 	if version != service.VolcAssetAPIVersion {
 		respondVolcAssetProxyError(c, http.StatusBadRequest, "invalid_version", "Version must be 2024-01-01")
@@ -128,7 +137,7 @@ func ProxyVolcAssetArk(c *gin.Context) {
 
 	rawAction := strings.TrimSpace(c.Query("Action"))
 	if rawAction == "" {
-		rawAction = readStringMapField(bodyMap, "Action", "action")
+		rawAction = readStringMapFieldFold(bodyMap, "action")
 	}
 	action, allowed := service.NormalizeVolcAssetAction(rawAction)
 	if !allowed {
@@ -138,7 +147,7 @@ func ProxyVolcAssetArk(c *gin.Context) {
 
 	modelName := strings.TrimSpace(c.Query("model"))
 	if modelName == "" {
-		modelName = readStringMapField(bodyMap, "model", "Model")
+		modelName = readStringMapFieldFold(bodyMap, "model")
 	}
 	if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
 		rawLimits, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
@@ -148,6 +157,17 @@ func ProxyVolcAssetArk(c *gin.Context) {
 		}
 		tokenModelLimit, ok := rawLimits.(map[string]bool)
 		if !ok || len(tokenModelLimit) == 0 {
+			respondVolcAssetProxyError(c, http.StatusForbidden, "token_model_forbidden", "token has no model access")
+			return
+		}
+		hasAnyAllowed := false
+		for _, permitted := range tokenModelLimit {
+			if permitted {
+				hasAnyAllowed = true
+				break
+			}
+		}
+		if !hasAnyAllowed {
 			respondVolcAssetProxyError(c, http.StatusForbidden, "token_model_forbidden", "token has no model access")
 			return
 		}

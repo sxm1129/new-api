@@ -178,6 +178,7 @@ import {
   channelFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
+  invalidateChannelQueries,
   parseCostMultiplierInput,
   transformChannelToFormDefaults,
   type ChannelFormValues,
@@ -1226,7 +1227,8 @@ export function ChannelMutateDrawer({
         channelData.data.status_code_mapping || ''
     } else if (!isEditing) {
       form.reset(CHANNEL_FORM_DEFAULT_VALUES)
-      lastCostMultiplierRef.current = CHANNEL_FORM_DEFAULT_VALUES.cost_multiplier
+      lastCostMultiplierRef.current =
+        CHANNEL_FORM_DEFAULT_VALUES.cost_multiplier
       setCostMultiplierInput('')
       setVolcAssetDirty(false)
       setVolcAssetBusy(false)
@@ -1675,7 +1677,7 @@ export function ChannelMutateDrawer({
 
   // Handle successful submission
   const handleSuccess = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+    void invalidateChannelQueries(queryClient)
     if (channelId) {
       queryClient.invalidateQueries({
         queryKey: channelsQueryKeys.detail(channelId),
@@ -5700,13 +5702,11 @@ export function ChannelMutateDrawer({
           add={loginRequest.add}
           plugin={loginRequest.plugin}
           onDone={() => {
-            // A login can enable the channel, so the list refreshes too.
+            // A login can enable the channel, so the list and routing views refresh too.
             void queryClient.invalidateQueries({
               queryKey: channelsQueryKeys.detail(loginRequest.channelId),
             })
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.lists(),
-            })
+            void invalidateChannelQueries(queryClient)
           }}
         />
       )}

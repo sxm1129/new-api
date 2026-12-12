@@ -174,15 +174,23 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
 			var routeDecision string
-			channel, routeDecision, _ = selectChannelWithCircuitBreakerDescent(
+			var probeID uint64
+			channel, routeDecision, probeID, _ = selectChannelWithCircuitBreakerDescent(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
 				filters,
 				excludeIDs,
 			)
-			if channel != nil && param.Ctx != nil && routeDecision != "" {
-				param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
+			if channel != nil && param.Ctx != nil {
+				if routeDecision != "" {
+					param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
+				}
+				if routeDecision == smartRouteTagHalfOpenProbe && probeID > 0 {
+					param.Ctx.Set(ginKeySmartRouteProbeID, probeID)
+				} else {
+					param.Ctx.Set(ginKeySmartRouteProbeID, uint64(0))
+				}
 			}
 			if channel == nil {
 				// Current group has no available channel for this model, try next group
@@ -225,7 +233,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		}
 	} else {
 		var routeDecision string
-		channel, routeDecision, err = selectChannelWithCircuitBreakerDescent(
+		var probeID uint64
+		channel, routeDecision, probeID, err = selectChannelWithCircuitBreakerDescent(
 			param.TokenGroup,
 			param.ModelName,
 			max(param.GetRetry()-affinityRetryOffset, 0),
@@ -235,8 +244,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
-		if channel != nil && param.Ctx != nil && routeDecision != "" {
-			param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
+		if channel != nil && param.Ctx != nil {
+			if routeDecision != "" {
+				param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
+			}
+			if routeDecision == smartRouteTagHalfOpenProbe && probeID > 0 {
+				param.Ctx.Set(ginKeySmartRouteProbeID, probeID)
+			} else {
+				param.Ctx.Set(ginKeySmartRouteProbeID, uint64(0))
+			}
 		}
 	}
 	return channel, selectGroup, nil
@@ -253,14 +269,14 @@ func selectChannelWithCircuitBreakerDescent(
 	priorityRetry int,
 	filters []dto.ChannelFilter,
 	baseExcludeIDs map[int]struct{},
-) (*model.Channel, string, error) {
+) (*model.Channel, string, uint64, error) {
 	candidates, err := model.GetCandidateChannels(group, modelName, priorityRetry, filters, baseExcludeIDs)
 	if err != nil || len(candidates) == 0 {
-		return nil, "", err
+		return nil, "", 0, err
 	}
-	selected, decision := SelectSmartChannel(candidates, modelName)
+	selected, decision, probeID := SelectSmartChannelWithProbe(candidates, modelName)
 	if selected == nil || !operation_setting.GetSmartRoutingSetting().CircuitBreakerEnabled || decision != smartRouteTagFailOpen {
-		return selected, decision, nil
+		return selected, decision, probeID, nil
 	}
 
 	fallbackChannel, fallbackDecision := selected, decision
@@ -293,12 +309,12 @@ func selectChannelWithCircuitBreakerDescent(
 			break
 		}
 
-		nextCh, nextDecision := SelectSmartChannel(nextCandidates, modelName)
+		nextCh, nextDecision, nextProbeID := SelectSmartChannelWithProbe(nextCandidates, modelName)
 		if nextCh == nil {
 			break
 		}
 		if nextDecision != smartRouteTagFailOpen {
-			return nextCh, nextDecision, nil
+			return nextCh, nextDecision, nextProbeID, nil
 		}
 
 		added := false
@@ -316,7 +332,7 @@ func selectChannelWithCircuitBreakerDescent(
 		}
 	}
 
-	return fallbackChannel, fallbackDecision, nil
+	return fallbackChannel, fallbackDecision, 0, nil
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {

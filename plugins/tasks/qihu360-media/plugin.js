@@ -120,9 +120,24 @@ const PROTECTED_EXTRA_FIELDS = {
   endpoint: true,
   extra_body: true,
   isnativepassthrough: true,
+  n: true,
+  max_images: true,
+  sequential_image_generation: true,
+  sequential_image_generation_options: true,
+  layer_decomposition: true,
+  layer_decomposition_options: true,
   __proto__: true,
   constructor: true,
   prototype: true,
+};
+
+const REJECTED_EXTRA_COUNT_FIELDS = {
+  n: true,
+  max_images: true,
+  sequential_image_generation: true,
+  sequential_image_generation_options: true,
+  layer_decomposition: true,
+  layer_decomposition_options: true,
 };
 
 const FRAME_FIELDS = ["image", "image_url", "image_base64", "first_frame", "first_frame_image", "first_frame_url", "input_image", "input_reference"];
@@ -205,7 +220,11 @@ function copySafeExtraBody(value, label) {
   if (!obj) throw new Error(label + " extra_body must be an object");
   const out = {};
   for (const key of Object.keys(obj)) {
-    if (!PROTECTED_EXTRA_FIELDS[key.toLowerCase()]) {
+    const lower = key.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(REJECTED_EXTRA_COUNT_FIELDS, lower)) {
+      throw new Error(label + " extra_body must not contain '" + key + "'");
+    }
+    if (!Object.prototype.hasOwnProperty.call(PROTECTED_EXTRA_FIELDS, lower)) {
       out[key] = obj[key];
     }
   }
@@ -334,6 +353,21 @@ function classifySizeTier(value) {
   return "";
 }
 
+const SIZE_TIER_RANK = { "1K": 1, "2K": 2, "4K": 3 };
+
+function highestSizeTier(values) {
+  let best = "";
+  let bestRank = 0;
+  for (const val of values) {
+    const tier = classifySizeTier(val);
+    if (tier && SIZE_TIER_RANK[tier] > bestRank) {
+      best = tier;
+      bestRank = SIZE_TIER_RANK[tier];
+    }
+  }
+  return best;
+}
+
 function resolveImageCount(req) {
   if (req.n === undefined || req.n === null || req.n === "") return 1;
   const parsed = Number(req.n);
@@ -455,6 +489,17 @@ function parsePositiveNumber(value) {
   if (typeof value === "string" && value.trim()) {
     const parsed = Number(value.trim());
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseNonNegativeNumber(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
   }
   return null;
 }
@@ -846,6 +891,21 @@ function prepareImageOutbound(ctx, imageProto) {
     billingQuality = classifySizeTier(finalOutboundSize) || "2K";
   } else {
     // Gemini image models on 360: normalize aspect_ratio / resolution consistently with DolphinLitePark.
+    const topTiers = [classifySizeTier(req.quality), classifySizeTier(req.resolution), classifySizeTier(req.size)].filter(Boolean);
+    const extraTiers = [classifySizeTier(extraBody.quality), classifySizeTier(extraBody.resolution), classifySizeTier(extraBody.size)].filter(Boolean);
+    if (extraTiers.length > 0) {
+      for (let i = 1; i < extraTiers.length; i++) {
+        if (extraTiers[i] !== extraTiers[0]) {
+          throw new Error("Conflicting 360 image quality/size/resolution in extra_body");
+        }
+      }
+      for (const topTier of topTiers) {
+        if (topTier !== extraTiers[0]) {
+          throw new Error("Conflicting 360 image quality/size/resolution between request and extra_body");
+        }
+      }
+    }
+
     const rawDim = req.resolution !== undefined ? req.resolution : req.aspect_ratio !== undefined ? req.aspect_ratio : req.aspectRatio !== undefined ? req.aspectRatio : req.ratio;
     if (req.size !== undefined && req.size !== null && req.size !== "") {
       const sizeTier = classifySizeTier(req.size);
@@ -865,13 +925,16 @@ function prepareImageOutbound(ctx, imageProto) {
     if (req.response_format !== undefined && req.response_format !== null) body.response_format = req.response_format;
 
     billingQuality =
-      classifySizeTier(extraBody.quality) ||
-      classifySizeTier(extraBody.resolution) ||
-      classifySizeTier(extraBody.size) ||
-      classifySizeTier(body.quality) ||
-      classifySizeTier(req.resolution) ||
-      classifySizeTier(req.size) ||
-      "2K";
+      highestSizeTier([
+        extraBody.quality,
+        extraBody.resolution,
+        extraBody.size,
+        body.quality,
+        body.size,
+        req.quality,
+        req.resolution,
+        req.size,
+      ]) || "2K";
   }
 
   if (references.length > 0) {
@@ -903,16 +966,9 @@ function buildImageSubmitRequest(ctx, imageProto) {
   };
 }
 
-function buildVideoSubmitRequest(ctx) {
-  const req = plainObject(ctx.requestBody) || {};
-  const upstreamModel = trimmed(ctx.upstreamModel || ctx.model);
-  const wan3 = isWan3Model(ctx.model, upstreamModel);
-  const minimaxContract = resolveMinimaxContract(ctx.model, upstreamModel);
-  if (!wan3 && !minimaxContract) {
-    throw new Error("Unsupported 360 video model: " + String(ctx.model || ""));
-  }
-
-  const axes = normalizeVideoBillingAxes(req);
+function validateVideoModelAxes(axes, model, upstreamModel) {
+  const wan3 = isWan3Model(model, upstreamModel);
+  const minimaxContract = resolveMinimaxContract(model, upstreamModel);
   if (minimaxContract && axes.duration !== undefined) {
     if (axes.duration < minimaxContract.minDuration || axes.duration > minimaxContract.maxDuration) {
       throw new Error("360 MiniMax video duration must be between " + minimaxContract.minDuration + " and " + minimaxContract.maxDuration);
@@ -927,6 +983,30 @@ function buildVideoSubmitRequest(ctx) {
   if (wan3 && axes.resolution !== undefined && !["480P", "720P", "1080P"].includes(axes.resolution)) {
     throw new Error("Unsupported 360 Wan3 video resolution: " + axes.resolution);
   }
+}
+
+function hasWan3ReferenceVideo(req) {
+  const extra = copySafeExtraBody(req.extra_body, "360 video");
+  const wanInput = buildWan3DashScopeInput(req, extra);
+  if (!Array.isArray(wanInput.media)) return false;
+  return wanInput.media.some(function (item) {
+    const rec = plainObject(item);
+    const t = trimmed(rec && rec.type).toLowerCase();
+    return t === "reference_video" || t === "video";
+  });
+}
+
+function buildVideoSubmitRequest(ctx) {
+  const req = plainObject(ctx.requestBody) || {};
+  const upstreamModel = trimmed(ctx.upstreamModel || ctx.model);
+  const wan3 = isWan3Model(ctx.model, upstreamModel);
+  const minimaxContract = resolveMinimaxContract(ctx.model, upstreamModel);
+  if (!wan3 && !minimaxContract) {
+    throw new Error("Unsupported 360 video model: " + String(ctx.model || ""));
+  }
+
+  const axes = normalizeVideoBillingAxes(req);
+  validateVideoModelAxes(axes, ctx.model, upstreamModel);
 
   const extra = copySafeExtraBody(req.extra_body, "360 video");
   const body = { model: upstreamModel };
@@ -1255,14 +1335,22 @@ export function extractUsage(ctx) {
   }
 
   const axes = normalizeVideoBillingAxes(req);
+  validateVideoModelAxes(axes, ctx.model, ctx.upstreamModel);
+  const wan3 = isWan3Model(ctx.model, ctx.upstreamModel);
   const minimaxContract = resolveMinimaxContract(ctx.model, ctx.upstreamModel);
   const defaultDuration = minimaxContract ? minimaxContract.defaultDuration : 5;
-  const defaultResolution = minimaxContract ? minimaxContract.defaultResolution : "720P";
+  const defaultResolution = minimaxContract ? minimaxContract.defaultResolution : "1080P";
+  let seconds = axes.duration !== undefined ? axes.duration : defaultDuration;
+  if (wan3 && hasWan3ReferenceVideo(req)) {
+    seconds = MAX_VIDEO_SECONDS;
+  }
   return {
-    seconds: axes.duration !== undefined ? axes.duration : defaultDuration,
+    seconds: seconds,
     resolution: axes.resolution !== undefined ? axes.resolution : defaultResolution,
   };
 }
+
+const MAX_SETTLE_VIDEO_SECONDS = 3600;
 
 export function extractUsageOnComplete(task, _taskResult, body) {
   const payload = plainObject(body) || {};
@@ -1277,13 +1365,49 @@ export function extractUsageOnComplete(task, _taskResult, body) {
 
   const data = plainObject(payload.data) || payload;
   const extraData = parseExtraData(data.extra_data !== undefined ? data.extra_data : payload.extra_data) || {};
+  const usage = plainObject(payload.usage) || plainObject(data.usage) || {};
   const facts = {};
-  const duration =
-    parsePositiveNumber(data.duration) ||
-    parsePositiveNumber(extraData.output_video_duration) ||
-    parsePositiveNumber(extraData.duration);
-  if (duration !== null && duration <= MAX_VIDEO_SECONDS) {
-    facts.seconds = duration;
+  const wan3 = isWan3Model(task && task.model, modelName);
+
+  if (wan3) {
+    const rawInput =
+      extraData.input_video_duration !== undefined
+        ? extraData.input_video_duration
+        : data.input_video_duration !== undefined
+          ? data.input_video_duration
+          : usage.input_video_duration;
+    const rawOutput =
+      extraData.output_video_duration !== undefined
+        ? extraData.output_video_duration
+        : data.output_video_duration !== undefined
+          ? data.output_video_duration
+          : usage.output_video_duration !== undefined
+            ? usage.output_video_duration
+            : data.duration !== undefined
+              ? data.duration
+              : extraData.duration !== undefined
+                ? extraData.duration
+                : usage.duration;
+    // Match alibaba/plugin.js wan3.0-video: both input and output video durations are
+    // required to establish total billable seconds; partial statistics keep the reservation.
+    if (rawInput !== undefined && rawInput !== null && rawOutput !== undefined && rawOutput !== null) {
+      const inputSec = parseNonNegativeNumber(rawInput);
+      const outputSec = parseNonNegativeNumber(rawOutput);
+      if (inputSec !== null && outputSec !== null) {
+        const total = inputSec + outputSec;
+        if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) {
+          facts.seconds = total;
+        }
+      }
+    }
+  } else {
+    const duration =
+      parsePositiveNumber(data.duration) ||
+      parsePositiveNumber(extraData.output_video_duration) ||
+      parsePositiveNumber(extraData.duration);
+    if (duration !== null && duration <= MAX_VIDEO_SECONDS) {
+      facts.seconds = duration;
+    }
   }
   const rawRes = trimmed(data.resolution || payload.resolution || extraData.resolution).toUpperCase();
   if (VIDEO_RESOLUTIONS.includes(rawRes)) {
@@ -1463,6 +1587,8 @@ export const protocols = {
       const hasPrompt = Boolean(trimmed(req.prompt)) || (Array.isArray(req.content) && req.content.length > 0);
       if (!hasPrompt) throw new Error("prompt is required");
       const requestBody = Object.assign({}, req, { model: model });
+      const axes = normalizeVideoBillingAxes(requestBody);
+      validateVideoModelAxes(axes, model, ctx.upstreamModel);
       return {
         kind: "submit",
         model: model,

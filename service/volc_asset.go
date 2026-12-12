@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -539,47 +538,288 @@ func SanitizeVolcAssetErrorMessage(rawMessage, baseURL, accessKeyID, secretKey s
 	return msg
 }
 
-func normalizeVolcAssetBodyKeys(action string, raw map[string]any) map[string]any {
-	out := make(map[string]any, len(raw))
-	maps.Copy(out, raw)
-
-	assetIDTarget := "Id"
-	if action == "CreateVisualValidateSession" {
-		assetIDTarget = "AssetId"
+func foldVolcAssetKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-
-	aliases := [][2]string{
-		{"url", "URL"},
-		{"image_url", "URL"},
-		{"name", "Name"},
-		{"group_id", "GroupId"},
-		{"asset_type", "AssetType"},
-		{"id", "Id"},
-		{"asset_id", assetIDTarget},
-		{"byted_token", "BytedToken"},
-		{"callback_url", "CallbackURL"},
-		{"project_name", "ProjectName"},
-		{"page_size", "PageSize"},
-		{"page_number", "PageNumber"},
-		{"cursor", "Cursor"},
-	}
-	for _, pair := range aliases {
-		from, to := pair[0], pair[1]
-		if val, exists := out[from]; exists {
-			if _, hasTarget := out[to]; !hasTarget {
-				out[to] = val
-			}
-			delete(out, from)
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := range len(trimmed) {
+		ch := trimmed[i]
+		if ch == '_' || ch == '-' {
+			continue
 		}
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		b.WriteByte(ch)
 	}
-	// Strip proxy-only routing/envelope keys before upstream signing.
-	delete(out, "Action")
-	delete(out, "action")
-	delete(out, "Version")
-	delete(out, "version")
-	delete(out, "model")
-	delete(out, "Model")
-	return out
+	return b.String()
+}
+
+var (
+	volcAssetAllowedInputFields = map[string]map[string]struct{}{
+		"CreateAssetGroup": {
+			"Name":        {},
+			"Description": {},
+			"GroupType":   {},
+		},
+		"ListAssetGroups": {
+			"PageNumber": {},
+			"PageSize":   {},
+			"Cursor":     {},
+			"Filter":     {},
+			"SortBy":     {},
+			"SortOrder":  {},
+		},
+		"GetAssetGroup": {
+			"Id": {},
+		},
+		"UpdateAssetGroup": {
+			"Id":          {},
+			"Name":        {},
+			"Description": {},
+		},
+		"DeleteAssetGroup": {
+			"Id": {},
+		},
+		"CreateAsset": {
+			"GroupId":     {},
+			"URL":         {},
+			"Name":        {},
+			"AssetType":   {},
+			"Description": {},
+		},
+		"ListAssets": {
+			"PageNumber": {},
+			"PageSize":   {},
+			"Cursor":     {},
+			"GroupId":    {},
+			"Filter":     {},
+			"SortBy":     {},
+			"SortOrder":  {},
+		},
+		"GetAsset": {
+			"Id": {},
+		},
+		"UpdateAsset": {
+			"Id":          {},
+			"Name":        {},
+			"GroupId":     {},
+			"Description": {},
+		},
+		"DeleteAsset": {
+			"Id": {},
+		},
+		"CreateVisualValidateSession": {
+			"AssetId":     {},
+			"CallbackURL": {},
+		},
+		"GetVisualValidateResult": {
+			"BytedToken": {},
+		},
+	}
+
+	volcAssetUpstreamAllowedFields = map[string]map[string]struct{}{
+		"CreateAssetGroup": {
+			"Name":        {},
+			"Description": {},
+			"GroupType":   {},
+		},
+		"ListAssetGroups": {
+			"PageNumber": {},
+			"PageSize":   {},
+			"Cursor":     {},
+			"Filter":     {},
+			"SortBy":     {},
+			"SortOrder":  {},
+		},
+		"GetAssetGroup": {
+			"Id": {},
+		},
+		"UpdateAssetGroup": {
+			"Id":          {},
+			"Name":        {},
+			"Description": {},
+		},
+		"DeleteAssetGroup": {
+			"Id": {},
+		},
+		"CreateAsset": {
+			"GroupId":     {},
+			"URL":         {},
+			"Name":        {},
+			"AssetType":   {},
+			"Description": {},
+		},
+		"GetAsset": {
+			"Id": {},
+		},
+		"UpdateAsset": {
+			"Id":          {},
+			"Name":        {},
+			"GroupId":     {},
+			"Description": {},
+		},
+		"DeleteAsset": {
+			"Id": {},
+		},
+		"CreateVisualValidateSession": {
+			"AssetId": {},
+		},
+		"GetVisualValidateResult": {
+			"BytedToken": {},
+		},
+	}
+
+	volcAssetAllowedFilterFields = map[string]string{
+		"groupid":   "GroupId",
+		"groupids":  "GroupIds",
+		"grouptype": "GroupType",
+		"name":      "Name",
+		"status":    "Status",
+		"statuses":  "Statuses",
+		"assettype": "AssetType",
+		"ids":       "Ids",
+	}
+)
+
+func canonicalVolcAssetKey(action, folded string) (canonical string, isEnvelope bool) {
+	switch folded {
+	case "action":
+		return "Action", true
+	case "version":
+		return "Version", true
+	case "model":
+		return "Model", true
+	case "projectname":
+		return "ProjectName", true
+	case "url", "imageurl":
+		return "URL", false
+	case "name":
+		return "Name", false
+	case "description":
+		return "Description", false
+	case "groupid":
+		return "GroupId", false
+	case "grouptype":
+		return "GroupType", false
+	case "assettype":
+		return "AssetType", false
+	case "id":
+		return "Id", false
+	case "assetid":
+		if action == "CreateVisualValidateSession" {
+			return "AssetId", false
+		}
+		return "Id", false
+	case "bytedtoken":
+		return "BytedToken", false
+	case "callbackurl":
+		return "CallbackURL", false
+	case "pagenumber":
+		return "PageNumber", false
+	case "pagesize":
+		return "PageSize", false
+	case "cursor":
+		return "Cursor", false
+	case "filter":
+		return "Filter", false
+	case "sortby":
+		return "SortBy", false
+	case "sortorder":
+		return "SortOrder", false
+	default:
+		return "", false
+	}
+}
+
+// ValidateVolcAssetBodyKeyUniqueness rejects JSON objects containing duplicate
+// case-folded keys before envelope or action fields are read.
+func ValidateVolcAssetBodyKeyUniqueness(raw map[string]any) *VolcAssetError {
+	seen := make(map[string]struct{}, len(raw))
+	for k := range raw {
+		folded := foldVolcAssetKey(k)
+		if folded == "" {
+			return newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "request body contains an empty parameter name")
+		}
+		if _, dup := seen[folded]; dup {
+			return newVolcAssetError(http.StatusBadRequest, "duplicate_parameter", "request body contains duplicate case-insensitive parameter keys")
+		}
+		seen[folded] = struct{}{}
+	}
+	return nil
+}
+
+func normalizeVolcAssetFilterMap(raw map[string]any) (map[string]any, *VolcAssetError) {
+	out := make(map[string]any, len(raw))
+	seenFolded := make(map[string]struct{}, len(raw))
+	for k, val := range raw {
+		folded := foldVolcAssetKey(k)
+		if folded == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "Filter contains an empty parameter name")
+		}
+		if _, dup := seenFolded[folded]; dup {
+			return nil, newVolcAssetError(http.StatusBadRequest, "duplicate_parameter", "Filter contains duplicate case-insensitive parameter keys")
+		}
+		seenFolded[folded] = struct{}{}
+		canonical, ok := volcAssetAllowedFilterFields[folded]
+		if !ok {
+			return nil, newVolcAssetError(http.StatusBadRequest, "unsupported_parameter", "Filter contains an unsupported parameter")
+		}
+		out[canonical] = val
+	}
+	return out, nil
+}
+
+func normalizeVolcAssetBodyKeys(action string, raw map[string]any) (map[string]any, *VolcAssetError) {
+	allowedFields := volcAssetAllowedInputFields[action]
+	out := make(map[string]any, len(raw))
+	seenFolded := make(map[string]struct{}, len(raw))
+	seenCanonical := make(map[string]struct{}, len(raw))
+
+	for k, val := range raw {
+		folded := foldVolcAssetKey(k)
+		if folded == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "request body contains an empty parameter name")
+		}
+		if _, dup := seenFolded[folded]; dup {
+			return nil, newVolcAssetError(http.StatusBadRequest, "duplicate_parameter", "request body contains duplicate case-insensitive parameter keys")
+		}
+		seenFolded[folded] = struct{}{}
+
+		canonical, isEnvelope := canonicalVolcAssetKey(action, folded)
+		if canonical == "" {
+			return nil, newVolcAssetError(http.StatusBadRequest, "unsupported_parameter", "request body contains an unsupported parameter for this action")
+		}
+		if _, dup := seenCanonical[canonical]; dup {
+			return nil, newVolcAssetError(http.StatusBadRequest, "duplicate_parameter", "request body contains conflicting parameter aliases")
+		}
+		seenCanonical[canonical] = struct{}{}
+
+		// Strip proxy-only routing/envelope keys and channel-managed ProjectName.
+		if isEnvelope {
+			continue
+		}
+		if _, permitted := allowedFields[canonical]; !permitted {
+			return nil, newVolcAssetError(http.StatusBadRequest, "unsupported_parameter", "request body contains an unsupported parameter for this action")
+		}
+		if canonical == "Filter" && val != nil {
+			filterMap, ok := val.(map[string]any)
+			if !ok {
+				return nil, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "Filter must be a JSON object")
+			}
+			normFilter, fErr := normalizeVolcAssetFilterMap(filterMap)
+			if fErr != nil {
+				return nil, fErr
+			}
+			out[canonical] = normFilter
+			continue
+		}
+		out[canonical] = val
+	}
+	return out, nil
 }
 
 func stringFromBody(body map[string]any, keys ...string) string {
@@ -685,6 +925,16 @@ func getVolcAssetTokenModelLimit(c *gin.Context) (map[string]bool, bool, bool) {
 	if !ok || len(limit) == 0 {
 		return nil, true, false
 	}
+	hasAllowed := false
+	for _, permitted := range limit {
+		if permitted {
+			hasAllowed = true
+			break
+		}
+	}
+	if !hasAllowed {
+		return nil, true, false
+	}
 	return limit, true, true
 }
 
@@ -749,22 +999,11 @@ func selectVolcAssetChannel(c *gin.Context, modelName string, requiredDefaultGro
 		if requiredDefaultGroup != "" && strings.TrimSpace(cred.DefaultGroup) != requiredDefaultGroup {
 			return nil, nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "pinned channel does not match the requested default asset group")
 		}
-		if limitEnabled {
-			permitted := false
-			for _, group := range groups {
-				if modelName != "" {
-					if channelMatchesVolcAssetGroupAndModel(group, modelName, ch) {
-						permitted = true
-						break
-					}
-				} else if channelHasAllowedVolcAssetModel(group, ch, tokenLimit) {
-					permitted = true
-					break
-				}
-			}
-			if !permitted {
+		if !isChannelAllowedForUserGroups(c, ch, modelName) {
+			if limitEnabled {
 				return nil, nil, newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access on the pinned asset channel")
 			}
+			return nil, nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "pinned asset channel is not allowed for the requested group or model")
 		}
 		return ch, cred, nil
 	}
@@ -865,6 +1104,23 @@ func isChannelAllowedForUserGroups(c *gin.Context, channel *model.Channel, model
 	return false
 }
 
+func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, channelId int, modelName string) *VolcAssetError {
+	if pin, found, _ := GetChannelConstraints(c).ResolvedPin(); found && pin.Source == taskdto.PinSourceToken && pin.ChannelId != channelId {
+		return newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "token channel pin does not match the bound asset channel")
+	}
+	tokenLimit, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
+	if limitEnabled {
+		if !limitValid {
+			return newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access")
+		}
+		if modelName != "" && !volcAssetTokenModelLimitAllows(tokenLimit, modelName) {
+			return newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no access to the requested model")
+		}
+		return newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token model restrictions prevent deleting orphaned asset bindings")
+	}
+	return nil
+}
+
 func isVolcAssetNotFoundError(err *VolcAssetError) bool {
 	if err == nil {
 		return false
@@ -895,8 +1151,13 @@ func callVolcAssetUpstream(
 		}
 	}
 
+	allowedUpstream := volcAssetUpstreamAllowedFields[action]
 	payload := make(map[string]any, len(body)+1)
-	maps.Copy(payload, body)
+	for k, v := range body {
+		if _, ok := allowedUpstream[k]; ok {
+			payload[k] = v
+		}
+	}
 	if projectName := strings.TrimSpace(cred.ProjectName); projectName != "" {
 		payload["ProjectName"] = projectName
 	}
@@ -1107,7 +1368,10 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		return nil, newVolcAssetError(http.StatusUnauthorized, "unauthorized", "user authentication required")
 	}
 	tokenId := common.GetContextKeyInt(c, constant.ContextKeyTokenId)
-	body := normalizeVolcAssetBodyKeys(action, req.Body)
+	body, normErr := normalizeVolcAssetBodyKeys(action, req.Body)
+	if normErr != nil {
+		return nil, normErr
+	}
 	ctx := c.Request.Context()
 
 	switch action {
@@ -1246,9 +1510,12 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 				if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
 					return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "access to asset group denied")
 				}
-				_, resolvedCred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+				ch, resolvedCred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 				if chErr != nil {
 					return nil, chErr
+				}
+				if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+					return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "asset group channel is not allowed for the requested group or model")
 				}
 				cred = resolvedCred
 			}
@@ -1285,16 +1552,22 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
 			return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "access to asset group denied")
 		}
-		_, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
 			if action == "DeleteAssetGroup" {
 				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding.ChannelId, req.Model); orphanErr != nil {
+						return nil, orphanErr
+					}
 					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
 					_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
 					return buildLocalDeleteResponse(c, action, version, targetId)
 				}
 			}
 			return nil, chErr
+		}
+		if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+			return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "asset group channel is not allowed for the requested group or model")
 		}
 
 		if action == "UpdateAssetGroup" {
@@ -1435,15 +1708,21 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		if binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
 			return nil, newVolcAssetError(http.StatusForbidden, "asset_forbidden", "access to asset denied")
 		}
-		_, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
+		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
 			if action == "DeleteAsset" {
 				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding.ChannelId, req.Model); orphanErr != nil {
+						return nil, orphanErr
+					}
 					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
 					return buildLocalDeleteResponse(c, action, version, targetId)
 				}
 			}
 			return nil, chErr
+		}
+		if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+			return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "asset channel is not allowed for the requested group or model")
 		}
 
 		if action == "UpdateAsset" {
@@ -1578,9 +1857,12 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		if sessionBinding.UserId != userId || sessionBinding.Status == model.VolcAssetBindingStatusDeleted {
 			return nil, newVolcAssetError(http.StatusForbidden, "session_forbidden", "access to validation session denied")
 		}
-		_, cred, chErr := resolveBoundVolcAssetChannel(sessionBinding.ChannelId)
+		ch, cred, chErr := resolveBoundVolcAssetChannel(sessionBinding.ChannelId)
 		if chErr != nil {
 			return nil, chErr
+		}
+		if !isChannelAllowedForUserGroups(c, ch, req.Model) {
+			return nil, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "validation session channel is not allowed for the requested group or model")
 		}
 
 		respBytes, env, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)

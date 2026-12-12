@@ -67,6 +67,11 @@ function ChannelCardComponent(props: {
   const groups = parseGroupsList(channel.group ?? '')
   const models = parseModelsList(channel.models ?? '')
   const supplierTag = (channel.tag ?? '').trim()
+  let supplierBadgeLabel = t('Untagged')
+  if (supplierTag) {
+    supplierBadgeLabel = sensitiveVisible ? supplierTag : SENSITIVE_MASK
+  }
+  const showSupplierColor = Boolean(supplierTag) && sensitiveVisible
   const settings = parseChannelSettings(channel.setting)
   const costMultiplier = getChannelCostMultiplier(channel)
 
@@ -103,9 +108,9 @@ function ChannelCardComponent(props: {
             )}
             {!isTagRow && (
               <StatusBadge
-                label={supplierTag || t('Untagged')}
-                autoColor={supplierTag || undefined}
-                variant={supplierTag ? undefined : 'neutral'}
+                label={supplierBadgeLabel}
+                autoColor={showSupplierColor ? supplierTag : undefined}
+                variant={showSupplierColor ? undefined : 'neutral'}
                 size='sm'
                 copyable={false}
                 showDot={false}

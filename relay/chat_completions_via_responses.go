@@ -172,6 +172,10 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	defer closer.Close()
 	jsonData = nil
 	var requestBody io.Reader = body
+	var apiErr *types.NewAPIError
+	if requestBody, apiErr = validateRelayOutboundVolcAssets(c, info, requestBody); apiErr != nil {
+		return nil, apiErr
+	}
 
 	var httpResp *http.Response
 	resp, err := adaptor.DoRequest(c, info, requestBody)

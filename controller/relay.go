@@ -88,7 +88,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	attemptSettled := false
 	defer func() {
 		if !attemptSettled && activeChannelID > 0 && activeModelName != "" {
-			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+			service.ReleaseHalfOpenProbeForContext(c, activeChannelID, activeModelName)
 		}
 	}()
 
@@ -277,7 +277,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				}
 				service.RecordRouteSuccess(channel.Id, relayInfo.OriginModelName, ttftMs, tps)
 			} else {
-				service.ReleaseHalfOpenProbe(channel.Id, relayInfo.OriginModelName)
+				service.ReleaseHalfOpenProbeForContext(c, channel.Id, relayInfo.OriginModelName)
 			}
 			attemptSettled = true
 			relayInfo.LastError = nil
@@ -286,7 +286,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
-		service.RecordRouteFailure(channel.Id, relayInfo.OriginModelName, newAPIError)
+		service.RecordRouteFailureForContext(c, channel.Id, relayInfo.OriginModelName, newAPIError)
 		attemptSettled = true
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
@@ -414,7 +414,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
 	if newAPIError != nil {
-		service.ReleaseHalfOpenProbe(channel.Id, info.OriginModelName)
+		service.ReleaseHalfOpenProbeForContext(c, channel.Id, info.OriginModelName)
 		return nil, newAPIError
 	}
 	return channel, nil
@@ -605,7 +605,7 @@ func RelayTask(c *gin.Context) {
 		if !taskSubmissionStarted {
 			if chID := c.GetInt("channel_id"); chID > 0 {
 				if modelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel); modelName != "" {
-					service.ReleaseHalfOpenProbe(chID, modelName)
+					service.ReleaseHalfOpenProbeForContext(c, chID, modelName)
 				}
 			}
 		}
@@ -688,9 +688,10 @@ func executeTaskSubmissionWith(
 	if activeModelName == "" {
 		activeModelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 	}
+	attemptSettled := false
 	defer func() {
-		if activeChannelID > 0 && activeModelName != "" {
-			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+		if !attemptSettled && activeChannelID > 0 && activeModelName != "" {
+			service.ReleaseHalfOpenProbeForContext(c, activeChannelID, activeModelName)
 		}
 	}()
 	defer func() {
@@ -782,6 +783,7 @@ func executeTaskSubmissionWith(
 		if relayInfo.OriginModelName != "" {
 			activeModelName = relayInfo.OriginModelName
 		}
+		attemptSettled = false
 
 		service.AppendUsedChannel(c, channel.Id)
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
@@ -805,6 +807,14 @@ func executeTaskSubmissionWith(
 		}
 		if taskErr == nil {
 			diagnostics.attemptSucceeded(retryParam.GetRetry()+1, result)
+			if activeChannelID > 0 && activeModelName != "" {
+				var ttftMs float64
+				if !relayInfo.StartTime.IsZero() {
+					ttftMs = float64(time.Since(relayInfo.StartTime).Milliseconds())
+				}
+				service.RecordRouteSuccess(activeChannelID, activeModelName, ttftMs, 0)
+				attemptSettled = true
+			}
 			break
 		}
 
@@ -827,7 +837,12 @@ func executeTaskSubmissionWith(
 		willRetry := decision.Action == "retry"
 		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
 		if activeChannelID > 0 && activeModelName != "" {
-			service.ReleaseHalfOpenProbe(activeChannelID, activeModelName)
+			if !taskErr.LocalError {
+				service.RecordRouteFailureForContext(c, activeChannelID, activeModelName, taskAPIError)
+			} else {
+				service.ReleaseHalfOpenProbeForContext(c, activeChannelID, activeModelName)
+			}
+			attemptSettled = true
 			activeChannelID = 0
 		}
 		if !willRetry {

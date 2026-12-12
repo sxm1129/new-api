@@ -934,6 +934,10 @@ export const STATIC_I18N_KEYS = [
   'Channel priorities changed. Refresh and try again.',
   'Invalid channel priority move',
   'Channel priority is outside the sortable range',
+  // Channel friendly visibility group labels (resolved dynamically from FRIENDLY_GROUP_LABEL_KEYS).
+  'Public Plaza',
+  'Authorized Only',
+  'Internal Only',
   // Channel cost multiplier and Volcengine Asset Library validation & API keys.
   'Cost multiplier must be a positive number',
   'Cost multiplier must be a decimal number between 0.001 and 10000',

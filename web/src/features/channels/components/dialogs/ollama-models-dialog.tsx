@@ -49,7 +49,7 @@ import {
   fetchUpstreamModels,
   updateChannel,
 } from '../../api'
-import { channelsQueryKeys, parseModelsString } from '../../lib'
+import { invalidateChannelQueries, parseModelsString } from '../../lib'
 import {
   formatBytes,
   normalizeOllamaModels,
@@ -215,7 +215,7 @@ export function OllamaModelsDialog({
             ? t('Models updated successfully')
             : t('Models appended successfully')
         )
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        void invalidateChannelQueries(queryClient)
       } else {
         handleServerError(res, t('Failed to update models'))
       }
@@ -304,9 +304,7 @@ export function OllamaModelsDialog({
               setPullProgress(null)
               pullAbortRef.current = null
               await fetchOllamaModels()
-              queryClient.invalidateQueries({
-                queryKey: channelsQueryKeys.lists(),
-              })
+              void invalidateChannelQueries(queryClient)
               return
             }
           } catch {
@@ -319,7 +317,7 @@ export function OllamaModelsDialog({
       setPullProgress(null)
       pullAbortRef.current = null
       await fetchOllamaModels()
-      queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
     } catch (err: unknown) {
       const isAbort =
         typeof err === 'object' &&
@@ -347,7 +345,7 @@ export function OllamaModelsDialog({
       if (payload?.success) {
         toast.success(t('Model deleted'))
         await fetchOllamaModels()
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        void invalidateChannelQueries(queryClient)
         setDeleteOpen(false)
         setDeleteTarget(null)
       } else {

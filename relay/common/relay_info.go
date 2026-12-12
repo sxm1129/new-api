@@ -223,6 +223,11 @@ type RelayInfo struct {
 	// upstream that bills page fetches under its own price list; empty keeps
 	// the protocol default web_fetch.
 	WebFetchBillingKey string
+	// PluginTTSBillableChars and PluginSTTDurationSeconds carry plugin-computed
+	// audio billing quantities in-process from providerplugin to OpenAI audio
+	// handlers so billing metadata never travels through untrusted HTTP headers.
+	PluginTTSBillableChars   int
+	PluginSTTDurationSeconds float64
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
@@ -356,6 +361,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.VendorToolUsage = nil
 	info.WebSearchBillingKey = ""
 	info.WebFetchBillingKey = ""
+	info.PluginTTSBillableChars = 0
+	info.PluginSTTDurationSeconds = 0
 	if info.requestInferredToolKey != "" && info.ResponsesUsageInfo != nil {
 		delete(info.ResponsesUsageInfo.BuiltInTools, info.requestInferredToolKey)
 	}

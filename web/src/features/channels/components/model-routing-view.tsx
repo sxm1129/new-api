@@ -29,7 +29,7 @@ import {
   Search,
   TestTube,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -52,6 +52,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -77,6 +78,7 @@ import {
   getChannelGroupFilterOptionLabel,
   handleTestChannel,
   handleToggleChannelStatus,
+  invalidateChannelQueries,
   parseGroupsList,
 } from '../lib'
 import type {
@@ -95,7 +97,7 @@ const OTHER_VENDOR_KEY = '__other__'
 function getTierRoleBadgeConfig(
   role: ModelRoutingTierRole,
   estimatedShare: number,
-  locale: string,
+  locale: string | undefined,
   t: (key: string, options?: Record<string, unknown>) => string
 ): {
   label: string
@@ -142,17 +144,16 @@ function RoutingChannelNode(props: {
     t
   )
   const groups = parseGroupsList(node.group)
-  const supplierLabel = node.tag?.trim() || t('Untagged')
+  const rawSupplierTag = node.tag?.trim() ?? ''
+  let supplierDisplay = t('Untagged')
+  if (rawSupplierTag) {
+    supplierDisplay = props.sensitiveVisible ? rawSupplierTag : '••••'
+  }
 
   const handleToggle = async () => {
     setBusy(true)
     try {
-      await handleToggleChannelStatus(
-        node.id,
-        node.status,
-        node.name,
-        queryClient
-      )
+      await handleToggleChannelStatus(node.id, node.status, queryClient)
     } finally {
       setBusy(false)
     }
@@ -161,9 +162,13 @@ function RoutingChannelNode(props: {
   const handleTest = async () => {
     setBusy(true)
     try {
-      await handleTestChannel(node.id, props.modelName, queryClient, {
-        channelName: node.name,
-      })
+      await handleTestChannel(
+        node.id,
+        { channelName: node.name, testModel: props.modelName },
+        () => {
+          void invalidateChannelQueries(queryClient)
+        }
+      )
     } finally {
       setBusy(false)
     }
@@ -190,7 +195,7 @@ function RoutingChannelNode(props: {
             variant='outline'
             className='h-5 max-w-[110px] truncate px-1.5 text-[11px] font-medium'
           >
-            {props.sensitiveVisible ? supplierLabel : '••••'}
+            {supplierDisplay}
           </Badge>
           <button
             type='button'
@@ -367,6 +372,9 @@ export function ModelRoutingView() {
   )
 
   const [keywordInput, setKeywordInput] = useState(search.filter ?? '')
+  const [pendingKeyword, setPendingKeyword] = useState(search.filter ?? '')
+  const isComposingRef = useRef(false)
+  const debouncedKeyword = useDebounce(pendingKeyword, 250)
   const [groupFilter, setGroupFilter] = useState<string>(
     search.group?.[0] ?? 'all'
   )
@@ -383,12 +391,12 @@ export function ModelRoutingView() {
 
   const queryParams = useMemo(
     () => ({
-      keyword: keywordInput.trim() || undefined,
+      keyword: debouncedKeyword.trim() || undefined,
       group: groupFilter !== 'all' ? groupFilter : undefined,
       status: statusFilter !== 'all' ? statusFilter : undefined,
       single_point_only: singlePointOnly || undefined,
     }),
-    [keywordInput, groupFilter, statusFilter, singlePointOnly]
+    [debouncedKeyword, groupFilter, statusFilter, singlePointOnly]
   )
 
   const { data, isLoading, isFetching, refetch } = useQuery({
@@ -608,8 +616,12 @@ export function ModelRoutingView() {
     )
   }
 
+  const hasSelectedVendorInStats = vendorStats.some(
+    (vendor) => vendor.key === selectedVendor
+  )
+
   return (
-    <div className='flex min-h-0 flex-1 flex-col gap-3'>
+    <div className='flex h-full min-h-0 flex-1 flex-col gap-3'>
       {/* Health summary strip */}
       <div className='flex flex-wrap items-center gap-2'>
         <Button
@@ -659,7 +671,11 @@ export function ModelRoutingView() {
           size='sm'
           className='h-8 gap-1.5 text-xs'
           onClick={() => {
-            updateRouteFilters({ singlePointOnly: !singlePointOnly })
+            const nextSinglePoint = !singlePointOnly
+            if (nextSinglePoint && statusFilter === 'disabled') {
+              setStatusFilter('all')
+            }
+            updateRouteFilters({ singlePointOnly: nextSinglePoint })
           }}
         >
           <AlertTriangle
@@ -672,15 +688,30 @@ export function ModelRoutingView() {
           </Badge>
         </Button>
 
-        {(summary?.disabled_only_models ?? 0) > 0 && (
-          <StatusBadge
-            label={t('{{count}} unavailable', {
-              count: summary?.disabled_only_models ?? 0,
-            })}
-            variant='danger'
+        {((summary?.disabled_only_models ?? 0) > 0 ||
+          statusFilter === 'disabled') && (
+          <Button
+            type='button'
+            variant={
+              !singlePointOnly && statusFilter === 'disabled'
+                ? 'secondary'
+                : 'outline'
+            }
             size='sm'
-            copyable={false}
-          />
+            className='h-8 gap-1.5 text-xs'
+            onClick={() => {
+              setStatusFilter('disabled')
+              updateRouteFilters({ singlePointOnly: false })
+            }}
+          >
+            <span>{t('Unavailable')}</span>
+            <Badge
+              variant='outline'
+              className='text-destructive h-5 px-1.5 tabular-nums'
+            >
+              {formatNumber(summary?.disabled_only_models ?? 0, locale)}
+            </Badge>
+          </Button>
         )}
       </div>
 
@@ -693,7 +724,22 @@ export function ModelRoutingView() {
           />
           <Input
             value={keywordInput}
-            onChange={(e) => setKeywordInput(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value
+              setKeywordInput(next)
+              if (!isComposingRef.current) {
+                setPendingKeyword(next)
+              }
+            }}
+            onCompositionStart={() => {
+              isComposingRef.current = true
+            }}
+            onCompositionEnd={(e) => {
+              isComposingRef.current = false
+              const next = e.currentTarget.value
+              setKeywordInput(next)
+              setPendingKeyword(next)
+            }}
             placeholder={t('Filter by model, supplier, or channel...')}
             className='h-8 pl-8 text-xs'
           />
@@ -720,7 +766,13 @@ export function ModelRoutingView() {
 
         <Select
           value={statusFilter}
-          onValueChange={(value) => setStatusFilter(value ?? 'all')}
+          onValueChange={(value) => {
+            const nextStatus = value ?? 'all'
+            setStatusFilter(nextStatus)
+            if (nextStatus === 'disabled' && singlePointOnly) {
+              updateRouteFilters({ singlePointOnly: false })
+            }
+          }}
         >
           <SelectTrigger className='h-8 w-[130px] text-xs'>
             <SelectValue placeholder={t('Status')} />
@@ -749,7 +801,7 @@ export function ModelRoutingView() {
       </div>
 
       {/* Model vendor horizontal pills */}
-      {vendorStats.length > 1 && (
+      {(vendorStats.length > 1 || Boolean(selectedVendor)) && (
         <div className='flex flex-wrap items-center gap-1.5'>
           <Button
             type='button'
@@ -784,11 +836,31 @@ export function ModelRoutingView() {
               </span>
             </Button>
           ))}
+          {selectedVendor && !hasSelectedVendorInStats && (
+            <Button
+              type='button'
+              variant='secondary'
+              size='sm'
+              className='h-7 gap-1.5 px-2.5 text-xs'
+              onClick={() => updateRouteFilters({ vendor: '' })}
+            >
+              <span>
+                {selectedVendor === OTHER_VENDOR_KEY
+                  ? t('Other')
+                  : selectedVendor}
+              </span>
+              <span className='text-muted-foreground tabular-nums'>
+                {formatNumber(0, locale)}
+              </span>
+            </Button>
+          )}
         </div>
       )}
 
       {/* Model routing cards */}
-      {routingListContent}
+      <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
+        {routingListContent}
+      </div>
     </div>
   )
 }

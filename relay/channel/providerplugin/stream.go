@@ -113,6 +113,7 @@ func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Res
 	header = header.Clone()
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
+	stripInternalBillingHeaders(header)
 	response := &http.Response{StatusCode: http.StatusOK, Status: http.StatusText(http.StatusOK), Header: header, Body: s}
 	switch {
 	case s.clientStream:

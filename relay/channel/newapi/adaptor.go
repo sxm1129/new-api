@@ -77,6 +77,21 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			parsedURL.RawQuery = query.Encode()
 		}
 		requestURLPath = parsedURL.String()
+	} else if base, rest, hasQuery := strings.Cut(requestURLPath, "?"); hasQuery {
+		rawQuery, fragment, hasFragment := strings.Cut(rest, "#")
+		if stripped, removed := stripKeyQueryParams(rawQuery); removed {
+			var rebuilt strings.Builder
+			rebuilt.WriteString(base)
+			if stripped != "" {
+				rebuilt.WriteByte('?')
+				rebuilt.WriteString(stripped)
+			}
+			if hasFragment {
+				rebuilt.WriteByte('#')
+				rebuilt.WriteString(fragment)
+			}
+			requestURLPath = rebuilt.String()
+		}
 	}
 	return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, requestURLPath, info.ChannelType), nil
 }
@@ -90,7 +105,8 @@ func stripKeyQueryParams(rawQuery string) (string, bool) {
 	for part := range strings.SplitSeq(rawQuery, "&") {
 		rawName, _, _ := strings.Cut(part, "=")
 		name, err := url.QueryUnescape(rawName)
-		if (err == nil && strings.EqualFold(name, "key")) || strings.EqualFold(rawName, "key") {
+		if (err == nil && (strings.EqualFold(name, "key") || strings.EqualFold(name, "api_key"))) ||
+			strings.EqualFold(rawName, "key") || strings.EqualFold(rawName, "api_key") {
 			removed = true
 			continue
 		}

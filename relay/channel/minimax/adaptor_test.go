@@ -565,8 +565,68 @@ func TestMiniMaxClaudeHeadersAndTTSResponse(t *testing.T) {
 		usage, ok := usageAny.(*dto.Usage)
 		require.True(t, ok)
 		assert.Equal(t, "audio/wav", recorder.Header().Get("Content-Type"))
+		assert.Equal(t, common.MaxQuota, usage.PromptTokens)
 		assert.Equal(t, common.MaxQuota, usage.TotalTokens)
 		require.NotNil(t, info.QuotaClamp)
 		assert.Equal(t, common.QuotaClampOverflow, info.QuotaClamp.Kind)
+	})
+
+	t.Run("TTS response populates PromptTokens from UsageCharacters or falls back on CountToken=false", func(t *testing.T) {
+		audioHex := hex.EncodeToString([]byte("mp3bytes"))
+
+		// 1. UsageCharacters > 0 populates both PromptTokens and TotalTokens
+		rec1 := httptest.NewRecorder()
+		c1, _ := gin.CreateTestContext(rec1)
+		info1 := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeAudioSpeech,
+			Request:   &dto.AudioRequest{Model: "speech-01-turbo", Input: "hi"},
+		}
+		info1.SetEstimatePromptTokens(2)
+		resp1 := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(fmt.Sprintf(`{"data":{"audio":"%s","status":2},"extra_info":{"usage_characters":42},"base_resp":{"status_code":0}}`, audioHex)),
+		}
+		usageAny1, apiErr1 := handleTTSResponse(c1, resp1, info1)
+		require.Nil(t, apiErr1)
+		usage1, ok := usageAny1.(*dto.Usage)
+		require.True(t, ok)
+		assert.Equal(t, 42, usage1.PromptTokens)
+		assert.Equal(t, 42, usage1.TotalTokens)
+
+		// 2. UsageCharacters == 0 and EstimatePromptTokens == 0 falls back to CountRequestToken
+		rec2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(rec2)
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info2 := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeAudioSpeech,
+			RelayFormat: types.RelayFormatOpenAIAudio,
+			Request:     &dto.AudioRequest{Model: "speech-01-turbo", Input: "hello world"},
+		}
+		info2.SetEstimatePromptTokens(0)
+		resp2 := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       ioNopCloser(fmt.Sprintf(`{"data":{"audio":"%s","status":2},"extra_info":{"usage_characters":0},"base_resp":{"status_code":0}}`, audioHex)),
+		}
+		usageAny2, apiErr2 := handleTTSResponse(c2, resp2, info2)
+		require.Nil(t, apiErr2)
+		usage2, ok := usageAny2.(*dto.Usage)
+		require.True(t, ok)
+		assert.Equal(t, 11, usage2.PromptTokens)
+		assert.Equal(t, 11, usage2.TotalTokens)
+	})
+
+	t.Run("TTS SetupRequestHeader forces application/json for multipart /v1/audio/speech", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=client-boundary")
+		header := http.Header{}
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeAudioSpeech,
+			ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "sk-mm"},
+		}
+		require.NoError(t, adaptor.SetupRequestHeader(c, &header, info))
+		assert.Equal(t, "application/json", header.Get("Content-Type"))
 	})
 }

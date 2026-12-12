@@ -111,6 +111,34 @@ func TestNewAPIGetRequestURL(t *testing.T) {
 			},
 			want: "https://upstream.example/v1beta/models/gemini-2.5-flash:generateContent?foo=bar",
 		},
+		{
+			name: "strips api_key param on valid URL",
+			info: &relaycommon.RelayInfo{
+				RelayFormat:     types.RelayFormatOpenAI,
+				OriginModelName: "gpt-4o",
+				RequestURLPath:  "/v1/chat/completions?api_key=sk-user-secret&foo=bar",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       constant.ChannelTypeNewAPI,
+					ChannelBaseUrl:    "https://upstream.example",
+					UpstreamModelName: "gpt-4o",
+				},
+			},
+			want: "https://upstream.example/v1/chat/completions?foo=bar",
+		},
+		{
+			name: "strips key and api_key even when url.Parse fails",
+			info: &relaycommon.RelayInfo{
+				RelayFormat:     types.RelayFormatGemini,
+				OriginModelName: "gemini-alias",
+				RequestURLPath:  "/v1beta/models/foo%ZZ:generateContent?key=sk-secret&api_key=sk-secret-2&foo=bar#frag",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       constant.ChannelTypeNewAPI,
+					ChannelBaseUrl:    "https://upstream.example",
+					UpstreamModelName: "gemini-2.5-flash",
+				},
+			},
+			want: "https://upstream.example/v1beta/models/foo%ZZ:generateContent?foo=bar#frag",
+		},
 	}
 
 	for _, tt := range tests {

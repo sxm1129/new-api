@@ -2,7 +2,7 @@ const VIDEO_MODELS = ["wan3.0-video"];
 const ALLOWED_RESOLUTIONS = ["480P", "720P", "1080P"];
 const MAX_VIDEO_SECONDS = 30;
 const DEFAULT_VIDEO_SECONDS = 5;
-const DEFAULT_VIDEO_RESOLUTION = "720P";
+const DEFAULT_VIDEO_RESOLUTION = "1080P";
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024;
 
 export const meta = {
@@ -137,43 +137,63 @@ function hasReferenceVideos(req) {
   return false;
 }
 
+function parseResolutionToken(raw) {
+  const text = trimmed(String(raw));
+  if (!text) return null;
+  const upper = text.toUpperCase();
+  if (ALLOWED_RESOLUTIONS.includes(upper)) {
+    return { resolution: upper, ratio: undefined };
+  }
+  const dims = /^(\d{2,5})\s*[xX*×]\s*(\d{2,5})$/.exec(text);
+  if (dims) {
+    const w = Number(dims[1]);
+    const h = Number(dims[2]);
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+      throw new Error("Unsupported size '" + text + "'");
+    }
+    const shortSide = Math.min(w, h);
+    const longSide = Math.max(w, h);
+    if (shortSide > 1440 || longSide > 2048) {
+      throw new Error("Unsupported resolution size '" + text + "'; expected 480P, 720P, or 1080P");
+    }
+    let resolution = "480P";
+    if (shortSide >= 1080 || longSide >= 1440) resolution = "1080P";
+    else if (shortSide >= 720 || longSide >= 960) resolution = "720P";
+
+    let ratio;
+    if (w === h) ratio = "1:1";
+    else {
+      const aspect = w / h;
+      if (Math.abs(aspect - 16 / 9) < 0.08) ratio = "16:9";
+      else if (Math.abs(aspect - 9 / 16) < 0.08) ratio = "9:16";
+      else if (Math.abs(aspect - 4 / 3) < 0.08) ratio = "4:3";
+      else if (Math.abs(aspect - 3 / 4) < 0.08) ratio = "3:4";
+    }
+    return { resolution: resolution, ratio: ratio };
+  }
+  throw new Error("Unsupported resolution '" + upper + "'; expected 480P, 720P, or 1080P");
+}
+
 function parseRequestedResolution(req) {
   const paramsObj = plainObject(req.parameters) || {};
-  const raw = pickFirstDefined([req.resolution, paramsObj.resolution]);
-  if (raw === undefined) return { provided: false, value: DEFAULT_VIDEO_RESOLUTION };
-  const upper = trimmed(String(raw)).toUpperCase();
-  if (!ALLOWED_RESOLUTIONS.includes(upper)) {
-    throw new Error("Unsupported resolution '" + upper + "'; expected 480P, 720P, or 1080P");
+  const rawRes = pickFirstDefined([req.resolution, paramsObj.resolution]);
+  const rawSize = pickFirstDefined([req.size, paramsObj.size]);
+  const parsedRes = rawRes !== undefined ? parseResolutionToken(rawRes) : null;
+  const parsedSize = rawSize !== undefined ? parseResolutionToken(rawSize) : null;
+  if (parsedRes && parsedSize && parsedRes.resolution !== parsedSize.resolution) {
+    throw new Error("Conflicting resolution and size parameters");
   }
-  return { provided: true, value: upper };
+  const chosen = parsedRes || parsedSize;
+  if (!chosen) return { provided: false, value: DEFAULT_VIDEO_RESOLUTION, inferredRatio: undefined };
+  return {
+    provided: true,
+    value: chosen.resolution,
+    inferredRatio: (parsedSize && parsedSize.ratio) || chosen.ratio,
+  };
 }
 
-function extractPrompt(req) {
-  const direct = trimmed(req.prompt);
-  if (direct) return direct;
-  const inputObj = plainObject(req.input);
-  if (inputObj && trimmed(inputObj.prompt)) return trimmed(inputObj.prompt);
-  if (trimmed(req.text)) return trimmed(req.text);
-  if (Array.isArray(req.content)) {
-    const parts = [];
-    for (const item of req.content) {
-      const part = plainObject(item);
-      if (part && part.type === "text" && trimmed(part.text)) parts.push(trimmed(part.text));
-    }
-    if (parts.length > 0) return parts.join("\n");
-  }
-  return "";
-}
-
-export function buildSubmitRequest(ctx) {
-  const req = plainObject(ctx.requestBody) || {};
-  const paramsObj = plainObject(req.parameters) || {};
+function extractMediaInputs(req) {
   const inputObj = plainObject(req.input) || {};
-  const prompt = extractPrompt(req);
-
-  const durationInfo = parseRequestedDuration(req);
-  const resInfo = parseRequestedResolution(req);
-
   const firstFrameCandidate = pickFirstDefined([
     req.firstFrame,
     req.first_frame,
@@ -250,7 +270,43 @@ export function buildSubmitRequest(ctx) {
   }
 
   const hasMedia = Boolean(firstFrame || lastFrame || refImages.length || refVideos.length || refAudios.length);
-  if (!prompt && !hasMedia) {
+  return {
+    firstFrame: firstFrame,
+    lastFrame: lastFrame,
+    refImages: refImages,
+    refVideos: refVideos,
+    refAudios: refAudios,
+    hasMedia: hasMedia,
+  };
+}
+
+function extractPrompt(req) {
+  const direct = trimmed(req.prompt);
+  if (direct) return direct;
+  const inputObj = plainObject(req.input);
+  if (inputObj && trimmed(inputObj.prompt)) return trimmed(inputObj.prompt);
+  if (trimmed(req.text)) return trimmed(req.text);
+  if (Array.isArray(req.content)) {
+    const parts = [];
+    for (const item of req.content) {
+      const part = plainObject(item);
+      if (part && part.type === "text" && trimmed(part.text)) parts.push(trimmed(part.text));
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return "";
+}
+
+export function buildSubmitRequest(ctx) {
+  const req = plainObject(ctx.requestBody) || {};
+  const paramsObj = plainObject(req.parameters) || {};
+  const prompt = extractPrompt(req);
+
+  const durationInfo = parseRequestedDuration(req);
+  const resInfo = parseRequestedResolution(req);
+  const media = extractMediaInputs(req);
+
+  if (!prompt && !media.hasMedia) {
     throw new Error("prompt is required");
   }
 
@@ -259,16 +315,16 @@ export function buildSubmitRequest(ctx) {
   };
   if (prompt) body.prompt = prompt;
 
-  const ratio = pickFirstDefined([req.ratio, req.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio]);
+  const ratio = pickFirstDefined([req.ratio, req.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio, resInfo.inferredRatio]);
   if (ratio !== undefined) body.ratio = trimmed(String(ratio));
   if (resInfo.provided) body.resolution = resInfo.value;
   if (durationInfo.provided) body.duration = String(durationInfo.value);
 
-  if (firstFrame) body.firstFrame = firstFrame;
-  if (lastFrame) body.lastFrame = lastFrame;
-  if (refImages.length > 0) body.refImages = refImages;
-  if (refVideos.length > 0) body.refVideos = refVideos;
-  if (refAudios.length > 0) body.refAudios = refAudios;
+  if (media.firstFrame) body.firstFrame = media.firstFrame;
+  if (media.lastFrame) body.lastFrame = media.lastFrame;
+  if (media.refImages.length > 0) body.refImages = media.refImages;
+  if (media.refVideos.length > 0) body.refVideos = media.refVideos;
+  if (media.refAudios.length > 0) body.refAudios = media.refAudios;
 
   if (req.generateAudio !== undefined) {
     body.generateAudio = Boolean(req.generateAudio);
@@ -289,7 +345,7 @@ export function buildSubmitRequest(ctx) {
     method: "POST",
     headers: headers,
     body: body,
-    action: hasMedia ? "image_to_video" : "text_to_video",
+    action: media.hasMedia ? "image_to_video" : "text_to_video",
   };
 }
 
@@ -475,10 +531,11 @@ export const protocols = {
       const requestBody = Object.assign({}, req, { model: model });
       parseRequestedDuration(requestBody);
       parseRequestedResolution(requestBody);
+      const media = extractMediaInputs(requestBody);
       return {
         kind: "submit",
         model: model,
-        action: "text_to_video",
+        action: media.hasMedia ? "image_to_video" : "text_to_video",
         requestBody: requestBody,
       };
     },

@@ -650,13 +650,26 @@ export function convertStreamEvent(ctx, input) {
 		`{"body":"x","contentType":"a\r\nb"}`: "contentType is invalid",
 		`{}`:                                  "body is required",
 		`{"body":"x","extra":1}`:              `unknown member "extra"`,
-		`{"body":"x","headers":{"Content-Type":"text/plain"}}`:   "not allowed",
-		`{"body":"x","headers":{"Set-Cookie":"a=1"}}`:            "not allowed",
-		`{"body":"x","headers":{"Transfer-Encoding":"chunked"}}`: "not allowed",
-		`{"body":"x","headers":{"Bad\r\nHeader":"1"}}`:           "invalid",
-		`{"body":"x","headers":{"X-Test":"bad\r\nval"}}`:         "invalid",
-		`{"body":"x","headers":{"X-Test":1}}`:                    "must be a string",
-		`{"next":{"path":"/p"},"headers":{"X-Test":"1"}}`:        "with next has no headers",
+		`{"body":"x","headers":{"Content-Type":"text/plain"}}`:                             "response header \"Content-Type\" is not allowed",
+		`{"body":"x","headers":{"Set-Cookie":"a=1"}}`:                                      "response header \"Set-Cookie\" is not allowed",
+		`{"body":"x","headers":{"Transfer-Encoding":"chunked"}}`:                           "response header \"Transfer-Encoding\" is not allowed",
+		`{"body":"x","headers":{"Location":"https://evil.example"}}`:                       "response header \"Location\" is not allowed",
+		`{"body":"x","headers":{"WWW-Authenticate":"Basic"}}`:                              "response header \"WWW-Authenticate\" is not allowed",
+		`{"body":"x","headers":{"Content-Security-Policy":"default-src 'none'"}}`:          "response header \"Content-Security-Policy\" is not allowed",
+		`{"body":"x","headers":{"Content-Security-Policy-Report-Only":"default-src *"}}`:   "response header \"Content-Security-Policy-Report-Only\" is not allowed",
+		`{"body":"x","headers":{"Strict-Transport-Security":"max-age=1"}}`:                 "response header \"Strict-Transport-Security\" is not allowed",
+		`{"body":"x","headers":{"Clear-Site-Data":"\"cookies\""}}`:                         "response header \"Clear-Site-Data\" is not allowed",
+		`{"body":"x","headers":{"X-Accel-Redirect":"/internal"}}`:                          "response header \"X-Accel-Redirect\" is not allowed",
+		`{"body":"x","headers":{"X-Sendfile":"/etc/passwd"}}`:                              "response header \"X-Sendfile\" is not allowed",
+		`{"body":"x","headers":{"Access-Control-Allow-Origin":"*"}}`:                       "response header \"Access-Control-Allow-Origin\" is not allowed",
+		`{"body":"x","headers":{"Content-Length":"10"}}`:                                   "response header \"Content-Length\" is not allowed",
+		`{"body":"x","headers":{"Connection":"close"}}`:                                    "response header \"Connection\" is not allowed",
+		`{"body":"x","headers":{"X-New-API-Custom":"1"}}`:                                  "response header \"X-New-API-Custom\" is not allowed",
+		`{"body":"x","headers":{"X-Custom":"1","x-custom":"2"}}`:                           "duplicate response header",
+		`{"body":"x","headers":{"Bad\r\nHeader":"1"}}`:                                     "response header name",
+		`{"body":"x","headers":{"X-Test":"bad\r\nval"}}`:                                   "response header \"X-Test\" has an invalid or oversized value",
+		`{"body":"x","headers":{"X-Test":1}}`:                                              "must be a string",
+		`{"next":{"path":"/p"},"headers":{"X-Test":"1"}}`:                                  "with next has no headers",
 	} {
 		_, _, err := plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(result))
 		require.ErrorContains(t, err, want, result)
@@ -669,12 +682,15 @@ export function convertStreamEvent(ctx, input) {
 	require.NoError(t, err)
 	assert.Equal(t, ConvertedResponse{Body: []byte("x"), ContentType: "text/plain"}, reply)
 
-	reply, _, err = plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(`{"bodyBase64":"eA==","contentType":"audio/mpeg","headers":{"X-New-API-TTS-Billable-Chars":"42"}}`))
+	reply, _, err = plugin.CallConvertResponse(ctx, HookContext{BaseURL: "b", Path: "/p"}, 203, nil, []byte(`{"bodyBase64":"eA==","contentType":"audio/mpeg","headers":{"X-New-API-TTS-Billable-Chars":"42","X-New-API-STT-Duration-Seconds":"12.5"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, ConvertedResponse{
 		Body:        []byte("x"),
 		ContentType: "audio/mpeg",
-		Headers:     map[string]string{"X-New-API-TTS-Billable-Chars": "42"},
+		Headers: map[string]string{
+			"X-New-API-TTS-Billable-Chars":   "42",
+			"X-New-API-STT-Duration-Seconds": "12.5",
+		},
 	}, reply)
 
 	events, state, upstreamErr, err := plugin.CallConvertStreamEvent(ctx, HookContext{BaseURL: "b", Path: "/p"}, &StreamEvent{Event: "delta", Data: "hi"}, false)

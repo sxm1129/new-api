@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -549,25 +550,34 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	// 使用事务 分批删除channel表和abilities表
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return 0, tx.Error
-	}
+	hasCredTable := DB.Migrator().HasTable(&VolcAssetCredential{})
+	hasBindingTable := DB.Migrator().HasTable(&VolcAssetBinding{})
+
 	var deletedCount int64
-	for _, chunk := range lo.Chunk(ids, 200) {
-		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
-		if result.Error != nil {
-			tx.Rollback()
-			return 0, result.Error
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for _, chunk := range lo.Chunk(ids, 200) {
+			result := tx.Where("id IN ?", chunk).Delete(&Channel{})
+			if result.Error != nil {
+				return result.Error
+			}
+			deletedCount += result.RowsAffected
+			if err := tx.Where("channel_id IN ?", chunk).Delete(&Ability{}).Error; err != nil {
+				return err
+			}
+			if hasCredTable {
+				if err := tx.Where("channel_id IN ?", chunk).Delete(&VolcAssetCredential{}).Error; err != nil {
+					return err
+				}
+			}
+			if hasBindingTable {
+				if err := tx.Where("channel_id IN ?", chunk).Delete(&VolcAssetBinding{}).Error; err != nil {
+					return err
+				}
+			}
 		}
-		deletedCount += result.RowsAffected
-		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
-			tx.Rollback()
-			return 0, err
-		}
-	}
-	if err := tx.Commit().Error; err != nil {
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
 	BumpSyncTopic(SyncTopicChannels)
@@ -693,14 +703,33 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
-	var err error
-	err = DB.Delete(channel).Error
+	hasCredTable := DB.Migrator().HasTable(&VolcAssetCredential{})
+	hasBindingTable := DB.Migrator().HasTable(&VolcAssetBinding{})
+
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(channel).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error; err != nil {
+			return err
+		}
+		if hasCredTable {
+			if err := tx.Where("channel_id = ?", channel.Id).Delete(&VolcAssetCredential{}).Error; err != nil {
+				return err
+			}
+		}
+		if hasBindingTable {
+			if err := tx.Where("channel_id = ?", channel.Id).Delete(&VolcAssetBinding{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.DeleteAbilities()
-	return err
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 var channelStatusLock sync.Mutex
@@ -808,10 +837,22 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		return true
 	}
 	keyIndex := -1
-	for i, key := range keys {
-		if key == usingKey {
-			keyIndex = i
-			break
+	if usingKey != "" {
+		for i, key := range keys {
+			if subtle.ConstantTimeCompare([]byte(key), []byte(usingKey)) == 1 {
+				keyIndex = i
+				break
+			}
+		}
+		if keyIndex < 0 {
+			if trimmedUsingKey := strings.TrimSpace(usingKey); trimmedUsingKey != "" {
+				for i, key := range keys {
+					if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(key)), []byte(trimmedUsingKey)) == 1 {
+						keyIndex = i
+						break
+					}
+				}
+			}
 		}
 	}
 	if keyIndex < 0 {

@@ -64,10 +64,10 @@ import {
   useChannelModelFetchable,
 } from '../hooks/use-task-plugin-option'
 import {
-  channelsQueryKeys,
   handleDeleteChannel,
   handleTestChannel,
   handleToggleChannelStatus,
+  invalidateChannelQueries,
   isChannelEnabled,
   isMultiKeyChannel,
 } from '../lib'
@@ -115,7 +115,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     setIsTesting(true)
     try {
       await handleTestChannel(channel.id, { channelName: channel.name }, () => {
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        void invalidateChannelQueries(queryClient)
       })
     } finally {
       setIsTesting(false)

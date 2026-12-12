@@ -541,6 +541,25 @@ def _adapt_pg_price_entry(
                 entry["audio_output_per_1m"] = _scale_per_unit_to_1m(
                     mod_prices["audio_output_unit_price"], f"{model_name}.modality_prices.audio_output_unit_price"
                 )
+        if modality == "video" and "hailuo" in task_plugins:
+            if entry.get("input_image_price") is None:
+                for img_key in ("input_image_price", "input_image_unit_price", "image_input_price", "image_unit_price", "input_image"):
+                    if mod_prices.get(img_key) is not None:
+                        img_val = _extract_scalar_price(
+                            mod_prices[img_key], ("platform_cny_per_image", "cny_per_image", "unit_price", "price")
+                        )
+                        if img_val is not None:
+                            entry["input_image_price"] = img_val
+                            break
+            if entry.get("input_video_per_second") is None:
+                for vid_key in ("input_video_per_second", "input_video_price_per_sec", "input_video_unit_price", "video_input_per_second", "input_video"):
+                    if mod_prices.get(vid_key) is not None:
+                        vid_val = _extract_scalar_price(
+                            mod_prices[vid_key], ("platform_cny_per_sec", "unit_price", "per_second", "price")
+                        )
+                        if vid_val is not None:
+                            entry["input_video_per_second"] = vid_val
+                            break
 
     # 3. Character TTS (`pricing_unit == "character"`).
     if raw_unit == "character" or (modality == "audio_tts" and raw_unit in ("", "character", "audio_char")):
@@ -686,16 +705,55 @@ def _adapt_pg_price_entry(
                 if res_vid_in and not entry.get("resolution_video_input_prices_per_1m"):
                     entry["resolution_video_input_prices_per_1m"] = res_vid_in
 
-        elif modality == "video" and not entry.get("resolution_prices"):
+        elif modality == "video":
+            hailuo_input_img_keys = ("input_image_price", "input_image_unit_price", "image_input_price", "input_image")
+            hailuo_input_vid_keys = ("input_video_per_second", "input_video_price_per_sec", "input_video_unit_price", "video_input_per_second", "input_video")
+            hailuo_extra_keys = frozenset(hailuo_input_img_keys + hailuo_input_vid_keys)
             res_sec: dict[str, Any] = {}
             for key, band_val in pricing_tiers.items():
                 key_str = str(key).strip()
-                if key_str.lower() in NON_TIER_METADATA_KEYS:
+                key_lower = key_str.lower()
+                if key_lower in NON_TIER_METADATA_KEYS:
                     continue
-                val = _extract_scalar_price(band_val, ("platform_cny_per_sec", "unit_price", "per_second", "price"))
-                if val is not None:
-                    res_sec[key_str] = val
-            if res_sec:
+                if key_lower in hailuo_extra_keys:
+                    if "hailuo" in task_plugins:
+                        if key_lower in hailuo_input_img_keys and entry.get("input_image_price") is None:
+                            img_val = _extract_scalar_price(
+                                band_val, ("platform_cny_per_image", "cny_per_image", "unit_price", "price")
+                            )
+                            if img_val is not None:
+                                entry["input_image_price"] = img_val
+                        elif key_lower in hailuo_input_vid_keys and entry.get("input_video_per_second") is None:
+                            vid_val = _extract_scalar_price(
+                                band_val, ("platform_cny_per_sec", "unit_price", "per_second", "price")
+                            )
+                            if vid_val is not None:
+                                entry["input_video_per_second"] = vid_val
+                    continue
+                if isinstance(band_val, Mapping) and "hailuo" in task_plugins:
+                    if entry.get("input_image_price") is None:
+                        for img_key in hailuo_input_img_keys:
+                            if band_val.get(img_key) is not None:
+                                img_val = _extract_scalar_price(
+                                    band_val[img_key], ("platform_cny_per_image", "cny_per_image", "unit_price", "price")
+                                )
+                                if img_val is not None:
+                                    entry["input_image_price"] = img_val
+                                    break
+                    if entry.get("input_video_per_second") is None:
+                        for vid_key in hailuo_input_vid_keys:
+                            if band_val.get(vid_key) is not None:
+                                vid_val = _extract_scalar_price(
+                                    band_val[vid_key], ("platform_cny_per_sec", "unit_price", "per_second", "price")
+                                )
+                                if vid_val is not None:
+                                    entry["input_video_per_second"] = vid_val
+                                    break
+                if not entry.get("resolution_prices"):
+                    val = _extract_scalar_price(band_val, ("platform_cny_per_sec", "unit_price", "per_second", "price"))
+                    if val is not None:
+                        res_sec[key_str] = val
+            if res_sec and not entry.get("resolution_prices"):
                 entry["resolution_prices"] = res_sec
 
         elif modality == "image":

@@ -265,3 +265,99 @@ func TestResponsesHelperHandlesNilUsageWithoutPanic(t *testing.T) {
 		require.Nil(t, apiErr)
 	})
 }
+
+func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("nil ChannelMeta does not panic", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{OriginModelName: "gpt-4o"}
+
+		require.NotPanics(t, func() {
+			assert.False(t, shouldValidateOutboundVolcAssets(c, info))
+			_, apiErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"image":"asset://unverified"}`))
+			assert.Nil(t, apiErr)
+		})
+	})
+
+	previousDB := model.DB
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.VolcAssetCredential{}))
+	model.DB = database
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, database.Create(&model.VolcAssetCredential{
+		ChannelId:   402,
+		BaseURL:     "https://ark.cn-beijing.volces.com",
+		AccessKeyID: "ak-test",
+		SecretKey:   "sk-test",
+	}).Error)
+
+	t.Run("normal OpenAI channel without VolcAssetCredential allows asset URI text", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: constant.ChannelTypeOpenAI,
+				ChannelId:   401,
+			},
+		}
+
+		_, apiErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"input":[{"type":"image_url","image_url":"asset://doc-example"}]}`))
+		assert.Nil(t, apiErr)
+	})
+
+	t.Run("non-VolcEngine channel holding VolcAssetCredential blocks unverified asset URIs including escapes", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: constant.ChannelTypeOpenAI,
+				ChannelId:   402,
+			},
+		}
+
+		for _, payload := range []string{
+			`{"input":[{"type":"image_url","image_url":"asset://unverified-1"}]}`,
+			`{"custom":"\u0061sset:\/\/unverified-2"}`,
+		} {
+			_, apiErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(payload))
+			require.NotNil(t, apiErr, payload)
+			assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+			assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		}
+
+		// Clean payloads without asset:// pass without error.
+		_, apiErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"input":"hello"}`))
+		assert.Nil(t, apiErr)
+	})
+
+	t.Run("DB lookup error fails closed when asset URI is present while clean body avoids DB", func(t *testing.T) {
+		require.NoError(t, database.Migrator().DropTable(&model.VolcAssetCredential{}))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: constant.ChannelTypeOpenAI,
+				ChannelId:   403,
+			},
+		}
+
+		// Normal request without asset:// must not hit the broken table.
+		_, cleanErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"input":"normal prompt"}`))
+		assert.Nil(t, cleanErr)
+
+		// Request with unverified asset:// hits DB lookup and fails closed.
+		_, blockedErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"image":"asset://unverified"}`))
+		require.NotNil(t, blockedErr)
+		assert.Equal(t, http.StatusForbidden, blockedErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), blockedErr.GetErrorCode())
+	})
+}

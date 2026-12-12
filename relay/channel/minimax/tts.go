@@ -169,18 +169,27 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 		c.Data(http.StatusOK, contentType, audioData)
 	}
 
-	totalTokens := 0
+	promptTokens := 0
 	if minimaxResp.ExtraInfo.UsageCharacters > 0 {
 		clamped, clamp := common.QuotaFromFloatChecked(float64(minimaxResp.ExtraInfo.UsageCharacters))
 		if clamp != nil && info != nil && info.QuotaClamp == nil {
 			info.QuotaClamp = clamp
 		}
-		totalTokens = clamped
+		promptTokens = clamped
+	} else {
+		promptTokens = info.GetEstimatePromptTokens()
+		if promptTokens <= 0 && c != nil && info != nil {
+			if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq != nil && audioReq.Input != "" {
+				if tokens, countErr := service.CountRequestToken(c, audioReq.GetTokenCountMeta(), info); countErr == nil && tokens > 0 {
+					promptTokens = tokens
+				}
+			}
+		}
 	}
 	usage = &dto.Usage{
-		PromptTokens:     info.GetEstimatePromptTokens(),
+		PromptTokens:     promptTokens,
 		CompletionTokens: 0,
-		TotalTokens:      totalTokens,
+		TotalTokens:      promptTokens,
 	}
 
 	return usage, nil

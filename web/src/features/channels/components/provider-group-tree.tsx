@@ -88,7 +88,7 @@ export interface ProviderGroupTreeProps {
 function formatSupplierBalanceValue(
   amount: number,
   currency: string,
-  locale: string
+  locale?: string
 ): string {
   if (currency === 'USD') {
     return formatCurrencyFromUSD(amount, {
@@ -318,22 +318,27 @@ function SupplierChannelRow(props: {
                     ))}
                   </div>
                 )}
-                {channel.remark && (
-                  <TooltipProvider delay={200}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className='text-muted-foreground text-xs' />
-                        }
-                      >
-                        {truncateText(channel.remark, 36)}
-                      </TooltipTrigger>
-                      <TooltipContent side='bottom' className='max-w-xs'>
-                        {channel.remark}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
+                {channel.remark &&
+                  (props.sensitiveVisible ? (
+                    <TooltipProvider delay={200}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <span className='text-muted-foreground text-xs' />
+                          }
+                        >
+                          {truncateText(channel.remark, 36)}
+                        </TooltipTrigger>
+                        <TooltipContent side='bottom' className='max-w-xs'>
+                          {channel.remark}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  ) : (
+                    <span className='text-muted-foreground text-xs'>
+                      {SENSITIVE_MASK}
+                    </span>
+                  ))}
               </div>
             </div>
           </div>
@@ -513,78 +518,70 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
               className='bg-card overflow-hidden rounded-lg border'
             >
               {/* Level-1 Supplier Header */}
-              <div
-                role='button'
-                tabIndex={0}
-                aria-expanded={isExpanded}
-                onClick={() => toggleGroup(groupKey)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    toggleGroup(groupKey)
-                  }
-                }}
-                className='hover:bg-muted/40 focus-visible:ring-ring flex cursor-pointer flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5 transition-colors outline-none focus-visible:ring-2 sm:px-4'
-              >
-                {/* Left: chevron + supplier name + enabled ratio + auto-disable alert */}
-                <div className='flex min-w-0 flex-wrap items-center gap-2'>
-                  <span className='text-muted-foreground inline-flex size-5 shrink-0 items-center justify-center'>
-                    {isExpanded ? (
-                      <ChevronDown className='size-4' aria-hidden='true' />
-                    ) : (
-                      <ChevronRight className='size-4' aria-hidden='true' />
+              <div className='hover:bg-muted/40 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5 transition-colors sm:px-4'>
+                <button
+                  type='button'
+                  aria-expanded={isExpanded}
+                  onClick={() => toggleGroup(groupKey)}
+                  className='focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1.5 rounded-sm text-left outline-none focus-visible:ring-2'
+                >
+                  {/* Left: chevron + supplier name + enabled ratio + auto-disable alert */}
+                  <span className='flex min-w-0 flex-wrap items-center gap-2'>
+                    <span className='text-muted-foreground inline-flex size-5 shrink-0 items-center justify-center'>
+                      {isExpanded ? (
+                        <ChevronDown className='size-4' aria-hidden='true' />
+                      ) : (
+                        <ChevronRight className='size-4' aria-hidden='true' />
+                      )}
+                    </span>
+                    <span className='text-sm font-semibold'>
+                      {supplierDisplayName}
+                    </span>
+                    <StatusBadge
+                      label={t('{{enabled}}/{{total}} active', {
+                        enabled: summary.enabledCount,
+                        total: summary.totalCount,
+                      })}
+                      variant={summary.enabledCount > 0 ? 'success' : 'neutral'}
+                      size='sm'
+                      copyable={false}
+                    />
+                    {summary.autoDisabledCount > 0 && (
+                      <Badge
+                        variant='destructive'
+                        className='h-5 gap-1 px-1.5 text-[11px] font-medium'
+                      >
+                        <AlertTriangle className='size-3' aria-hidden='true' />
+                        {t('{{count}} auto-disabled', {
+                          count: summary.autoDisabledCount,
+                        })}
+                      </Badge>
                     )}
                   </span>
-                  <span className='text-sm font-semibold'>
-                    {supplierDisplayName}
-                  </span>
-                  <StatusBadge
-                    label={t('{{enabled}}/{{total}} active', {
-                      enabled: summary.enabledCount,
-                      total: summary.totalCount,
-                    })}
-                    variant={summary.enabledCount > 0 ? 'success' : 'neutral'}
-                    size='sm'
-                    copyable={false}
-                  />
-                  {summary.autoDisabledCount > 0 && (
-                    <Badge
-                      variant='destructive'
-                      className='h-5 gap-1 px-1.5 text-[11px] font-medium'
-                    >
-                      <AlertTriangle className='size-3' aria-hidden='true' />
-                      {t('{{count}} auto-disabled', {
-                        count: summary.autoDisabledCount,
-                      })}
-                    </Badge>
-                  )}
-                </div>
 
-                {/* Middle: cost range + unique model count + visibility groups */}
-                <div className='flex flex-wrap items-center gap-1.5'>
-                  <SupplierCostRangeBadge
-                    minCost={summary.minCost}
-                    maxCost={summary.maxCost}
-                  />
+                  {/* Cost range + visibility groups (non-interactive summary badges) */}
+                  <span className='flex flex-wrap items-center gap-1.5'>
+                    <SupplierCostRangeBadge
+                      minCost={summary.minCost}
+                      maxCost={summary.maxCost}
+                    />
+                    {summary.uniqueGroups.map((g) => (
+                      <ChannelGroupBadge
+                        key={g}
+                        group={g}
+                        sensitiveVisible={sensitiveVisible}
+                        size='sm'
+                      />
+                    ))}
+                  </span>
+                </button>
+
+                {/* Interactive sibling controls & metrics outside the accordion button */}
+                <div className='flex flex-wrap items-center gap-2'>
                   <ChannelModelsPreview
                     models={summary.uniqueModels}
                     summaryOnly
                   />
-                  {summary.uniqueGroups.map((g) => (
-                    <ChannelGroupBadge
-                      key={g}
-                      group={g}
-                      sensitiveVisible={sensitiveVisible}
-                      size='sm'
-                    />
-                  ))}
-                </div>
-
-                {/* Right: cumulative used quota + safe balance summary + tag actions */}
-                <div
-                  className='flex items-center gap-2'
-                  onClick={(e) => e.stopPropagation()}
-                >
                   <StatusBadge
                     label={`${t('Used:')} ${usedDisplay}`}
                     variant='neutral'

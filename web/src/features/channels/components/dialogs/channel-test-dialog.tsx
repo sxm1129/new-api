@@ -571,6 +571,9 @@ function ChannelTestDialogContent({
         .invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         .then(() => updateChannelTestCache(patch))
         .catch(() => undefined)
+      void queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.modelRoutings(),
+      })
     },
     [queryClient, updateChannelTestCache]
   )

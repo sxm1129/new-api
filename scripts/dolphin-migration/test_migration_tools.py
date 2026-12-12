@@ -1819,3 +1819,168 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
                     f"K-inversion on {mod}: {b.name}(P={b.priority},K={b.cost_multiplier}) vs "
                     f"{a.name}(P={a.priority},K={a.cost_multiplier})"
                 )
+
+
+def test_reconcile_cost_sql_json_guards_and_bucket6_dedup() -> None:
+    """[P1-21] Verify every t.properties/t.private_data JSON cast/extract is guarded and Bucket 6 deduplicates per task_id."""
+    sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
+
+    # No unguarded PG ::jsonb casts on t.properties or t.private_data
+    for line_no, line in enumerate(sql.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("--"):
+            continue
+        if re.search(r"t\.(properties|private_data)::jsonb", stripped):
+            assert stripped.startswith("THEN "), (
+                f"reconcile_cost.sql:{line_no} has unguarded PG jsonb cast: {stripped}"
+            )
+        if re.search(r"JSON_EXTRACT\(t\.(properties|private_data)", stripped):
+            assert "IF(JSON_VALID(t." in stripped, (
+                f"reconcile_cost.sql:{line_no} has unguarded MySQL JSON_EXTRACT: {stripped}"
+            )
+
+    # MySQL Section 4 aligns with PG: latest_log_usage_facts fallback + all 4 task usage metrics
+    mysql_section = sql.split("SECTION 4 (MySQL", 1)[1]
+    assert "latest_log_usage_facts" in mysql_section
+    for metric in (
+        "total_video_seconds",
+        "total_seedance_tokens",
+        "total_task_images",
+        "total_task_count_units",
+    ):
+        assert metric in mysql_section, f"MySQL Section 4 missing metric {metric}"
+
+    # Both PG and MySQL Bucket 6 compare guarded tasks.private_data against deduplicated latest_log_usage_facts
+    pg_section = sql.split("SECTION 4 (MySQL", 1)[0]
+    pg_bucket6 = pg_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
+    assert "GROUP BY pl.other_json->>'task_id'" in pg_bucket6
+    assert "latest_log_usage_facts" in pg_bucket6
+    assert "IS DISTINCT FROM td.latest_log_usage_facts" in pg_bucket6
+
+    mysql_bucket6 = mysql_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
+    assert "ROW_NUMBER() OVER" in mysql_bucket6
+    assert "latest_log_usage_facts" in mysql_bucket6
+    assert "<=> ltf.latest_log_usage_facts" in mysql_bucket6
+
+
+def test_import_channels_clears_stale_skip_balance_sync_on_primary_promotion() -> None:
+    """[P2-33] Primary balance channels explicitly set skip_balance_sync=False to clear stale true on promotion."""
+    source_text = (Path(__file__).resolve().parent / "import_channels.py").read_text(encoding="utf-8")
+    assert "subchannels_by_tag" not in source_text
+
+    ssot = make_minimal_ssot()
+    ssot["models"]["qwen-flash"] = {
+        "visibility": "public_plaza",
+        "topology": "relay",
+        "modality": "text",
+        "legacy_lf_names": ["lf/qwen-flash"],
+    }
+    ssot["channels"] = [
+        {
+            "name": "promoted-primary",
+            "provider_code": "p1",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "p1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.45,
+            "weight": 100,
+            "is_primary_balance_channel": True,
+            "remark": "promoted",
+            "models": ["qwen-max"],
+        },
+        {
+            "name": "demoted-secondary",
+            "provider_code": "p1",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "p1",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.60,
+            "weight": 100,
+            "is_primary_balance_channel": False,
+            "remark": "secondary",
+            "models": ["qwen-flash"],
+        },
+    ]
+    plans = ic.build_and_validate_channel_plans(ssot)
+    by_name = {p.name: p for p in plans}
+    assert by_name["promoted-primary"].settings.get("skip_balance_sync") is False
+    assert by_name["demoted-secondary"].settings.get("skip_balance_sync") is True
+
+    # Simulate PUT update where promoted-primary previously had stale skip_balance_sync=True on server
+    captured_puts: dict[str, dict[str, Any]] = {}
+
+    def mock_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        parsed = json.loads(body.decode("utf-8")) if body else None
+        if method == "GET" and "/api/channel/?" in url:
+            return 200, json.dumps(
+                {
+                    "success": True,
+                    "data": {
+                        "total": 2,
+                        "items": [
+                            {"id": 10, "name": "promoted-primary", "status": 1, "settings": json.dumps({"skip_balance_sync": True})},
+                            {"id": 11, "name": "demoted-secondary", "status": 1, "settings": json.dumps({"skip_balance_sync": False})},
+                        ],
+                    },
+                }
+            ).encode()
+        if method == "PUT" and url.endswith("/api/channel/"):
+            assert parsed is not None
+            captured_puts[parsed["name"]] = json.loads(parsed["settings"])
+            return 200, json.dumps({"success": True, "data": parsed}).encode()
+        raise AssertionError(f"unexpected {method} {url}")
+
+    client = ic.NewAPIChannelClient("https://gw.example.com", "sk-admin", transport=mock_transport)
+    ic.apply_channel_plans(plans, client, dry_run=False)
+    assert captured_puts["promoted-primary"]["skip_balance_sync"] is False
+    assert captured_puts["demoted-secondary"]["skip_balance_sync"] is True
+
+
+def test_sync_pricing_hailuo_extracts_input_media_from_pg_tiers_and_modality_prices() -> None:
+    """[P2-33] MiniMax-H3 hailuo plugin extracts input_image_price & input_video_per_second from PG pricing_tiers / modality_prices."""
+    model_meta = {
+        "visibility": "public_plaza",
+        "topology": "task_plugin",
+        "modality": "video",
+        "task_plugins": ["hailuo", "qihu360-media"],
+        "resolutions": ["768P", "2K"],
+    }
+
+    # Case 1: extracted from PG modality_prices
+    entry_mod = {
+        "currency": "CNY",
+        "pricing_unit": "video_second",
+        "pricing_tiers": {
+            "768P": {"platform_cny_per_sec": 0.4},
+            "2K": {"platform_cny_per_sec": 0.8},
+        },
+        "modality_prices": {
+            "input_image_price": 0.05,
+            "input_video_per_second": 0.10,
+        },
+    }
+    expr_mod = sp.build_task_plugin_expression("MiniMax-H3", "hailuo", model_meta, entry_mod, "CNY", Decimal("7.3"))
+    assert 'u("input_images")' in expr_mod
+    assert 'u("input_video_seconds")' in expr_mod
+    assert 'tier("768P",' in expr_mod
+    assert 'tier("2K",' in expr_mod
+
+    # Case 2: extracted from PG pricing_tiers (both top-level keys and per-band keys) without polluting resolution_prices
+    entry_tiers = {
+        "currency": "CNY",
+        "pricing_unit": "video_second",
+        "pricing_tiers": {
+            "768P": {"platform_cny_per_sec": 0.4, "input_image_price": 0.05},
+            "2K": {"platform_cny_per_sec": 0.8},
+            "input_video_per_second": 0.12,
+        },
+    }
+    adapted = sp._adapt_pg_price_entry("MiniMax-H3", model_meta, entry_tiers)
+    assert set(adapted["resolution_prices"].keys()) == {"768P", "2K"}
+    assert adapted["input_image_price"] == 0.05
+    assert adapted["input_video_per_second"] == 0.12
+    expr_tiers = sp.build_task_plugin_expression("MiniMax-H3", "hailuo", model_meta, entry_tiers, "CNY", Decimal("7.3"))
+    assert 'u("input_images")' in expr_tiers
+    assert 'u("input_video_seconds")' in expr_tiers

@@ -103,6 +103,17 @@ describe('cost multiplier formatting and variants', () => {
     expect(formatCostMultiplierLabel(1.25, 'zh-CN', identityT)).toBe('1.25x')
   })
 
+  test('handles undefined locale without throwing and falls back to multiplier notation when zh discount rounds to 0 or 10', () => {
+    expect(formatCostMultiplierLabel(0.33, undefined, identityT)).toBe('0.33x')
+    expect(formatCostMultiplierLabel(1, undefined, identityT)).toBe(
+      'List Price'
+    )
+    expect(formatCostMultiplierLabel(0.002, 'zh-CN', identityT)).toBe('0.002x')
+    expect(formatCostMultiplierLabel(0.998, 'zh-CN', identityT)).toBe('0.998x')
+    expect(formatCostMultiplierLabel(0.005, 'zh-CN', identityT)).toBe('0.1折')
+    expect(formatCostMultiplierLabel(0.994, 'zh-CN', identityT)).toBe('9.9折')
+  })
+
   test('assigns semantic variants by cost multiplier band', () => {
     expect(getCostMultiplierVariant(0.39)).toBe('success')
     expect(getCostMultiplierVariant(0.78)).toBe('info')

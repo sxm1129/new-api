@@ -654,3 +654,67 @@ func TestSmartRouterSingleTierCircuitBreakerDescent(t *testing.T) {
 		})
 	}
 }
+
+func TestSmartRouterScopedHalfOpenProbeIDPreventsConcurrentClobber(t *testing.T) {
+	now := setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+		CircuitBreakerEnabled: true,
+		FailureThreshold:      1,
+		BaseCooldownSeconds:   10,
+		MaxCooldownSeconds:    60,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.05,
+		DegradedSuccessRate:   0.5,
+	})
+
+	ch1 := makeTestChannel(1, 100)
+	ch2 := makeTestChannel(2, 100)
+	candidates := []*model.Channel{ch1, ch2}
+
+	// Open ch1 and advance past cooldown so next selection claims a half-open probe.
+	RecordRouteFailure(1, "gpt-4o", &types.NewAPIError{StatusCode: 503})
+	*now = now.Add(10 * time.Second)
+
+	selected, tag, probeID1 := SelectSmartChannelWithProbe(candidates, "gpt-4o")
+	require.NotNil(t, selected)
+	assert.Equal(t, 1, selected.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag)
+	require.NotZero(t, probeID1)
+
+	gin.SetMode(gin.TestMode)
+	// Concurrent non-probe request (fail_open) must NOT release the active probe.
+	cNonProbe, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cNonProbe.Set(ginKeySmartRouteDecision, smartRouteTagFailOpen)
+	assert.False(t, ReleaseHalfOpenProbeForContext(cNonProbe, 1, "gpt-4o"))
+	RecordRouteFailureForContext(cNonProbe, 1, "gpt-4o", &types.NewAPIError{StatusCode: 400})
+
+	// Mismatched probeID must NOT release the active probe.
+	assert.False(t, ReleaseHalfOpenProbeWithID(1, "gpt-4o", probeID1+999))
+	cWrongID, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cWrongID.Set(ginKeySmartRouteDecision, smartRouteTagHalfOpenProbe)
+	cWrongID.Set(ginKeySmartRouteProbeID, probeID1+999)
+	assert.False(t, ReleaseHalfOpenProbeForContext(cWrongID, 1, "gpt-4o"))
+
+	// Probe is still active, so another selection routes to ch2 rather than re-probing ch1.
+	nextCh, _, nextProbe := SelectSmartChannelWithProbe(candidates, "gpt-4o")
+	require.NotNil(t, nextCh)
+	assert.Equal(t, 2, nextCh.Id)
+	assert.Zero(t, nextProbe)
+
+	// Matching owner context releases probeID1 cleanly.
+	cOwner, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOwner.Set(ginKeySmartRouteDecision, smartRouteTagHalfOpenProbe)
+	cOwner.Set(ginKeySmartRouteProbeID, probeID1)
+	assert.True(t, ReleaseHalfOpenProbeForContext(cOwner, 1, "gpt-4o"))
+
+	// Next selection claims a new monotonic probeID2 > probeID1.
+	reprobed, tag2, probeID2 := SelectSmartChannelWithProbe(candidates, "gpt-4o")
+	require.NotNil(t, reprobed)
+	assert.Equal(t, 1, reprobed.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, tag2)
+	assert.Greater(t, probeID2, probeID1)
+
+	// Stale owner context cannot release probeID2.
+	assert.False(t, ReleaseHalfOpenProbeForContext(cOwner, 1, "gpt-4o"))
+	assert.False(t, ReleaseHalfOpenProbeWithID(1, "gpt-4o", probeID1))
+}
