@@ -100,7 +100,19 @@ func FetchModelList(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *re
 		if err != nil {
 			return nil, err
 		}
-		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client)
+		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
+			return nil, err
+		}
+		crossOrigin := step.URL != "" && !sameOrigin(requestURL, info.ChannelBaseUrl)
+		if crossOrigin {
+			if !a.isCredentialTargetAllowed(requestURL, info.ChannelBaseUrl) {
+				return nil, fmt.Errorf("plugin model list request URL %q is not same-origin or in allowedHosts", requestURL)
+			}
+			if err = service.ValidateSSRFProtectedFetchURL(requestURL); err != nil {
+				return nil, fmt.Errorf("plugin model list cross-origin request blocked: %w", err)
+			}
+		}
+		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client, crossOrigin)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +189,7 @@ func QueryBalance(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *rela
 		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
-		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client)
+		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client, false)
 		if err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
@@ -235,7 +247,7 @@ func balanceURL(baseURL string, step jsplugin.ConvertedRequest) (string, error) 
 // sendManagement sends one management request built on header: the step's
 // method, headers and body, the credential's headers and query, the channel's
 // header overrides and signRequest.
-func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient) (*http.Response, error) {
+func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient, crossOrigin bool) (*http.Response, error) {
 	body, contentType, err := nextRequestBody(step, nil)
 	if err != nil {
 		return nil, err
@@ -293,6 +305,9 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 		if strings.EqualFold(name, "Host") {
 			request.Host = header.Get(name)
 		}
+	}
+	if crossOrigin {
+		return a.doCrossOriginStepRequest(nil, request, info)
 	}
 	return client.Send(request)
 }

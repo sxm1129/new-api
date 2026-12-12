@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -28,10 +29,12 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -63,6 +66,8 @@ type Adaptor struct {
 	tools map[string]int
 	// prepared is set once prepareKey ran for the request.
 	prepared bool
+	// overrideURL records an absolute URL selected by convertRequest/prepareRequest.
+	overrideURL string
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
@@ -75,6 +80,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.config = nil
 	a.token = nil
 	a.tools = nil
+	a.overrideURL = ""
 	credential, ok := jsplugin.ParseCredential(info.ApiKey)
 	if !ok {
 		return
@@ -743,11 +749,79 @@ func (a *Adaptor) send(c *gin.Context, info *relaycommon.RelayInfo, body io.Read
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
+	if a.overrideURL != "" && !sameOrigin(a.overrideURL, info.ChannelBaseUrl) {
+		return a.sendCrossOrigin(c, info, body)
+	}
 	resp, err := a.Adaptor.DoRequestWith(a, c, info, body)
 	if httpResp, ok := resp.(*http.Response); ok && httpResp != nil {
 		stripInternalBillingHeaders(httpResp.Header)
 	}
 	return resp, err
+}
+
+func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
+	allowCredentials := a.isCredentialTargetAllowed(a.overrideURL, info.ChannelBaseUrl)
+	var requestURL string
+	var err error
+	if allowCredentials {
+		requestURL, err = a.GetRequestURL(info)
+		if err != nil {
+			return nil, fmt.Errorf("get request url failed: %w", err)
+		}
+	} else {
+		requestURL = a.overrideURL
+	}
+	method := http.MethodPost
+	if c != nil && c.Request != nil && c.Request.Method != "" {
+		method = c.Request.Method
+	}
+	req, err := http.NewRequest(method, requestURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("new request failed: %w", err)
+	}
+	channel.ApplyUpstreamBodyMetadata(req, body)
+	headers := req.Header
+	if allowCredentials {
+		if err = a.SetupRequestHeader(c, &headers, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
+			return nil, err
+		}
+	} else {
+		if c != nil && c.Request != nil {
+			channel.SetupApiRequestHeader(info, c, &headers)
+		}
+		if len(a.headerEffects) > 0 {
+			_, patched, patchErr := requestpatch.Apply(nil, headers, a.headerEffects, a.protectedHeader)
+			if patchErr != nil {
+				return nil, fmt.Errorf("setup request header failed: %w", patchErr)
+			}
+			clear(headers)
+			maps.Copy(headers, patched)
+		}
+		if a.contentType != "" {
+			headers.Set("Content-Type", a.contentType)
+		}
+	}
+	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
+		return nil, fmt.Errorf("sign request failed: %w", err)
+	}
+	if info.IsStream && c != nil {
+		helper.SetEventStreamHeaders(c)
+		generalSettings := operation_setting.GetGeneralSetting()
+		if generalSettings.PingIntervalEnabled && !info.DisablePing {
+			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
+			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
+			defer stopPinger()
+		}
+	}
+	resp, err := a.doCrossOriginStepRequest(c, req, info)
+	if err != nil {
+		return nil, err
+	}
+	stripInternalBillingHeaders(resp.Header)
+	return resp, nil
 }
 
 // protectedHeader reports the headers a header.patch effect must not touch

@@ -580,6 +580,7 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	InvalidateVolcAssetCredentialCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return deletedCount, nil
 }
@@ -728,6 +729,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	InvalidateVolcAssetCredentialCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
@@ -987,7 +989,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
+		if channel.Status == status && !overridesKeyExhaustion && !(channel.ChannelInfo.IsMultiKey && usingKey != "") {
 			return nil, nil
 		}
 
@@ -1143,6 +1145,7 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 func DeleteDisabledChannel() (int64, error) {
 	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
 	if result.Error == nil {
+		InvalidateVolcAssetCredentialCache()
 		BumpSyncTopic(SyncTopicChannels)
 	}
 	return result.RowsAffected, result.Error
@@ -1224,6 +1227,7 @@ func DeleteDisabledChannelsAtomic() (deletedCount int64, deletedIDs []int, revok
 		return nil
 	})
 	if err == nil && deletedCount > 0 {
+		InvalidateVolcAssetCredentialCache()
 		BumpSyncTopic(SyncTopicChannels)
 	}
 	return deletedCount, deletedIDs, revokedTaskPluginChannels, err

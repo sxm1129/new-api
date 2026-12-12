@@ -1850,17 +1850,42 @@ def test_reconcile_cost_sql_json_guards_and_bucket6_dedup() -> None:
     ):
         assert metric in mysql_section, f"MySQL Section 4 missing metric {metric}"
 
-    # Both PG and MySQL Bucket 6 compare guarded tasks.private_data against deduplicated latest_log_usage_facts
+    # Both PG and MySQL Bucket 6 compare guarded tasks.private_data against full-lifecycle latest_log_usage_facts
+    # without clipping at end_ts (preventing cross-UTC-midnight false positives).
     pg_section = sql.split("SECTION 4 (MySQL", 1)[0]
     pg_bucket6 = pg_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
     assert "GROUP BY pl.other_json->>'task_id'" in pg_bucket6
     assert "latest_log_usage_facts" in pg_bucket6
-    assert "IS DISTINCT FROM td.latest_log_usage_facts" in pg_bucket6
+    assert "IS DISTINCT FROM lifecycle.latest_log_usage_facts" in pg_bucket6
+    assert "FROM logs l_all" in pg_bucket6
+    assert "l_all.created_at <" not in pg_bucket6
+    assert "jsonb_typeof(l_all.other::jsonb->'usage_facts') = 'object'" in pg_bucket6
+    assert "jsonb_typeof(t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}') = 'object'" in pg_bucket6
 
     mysql_bucket6 = mysql_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
     assert "ROW_NUMBER() OVER" in mysql_bucket6
     assert "latest_log_usage_facts" in mysql_bucket6
     assert "<=> ltf.latest_log_usage_facts" in mysql_bucket6
+    assert "FROM logs l_all" in mysql_bucket6
+    assert "l_all.created_at <" not in mysql_bucket6
+    assert "JSON_TYPE(JSON_EXTRACT(l_all.other, '$.usage_facts')) = 'OBJECT'" in mysql_bucket6
+
+    # [P1-15] MySQL params CTEs use timezone-independent TIMESTAMPDIFF (never UNIX_TIMESTAMP(UTC_DATE())).
+    assert "UNIX_TIMESTAMP(UTC_DATE" not in mysql_section
+    assert "UNIX_TIMESTAMP(DATE_SUB(UTC_DATE" not in mysql_section
+    assert mysql_section.count("TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', DATE_SUB(UTC_DATE(), INTERVAL 1 DAY))") == 3
+    assert mysql_section.count("TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', UTC_DATE())") == 3
+
+    # [P1-16] MySQL guards JSON null -> 'null', ARRAY for use_channel, OBJECT for usage_facts/stream_status,
+    # and PG guards usage_facts = 'object' and quota_saturation <> 'null'.
+    assert "JSON_TYPE(JSON_EXTRACT(l.other, '$.admin_info.use_channel')) = 'ARRAY'" in mysql_section
+    assert "JSON_TYPE(JSON_EXTRACT(pl.other, '$.admin_info.use_channel')) = 'ARRAY'" in mysql_section
+    assert "JSON_TYPE(JSON_EXTRACT(l.other, '$.stream_status')) = 'OBJECT'" in mysql_section
+    assert "JSON_TYPE(JSON_EXTRACT(pl.other, '$.stream_status')) = 'OBJECT'" in mysql_section
+    assert "JSON_TYPE(JSON_EXTRACT(pl.other, '$.admin_info.quota_saturation')) <> 'NULL'" in mysql_section
+    assert "JSON_TYPE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')) = 'OBJECT'" in mysql_section
+    assert "jsonb_typeof(pl.other_json #> '{admin_info,quota_saturation}') <> 'null'" in pg_section
+    assert "jsonb_typeof(tl.other_json->'usage_facts') = 'object'" in pg_section
 
 
 def test_import_channels_clears_stale_skip_balance_sync_on_primary_promotion() -> None:
@@ -1984,3 +2009,106 @@ def test_sync_pricing_hailuo_extracts_input_media_from_pg_tiers_and_modality_pri
     expr_tiers = sp.build_task_plugin_expression("MiniMax-H3", "hailuo", model_meta, entry_tiers, "CNY", Decimal("7.3"))
     assert 'u("input_images")' in expr_tiers
     assert 'u("input_video_seconds")' in expr_tiers
+
+
+def test_p2_27_resolution_sort_fail_on_issues_fx_rate_and_single_channel_skip_balance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[P2-27] Regression tests for ascending resolution fallback, --fail-on-issues, --fx-rate validation, and single-channel skip_balance_sync."""
+    # 1. Reversed / PG-JSONB key order sorts ascending so fallback branch is ALWAYS the highest resolution.
+    h3_expr = sp._build_resolution_video_expr(
+        {"resolution_prices": {"2K": "1.46", "768P": "0.73"}},
+        "CNY",
+        Decimal("7.3"),
+        "MiniMax-H3",
+        allowed_resolutions=["768P", "2K"],
+    )
+    assert h3_expr == 'u("resolution") == "768P" ? tier("768P", u("seconds") * 0.1) : tier("2K", u("seconds") * 0.2)'
+
+    wan_expr = sp._build_resolution_video_expr(
+        {"resolution_prices": {"1080P": "2.19", "480P": "0.73", "720P": "1.46"}},
+        "CNY",
+        Decimal("7.3"),
+        "wan3.0-video",
+        allowed_resolutions=["480P", "720P", "1080P"],
+    )
+    assert wan_expr == (
+        'u("resolution") == "480P" ? tier("480P", u("seconds") * 0.1) : '
+        'u("resolution") == "720P" ? tier("720P", u("seconds") * 0.2) : '
+        'tier("1080P", u("seconds") * 0.3)'
+    )
+
+    # Doubao Seedance also sorts ascending regardless of input order.
+    sd_expr = sp.build_task_plugin_expression(
+        "doubao-seedance-1.0-pro",
+        "doubao",
+        {"modality": "video", "resolutions": ["480p", "720p", "1080p"], "doubao_has_video_input": False},
+        {"resolution_token_prices_per_1m": {"1080P": "109.5", "480P": "36.5", "720P": "73.0"}},
+        "CNY",
+        Decimal("7.3"),
+    )
+    assert sd_expr.endswith(': tier("1080p", u("tokens") * 15 / 1000000)')
+
+    # 2. Invalid --fx-rate fails cleanly with argparse error (exit 2), not uncaught InvalidOperation.
+    for bad_fx in ("not-a-number", "NaN", "inf", "0", "-7.3"):
+        with pytest.raises(SystemExit) as exc_info:
+            sp.build_arg_parser().parse_args(["--fx-rate", bad_fx])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+    # 3. --fail-on-issues returns exit code 1 when issues are reported, 0 when empty, and errors without server credentials.
+    ssot = ic.load_ssot(SSOT_PATH)
+    snap_path = tmp_path / "snap.json"
+    snap_path.write_text(json.dumps({"currency": "CNY", "models": {"qwen-max": {"pricing_unit": "token", "input_per_1m": "7.3", "output_per_1m": "29.2"}}}), encoding="utf-8")
+
+    rc_no_client = sp.main(["--ssot", str(SSOT_PATH), "--pricing-json", str(snap_path), "--model", "qwen-max", "--dry-run", "--fail-on-issues"])
+    assert rc_no_client == 1
+    assert "--fail-on-issues requires" in capsys.readouterr().err
+
+    issue_response_holder = {"issues": [{"model_name": "qwen-max", "issue": "stale"}]}
+
+    def fake_request(self: Any, method: str, url: str, headers: dict[str, str], body: bytes | None = None) -> tuple[int, bytes]:
+        if method == "GET" and url.endswith("/api/option/model_pricing"):
+            return 200, json.dumps({"success": True, "data": {"empty_version": "v0", "entries": []}}).encode()
+        if method == "GET" and url.endswith("/api/option/model_pricing/issues"):
+            return 200, json.dumps({"success": True, "data": issue_response_holder["issues"]}).encode()
+        raise AssertionError(f"unexpected {method} {url}")
+
+    monkeypatch.setattr(sp.HTTPTransport, "request", fake_request)
+    rc_with_issues = sp.main(
+        [
+            "--ssot", str(SSOT_PATH),
+            "--pricing-json", str(snap_path),
+            "--model", "qwen-max",
+            "--base-url", "https://gw.example.com",
+            "--root-token", "sk-test-root-pat",
+            "--dry-run",
+            "--fail-on-issues",
+        ]
+    )
+    assert rc_with_issues == 1
+    out_with_issues = capsys.readouterr()
+    assert json.loads(out_with_issues.out)["pricing_issues_count"] == 1
+    assert "ERROR: pricing health check reported 1 issue(s)" in out_with_issues.err
+
+    issue_response_holder["issues"] = []
+    rc_clean = sp.main(
+        [
+            "--ssot", str(SSOT_PATH),
+            "--pricing-json", str(snap_path),
+            "--model", "qwen-max",
+            "--base-url", "https://gw.example.com",
+            "--root-token", "sk-test-root-pat",
+            "--dry-run",
+            "--fail-on-issues",
+        ]
+    )
+    assert rc_clean == 0
+    assert json.loads(capsys.readouterr().out)["pricing_issues_count"] == 0
+
+    # 4. Single-channel provider with explicit is_primary_balance_channel=False sets skip_balance_sync=True.
+    min_ssot = make_minimal_ssot()
+    min_ssot["channels"][0]["is_primary_balance_channel"] = False
+    plans = ic.build_and_validate_channel_plans(min_ssot)
+    assert len(plans) == 1
+    assert plans[0].settings.get("skip_balance_sync") is True

@@ -1835,7 +1835,9 @@ func responseHeadersMember(object map[string]any, name, subject string) (map[str
 			return nil, fmt.Errorf("%s %s: duplicate response header %q", prefix, name, trimmed)
 		}
 		seen[lower] = struct{}{}
-		if strings.HasPrefix(lower, "access-control-") {
+		if strings.HasPrefix(lower, "access-control-") ||
+			strings.HasPrefix(lower, "cross-origin-") ||
+			strings.HasPrefix(lower, "x-accel-") {
 			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
 		}
 		if strings.HasPrefix(lower, "x-new-api-") &&
@@ -1857,14 +1859,21 @@ func responseHeadersMember(object map[string]any, name, subject string) (map[str
 			"trailer",
 			"upgrade",
 			"set-cookie",
+			"set-cookie2",
 			"location",
+			"refresh",
 			"www-authenticate",
 			"content-security-policy",
 			"content-security-policy-report-only",
 			"strict-transport-security",
 			"clear-site-data",
-			"x-accel-redirect",
-			"x-sendfile":
+			"x-frame-options",
+			"x-content-type-options",
+			"vary",
+			"link",
+			"x-sendfile",
+			"x-sendfile-type",
+			"x-lighttpd-send-file":
 			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
 		}
 		normalized[trimmed] = value

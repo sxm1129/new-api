@@ -367,7 +367,7 @@ function assertSafeMediaUrl(rawUrl, fieldName) {
   if (host.indexOf("%") >= 0) {
     throw new Error(fieldName + " targets a disallowed or private network address");
   }
-  host = host.replace(/\.+$/, "");
+  if (host.endsWith(".")) host = host.slice(0, -1);
   if (
     !host ||
     host === "localhost" ||
@@ -395,7 +395,7 @@ function assertSafeMediaUrl(rawUrl, fieldName) {
     }
     return s;
   }
-  if (host.indexOf(".") < 0) {
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
     throw new Error(fieldName + " targets a disallowed or private network address");
   }
   return s;
@@ -1445,6 +1445,15 @@ export function extractUsage(ctx) {
   return { seconds: durationInfo.reserveSeconds };
 }
 
+function parseOptionalPositiveNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  return 0;
+}
+
 export function extractUsageOnComplete(task, _taskResult, body) {
   const modelName = trimmed(task && (task.upstreamModel || task.model));
   const obj = plainObject(body) || {};
@@ -1456,15 +1465,22 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   // frame/fps metadata or requested duration params; otherwise return {} to preserve reservation.
   const params = plainObject(obj.params) || {};
   const plan = plainObject(obj.plan) || plainObject(params.plan) || {};
-  const inputFrames = Number(plan.input_frames || params.num_frames || 0);
-  const fps = Number(plan.fps || params.frame_rate || 0);
-  if (Number.isFinite(inputFrames) && inputFrames > 0 && Number.isFinite(fps) && fps > 0) {
-    const derived = Math.round((inputFrames / fps) * 100) / 100;
+  const planFrames = parseOptionalPositiveNumber(plan.input_frames);
+  const planFps = parseOptionalPositiveNumber(plan.fps);
+  if (planFrames > 0 && planFps > 0) {
+    const derived = Math.round((planFrames / planFps) * 100) / 100;
     if (derived > 0) return { seconds: Math.min(derived, MAX_SETTLE_VIDEO_SECONDS) };
   }
-  const paramDuration = Number(params.duration || 0);
-  if (Number.isFinite(paramDuration) && paramDuration > 0 && paramDuration <= MAX_SETTLE_VIDEO_SECONDS) {
-    return { seconds: paramDuration };
+  const paramFrames = parseOptionalPositiveNumber(params.num_frames);
+  const effectiveFrames = planFrames > 0 ? planFrames : paramFrames;
+  const explicitFps = planFps > 0 ? planFps : parseOptionalPositiveNumber(params.frame_rate);
+  const fps = explicitFps > 0 ? explicitFps : paramFrames > 0 ? 24 : 0;
+  const derived = effectiveFrames > 0 && fps > 0 ? Math.round((effectiveFrames / fps) * 100) / 100 : 0;
+  const paramDuration = parseOptionalPositiveNumber(params.duration);
+  const clampedParamDuration = paramDuration <= MAX_SETTLE_VIDEO_SECONDS ? paramDuration : 0;
+  const best = Math.max(derived, clampedParamDuration);
+  if (best > 0) {
+    return { seconds: Math.min(best, MAX_SETTLE_VIDEO_SECONDS) };
   }
   return {};
 }

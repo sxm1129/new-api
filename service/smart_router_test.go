@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -717,4 +719,99 @@ func TestSmartRouterScopedHalfOpenProbeIDPreventsConcurrentClobber(t *testing.T)
 	// Stale owner context cannot release probeID2.
 	assert.False(t, ReleaseHalfOpenProbeForContext(cOwner, 1, "gpt-4o"))
 	assert.False(t, ReleaseHalfOpenProbeWithID(1, "gpt-4o", probeID1))
+}
+
+func TestSmartRouterProbeReleaseOnSuccessReselectionAndFilterRejection(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+	now := setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+		CircuitBreakerEnabled: true,
+		FailureThreshold:      1,
+		BaseCooldownSeconds:   10,
+		MaxCooldownSeconds:    60,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.05,
+		DegradedSuccessRate:   0.5,
+	})
+
+	const modelName = "probe-lifecycle-model"
+	seedVolcAssetChannel(t, db, 601, "default", modelName, 100, nil)
+	seedVolcAssetChannel(t, db, 602, "default", modelName, 100, nil)
+
+	newCtx := func() *gin.Context {
+		gin.SetMode(gin.TestMode)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		return c
+	}
+
+	// 1. RecordRouteSuccessForContext clears context probe lease and closes circuit.
+	RecordRouteFailure(601, modelName, &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+	*now = now.Add(10 * time.Second)
+
+	c1 := newCtx()
+	ch, _, err := CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c1, TokenGroup: "default", ModelName: modelName})
+	require.NoError(t, err)
+	require.NotNil(t, ch)
+	assert.Equal(t, 601, ch.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, c1.GetString(ginKeySmartRouteDecision))
+
+	// Wrong channelID must not clobber c1's active probe lease.
+	assert.False(t, ReleaseHalfOpenProbeForContext(c1, 602, modelName))
+
+	RecordRouteSuccessForContext(c1, 601, modelName, 100, 40)
+	assert.Zero(t, c1.GetUint64(ginKeySmartRouteProbeID))
+	assert.False(t, ReleasePendingHalfOpenProbeForContext(c1))
+
+	// 2. Re-selection on the same context releases any prior unsettled probe before overwriting probeID.
+	RecordRouteFailure(601, modelName, &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+	*now = now.Add(10 * time.Second)
+
+	c2 := newCtx()
+	ch1, _, selErr := SelectChannelForRequest(c2, modelName, &RetryParam{Ctx: c2, TokenGroup: "default", ModelName: modelName})
+	require.Nil(t, selErr)
+	require.NotNil(t, ch1)
+	assert.Equal(t, 601, ch1.Id)
+
+	// Re-selecting with a pin to 602 must release the unsettled probe on 601 immediately.
+	GetChannelConstraints(c2).AddPin(taskdto.ChannelPin{
+		ChannelId: 602,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	ch2, _, selErr2 := SelectChannelForRequest(c2, modelName, &RetryParam{Ctx: c2, TokenGroup: "default", ModelName: modelName})
+	require.Nil(t, selErr2)
+	require.NotNil(t, ch2)
+	assert.Equal(t, 602, ch2.Id)
+
+	// Another request can immediately probe 601 because c2 released 601's probe on re-selection.
+	c3 := newCtx()
+	ch3, _, selErr3 := SelectChannelForRequest(c3, modelName, &RetryParam{Ctx: c3, TokenGroup: "default", ModelName: modelName})
+	require.Nil(t, selErr3)
+	require.NotNil(t, ch3)
+	assert.Equal(t, 601, ch3.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, c3.GetString(ginKeySmartRouteDecision))
+	assert.True(t, ReleasePendingHalfOpenProbeForContext(c3))
+
+	// 3. ChannelSatisfiesFilters rejection in SelectChannelForRequest releases any claimed probe.
+	cFilter := newCtx()
+	// FilterTaskPluginIdentity with non-matching key rejects normal channels after selection.
+	GetChannelConstraints(cFilter).AddFilter(taskdto.ChannelFilter{
+		Kind:          taskdto.FilterTaskPluginIdentity,
+		TaskPluginKey: "non-existent-plugin",
+	})
+	_, _, filterErr := SelectChannelForRequest(cFilter, modelName, &RetryParam{Ctx: cFilter, TokenGroup: "default", ModelName: modelName})
+	require.NotNil(t, filterErr)
+
+	// Channel 601 remains immediately probeable.
+	c4 := newCtx()
+	ch4, _, selErr4 := SelectChannelForRequest(c4, modelName, &RetryParam{Ctx: c4, TokenGroup: "default", ModelName: modelName})
+	require.Nil(t, selErr4)
+	require.NotNil(t, ch4)
+	assert.Equal(t, 601, ch4.Id)
+	assert.Equal(t, smartRouteTagHalfOpenProbe, c4.GetString(ginKeySmartRouteDecision))
+	assert.True(t, ReleasePendingHalfOpenProbeForContext(c4))
 }

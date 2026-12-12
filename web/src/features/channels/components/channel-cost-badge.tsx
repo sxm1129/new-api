@@ -22,7 +22,6 @@ import { StatusBadge } from '@/components/status-badge'
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
@@ -49,31 +48,29 @@ export function ChannelCostBadge(props: ChannelCostBadgeProps) {
   const percent = formatNumber(Math.round(effective * 1000) / 10, locale)
 
   return (
-    <TooltipProvider delay={200}>
-      <Tooltip>
-        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
-          <StatusBadge
-            label={label}
-            variant={variant}
-            size={props.size ?? 'sm'}
-            copyable={false}
-            showDot={false}
-            className={props.className}
-          />
-        </TooltipTrigger>
-        <TooltipContent side='top' className='max-w-xs'>
-          <p className='text-xs'>
-            {t(
-              'Upstream cost multiplier: {{multiplier}} ({{percent}}% of list price). Lower cost channels are preferred under cost-first routing.',
-              {
-                multiplier: formatNumber(effective, locale),
-                percent,
-              }
-            )}
-          </p>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Tooltip>
+      <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+        <StatusBadge
+          label={label}
+          variant={variant}
+          size={props.size ?? 'sm'}
+          copyable={false}
+          showDot={false}
+          className={props.className}
+        />
+      </TooltipTrigger>
+      <TooltipContent side='top' className='max-w-xs'>
+        <p className='text-xs'>
+          {t(
+            'Upstream cost multiplier: {{multiplier}} ({{percent}}% of list price). Lower cost channels are preferred under cost-first routing.',
+            {
+              multiplier: formatNumber(effective, locale),
+              percent,
+            }
+          )}
+        </p>
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -91,7 +88,8 @@ export function SupplierCostRangeBadge(props: SupplierCostRangeBadgeProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const minLabel = formatCostMultiplierLabel(props.minCost, locale, t)
   const maxLabel = formatCostMultiplierLabel(props.maxCost, locale, t)
-  const isSingle = Math.abs(props.minCost - props.maxCost) < 1e-4
+  const isSingle =
+    Math.abs(props.minCost - props.maxCost) < 1e-4 || minLabel === maxLabel
   const label = isSingle ? minLabel : `${minLabel} ~ ${maxLabel}`
   const variant = getCostMultiplierVariant(props.minCost)
 

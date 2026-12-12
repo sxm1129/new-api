@@ -22,9 +22,10 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Key,
   SlidersHorizontal,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
@@ -52,6 +53,7 @@ import {
   getChannelCostMultiplier,
   getResponseTimeConfig,
   groupChannelsBySupplier,
+  isMultiKeyChannel,
   parseChannelSettings,
   parseGroupsList,
   parseModelsList,
@@ -80,8 +82,15 @@ export interface ProviderGroupTreeProps {
   isLoading: boolean
   isFetching: boolean
   autoExpand: boolean
+  /**
+   * Stable signature of the active search/filter criteria. Auto-expansion runs
+   * only when `autoExpand` transitions from false to true or this key changes,
+   * avoiding snapping collapsed suppliers back open on refetches or mutations.
+   */
+  autoExpandKey?: string
   selectedIds: Set<number>
   onToggleSelect: (channelId: number, checked: boolean) => void
+  onToggleSelectMany?: (channelIds: number[], checked: boolean) => void
   batchMode: boolean
 }
 
@@ -142,45 +151,43 @@ function SupplierBalanceSummaryBadge(props: {
   }
 
   return (
-    <TooltipProvider delay={200}>
-      <Tooltip>
-        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
-          <StatusBadge
-            label={label}
-            variant='neutral'
-            size='sm'
-            copyable={false}
-            showDot={false}
-            className='cursor-help'
-          />
-        </TooltipTrigger>
-        <TooltipContent side='top' className='max-w-xs'>
-          {props.sensitiveVisible ? (
-            <div className='space-y-1 text-xs'>
-              {balanceSummary.accounts.map((acc) => (
-                <div
-                  key={acc.channelId}
-                  className='flex items-center justify-between gap-3'
-                >
-                  <span className='truncate'>{acc.channelName}</span>
-                  <span className='shrink-0 font-mono tabular-nums'>
-                    {acc.unlimited
-                      ? t('Unlimited')
-                      : formatSupplierBalanceValue(
-                          acc.amount,
-                          acc.currency,
-                          locale
-                        )}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <span className='text-xs'>{SENSITIVE_MASK}</span>
-          )}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Tooltip>
+      <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+        <StatusBadge
+          label={label}
+          variant='neutral'
+          size='sm'
+          copyable={false}
+          showDot={false}
+          className='cursor-help'
+        />
+      </TooltipTrigger>
+      <TooltipContent side='top' className='max-w-xs'>
+        {props.sensitiveVisible ? (
+          <div className='space-y-1 text-xs'>
+            {balanceSummary.accounts.map((acc) => (
+              <div
+                key={acc.channelId}
+                className='flex items-center justify-between gap-3'
+              >
+                <span className='truncate'>{acc.channelName}</span>
+                <span className='shrink-0 font-mono tabular-nums'>
+                  {acc.unlimited
+                    ? t('Unlimited')
+                    : formatSupplierBalanceValue(
+                        acc.amount,
+                        acc.currency,
+                        locale
+                      )}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <span className='text-xs'>{SENSITIVE_MASK}</span>
+        )}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -206,6 +213,27 @@ function SupplierChannelRow(props: {
       channel.status as keyof typeof CHANNEL_STATUS_CONFIG
     ] || CHANNEL_STATUS_CONFIG[0]
   const autoDisableReason = extractAutoDisableReason(channel)
+  const isMultiKey = isMultiKeyChannel(channel)
+  const keySize = channel.channel_info?.multi_key_size ?? 0
+  const disabledKeyCount = channel.channel_info?.multi_key_status_list
+    ? Object.keys(channel.channel_info.multi_key_status_list).length
+    : 0
+  const enabledKeyCount = Math.max(0, keySize - disabledKeyCount)
+  const showMultiKeyCount = isMultiKey && keySize > 0
+  const multiKeyMode = channel.channel_info?.multi_key_mode ?? 'random'
+  const multiKeyTooltip =
+    multiKeyMode === 'random'
+      ? t('Multi-key: Random rotation')
+      : t('Multi-key: Polling rotation')
+  let multiKeyVariant: 'success' | 'warning' | 'danger' = 'success'
+  if (enabledKeyCount === 0) {
+    multiKeyVariant = 'danger'
+  } else if (enabledKeyCount < keySize) {
+    multiKeyVariant = 'warning'
+  }
+  const disabledStatusLabel = showMultiKeyCount
+    ? `${t(statusConfig.label)} (${enabledKeyCount}/${keySize})`
+    : t(statusConfig.label)
 
   return (
     <ChannelRowActionsLayoutContext.Provider value='table'>
@@ -245,56 +273,69 @@ function SupplierChannelRow(props: {
                   type={channel.type}
                   pluginKey={settings.task_plugin_key}
                 />
+                {!isDisabled && showMultiKeyCount && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={<span className='inline-flex shrink-0' />}
+                    >
+                      <StatusBadge
+                        icon={Key}
+                        label={`${enabledKeyCount}/${keySize}`}
+                        variant={multiKeyVariant}
+                        size='sm'
+                        copyable={false}
+                        showDot={false}
+                      />
+                    </TooltipTrigger>
+                    <TooltipContent side='top'>
+                      {`${multiKeyTooltip} (${enabledKeyCount}/${keySize})`}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
                 {isDisabled && (
-                  <TooltipProvider delay={150}>
-                    <Tooltip>
-                      <TooltipTrigger render={<span className='inline-flex' />}>
-                        <StatusBadge
-                          label={t(statusConfig.label)}
-                          variant={statusConfig.variant}
-                          size='sm'
-                          copyable={false}
-                        />
-                      </TooltipTrigger>
-                      {autoDisableReason && (
-                        <TooltipContent side='top' className='max-w-xs'>
-                          <p className='text-xs wrap-anywhere'>
-                            {translateServerText(t, autoDisableReason)}
-                          </p>
-                        </TooltipContent>
-                      )}
-                    </Tooltip>
-                  </TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger render={<span className='inline-flex' />}>
+                      <StatusBadge
+                        label={disabledStatusLabel}
+                        variant={statusConfig.variant}
+                        size='sm'
+                        copyable={false}
+                      />
+                    </TooltipTrigger>
+                    {autoDisableReason && (
+                      <TooltipContent side='top' className='max-w-xs'>
+                        <p className='text-xs wrap-anywhere'>
+                          {translateServerText(t, autoDisableReason)}
+                        </p>
+                      </TooltipContent>
+                    )}
+                  </Tooltip>
                 )}
                 {isPassThrough && (
-                  <TooltipProvider delay={100}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <AlertTriangle className='h-3.5 w-3.5 shrink-0 text-amber-500' />
-                        }
-                      />
-                      <TooltipContent side='top'>
-                        {t(
-                          'Request body pass-through is enabled. The request body will be sent directly to the upstream without any conversion.'
-                        )}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <AlertTriangle className='h-3.5 w-3.5 shrink-0 text-amber-500' />
+                      }
+                    />
+                    <TooltipContent side='top'>
+                      {t(
+                        'Request body pass-through is enabled. The request body will be sent directly to the upstream without any conversion.'
+                      )}
+                    </TooltipContent>
+                  </Tooltip>
                 )}
                 {hasParamOverride && (
-                  <TooltipProvider delay={100}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <SlidersHorizontal className='text-info h-3.5 w-3.5 shrink-0' />
-                        }
-                      />
-                      <TooltipContent side='top'>
-                        {t('Override request parameters')}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <SlidersHorizontal className='text-info h-3.5 w-3.5 shrink-0' />
+                      }
+                    />
+                    <TooltipContent side='top'>
+                      {t('Override request parameters')}
+                    </TooltipContent>
+                  </Tooltip>
                 )}
                 <UpstreamUpdateTags channel={channel} />
               </div>
@@ -320,20 +361,18 @@ function SupplierChannelRow(props: {
                 )}
                 {channel.remark &&
                   (props.sensitiveVisible ? (
-                    <TooltipProvider delay={200}>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <span className='text-muted-foreground text-xs' />
-                          }
-                        >
-                          {truncateText(channel.remark, 36)}
-                        </TooltipTrigger>
-                        <TooltipContent side='bottom' className='max-w-xs'>
-                          {channel.remark}
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <span className='text-muted-foreground text-xs' />
+                        }
+                      >
+                        {truncateText(channel.remark, 36)}
+                      </TooltipTrigger>
+                      <TooltipContent side='bottom' className='max-w-xs'>
+                        {channel.remark}
+                      </TooltipContent>
+                    </Tooltip>
                   ) : (
                     <span className='text-muted-foreground text-xs'>
                       {SENSITIVE_MASK}
@@ -386,19 +425,74 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
   )
 
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
-
-  useEffect(() => {
-    if (props.autoExpand) {
-      setExpandedKeys(new Set(groups.map((g) => g.tag || '__untagged__')))
-    }
-  }, [props.autoExpand, groups])
-
   const allKeys = useMemo(
     () => groups.map((g) => g.tag || '__untagged__'),
     [groups]
   )
+  const prevAutoExpandRef = useRef(false)
+  const prevAutoExpandKeyRef = useRef<string | undefined>(undefined)
+  const pendingAutoExpandRef = useRef(false)
+
+  useEffect(() => {
+    const autoExpandTurnedOn = props.autoExpand && !prevAutoExpandRef.current
+    const filterKeyChanged =
+      props.autoExpand &&
+      props.autoExpandKey !== undefined &&
+      props.autoExpandKey !== prevAutoExpandKeyRef.current
+
+    prevAutoExpandRef.current = props.autoExpand
+    prevAutoExpandKeyRef.current = props.autoExpandKey
+
+    if (!props.autoExpand) {
+      pendingAutoExpandRef.current = false
+      return
+    }
+
+    if (autoExpandTurnedOn || filterKeyChanged) {
+      pendingAutoExpandRef.current = true
+    }
+
+    if (pendingAutoExpandRef.current && !props.isLoading && !props.isFetching) {
+      setExpandedKeys(new Set(allKeys))
+      pendingAutoExpandRef.current = false
+    }
+  }, [
+    props.autoExpand,
+    props.autoExpandKey,
+    props.isLoading,
+    props.isFetching,
+    allKeys,
+  ])
+
   const allExpanded =
     allKeys.length > 0 && allKeys.every((key) => expandedKeys.has(key))
+
+  const pageChannelIds = useMemo(
+    () => props.channels.map((ch) => ch.id),
+    [props.channels]
+  )
+  const selectedOnPageCount = useMemo(
+    () =>
+      pageChannelIds.reduce(
+        (count, id) => count + (props.selectedIds.has(id) ? 1 : 0),
+        0
+      ),
+    [pageChannelIds, props.selectedIds]
+  )
+  const allPageSelected =
+    pageChannelIds.length > 0 && selectedOnPageCount === pageChannelIds.length
+  const somePageSelected =
+    selectedOnPageCount > 0 && selectedOnPageCount < pageChannelIds.length
+
+  const toggleMany = (channelIds: number[], checked: boolean) => {
+    if (props.onToggleSelectMany) {
+      props.onToggleSelectMany(channelIds, checked)
+      return
+    }
+    for (const id of channelIds) {
+      props.onToggleSelect(id, checked)
+    }
+  }
 
   const toggleGroup = (key: string) => {
     setExpandedKeys((prev) => {
@@ -456,175 +550,234 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
   }
 
   return (
-    <div
-      className={cn(
-        'space-y-2 transition-opacity',
-        props.isFetching && 'opacity-70'
-      )}
-    >
-      {/* Tree overview bar with expand/collapse all */}
-      <div className='flex flex-wrap items-center justify-between gap-2 px-1'>
-        <span className='text-muted-foreground text-xs'>
-          {t('{{suppliers}} suppliers · {{channels}} channels on this page', {
-            suppliers: formatNumber(groups.length, locale),
-            channels: formatNumber(props.channels.length, locale),
-          })}
-        </span>
-        <Button
-          type='button'
-          variant='ghost'
-          size='sm'
-          onClick={handleToggleAll}
-          className='text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2 text-xs'
-        >
-          {allExpanded ? (
-            <>
-              <ChevronsDownUp className='size-3.5' aria-hidden='true' />
-              {t('Collapse All')}
-            </>
-          ) : (
-            <>
-              <ChevronsUpDown className='size-3.5' aria-hidden='true' />
-              {t('Expand All')}
-            </>
-          )}
-        </Button>
-      </div>
+    <TooltipProvider delay={200}>
+      <div
+        className={cn(
+          'space-y-2 transition-opacity',
+          props.isFetching && 'opacity-70'
+        )}
+      >
+        {/* Tree overview bar with select-all (in batch mode) and expand/collapse all */}
+        <div className='flex flex-wrap items-center justify-between gap-2 px-1'>
+          <div className='flex flex-wrap items-center gap-3'>
+            {props.batchMode && (
+              <label className='flex cursor-pointer items-center gap-2 text-xs font-medium'>
+                <Checkbox
+                  checked={allPageSelected}
+                  indeterminate={somePageSelected}
+                  onCheckedChange={(checked) =>
+                    toggleMany(pageChannelIds, Boolean(checked))
+                  }
+                />
+                <span>{t('Select all on page')}</span>
+              </label>
+            )}
+            <span className='text-muted-foreground text-xs'>
+              {t(
+                '{{suppliers}} suppliers · {{channels}} channels on this page',
+                {
+                  suppliers: formatNumber(groups.length, locale),
+                  channels: formatNumber(props.channels.length, locale),
+                }
+              )}
+            </span>
+          </div>
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            onClick={handleToggleAll}
+            className='text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2 text-xs'
+          >
+            {allExpanded ? (
+              <>
+                <ChevronsDownUp className='size-3.5' aria-hidden='true' />
+                {t('Collapse All')}
+              </>
+            ) : (
+              <>
+                <ChevronsUpDown className='size-3.5' aria-hidden='true' />
+                {t('Expand All')}
+              </>
+            )}
+          </Button>
+        </div>
 
-      {/* Supplier accordion list */}
-      <div className='space-y-2'>
-        {groups.map((summary) => {
-          const groupKey = summary.tag || '__untagged__'
-          const isExpanded = expandedKeys.has(groupKey)
-          const usedDisplay = sensitiveVisible
-            ? formatQuotaWithCurrency(summary.totalUsedQuota, {
-                compact: true,
-                locale,
-              })
-            : SENSITIVE_MASK
+        {/* Supplier accordion list */}
+        <div className='space-y-2'>
+          {groups.map((summary) => {
+            const groupKey = summary.tag || '__untagged__'
+            const isExpanded = expandedKeys.has(groupKey)
+            const groupChannelIds = summary.channels.map((ch) => ch.id)
+            const selectedInGroupCount = groupChannelIds.reduce(
+              (count, id) => count + (props.selectedIds.has(id) ? 1 : 0),
+              0
+            )
+            const allGroupSelected =
+              groupChannelIds.length > 0 &&
+              selectedInGroupCount === groupChannelIds.length
+            const someGroupSelected =
+              selectedInGroupCount > 0 &&
+              selectedInGroupCount < groupChannelIds.length
+            const usedDisplay = sensitiveVisible
+              ? formatQuotaWithCurrency(summary.totalUsedQuota, {
+                  compact: true,
+                  locale,
+                })
+              : SENSITIVE_MASK
 
-          let supplierDisplayName: string
-          if (summary.isUntagged) {
-            supplierDisplayName = t('Untagged Channels')
-          } else if (sensitiveVisible) {
-            supplierDisplayName = summary.tag
-          } else {
-            supplierDisplayName = SENSITIVE_MASK
-          }
+            let supplierDisplayName: string
+            if (summary.isUntagged) {
+              supplierDisplayName = t('Untagged Channels')
+            } else if (sensitiveVisible) {
+              supplierDisplayName = summary.tag
+            } else {
+              supplierDisplayName = SENSITIVE_MASK
+            }
 
-          return (
-            <section
-              key={groupKey}
-              className='bg-card overflow-hidden rounded-lg border'
-            >
-              {/* Level-1 Supplier Header */}
-              <div className='hover:bg-muted/40 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5 transition-colors sm:px-4'>
-                <button
-                  type='button'
-                  aria-expanded={isExpanded}
-                  onClick={() => toggleGroup(groupKey)}
-                  className='focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1.5 rounded-sm text-left outline-none focus-visible:ring-2'
-                >
-                  {/* Left: chevron + supplier name + enabled ratio + auto-disable alert */}
-                  <span className='flex min-w-0 flex-wrap items-center gap-2'>
-                    <span className='text-muted-foreground inline-flex size-5 shrink-0 items-center justify-center'>
-                      {isExpanded ? (
-                        <ChevronDown className='size-4' aria-hidden='true' />
-                      ) : (
-                        <ChevronRight className='size-4' aria-hidden='true' />
-                      )}
-                    </span>
-                    <span className='text-sm font-semibold'>
-                      {supplierDisplayName}
-                    </span>
+            return (
+              <section
+                key={groupKey}
+                className='bg-card overflow-hidden rounded-lg border'
+              >
+                {/* Level-1 Supplier Header */}
+                <div className='hover:bg-muted/40 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5 transition-colors sm:px-4'>
+                  <div className='flex min-w-0 flex-1 items-center gap-2.5'>
+                    {props.batchMode && (
+                      <Checkbox
+                        checked={allGroupSelected}
+                        indeterminate={someGroupSelected}
+                        onCheckedChange={(checked) =>
+                          toggleMany(groupChannelIds, Boolean(checked))
+                        }
+                        aria-label={t('Select all channels in {{supplier}}', {
+                          supplier: supplierDisplayName,
+                        })}
+                        className='shrink-0'
+                      />
+                    )}
+                    <button
+                      type='button'
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleGroup(groupKey)}
+                      className='focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1.5 rounded-sm text-left outline-none focus-visible:ring-2'
+                    >
+                      {/* Left: chevron + supplier name + enabled ratio + auto-disable alert */}
+                      <span className='flex min-w-0 flex-wrap items-center gap-2'>
+                        <span className='text-muted-foreground inline-flex size-5 shrink-0 items-center justify-center'>
+                          {isExpanded ? (
+                            <ChevronDown
+                              className='size-4'
+                              aria-hidden='true'
+                            />
+                          ) : (
+                            <ChevronRight
+                              className='size-4'
+                              aria-hidden='true'
+                            />
+                          )}
+                        </span>
+                        <span
+                          className='max-w-[260px] min-w-0 truncate text-sm font-semibold sm:max-w-[360px]'
+                          title={supplierDisplayName}
+                        >
+                          {supplierDisplayName}
+                        </span>
+                        <StatusBadge
+                          label={t('{{enabled}}/{{total}} active', {
+                            enabled: summary.enabledCount,
+                            total: summary.totalCount,
+                          })}
+                          variant={
+                            summary.enabledCount > 0 ? 'success' : 'neutral'
+                          }
+                          size='sm'
+                          copyable={false}
+                        />
+                        {summary.autoDisabledCount > 0 && (
+                          <Badge
+                            variant='destructive'
+                            className='h-5 gap-1 px-1.5 text-[11px] font-medium'
+                          >
+                            <AlertTriangle
+                              className='size-3'
+                              aria-hidden='true'
+                            />
+                            {t('{{count}} auto-disabled', {
+                              count: summary.autoDisabledCount,
+                            })}
+                          </Badge>
+                        )}
+                      </span>
+
+                      {/* Cost range + visibility groups (non-interactive summary badges) */}
+                      <span className='flex flex-wrap items-center gap-1.5'>
+                        <SupplierCostRangeBadge
+                          minCost={summary.minCost}
+                          maxCost={summary.maxCost}
+                        />
+                        {summary.uniqueGroups.map((g) => (
+                          <ChannelGroupBadge
+                            key={g}
+                            group={g}
+                            sensitiveVisible={sensitiveVisible}
+                            size='sm'
+                          />
+                        ))}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Interactive sibling controls & metrics outside the accordion button */}
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <ChannelModelsPreview
+                      models={summary.uniqueModels}
+                      summaryOnly
+                    />
                     <StatusBadge
-                      label={t('{{enabled}}/{{total}} active', {
-                        enabled: summary.enabledCount,
-                        total: summary.totalCount,
-                      })}
-                      variant={summary.enabledCount > 0 ? 'success' : 'neutral'}
+                      label={`${t('Used:')} ${usedDisplay}`}
+                      variant='neutral'
                       size='sm'
                       copyable={false}
+                      showDot={false}
                     />
-                    {summary.autoDisabledCount > 0 && (
-                      <Badge
-                        variant='destructive'
-                        className='h-5 gap-1 px-1.5 text-[11px] font-medium'
-                      >
-                        <AlertTriangle className='size-3' aria-hidden='true' />
-                        {t('{{count}} auto-disabled', {
-                          count: summary.autoDisabledCount,
-                        })}
-                      </Badge>
-                    )}
-                  </span>
-
-                  {/* Cost range + visibility groups (non-interactive summary badges) */}
-                  <span className='flex flex-wrap items-center gap-1.5'>
-                    <SupplierCostRangeBadge
-                      minCost={summary.minCost}
-                      maxCost={summary.maxCost}
-                    />
-                    {summary.uniqueGroups.map((g) => (
-                      <ChannelGroupBadge
-                        key={g}
-                        group={g}
-                        sensitiveVisible={sensitiveVisible}
-                        size='sm'
-                      />
-                    ))}
-                  </span>
-                </button>
-
-                {/* Interactive sibling controls & metrics outside the accordion button */}
-                <div className='flex flex-wrap items-center gap-2'>
-                  <ChannelModelsPreview
-                    models={summary.uniqueModels}
-                    summaryOnly
-                  />
-                  <StatusBadge
-                    label={`${t('Used:')} ${usedDisplay}`}
-                    variant='neutral'
-                    size='sm'
-                    copyable={false}
-                    showDot={false}
-                  />
-                  <SupplierBalanceSummaryBadge
-                    summary={summary}
-                    sensitiveVisible={sensitiveVisible}
-                  />
-                  {!summary.isUntagged && summary.channels[0] && (
-                    <DataTableTagRowActions
-                      row={{
-                        original: {
-                          ...summary.channels[0],
-                          tag: summary.tag,
-                        },
-                      }}
-                    />
-                  )}
-                </div>
-              </div>
-
-              {/* Level-2 Channel Tier Rows */}
-              {isExpanded && (
-                <div className='bg-background/50'>
-                  {summary.channels.map((ch) => (
-                    <SupplierChannelRow
-                      key={ch.id}
-                      channel={ch}
-                      batchMode={props.batchMode}
-                      isSelected={props.selectedIds.has(ch.id)}
-                      onToggleSelect={props.onToggleSelect}
+                    <SupplierBalanceSummaryBadge
+                      summary={summary}
                       sensitiveVisible={sensitiveVisible}
                     />
-                  ))}
+                    {!summary.isUntagged && summary.channels[0] && (
+                      <DataTableTagRowActions
+                        row={{
+                          original: {
+                            ...summary.channels[0],
+                            tag: summary.tag,
+                          },
+                        }}
+                      />
+                    )}
+                  </div>
                 </div>
-              )}
-            </section>
-          )
-        })}
+
+                {/* Level-2 Channel Tier Rows */}
+                {isExpanded && (
+                  <div className='bg-background/50'>
+                    {summary.channels.map((ch) => (
+                      <SupplierChannelRow
+                        key={ch.id}
+                        channel={ch}
+                        batchMode={props.batchMode}
+                        isSelected={props.selectedIds.has(ch.id)}
+                        onToggleSelect={props.onToggleSelect}
+                        sensitiveVisible={sensitiveVisible}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )
+          })}
+        </div>
       </div>
-    </div>
+    </TooltipProvider>
   )
 }

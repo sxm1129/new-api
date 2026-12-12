@@ -73,7 +73,21 @@ const DASHSCOPE_VOICE_MAP = {
   longyue: "Cherry",
 };
 
-const OPENAI_PRESET_VOICES = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
+const OPENAI_PRESET_VOICES = [
+  "alloy",
+  "ash",
+  "ballad",
+  "cedar",
+  "coral",
+  "echo",
+  "fable",
+  "marin",
+  "nova",
+  "onyx",
+  "sage",
+  "shimmer",
+  "verse",
+];
 
 const AUDIO_CONTENT_TYPE_BY_FORMAT = {
   mp3: "audio/mpeg",
@@ -212,7 +226,8 @@ function extractUpstreamBillableChars(parsed, output) {
   const topUsage = plainObject(parsed && parsed.usage);
   const outUsage = plainObject(output && output.usage);
   for (const cand of [topUsage && topUsage.characters, outUsage && outUsage.characters]) {
-    if (cand === undefined || cand === null || cand === "") continue;
+    if (typeof cand !== "number" && typeof cand !== "string") continue;
+    if (typeof cand === "string" && !cand.trim()) continue;
     const n = Number(cand);
     if (Number.isFinite(n) && n > 0) {
       return Math.min(Math.ceil(n), MAX_TTS_BILLABLE_CHARS);
@@ -326,6 +341,14 @@ function convertTtsRequest(modelName, body) {
 
   // 2. CosyVoice models stay strictly bound to the requested/mapped CosyVoice model on SpeechSynthesizer
   if (isCosyVoiceModel) {
+    const isCosyVoiceV35 = /^cosyvoice-v3\.5(?:[-_.]|$)/i.test(effectiveModelName);
+    if (isCosyVoiceV35 && (!rawVoice || OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()))) {
+      throw new Error(
+        "Model '" +
+          effectiveModelName +
+          "' requires a custom voice ID; empty or OpenAI preset voices are not supported"
+      );
+    }
     const cosyVoice = rawVoice && !OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) ? rawVoice : mappedVoice;
     const parameters = {
       text_type: "PlainText",
@@ -471,7 +494,8 @@ function resolveExplicitAsrSeconds(raw, message) {
     }
   }
   for (const cand of candidates) {
-    if (cand === undefined || cand === null || cand === "") continue;
+    if (typeof cand !== "number" && typeof cand !== "string") continue;
+    if (typeof cand === "string" && !cand.trim()) continue;
     const n = Number(cand);
     if (Number.isFinite(n) && n > 0 && n <= MAX_ASR_DURATION_SECONDS) return n;
   }

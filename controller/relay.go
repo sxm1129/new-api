@@ -275,7 +275,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 						tps = float64(relayInfo.PerformanceOutputTokens) / elapsedSec
 					}
 				}
-				service.RecordRouteSuccess(channel.Id, relayInfo.OriginModelName, ttftMs, tps)
+				service.RecordRouteSuccessForContext(c, channel.Id, relayInfo.OriginModelName, ttftMs, tps)
 			} else {
 				service.ReleaseHalfOpenProbeForContext(c, channel.Id, relayInfo.OriginModelName)
 			}
@@ -812,7 +812,7 @@ func executeTaskSubmissionWith(
 				if !relayInfo.StartTime.IsZero() {
 					ttftMs = float64(time.Since(relayInfo.StartTime).Milliseconds())
 				}
-				service.RecordRouteSuccess(activeChannelID, activeModelName, ttftMs, 0)
+				service.RecordRouteSuccessForContext(c, activeChannelID, activeModelName, ttftMs, 0)
 				attemptSettled = true
 			}
 			break

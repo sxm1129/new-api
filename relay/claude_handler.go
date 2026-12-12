@@ -78,9 +78,6 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		!service.HasMaaSAdmittedOperation(c)
 	if !passThroughEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
-		if newAPIError = validateRelayOutboundVolcAssetsForRequest(c, info, request); newAPIError != nil {
-			return newAPIError
-		}
 		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
 		if newApiErr != nil {
 			return newApiErr

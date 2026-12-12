@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -20,7 +21,83 @@ var (
 	ErrVolcAssetInvalidChannel         = errors.New("invalid channel id for volc asset credential")
 	ErrVolcAssetSecretKeyMissing       = errors.New("volc asset secret_key is required when creating credential")
 	ErrVolcAssetSecretRequiredOnChange = errors.New("volc asset secret_key must be re-entered when changing base_url or access_key_id")
+
+	volcAssetCredCacheMu     sync.RWMutex
+	volcAssetCredChannelIDs  map[int]struct{}
+	volcAssetCredCacheLoaded bool
+	volcAssetCredCacheDB     *gorm.DB
+	volcAssetCredCacheGen    uint64
 )
+
+// InvalidateVolcAssetCredentialCache clears the in-memory set of channels with
+// VolcAsset credentials so the next lookup reloads from the primary database.
+func InvalidateVolcAssetCredentialCache() {
+	volcAssetCredCacheMu.Lock()
+	volcAssetCredChannelIDs = nil
+	volcAssetCredCacheLoaded = false
+	volcAssetCredCacheDB = nil
+	volcAssetCredCacheGen++
+	volcAssetCredCacheMu.Unlock()
+}
+
+// HasVolcAssetCredentialForChannel reports whether channelId has a stored
+// VolcAssetCredential using an in-memory cache loaded lazily via Pluck.
+// If the DB query fails it returns (false, err) so callers fail closed.
+func HasVolcAssetCredentialForChannel(channelId int) (bool, error) {
+	db := DB
+	if channelId <= 0 || db == nil {
+		return false, nil
+	}
+
+	for attempt := range 2 {
+		volcAssetCredCacheMu.RLock()
+		if volcAssetCredCacheLoaded && volcAssetCredCacheDB == db {
+			_, ok := volcAssetCredChannelIDs[channelId]
+			volcAssetCredCacheMu.RUnlock()
+			return ok, nil
+		}
+		gen := volcAssetCredCacheGen
+		volcAssetCredCacheMu.RUnlock()
+
+		var channelIDs []int
+		if err := db.Model(&VolcAssetCredential{}).Pluck("channel_id", &channelIDs).Error; err != nil {
+			errLower := strings.ToLower(err.Error())
+			if strings.Contains(errLower, "no such table") ||
+				strings.Contains(errLower, "doesn't exist") ||
+				strings.Contains(errLower, "does not exist") {
+				return false, nil
+			}
+			return false, err
+		}
+		set := make(map[int]struct{}, len(channelIDs))
+		for _, id := range channelIDs {
+			if id > 0 {
+				set[id] = struct{}{}
+			}
+		}
+
+		volcAssetCredCacheMu.Lock()
+		if volcAssetCredCacheGen == gen && DB == db {
+			volcAssetCredChannelIDs = set
+			volcAssetCredCacheLoaded = true
+			volcAssetCredCacheDB = db
+			_, ok := volcAssetCredChannelIDs[channelId]
+			volcAssetCredCacheMu.Unlock()
+			return ok, nil
+		}
+		if volcAssetCredCacheLoaded && volcAssetCredCacheDB == db {
+			_, ok := volcAssetCredChannelIDs[channelId]
+			volcAssetCredCacheMu.Unlock()
+			return ok, nil
+		}
+		volcAssetCredCacheMu.Unlock()
+		if attempt == 1 {
+			_, ok := set[channelId]
+			return ok, nil
+		}
+	}
+	return false, nil
+}
 
 // NormalizeVolcAssetBaseURLForCompare canonicalizes a VolcAsset base URL for
 // equality checks (lowercased scheme/host, default :443/:80 stripped, trailing
@@ -167,6 +244,8 @@ func UpsertVolcAssetCredential(cred *VolcAssetCredential) (*VolcAssetCredential,
 	if err != nil {
 		return nil, err
 	}
+	InvalidateVolcAssetCredentialCache()
+	BumpSyncTopic(SyncTopicChannels)
 	return &saved, nil
 }
 
@@ -175,7 +254,12 @@ func DeleteVolcAssetCredentialByChannelId(channelId int) error {
 	if channelId <= 0 {
 		return nil
 	}
-	return DB.Where("channel_id = ?", channelId).Delete(&VolcAssetCredential{}).Error
+	if err := DB.Where("channel_id = ?", channelId).Delete(&VolcAssetCredential{}).Error; err != nil {
+		return err
+	}
+	InvalidateVolcAssetCredentialCache()
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 // DeleteVolcAssetCredentialsByChannelIds removes credentials bound to any of channelIds.
@@ -189,6 +273,8 @@ func DeleteVolcAssetCredentialsByChannelIds(channelIds []int) error {
 			return err
 		}
 	}
+	InvalidateVolcAssetCredentialCache()
+	BumpSyncTopic(SyncTopicChannels)
 	return nil
 }
 

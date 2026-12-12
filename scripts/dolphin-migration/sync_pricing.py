@@ -965,6 +965,20 @@ def build_relay_expression(
     return expr
 
 
+_RESOLUTION_TOKEN_RE = re.compile(r"^(\d+(?:\.\d+)?)(p|k)$", re.IGNORECASE)
+
+
+def _resolution_sort_key(res: str) -> tuple[float, str]:
+    """Sort video resolutions ascending (e.g. 480P < 720P < 768P < 1080P < 2K < 4K) so fallback is highest."""
+    text = str(res).strip().lower()
+    m = _RESOLUTION_TOKEN_RE.match(text)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        return (val * 1000.0 if unit == "k" else val, text)
+    return (float("inf"), text)
+
+
 def _build_resolution_video_expr(
     price_entry: Mapping[str, Any],
     currency: str,
@@ -978,18 +992,25 @@ def _build_resolution_video_expr(
     res_prices = price_entry.get("resolution_prices")
     if isinstance(res_prices, Mapping) and res_prices:
         filtered: list[tuple[str, Any]] = []
+        seen_res: set[str] = set()
         if allowed_resolutions:
             lower_to_canonical = {r.lower(): r for r in allowed_resolutions}
             for r_key, r_val in res_prices.items():
                 canon_r = lower_to_canonical.get(str(r_key).lower())
-                if canon_r:
+                if canon_r and canon_r not in seen_res:
+                    seen_res.add(canon_r)
                     filtered.append((canon_r, r_val))
         else:
-            filtered = [(str(k), v) for k, v in res_prices.items()]
+            for k, v in res_prices.items():
+                canon_r = str(k)
+                if canon_r not in seen_res:
+                    seen_res.add(canon_r)
+                    filtered.append((canon_r, v))
         if not filtered:
             raise PricingValidationError(
                 f"model {model_name}: resolution_prices has no overlap with allowed resolutions {allowed_resolutions}"
             )
+        filtered.sort(key=lambda item: _resolution_sort_key(item[0]))
         parts: list[str] = []
         for idx, (res_label, raw_p) in enumerate(filtered):
             usd = convert_to_usd(_to_decimal(raw_p, f"{model_name}.resolution_prices.{res_label}"), currency, fx_rate)
@@ -1083,6 +1104,7 @@ def build_task_plugin_expression(
                 raise PricingValidationError(
                     f"model {model_name}: resolution_token_prices_per_1m has no overlap with allowed resolutions {allowed_res}"
                 )
+            normalized_res.sort(key=lambda item: _resolution_sort_key(item[0]))
 
             vid_in_map: dict[str, Any] = {}
             if "video_input" in allowed_keys and isinstance(res_vid_in_prices, Mapping):
@@ -1723,6 +1745,16 @@ def sync_pricing_to_server(
     raise PricingAPIError(f"PATCH /api/option/model_pricing failed after retries: {last_conflict_msg}", status_code=409)
 
 
+def _parse_positive_fx_rate(raw: str) -> Decimal:
+    try:
+        dec = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid --fx-rate {raw!r}: must be a positive finite decimal") from exc
+    if not dec.is_finite() or dec <= 0:
+        raise argparse.ArgumentTypeError(f"invalid --fx-rate {raw!r}: must be a positive finite decimal")
+    return dec
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     default_ssot = Path(__file__).resolve().parent / "canonical_models.yaml"
     parser = argparse.ArgumentParser(
@@ -1733,7 +1765,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pricing-json", type=Path, help="Path to production-exported pricing JSON snapshot")
     parser.add_argument(
         "--fx-rate",
-        type=Decimal,
+        type=_parse_positive_fx_rate,
         default=None,
         help="CNY per 1 USD exchange rate (defaults to snapshot top-level fx_usd_cny, else 7.3)",
     )
@@ -1752,6 +1784,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--check-issues",
         action="store_true",
         help="After sync, call GET /api/option/model_pricing/issues to verify server-side pricing health",
+    )
+    parser.add_argument(
+        "--fail-on-issues",
+        action="store_true",
+        help="Exit non-zero if GET /api/option/model_pricing/issues reports any pricing issues (implies --check-issues)",
     )
     parser.add_argument("--base-url", default="", help="Target new-api base URL")
     parser.add_argument(
@@ -1805,17 +1842,26 @@ def main(argv: list[str] | None = None) -> int:
         elif not args.dry_run:
             raise PricingValidationError("--base-url is required unless --dry-run is set")
 
+        if args.fail_on_issues and client is None:
+            raise PricingValidationError("--fail-on-issues requires --base-url and --root-token")
+
         result = sync_pricing_to_server(
             plans,
             client,
             dry_run=args.dry_run,
             max_retries=args.max_retries,
-            check_issues=args.check_issues,
+            check_issues=bool(args.check_issues or args.fail_on_issues),
         )
         result["fx_rate"] = format_price_decimal(resolve_effective_fx_rate(snapshot, args.fx_rate))
         if warnings_list:
             result["warnings"] = warnings_list
         print(json.dumps(sanitize_for_log(result, known_secrets), ensure_ascii=False, indent=2))
+        if args.fail_on_issues and result.get("pricing_issues_count", 0) > 0:
+            print(
+                f"ERROR: pricing health check reported {result['pricing_issues_count']} issue(s)",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     except (PricingValidationError, PricingAPIError, OSError, yaml.YAMLError, json.JSONDecodeError) as exc:
         safe_msg = sanitize_for_log(str(exc), known_secrets)

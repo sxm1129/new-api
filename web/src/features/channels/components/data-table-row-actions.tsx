@@ -75,6 +75,8 @@ import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { useChannels } from './channels-provider'
 
+const SENSITIVE_MASK = '••••'
+
 interface DataTableRowActionsProps {
   row: Pick<Row<Channel>, 'original'>
 }
@@ -85,7 +87,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const channel = row.original
   const modelFetchable = useChannelModelFetchable(channel)
   const balanceQueryable = useChannelBalanceQueryable(channel)
-  const { setOpen, setCurrentRow, upstream } = useChannels()
+  const { setOpen, setCurrentRow, upstream, sensitiveVisible } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -114,9 +116,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     e.stopPropagation()
     setIsTesting(true)
     try {
-      await handleTestChannel(channel.id, { channelName: channel.name }, () => {
-        void invalidateChannelQueries(queryClient)
-      })
+      await handleTestChannel(
+        channel.id,
+        { channelName: sensitiveVisible ? channel.name : SENSITIVE_MASK },
+        () => {
+          void invalidateChannelQueries(queryClient)
+        }
+      )
     } finally {
       setIsTesting(false)
     }
@@ -379,7 +385,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         title={t('Delete Channel')}
         desc={t(
           'Are you sure you want to delete channel "{{name}}"? This action cannot be undone.',
-          { name: channel.name }
+          { name: sensitiveVisible ? channel.name : SENSITIVE_MASK }
         )}
         confirmText={t('Delete')}
         destructive

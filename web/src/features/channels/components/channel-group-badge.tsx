@@ -19,12 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
+import { StatusBadge } from '@/components/status-badge'
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { cn } from '@/lib/utils'
 
 import {
   getChannelGroupDisplayLabel,
@@ -49,15 +50,28 @@ export interface ChannelGroupBadgeProps {
 export function ChannelGroupBadge(props: ChannelGroupBadgeProps) {
   const { t } = useTranslation()
   const visible = props.sensitiveVisible ?? true
+
+  if (!visible) {
+    return (
+      <StatusBadge
+        label={SENSITIVE_MASK}
+        variant='neutral'
+        size={props.size ?? 'sm'}
+        copyable={false}
+        showDot={false}
+        className={cn('min-w-0 shrink overflow-hidden', props.className)}
+      />
+    )
+  }
+
   const rawGroup = props.group.trim()
   const friendlyLabel = getChannelGroupDisplayLabel(rawGroup, t)
-  const label = visible ? friendlyLabel : SENSITIVE_MASK
-  const showRawTooltip = visible && hasFriendlyChannelGroupLabel(rawGroup)
+  const showRawTooltip = hasFriendlyChannelGroupLabel(rawGroup)
 
   const badge = (
     <GroupBadge
       group={rawGroup}
-      label={label}
+      label={friendlyLabel}
       size={props.size ?? 'sm'}
       className={props.className}
     />
@@ -68,17 +82,15 @@ export function ChannelGroupBadge(props: ChannelGroupBadgeProps) {
   }
 
   return (
-    <TooltipProvider delay={200}>
-      <Tooltip>
-        <TooltipTrigger render={<span className='inline-flex min-w-0' />}>
-          {badge}
-        </TooltipTrigger>
-        <TooltipContent side='top'>
-          <span className='font-mono text-xs'>
-            {t('Group key: {{group}}', { group: rawGroup })}
-          </span>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Tooltip>
+      <TooltipTrigger render={<span className='inline-flex min-w-0' />}>
+        {badge}
+      </TooltipTrigger>
+      <TooltipContent side='top'>
+        <span className='font-mono text-xs'>
+          {t('Group key: {{group}}', { group: rawGroup })}
+        </span>
+      </TooltipContent>
+    </Tooltip>
   )
 }

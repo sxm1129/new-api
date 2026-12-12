@@ -21,6 +21,9 @@ import { getRouteApi } from '@tanstack/react-router'
 import {
   AlertTriangle,
   ArrowRight,
+  Eye,
+  EyeOff,
+  Loader2,
   Pencil,
   Plus,
   Power,
@@ -29,7 +32,7 @@ import {
   Search,
   TestTube,
 } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -93,6 +96,21 @@ import { useChannels } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
 const OTHER_VENDOR_KEY = '__other__'
+const SENSITIVE_MASK = '••••'
+
+function collectPoolGroups(channels: ModelRoutingChannel[]): string[] {
+  const unique = new Set<string>()
+  for (const channel of channels) {
+    for (const group of parseGroupsList(channel.group)) {
+      unique.add(group)
+    }
+  }
+  return [...unique].sort((a, b) => {
+    if (a === 'default') return -1
+    if (b === 'default') return 1
+    return a.localeCompare(b)
+  })
+}
 
 function getTierRoleBadgeConfig(
   role: ModelRoutingTierRole,
@@ -134,7 +152,8 @@ function RoutingChannelNode(props: {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const [busy, setBusy] = useState(false)
+  const [busyAction, setBusyAction] = useState<'toggle' | 'test' | null>(null)
+  const busy = busyAction !== null
   const node = props.node
   const isEnabled = node.status === CHANNEL_STATUS.ENABLED
   const roleBadge = getTierRoleBadgeConfig(
@@ -147,31 +166,47 @@ function RoutingChannelNode(props: {
   const rawSupplierTag = node.tag?.trim() ?? ''
   let supplierDisplay = t('Untagged')
   if (rawSupplierTag) {
-    supplierDisplay = props.sensitiveVisible ? rawSupplierTag : '••••'
+    supplierDisplay = props.sensitiveVisible ? rawSupplierTag : SENSITIVE_MASK
   }
 
   const handleToggle = async () => {
-    setBusy(true)
+    setBusyAction('toggle')
     try {
       await handleToggleChannelStatus(node.id, node.status, queryClient)
     } finally {
-      setBusy(false)
+      setBusyAction(null)
     }
   }
 
   const handleTest = async () => {
-    setBusy(true)
+    setBusyAction('test')
     try {
       await handleTestChannel(
         node.id,
-        { channelName: node.name, testModel: props.modelName },
+        {
+          channelName: props.sensitiveVisible ? node.name : SENSITIVE_MASK,
+          testModel: props.modelName,
+        },
         () => {
           void invalidateChannelQueries(queryClient)
         }
       )
     } finally {
-      setBusy(false)
+      setBusyAction(null)
     }
+  }
+
+  let toggleIcon = (
+    <Power className='text-success size-3.5' aria-hidden='true' />
+  )
+  if (busyAction === 'toggle') {
+    toggleIcon = (
+      <Loader2 className='h-3.5 w-3.5 animate-spin' aria-hidden='true' />
+    )
+  } else if (isEnabled) {
+    toggleIcon = (
+      <PowerOff className='text-muted-foreground size-3.5' aria-hidden='true' />
+    )
   }
 
   return (
@@ -193,102 +228,96 @@ function RoutingChannelNode(props: {
           />
           <Badge
             variant='outline'
-            className='h-5 max-w-[110px] truncate px-1.5 text-[11px] font-medium'
+            className='h-5 max-w-[110px] px-1.5 text-[11px] font-medium'
+            title={supplierDisplay}
           >
-            {supplierDisplay}
+            <span className='truncate'>{supplierDisplay}</span>
           </Badge>
           <button
             type='button'
             onClick={() => props.onEditChannel(node.id)}
             disabled={!props.canWrite}
             className='hover:text-primary max-w-[180px] truncate text-left font-medium transition-colors disabled:cursor-default disabled:hover:text-current'
-            title={props.sensitiveVisible ? node.name : '••••'}
+            title={props.sensitiveVisible ? node.name : SENSITIVE_MASK}
           >
-            {props.sensitiveVisible ? node.name : '••••'}
+            {props.sensitiveVisible ? node.name : SENSITIVE_MASK}
           </button>
         </div>
 
         <div className='flex shrink-0 items-center gap-0.5'>
           {props.canOperate && (
-            <TooltipProvider delay={150}>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type='button'
-                      variant='ghost'
-                      size='icon'
-                      className='size-6'
-                      disabled={busy}
-                      onClick={() => void handleTest()}
-                      aria-label={t('Test Model')}
-                    />
-                  }
-                >
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon'
+                    className='size-6'
+                    disabled={busy}
+                    aria-busy={busyAction === 'test'}
+                    onClick={() => void handleTest()}
+                    aria-label={t('Test Model')}
+                  />
+                }
+              >
+                {busyAction === 'test' ? (
+                  <Loader2
+                    className='h-3.5 w-3.5 animate-spin'
+                    aria-hidden='true'
+                  />
+                ) : (
                   <TestTube className='size-3.5' aria-hidden='true' />
-                </TooltipTrigger>
-                <TooltipContent side='top'>
-                  {t('Test {{model}} on this channel', {
-                    model: props.modelName,
-                  })}
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+                )}
+              </TooltipTrigger>
+              <TooltipContent side='top'>
+                {t('Test {{model}} on this channel', {
+                  model: props.modelName,
+                })}
+              </TooltipContent>
+            </Tooltip>
           )}
           {props.canOperate && (
-            <TooltipProvider delay={150}>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type='button'
-                      variant='ghost'
-                      size='icon'
-                      className='size-6'
-                      disabled={busy}
-                      onClick={() => void handleToggle()}
-                      aria-label={isEnabled ? t('Disable') : t('Enable')}
-                    />
-                  }
-                >
-                  {isEnabled ? (
-                    <PowerOff
-                      className='text-muted-foreground size-3.5'
-                      aria-hidden='true'
-                    />
-                  ) : (
-                    <Power
-                      className='text-success size-3.5'
-                      aria-hidden='true'
-                    />
-                  )}
-                </TooltipTrigger>
-                <TooltipContent side='top'>
-                  {isEnabled ? t('Disable') : t('Enable')}
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon'
+                    className='size-6'
+                    disabled={busy}
+                    aria-busy={busyAction === 'toggle'}
+                    onClick={() => void handleToggle()}
+                    aria-label={isEnabled ? t('Disable') : t('Enable')}
+                  />
+                }
+              >
+                {toggleIcon}
+              </TooltipTrigger>
+              <TooltipContent side='top'>
+                {isEnabled ? t('Disable') : t('Enable')}
+              </TooltipContent>
+            </Tooltip>
           )}
           {props.canWrite && (
-            <TooltipProvider delay={150}>
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type='button'
-                      variant='ghost'
-                      size='icon'
-                      className='size-6'
-                      onClick={() => props.onEditChannel(node.id)}
-                      aria-label={t('Edit')}
-                    />
-                  }
-                >
-                  <Pencil className='size-3.5' aria-hidden='true' />
-                </TooltipTrigger>
-                <TooltipContent side='top'>{t('Edit Channel')}</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon'
+                    className='size-6'
+                    onClick={() => props.onEditChannel(node.id)}
+                    aria-label={t('Edit')}
+                  />
+                }
+              >
+                <Pencil className='size-3.5' aria-hidden='true' />
+              </TooltipTrigger>
+              <TooltipContent side='top'>{t('Edit Channel')}</TooltipContent>
+            </Tooltip>
           )}
         </div>
       </div>
@@ -328,25 +357,23 @@ function RoutingChannelNode(props: {
       )}
 
       {!isEnabled && node.status_reason && (
-        <TooltipProvider delay={150}>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <div className='text-destructive flex items-center gap-1 text-[11px]' />
-              }
-            >
-              <AlertTriangle className='size-3 shrink-0' aria-hidden='true' />
-              <span className='max-w-[260px] truncate'>
-                {translateServerText(t, node.status_reason)}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side='bottom' className='max-w-xs'>
-              <p className='text-xs wrap-anywhere'>
-                {translateServerText(t, node.status_reason)}
-              </p>
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <div className='text-destructive flex items-center gap-1 text-[11px]' />
+            }
+          >
+            <AlertTriangle className='size-3 shrink-0' aria-hidden='true' />
+            <span className='max-w-[260px] truncate'>
+              {translateServerText(t, node.status_reason)}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side='bottom' className='max-w-xs'>
+            <p className='text-xs wrap-anywhere'>
+              {translateServerText(t, node.status_reason)}
+            </p>
+          </TooltipContent>
+        </Tooltip>
       )}
     </div>
   )
@@ -357,7 +384,8 @@ export function ModelRoutingView() {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const search = route.useSearch()
   const navigate = route.useNavigate()
-  const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
+  const { sensitiveVisible, setSensitiveVisible, setCurrentRow, setOpen } =
+    useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
 
   const canWrite = hasPermission(
@@ -371,18 +399,55 @@ export function ModelRoutingView() {
     ADMIN_PERMISSION_ACTIONS.OPERATE
   )
 
-  const [keywordInput, setKeywordInput] = useState(search.filter ?? '')
-  const [pendingKeyword, setPendingKeyword] = useState(search.filter ?? '')
+  const urlKeyword = search.filter?.trim() || search.model?.trim() || ''
+  const [keywordInput, setKeywordInput] = useState(urlKeyword)
+  const [pendingKeyword, setPendingKeyword] = useState(urlKeyword)
   const isComposingRef = useRef(false)
+  const lastSyncedKeywordRef = useRef(urlKeyword)
   const debouncedKeyword = useDebounce(pendingKeyword, 250)
-  const [groupFilter, setGroupFilter] = useState<string>(
-    search.group?.[0] ?? 'all'
-  )
-  const [statusFilter, setStatusFilter] = useState<string>(
-    search.status?.[0] ?? 'all'
-  )
+
+  const rawGroup = search.group?.[0]?.trim() ?? ''
+  const groupFilter = rawGroup && rawGroup !== 'all' ? rawGroup : 'all'
+  const rawStatus = search.status?.[0]
+  const statusFilter =
+    rawStatus === 'enabled' || rawStatus === 'disabled' ? rawStatus : 'all'
+  const rawType = search.type?.[0]
+  const parsedType = rawType && rawType !== 'all' ? Number(rawType) : Number.NaN
+  const typeFilter =
+    Number.isInteger(parsedType) && parsedType > 0 ? parsedType : undefined
   const selectedVendor = search.vendor ?? ''
   const singlePointOnly = Boolean(search.singlePointOnly)
+  const disabledOnly = Boolean(search.disabledOnly)
+
+  useEffect(() => {
+    if (urlKeyword === lastSyncedKeywordRef.current) {
+      return
+    }
+    lastSyncedKeywordRef.current = urlKeyword
+    if (!isComposingRef.current) {
+      setKeywordInput(urlKeyword)
+      setPendingKeyword(urlKeyword)
+    }
+  }, [urlKeyword])
+
+  useEffect(() => {
+    const normalized = debouncedKeyword.trim()
+    if (pendingKeyword.trim() !== normalized) {
+      return
+    }
+    if (normalized === lastSyncedKeywordRef.current) {
+      return
+    }
+    lastSyncedKeywordRef.current = normalized
+    void navigate({
+      search: (prev) => ({
+        ...prev,
+        filter: normalized || undefined,
+        model: undefined,
+      }),
+      replace: true,
+    })
+  }, [debouncedKeyword, pendingKeyword, navigate])
 
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
@@ -394,9 +459,18 @@ export function ModelRoutingView() {
       keyword: debouncedKeyword.trim() || undefined,
       group: groupFilter !== 'all' ? groupFilter : undefined,
       status: statusFilter !== 'all' ? statusFilter : undefined,
+      type: typeFilter,
       single_point_only: singlePointOnly || undefined,
+      disabled_only: disabledOnly || undefined,
     }),
-    [debouncedKeyword, groupFilter, statusFilter, singlePointOnly]
+    [
+      debouncedKeyword,
+      groupFilter,
+      statusFilter,
+      typeFilter,
+      singlePointOnly,
+      disabledOnly,
+    ]
   )
 
   const { data, isLoading, isFetching, refetch } = useQuery({
@@ -459,6 +533,9 @@ export function ModelRoutingView() {
   const updateRouteFilters = (patch: {
     vendor?: string
     singlePointOnly?: boolean
+    disabledOnly?: boolean
+    group?: string[] | undefined
+    status?: string[] | undefined
   }) => {
     void navigate({
       search: (prev) => ({
@@ -469,18 +546,71 @@ export function ModelRoutingView() {
     })
   }
 
-  const getModelHealthBadge = (enabledCount: number) => {
-    if (enabledCount === 0) {
+  const getModelHealthBadge = (item: ModelRoutingItem) => {
+    if (item.enabled_count === 0) {
       return { label: t('Unavailable'), variant: 'danger' as const }
     }
-    if (enabledCount === 1) {
+    if (item.single_point || item.enabled_count === 1) {
       return { label: t('Single-Point'), variant: 'warning' as const }
     }
     return {
-      label: t('{{count}} routes', { count: enabledCount }),
+      label: t('{{count}} routes', { count: item.enabled_count }),
       variant: 'success' as const,
     }
   }
+
+  const renderChannelChain = (
+    modelName: string,
+    channels: ModelRoutingChannel[]
+  ) => (
+    <div className='flex flex-wrap items-center gap-2'>
+      {channels.map((node, index) => {
+        const prev = index > 0 ? channels[index - 1] : null
+        const samePoolAsPrev =
+          prev != null &&
+          (prev.pool_id === undefined ||
+            node.pool_id === undefined ||
+            prev.pool_id === node.pool_id)
+        const sameTierAsPrev =
+          prev != null &&
+          samePoolAsPrev &&
+          prev.tier_rank > 0 &&
+          prev.tier_rank === node.tier_rank
+
+        return (
+          <div
+            key={`${modelName}-${node.id}`}
+            className='flex items-center gap-2'
+          >
+            {index > 0 && (
+              <span
+                className='text-muted-foreground inline-flex shrink-0 items-center'
+                title={
+                  sameTierAsPrev
+                    ? t('Same priority tier (weighted split)')
+                    : t('Failover to next priority tier')
+                }
+              >
+                {sameTierAsPrev ? (
+                  <Plus className='size-3.5' aria-hidden='true' />
+                ) : (
+                  <ArrowRight className='size-3.5' aria-hidden='true' />
+                )}
+              </span>
+            )}
+            <RoutingChannelNode
+              modelName={modelName}
+              node={node}
+              sensitiveVisible={sensitiveVisible}
+              canWrite={canWrite}
+              canOperate={canOperate}
+              onEditChannel={(id) => void handleEditChannel(id)}
+            />
+          </div>
+        )
+      })}
+    </div>
+  )
 
   let routingListContent: React.ReactNode
   if (isLoading) {
@@ -518,7 +648,28 @@ export function ModelRoutingView() {
       >
         {filteredItems.map((item: ModelRoutingItem) => {
           const provider = resolveModelProvider(item.model)
-          const healthBadge = getModelHealthBadge(item.enabled_count)
+          const healthBadge = getModelHealthBadge(item)
+          const enabledPoolMap = new Map<number, ModelRoutingChannel[]>()
+          const disabledChannels: ModelRoutingChannel[] = []
+
+          for (const ch of item.channels) {
+            if (
+              ch.status === CHANNEL_STATUS.ENABLED &&
+              typeof ch.pool_id === 'number' &&
+              ch.pool_id > 0
+            ) {
+              const list = enabledPoolMap.get(ch.pool_id)
+              if (list) {
+                list.push(ch)
+              } else {
+                enabledPoolMap.set(ch.pool_id, [ch])
+              }
+            } else {
+              disabledChannels.push(ch)
+            }
+          }
+          const hasMultiplePools =
+            groupFilter === 'all' && enabledPoolMap.size > 1
 
           return (
             <section
@@ -564,51 +715,66 @@ export function ModelRoutingView() {
                 </div>
               </div>
 
-              {/* Ordered routing chain */}
-              <div className='flex flex-wrap items-center gap-2'>
-                {item.channels.map((node, index) => {
-                  const prev = index > 0 ? item.channels[index - 1] : null
-                  const sameTierAsPrev =
-                    prev != null &&
-                    prev.tier_rank > 0 &&
-                    prev.tier_rank === node.tier_rank
-
-                  return (
-                    <div
-                      key={`${item.model}-${node.id}`}
-                      className='flex items-center gap-2'
-                    >
-                      {index > 0 && (
-                        <span
-                          className='text-muted-foreground inline-flex shrink-0 items-center'
-                          title={
-                            sameTierAsPrev
-                              ? t('Same priority tier (weighted split)')
-                              : t('Failover to next priority tier')
-                          }
+              {/* Ordered routing chain(s) */}
+              {hasMultiplePools ? (
+                <div className='space-y-2'>
+                  {[...enabledPoolMap.entries()].map(
+                    ([poolId, poolChannels]) => {
+                      const poolGroups = collectPoolGroups(poolChannels)
+                      return (
+                        <div
+                          key={`${item.model}-pool-${poolId}`}
+                          data-routing-pool={poolId}
+                          className='bg-muted/20 border-border/60 space-y-1.5 rounded-md border px-2.5 py-2'
                         >
-                          {sameTierAsPrev ? (
-                            <Plus className='size-3.5' aria-hidden='true' />
-                          ) : (
-                            <ArrowRight
-                              className='size-3.5'
-                              aria-hidden='true'
-                            />
+                          {poolGroups.length > 0 && (
+                            <div className='flex flex-wrap items-center gap-1'>
+                              {poolGroups.map((g) => (
+                                <ChannelGroupBadge
+                                  key={g}
+                                  group={g}
+                                  sensitiveVisible={sensitiveVisible}
+                                  size='sm'
+                                />
+                              ))}
+                            </div>
                           )}
-                        </span>
-                      )}
-                      <RoutingChannelNode
-                        modelName={item.model}
-                        node={node}
-                        sensitiveVisible={sensitiveVisible}
-                        canWrite={canWrite}
-                        canOperate={canOperate}
-                        onEditChannel={(id) => void handleEditChannel(id)}
+                          {renderChannelChain(item.model, poolChannels)}
+                        </div>
+                      )
+                    }
+                  )}
+                  {disabledChannels.length > 0 && (
+                    <div
+                      data-routing-pool='disabled'
+                      className='bg-muted/15 border-border/50 space-y-1.5 rounded-md border border-dashed px-2.5 py-2'
+                    >
+                      <StatusBadge
+                        label={t('Disabled')}
+                        variant='neutral'
+                        size='sm'
+                        copyable={false}
+                        showDot={false}
                       />
+                      <div className='flex flex-wrap items-center gap-2'>
+                        {disabledChannels.map((node) => (
+                          <RoutingChannelNode
+                            key={`${item.model}-${node.id}`}
+                            modelName={item.model}
+                            node={node}
+                            sensitiveVisible={sensitiveVisible}
+                            canWrite={canWrite}
+                            canOperate={canOperate}
+                            onEditChannel={(id) => void handleEditChannel(id)}
+                          />
+                        ))}
+                      </div>
                     </div>
-                  )
-                })}
-              </div>
+                  )}
+                </div>
+              ) : (
+                renderChannelChain(item.model, item.channels)
+              )}
             </section>
           )
         })}
@@ -620,247 +786,350 @@ export function ModelRoutingView() {
     (vendor) => vendor.key === selectedVendor
   )
 
+  const groupSelectItems = useMemo(() => {
+    const groups = groupsData?.data ?? []
+    const items = [
+      { value: 'all', label: t('All Groups') },
+      ...groups.map((g) => ({
+        value: g,
+        label: sensitiveVisible
+          ? getChannelGroupFilterOptionLabel(g, t)
+          : SENSITIVE_MASK,
+      })),
+    ]
+    if (groupFilter !== 'all' && !groups.includes(groupFilter)) {
+      items.push({
+        value: groupFilter,
+        label: sensitiveVisible
+          ? getChannelGroupFilterOptionLabel(groupFilter, t)
+          : SENSITIVE_MASK,
+      })
+    }
+    return items
+  }, [groupsData, groupFilter, sensitiveVisible, t])
+
+  const statusSelectItems = useMemo(
+    () => [
+      { value: 'all', label: t('All Status') },
+      { value: 'enabled', label: t('Enabled') },
+      { value: 'disabled', label: t('Disabled') },
+    ],
+    [t]
+  )
+
   return (
-    <div className='flex h-full min-h-0 flex-1 flex-col gap-3'>
-      {/* Health summary strip */}
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button
-          type='button'
-          variant={
-            !singlePointOnly && statusFilter === 'all' ? 'secondary' : 'outline'
-          }
-          size='sm'
-          className='h-8 gap-1.5 text-xs'
-          onClick={() => {
-            setStatusFilter('all')
-            updateRouteFilters({ singlePointOnly: false })
-          }}
-        >
-          <span>{t('Total Models')}</span>
-          <Badge variant='outline' className='h-5 px-1.5 tabular-nums'>
-            {formatNumber(summary?.total_models ?? 0, locale)}
-          </Badge>
-        </Button>
-
-        <Button
-          type='button'
-          variant={
-            !singlePointOnly && statusFilter === 'enabled'
-              ? 'secondary'
-              : 'outline'
-          }
-          size='sm'
-          className='h-8 gap-1.5 text-xs'
-          onClick={() => {
-            setStatusFilter('enabled')
-            updateRouteFilters({ singlePointOnly: false })
-          }}
-        >
-          <span>{t('Available')}</span>
-          <Badge
-            variant='outline'
-            className='text-success h-5 px-1.5 tabular-nums'
-          >
-            {formatNumber(summary?.active_models ?? 0, locale)}
-          </Badge>
-        </Button>
-
-        <Button
-          type='button'
-          variant={singlePointOnly ? 'secondary' : 'outline'}
-          size='sm'
-          className='h-8 gap-1.5 text-xs'
-          onClick={() => {
-            const nextSinglePoint = !singlePointOnly
-            if (nextSinglePoint && statusFilter === 'disabled') {
-              setStatusFilter('all')
-            }
-            updateRouteFilters({ singlePointOnly: nextSinglePoint })
-          }}
-        >
-          <AlertTriangle
-            className='size-3.5 text-amber-500'
-            aria-hidden='true'
-          />
-          <span>{t('Single-Point')}</span>
-          <Badge variant='outline' className='h-5 px-1.5 tabular-nums'>
-            {formatNumber(summary?.single_point_models ?? 0, locale)}
-          </Badge>
-        </Button>
-
-        {((summary?.disabled_only_models ?? 0) > 0 ||
-          statusFilter === 'disabled') && (
+    <TooltipProvider delay={200}>
+      <div className='flex h-full min-h-0 flex-1 flex-col gap-3'>
+        {/* Health summary strip */}
+        <div className='flex flex-wrap items-center gap-2'>
           <Button
             type='button'
             variant={
-              !singlePointOnly && statusFilter === 'disabled'
+              !singlePointOnly && !disabledOnly && statusFilter === 'all'
                 ? 'secondary'
                 : 'outline'
             }
             size='sm'
             className='h-8 gap-1.5 text-xs'
             onClick={() => {
-              setStatusFilter('disabled')
-              updateRouteFilters({ singlePointOnly: false })
+              updateRouteFilters({
+                status: undefined,
+                singlePointOnly: false,
+                disabledOnly: false,
+              })
             }}
           >
-            <span>{t('Unavailable')}</span>
-            <Badge
-              variant='outline'
-              className='text-destructive h-5 px-1.5 tabular-nums'
-            >
-              {formatNumber(summary?.disabled_only_models ?? 0, locale)}
+            <span>{t('Total Models')}</span>
+            <Badge variant='outline' className='h-5 px-1.5 tabular-nums'>
+              {formatNumber(summary?.total_models ?? 0, locale)}
             </Badge>
           </Button>
-        )}
-      </div>
 
-      {/* Filter toolbar */}
-      <div className='flex flex-wrap items-center gap-2'>
-        <div className='relative min-w-[220px] flex-1 sm:max-w-xs'>
-          <Search
-            className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2'
-            aria-hidden='true'
-          />
-          <Input
-            value={keywordInput}
-            onChange={(e) => {
-              const next = e.target.value
-              setKeywordInput(next)
-              if (!isComposingRef.current) {
-                setPendingKeyword(next)
-              }
-            }}
-            onCompositionStart={() => {
-              isComposingRef.current = true
-            }}
-            onCompositionEnd={(e) => {
-              isComposingRef.current = false
-              const next = e.currentTarget.value
-              setKeywordInput(next)
-              setPendingKeyword(next)
-            }}
-            placeholder={t('Filter by model, supplier, or channel...')}
-            className='h-8 pl-8 text-xs'
-          />
-        </div>
-
-        <Select
-          value={groupFilter}
-          onValueChange={(value) => setGroupFilter(value ?? 'all')}
-        >
-          <SelectTrigger className='h-8 w-[170px] text-xs'>
-            <SelectValue placeholder={t('All Groups')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value='all'>{t('All Groups')}</SelectItem>
-            {(groupsData?.data ?? []).map((g) => (
-              <SelectItem key={g} value={g}>
-                {sensitiveVisible
-                  ? getChannelGroupFilterOptionLabel(g, t)
-                  : '••••'}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select
-          value={statusFilter}
-          onValueChange={(value) => {
-            const nextStatus = value ?? 'all'
-            setStatusFilter(nextStatus)
-            if (nextStatus === 'disabled' && singlePointOnly) {
-              updateRouteFilters({ singlePointOnly: false })
-            }
-          }}
-        >
-          <SelectTrigger className='h-8 w-[130px] text-xs'>
-            <SelectValue placeholder={t('Status')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value='all'>{t('All Status')}</SelectItem>
-            <SelectItem value='enabled'>{t('Enabled')}</SelectItem>
-            <SelectItem value='disabled'>{t('Disabled')}</SelectItem>
-          </SelectContent>
-        </Select>
-
-        <Button
-          type='button'
-          variant='ghost'
-          size='icon'
-          className='size-8'
-          onClick={() => void refetch()}
-          aria-label={t('Refresh')}
-          aria-busy={isFetching}
-        >
-          <RefreshCw
-            className={cn('size-4', isFetching && 'animate-spin')}
-            aria-hidden='true'
-          />
-        </Button>
-      </div>
-
-      {/* Model vendor horizontal pills */}
-      {(vendorStats.length > 1 || Boolean(selectedVendor)) && (
-        <div className='flex flex-wrap items-center gap-1.5'>
           <Button
             type='button'
-            variant={!selectedVendor ? 'secondary' : 'outline'}
+            variant={
+              !singlePointOnly && !disabledOnly && statusFilter === 'enabled'
+                ? 'secondary'
+                : 'outline'
+            }
             size='sm'
-            className='h-7 px-2.5 text-xs'
-            onClick={() => updateRouteFilters({ vendor: '' })}
+            className='h-8 gap-1.5 text-xs'
+            onClick={() => {
+              updateRouteFilters({
+                status: ['enabled'],
+                singlePointOnly: false,
+                disabledOnly: false,
+              })
+            }}
           >
-            {t('All Vendors')} ({formatNumber(allItems.length, locale)})
+            <span>{t('Available')}</span>
+            <Badge
+              variant='outline'
+              className='text-success h-5 px-1.5 tabular-nums'
+            >
+              {formatNumber(summary?.active_models ?? 0, locale)}
+            </Badge>
           </Button>
-          {vendorStats.map((vendor) => (
+
+          <Button
+            type='button'
+            variant={singlePointOnly ? 'secondary' : 'outline'}
+            size='sm'
+            className='h-8 gap-1.5 text-xs'
+            onClick={() => {
+              const nextSinglePoint = !singlePointOnly
+              updateRouteFilters(
+                nextSinglePoint
+                  ? {
+                      singlePointOnly: true,
+                      disabledOnly: false,
+                      status: undefined,
+                    }
+                  : { singlePointOnly: false }
+              )
+            }}
+          >
+            <AlertTriangle
+              className='size-3.5 text-amber-500'
+              aria-hidden='true'
+            />
+            <span>{t('Single-Point')}</span>
+            <Badge variant='outline' className='h-5 px-1.5 tabular-nums'>
+              {formatNumber(summary?.single_point_models ?? 0, locale)}
+            </Badge>
+          </Button>
+
+          {((summary?.disabled_only_models ?? 0) > 0 || disabledOnly) && (
             <Button
-              key={vendor.key}
               type='button'
-              variant={selectedVendor === vendor.key ? 'secondary' : 'outline'}
+              variant={disabledOnly ? 'secondary' : 'outline'}
               size='sm'
-              className='h-7 gap-1.5 px-2.5 text-xs'
-              onClick={() =>
-                updateRouteFilters({
-                  vendor: selectedVendor === vendor.key ? '' : vendor.key,
-                })
-              }
+              className='h-8 gap-1.5 text-xs'
+              onClick={() => {
+                const nextDisabledOnly = !disabledOnly
+                updateRouteFilters(
+                  nextDisabledOnly
+                    ? {
+                        disabledOnly: true,
+                        singlePointOnly: false,
+                        status: undefined,
+                      }
+                    : { disabledOnly: false }
+                )
+              }}
             >
-              {vendor.icon && (
-                <span className='inline-flex shrink-0' aria-hidden='true'>
-                  {getLobeIcon(vendor.icon, 14)}
-                </span>
-              )}
-              <span>{vendor.label}</span>
-              <span className='text-muted-foreground tabular-nums'>
-                {formatNumber(vendor.count, locale)}
-              </span>
-            </Button>
-          ))}
-          {selectedVendor && !hasSelectedVendorInStats && (
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 gap-1.5 px-2.5 text-xs'
-              onClick={() => updateRouteFilters({ vendor: '' })}
-            >
-              <span>
-                {selectedVendor === OTHER_VENDOR_KEY
-                  ? t('Other')
-                  : selectedVendor}
-              </span>
-              <span className='text-muted-foreground tabular-nums'>
-                {formatNumber(0, locale)}
-              </span>
+              <span>{t('Unavailable')}</span>
+              <Badge
+                variant='outline'
+                className='text-destructive h-5 px-1.5 tabular-nums'
+              >
+                {formatNumber(summary?.disabled_only_models ?? 0, locale)}
+              </Badge>
             </Button>
           )}
         </div>
-      )}
 
-      {/* Model routing cards */}
-      <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
-        {routingListContent}
+        {/* Filter toolbar */}
+        <div className='flex flex-wrap items-center gap-2'>
+          <div className='relative min-w-[220px] flex-1 sm:max-w-xs'>
+            <Search
+              className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2'
+              aria-hidden='true'
+            />
+            <Input
+              value={keywordInput}
+              onChange={(e) => {
+                const next = e.target.value
+                setKeywordInput(next)
+                if (!isComposingRef.current) {
+                  setPendingKeyword(next)
+                }
+              }}
+              onCompositionStart={() => {
+                isComposingRef.current = true
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false
+                const next = e.currentTarget.value
+                setKeywordInput(next)
+                setPendingKeyword(next)
+              }}
+              placeholder={t('Filter by model, supplier, or channel...')}
+              className='h-8 pl-8 text-xs'
+            />
+          </div>
+
+          <Select
+            value={groupFilter}
+            items={groupSelectItems}
+            onValueChange={(value) => {
+              const nextGroup = value ?? 'all'
+              updateRouteFilters({
+                group: nextGroup !== 'all' ? [nextGroup] : undefined,
+              })
+            }}
+          >
+            <SelectTrigger className='h-8 w-[170px] text-xs'>
+              <SelectValue placeholder={t('All Groups')} />
+            </SelectTrigger>
+            <SelectContent>
+              {groupSelectItems.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={statusFilter}
+            items={statusSelectItems}
+            onValueChange={(value) => {
+              const nextStatus = value ?? 'all'
+              if (nextStatus === 'disabled') {
+                updateRouteFilters({
+                  status: ['disabled'],
+                  singlePointOnly: false,
+                  disabledOnly: false,
+                })
+                return
+              }
+              if (nextStatus === 'enabled') {
+                updateRouteFilters({
+                  status: ['enabled'],
+                  disabledOnly: false,
+                })
+                return
+              }
+              updateRouteFilters({ status: undefined })
+            }}
+          >
+            <SelectTrigger className='h-8 w-[130px] text-xs'>
+              <SelectValue placeholder={t('Status')} />
+            </SelectTrigger>
+            <SelectContent>
+              {statusSelectItems.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon'
+                  onClick={() => setSensitiveVisible(!sensitiveVisible)}
+                  aria-label={sensitiveVisible ? t('Hide') : t('Show')}
+                  className='text-muted-foreground hover:text-foreground size-8'
+                />
+              }
+            >
+              {sensitiveVisible ? (
+                <Eye className='size-4' aria-hidden='true' />
+              ) : (
+                <EyeOff className='size-4' aria-hidden='true' />
+              )}
+            </TooltipTrigger>
+            <TooltipContent>
+              {sensitiveVisible ? t('Hide') : t('Show')}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon'
+                  className='text-muted-foreground hover:text-foreground size-8'
+                  onClick={() => void refetch()}
+                  aria-label={t('Refresh')}
+                  aria-busy={isFetching}
+                />
+              }
+            >
+              <RefreshCw
+                className={cn('size-4', isFetching && 'animate-spin')}
+                aria-hidden='true'
+              />
+            </TooltipTrigger>
+            <TooltipContent>{t('Refresh')}</TooltipContent>
+          </Tooltip>
+        </div>
+
+        {/* Model vendor horizontal pills */}
+        {(vendorStats.length > 1 || Boolean(selectedVendor)) && (
+          <div
+            data-slot='vendor-filter-bar'
+            className='flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1 md:flex-wrap md:overflow-visible md:pb-0'
+          >
+            <Button
+              type='button'
+              variant={!selectedVendor ? 'secondary' : 'outline'}
+              size='sm'
+              className='h-7 shrink-0 px-2.5 text-xs'
+              onClick={() => updateRouteFilters({ vendor: '' })}
+            >
+              {t('All Vendors')} ({formatNumber(allItems.length, locale)})
+            </Button>
+            {vendorStats.map((vendor) => (
+              <Button
+                key={vendor.key}
+                type='button'
+                variant={
+                  selectedVendor === vendor.key ? 'secondary' : 'outline'
+                }
+                size='sm'
+                className='h-7 shrink-0 gap-1.5 px-2.5 text-xs'
+                onClick={() =>
+                  updateRouteFilters({
+                    vendor: selectedVendor === vendor.key ? '' : vendor.key,
+                  })
+                }
+              >
+                {vendor.icon && (
+                  <span className='inline-flex shrink-0' aria-hidden='true'>
+                    {getLobeIcon(vendor.icon, 14)}
+                  </span>
+                )}
+                <span>{vendor.label}</span>
+                <span className='text-muted-foreground tabular-nums'>
+                  {formatNumber(vendor.count, locale)}
+                </span>
+              </Button>
+            ))}
+            {selectedVendor && !hasSelectedVendorInStats && (
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 shrink-0 gap-1.5 px-2.5 text-xs'
+                onClick={() => updateRouteFilters({ vendor: '' })}
+              >
+                <span>
+                  {selectedVendor === OTHER_VENDOR_KEY
+                    ? t('Other')
+                    : selectedVendor}
+                </span>
+                <span className='text-muted-foreground tabular-nums'>
+                  {formatNumber(0, locale)}
+                </span>
+              </Button>
+            )}
+          </div>
+        )}
+
+        {/* Model routing cards */}
+        <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
+          {routingListContent}
+        </div>
       </div>
-    </div>
+    </TooltipProvider>
   )
 }

@@ -40,6 +40,7 @@ const (
 	internalTTSBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
 	internalSTTDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
 	maxPluginTTSBillableChars        = 10_000_000
+	maxPluginSTTDurationSeconds      = 86400
 )
 
 func stripInternalBillingHeaders(header http.Header) {
@@ -68,7 +69,7 @@ func consumePluginBillingHeader(c *gin.Context, info *relaycommon.RelayInfo, nam
 		}
 		return true
 	case strings.EqualFold(trimmedName, internalSTTDurationSecondsHeader):
-		if secs, err := strconv.ParseFloat(trimmedValue, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+		if secs, err := strconv.ParseFloat(trimmedValue, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 && secs <= maxPluginSTTDurationSeconds {
 			if info != nil {
 				info.PluginSTTDurationSeconds = secs
 			}
@@ -103,6 +104,96 @@ func canonicalOriginHost(u *url.URL) string {
 	return net.JoinHostPort(host, port)
 }
 
+func httpOriginCheckURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(strings.ToLower(trimmed), "wss://"):
+		return "https://" + trimmed[len("wss://"):]
+	case strings.HasPrefix(strings.ToLower(trimmed), "ws://"):
+		return "http://" + trimmed[len("ws://"):]
+	default:
+		return trimmed
+	}
+}
+
+func (a *Adaptor) isCredentialTargetAllowed(targetURL, baseURL string) bool {
+	if sameOrigin(targetURL, baseURL) {
+		return true
+	}
+	if a.plugin == nil || len(a.plugin.Meta.AllowedHosts) == 0 {
+		return false
+	}
+	return jsplugin.ValidateServiceURL(targetURL, a.plugin.Meta.AllowedHosts) == nil
+}
+
+func ssrfProtectedDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		fetchSetting := system_setting.GetFetchSetting()
+		if !fetchSetting.EnableSSRFProtection {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		protection, err := common2.NewSSRFProtectionFromFetchSetting(
+			fetchSetting.AllowPrivateIp,
+			fetchSetting.DomainFilterMode,
+			fetchSetting.IpFilterMode,
+			fetchSetting.DomainList,
+			fetchSetting.IpList,
+			fetchSetting.AllowedPorts,
+			fetchSetting.ApplyIPFilterForDomain,
+		)
+		if err != nil {
+			return nil, err
+		}
+		host, portText, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %s: %w", addr, err)
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port: %s", portText)
+		}
+		if err := protection.ValidateNetworkTarget(host, port); err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
+		}
+		if !protection.ApplyIPFilterForDomain {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("DNS resolution failed for %s: %v", host, err)
+		}
+		var candidateIPs []net.IP
+		for _, ipAddr := range resolved {
+			ip := ipAddr.IP
+			if ip == nil {
+				continue
+			}
+			if (network == "tcp4" && ip.To4() == nil) || (network == "tcp6" && ip.To4() != nil) {
+				continue
+			}
+			if err := protection.ValidateResolvedIP(host, ip); err != nil {
+				return nil, err
+			}
+			candidateIPs = append(candidateIPs, ip)
+		}
+		var lastDialErr error
+		for _, ip := range candidateIPs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastDialErr = dialErr
+		}
+		if lastDialErr != nil {
+			return nil, lastDialErr
+		}
+		return nil, fmt.Errorf("DNS resolution for %s returned no usable IP addresses", host)
+	}
+}
+
 func newCrossOriginSSRFClient(req *http.Request, tlsInsecureSkipVerify bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
@@ -113,71 +204,7 @@ func newCrossOriginSSRFClient(req *http.Request, tlsInsecureSkipVerify bool) *ht
 	if envProxy, err := http.ProxyFromEnvironment(req); err == nil && envProxy != nil {
 		proxyFunc = http.ProxyURL(envProxy)
 	} else {
-		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			fetchSetting := system_setting.GetFetchSetting()
-			if !fetchSetting.EnableSSRFProtection {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			protection, err := common2.NewSSRFProtectionFromFetchSetting(
-				fetchSetting.AllowPrivateIp,
-				fetchSetting.DomainFilterMode,
-				fetchSetting.IpFilterMode,
-				fetchSetting.DomainList,
-				fetchSetting.IpList,
-				fetchSetting.AllowedPorts,
-				fetchSetting.ApplyIPFilterForDomain,
-			)
-			if err != nil {
-				return nil, err
-			}
-			host, portText, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid dial address %s: %w", addr, err)
-			}
-			port, err := strconv.Atoi(portText)
-			if err != nil {
-				return nil, fmt.Errorf("invalid port: %s", portText)
-			}
-			if err := protection.ValidateNetworkTarget(host, port); err != nil {
-				return nil, err
-			}
-			if ip := net.ParseIP(host); ip != nil {
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
-			}
-			if !protection.ApplyIPFilterForDomain {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("DNS resolution failed for %s: %v", host, err)
-			}
-			var candidateIPs []net.IP
-			for _, ipAddr := range resolved {
-				ip := ipAddr.IP
-				if ip == nil {
-					continue
-				}
-				if (network == "tcp4" && ip.To4() == nil) || (network == "tcp6" && ip.To4() != nil) {
-					continue
-				}
-				if err := protection.ValidateResolvedIP(host, ip); err != nil {
-					return nil, err
-				}
-				candidateIPs = append(candidateIPs, ip)
-			}
-			var lastDialErr error
-			for _, ip := range candidateIPs {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portText))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastDialErr = dialErr
-			}
-			if lastDialErr != nil {
-				return nil, lastDialErr
-			}
-			return nil, fmt.Errorf("DNS resolution for %s returned no usable IP addresses", host)
-		}
+		dialContext = ssrfProtectedDialContext(dialer)
 	}
 	transport := &http.Transport{
 		DisableKeepAlives: true,
@@ -235,6 +262,10 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 		if rejected && !renewed {
 			renewed = true
 			if a.renew(c, info) == nil {
+				if info != nil {
+					info.PluginTTSBillableChars = 0
+					info.PluginSTTDurationSeconds = 0
+				}
 				outcome.close()
 				continue
 			}
@@ -304,9 +335,19 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
-	requestURL, err := a.GetRequestURL(info)
-	if err != nil {
-		return nil, fmt.Errorf("get request url failed: %w", err)
+	crossOrigin := step.URL != "" && !sameOrigin(step.URL, info.ChannelBaseUrl)
+	allowCredentials := !crossOrigin || a.isCredentialTargetAllowed(step.URL, info.ChannelBaseUrl)
+	var requestURL string
+	var err error
+	if allowCredentials {
+		requestURL, err = a.GetRequestURL(info)
+		if err != nil {
+			return nil, fmt.Errorf("get request url failed: %w", err)
+		}
+	} else {
+		// Cross-origin URL outside meta.allowedHosts (e.g. pre-signed third-party
+		// object download): never attach route-template auth query or credential query.
+		requestURL = step.URL
 	}
 	// The request sender closes the body, so a request without one gets an
 	// empty body.
@@ -318,24 +359,30 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	headers := req.Header
-	if err = a.SetupRequestHeader(c, &headers, info); err != nil {
-		return nil, fmt.Errorf("setup request header failed: %w", err)
-	}
-	if body == nil {
-		req.Header.Del("Content-Type")
+	if allowCredentials {
+		headers := req.Header
+		if err = a.SetupRequestHeader(c, &headers, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		if body == nil {
+			req.Header.Del("Content-Type")
+		}
+	} else if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if err = a.applyStepHeaders(req.Header, step.Headers); err != nil {
 		return nil, err
 	}
-	if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
-		return nil, err
+	if allowCredentials {
+		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
+			return nil, err
+		}
 	}
 	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
 		return nil, fmt.Errorf("sign request failed: %w", err)
 	}
 	var resp *http.Response
-	if step.URL != "" && !sameOrigin(requestURL, info.ChannelBaseUrl) {
+	if crossOrigin {
 		resp, err = a.doCrossOriginStepRequest(c, req, info)
 		if err != nil {
 			return nil, err
@@ -359,15 +406,20 @@ func (a *Adaptor) doCrossOriginStepRequest(c *gin.Context, req *http.Request, in
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
-	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
-		return channel.DoRequest(c, req, info)
-	}
-	client := service.GetSSRFProtectedHTTPClient()
 	var relayClient http.Client
-	if client != nil && !info.ChannelSetting.TLSInsecureSkipVerify {
-		relayClient = *client
+	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
+		proxiedClient, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+		if err != nil {
+			return nil, types.NewError(fmt.Errorf("new proxy http client failed: %w", err), types.ErrorCodeDoRequestFailed)
+		}
+		relayClient = *proxiedClient
 	} else {
-		relayClient = *newCrossOriginSSRFClient(req, info.ChannelSetting.TLSInsecureSkipVerify)
+		client := service.GetSSRFProtectedHTTPClient()
+		if client != nil && !info.ChannelSetting.TLSInsecureSkipVerify {
+			relayClient = *client
+		} else {
+			relayClient = *newCrossOriginSSRFClient(req, info.ChannelSetting.TLSInsecureSkipVerify)
+		}
 	}
 	relayClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -402,6 +454,7 @@ func (a *Adaptor) doCrossOriginStepRequest(c *gin.Context, req *http.Request, in
 // useTarget sends the next request to path or target, or to the route's
 // address when both are empty.
 func (a *Adaptor) useTarget(path, target string) {
+	a.overrideURL = target
 	if target != "" {
 		a.Adaptor.UseUpstreamURL(target)
 		return
@@ -544,31 +597,64 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
-	requestURL, err := a.GetRequestURL(info)
-	if err != nil {
-		return nil, fmt.Errorf("get request url failed: %w", err)
+	checkURL := httpOriginCheckURL(request.URL)
+	crossOrigin := request.URL != "" && !sameOrigin(checkURL, info.ChannelBaseUrl)
+	allowCredentials := !crossOrigin || a.isCredentialTargetAllowed(checkURL, info.ChannelBaseUrl)
+	if crossOrigin {
+		if err := service.ValidateSSRFProtectedFetchURL(checkURL); err != nil {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("plugin cross-origin WebSocket request blocked: %w", err),
+				types.ErrorCodeDoRequestFailed,
+				http.StatusForbidden,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	}
+	var requestURL string
+	var err error
+	if allowCredentials {
+		requestURL, err = a.GetRequestURL(info)
+		if err != nil {
+			return nil, fmt.Errorf("get request url failed: %w", err)
+		}
+	} else {
+		requestURL = request.URL
 	}
 	target, err := url.Parse(requestURL)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	header := http.Header{}
-	if err = a.SetupRequestHeader(c, &header, info); err != nil {
-		return nil, fmt.Errorf("setup request header failed: %w", err)
+	if allowCredentials {
+		if err = a.SetupRequestHeader(c, &header, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		header.Del("Content-Type")
 	}
-	header.Del("Content-Type")
 	if err = a.applyStepHeaders(header, request.Headers); err != nil {
 		return nil, err
 	}
-	overrides, err := channel.ResolveHeaderOverride(info, c)
-	if err != nil {
-		return nil, err
-	}
-	for name, value := range overrides {
-		header.Set(name, value)
+	if allowCredentials {
+		overrides, err := channel.ResolveHeaderOverride(info, c)
+		if err != nil {
+			return nil, err
+		}
+		for name, value := range overrides {
+			header.Set(name, value)
+		}
 	}
 	if err = a.sign(c.Request.Context(), info, http.MethodGet, target, header); err != nil {
 		return nil, fmt.Errorf("sign request failed: %w", err)
+	}
+	if crossOrigin {
+		if err := service.ValidateSSRFProtectedFetchURL(httpOriginCheckURL(target.String())); err != nil {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("plugin cross-origin WebSocket request blocked: %w", err),
+				types.ErrorCodeDoRequestFailed,
+				http.StatusForbidden,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
 	}
 	switch target.Scheme {
 	case "https":
@@ -583,15 +669,24 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	dialer := *websocket.DefaultDialer
 	dialer.Subprotocols = request.Protocols
 	dialer.HandshakeTimeout = 30 * time.Second
-	if info.ChannelSetting.Proxy != "" {
+	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
 		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
+	} else if crossOrigin {
+		probeReq, _ := http.NewRequest(http.MethodGet, httpOriginCheckURL(target.String()), nil)
+		envProxy, proxyErr := http.ProxyFromEnvironment(probeReq)
+		if proxyErr != nil || envProxy == nil {
+			dialer.NetDialContext = ssrfProtectedDialContext(&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			})
+		}
 	}
-	if info.ChannelSetting.TLSInsecureSkipVerify {
-		dialer.TLSClientConfig = common2.InsecureTLSConfig
+	if info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify {
+		dialer.TLSClientConfig = common2.InsecureTLSConfig.Clone()
 	}
 	session, resp, err := dialer.DialContext(c.Request.Context(), target.String(), header)
 	if err != nil {

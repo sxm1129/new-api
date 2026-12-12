@@ -31,6 +31,7 @@ type ModelRoutingChannel struct {
 	TierRank       int     `json:"tier_rank"`
 	TierRole       string  `json:"tier_role"`
 	EstimatedShare float64 `json:"estimated_share"`
+	PoolId         int     `json:"pool_id"`
 }
 
 type ModelRoutingItem struct {
@@ -38,6 +39,7 @@ type ModelRoutingItem struct {
 	EnabledCount      int                   `json:"enabled_count"`
 	TotalCount        int                   `json:"total_count"`
 	MinCostMultiplier float64               `json:"min_cost_multiplier"`
+	SinglePoint       bool                  `json:"single_point"`
 	Groups            []string              `json:"groups"`
 	Channels          []ModelRoutingChannel `json:"channels"`
 }
@@ -188,53 +190,71 @@ func assignRoutingTiersForPool(channels []ModelRoutingChannel, indices []int, st
 	}
 }
 
-func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupScoped bool) {
+func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupScoped bool) bool {
 	enabledIdx := make([]int, 0, len(channels))
 	for i := range channels {
 		if channels[i].Status != common.ChannelStatusEnabled {
 			channels[i].TierRank = 0
 			channels[i].TierRole = "disabled"
 			channels[i].EstimatedShare = 0
+			channels[i].PoolId = 0
 			continue
 		}
 		enabledIdx = append(enabledIdx, i)
 	}
 
-	if groupScoped || len(enabledIdx) <= 1 {
-		if len(enabledIdx) > 0 {
+	singlePoint := false
+	if len(enabledIdx) > 0 {
+		var pools [][]int
+		if groupScoped || len(enabledIdx) <= 1 {
 			assignRoutingTiersForPool(channels, enabledIdx, strategy)
-		}
-	} else {
-		// When viewing all groups, partition enabled channels into connected
-		// components by shared group so disjoint-group channels do not collapse
-		// into misleading cross-group primary/backup tiers.
-		groupSets := make([]map[string]struct{}, len(enabledIdx))
-		for i, chIdx := range enabledIdx {
-			groupSets[i] = splitRoutingChannelGroups(channels[chIdx].Group)
-		}
-		visited := make([]bool, len(enabledIdx))
-		for start := range enabledIdx {
-			if visited[start] {
-				continue
+			pools = [][]int{enabledIdx}
+		} else {
+			// When viewing all groups, partition enabled channels into connected
+			// components by shared group so disjoint-group channels do not collapse
+			// into misleading cross-group primary/backup tiers.
+			groupSets := make([]map[string]struct{}, len(enabledIdx))
+			for i, chIdx := range enabledIdx {
+				groupSets[i] = splitRoutingChannelGroups(channels[chIdx].Group)
 			}
-			visited[start] = true
-			queue := []int{start}
-			comp := make([]int, 0, 4)
-			for len(queue) > 0 {
-				cur := queue[0]
-				queue = queue[1:]
-				comp = append(comp, enabledIdx[cur])
-				for next := range enabledIdx {
-					if visited[next] {
-						continue
-					}
-					if channelGroupsOverlap(groupSets[cur], groupSets[next]) {
-						visited[next] = true
-						queue = append(queue, next)
+			visited := make([]bool, len(enabledIdx))
+			for start := range enabledIdx {
+				if visited[start] {
+					continue
+				}
+				visited[start] = true
+				queue := []int{start}
+				comp := make([]int, 0, 4)
+				for len(queue) > 0 {
+					cur := queue[0]
+					queue = queue[1:]
+					comp = append(comp, enabledIdx[cur])
+					for next := range enabledIdx {
+						if visited[next] {
+							continue
+						}
+						if channelGroupsOverlap(groupSets[cur], groupSets[next]) {
+							visited[next] = true
+							queue = append(queue, next)
+						}
 					}
 				}
+				assignRoutingTiersForPool(channels, comp, strategy)
+				pools = append(pools, comp)
 			}
-			assignRoutingTiersForPool(channels, comp, strategy)
+			slices.SortFunc(pools, func(a, b []int) int {
+				return compareRoutingChannelsByStrategy(channels[a[0]], channels[b[0]], strategy)
+			})
+		}
+
+		for poolIdx, comp := range pools {
+			poolID := poolIdx + 1
+			if len(comp) == 1 {
+				singlePoint = true
+			}
+			for _, chIdx := range comp {
+				channels[chIdx].PoolId = poolID
+			}
 		}
 	}
 
@@ -248,12 +268,16 @@ func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupSc
 			return 1
 		}
 		if aEnabled {
+			if c := cmp.Compare(a.PoolId, b.PoolId); c != 0 {
+				return c
+			}
 			if c := cmp.Compare(a.TierRank, b.TierRank); c != 0 {
 				return c
 			}
 		}
 		return compareRoutingChannelsByStrategy(a, b, strategy)
 	})
+	return singlePoint
 }
 
 func GetChannelModelRouting(c *gin.Context) {
@@ -262,6 +286,7 @@ func GetChannelModelRouting(c *gin.Context) {
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
 	statusFilter := parseStatusFilter(c.Query("status"))
 	singlePointOnly, _ := strconv.ParseBool(c.Query("single_point_only"))
+	disabledOnly, _ := strconv.ParseBool(c.Query("disabled_only"))
 
 	typeFilter := -1
 	if typeStr := strings.TrimSpace(c.Query("type")); typeStr != "" {
@@ -375,7 +400,7 @@ func GetChannelModelRouting(c *gin.Context) {
 	items := make([]ModelRoutingItem, 0, len(modelNames))
 	for _, modelName := range modelNames {
 		bucket := buckets[modelName]
-		assignRoutingTiers(bucket.channels, strategy, groupFilter != "")
+		hasSinglePointPool := assignRoutingTiers(bucket.channels, strategy, groupFilter != "")
 
 		enabledCount := 0
 		minCost := math.MaxFloat64
@@ -392,17 +417,22 @@ func GetChannelModelRouting(c *gin.Context) {
 			minCost = 0
 		}
 
+		singlePoint := enabledCount > 0 && (enabledCount == 1 || hasSinglePointPool)
+
 		summary.TotalModels++
 		if enabledCount > 0 {
 			summary.ActiveModels++
-			if enabledCount == 1 {
+			if singlePoint {
 				summary.SinglePointModels++
 			}
 		} else {
 			summary.DisabledOnlyModels++
 		}
 
-		if singlePointOnly && enabledCount != 1 {
+		if singlePointOnly && !singlePoint {
+			continue
+		}
+		if disabledOnly && enabledCount != 0 {
 			continue
 		}
 
@@ -433,10 +463,6 @@ func GetChannelModelRouting(c *gin.Context) {
 			}
 			itemChannels = filtered
 			itemGroupsMap = filteredGroups
-			if statusFilter == 0 {
-				itemEnabledCount = 0
-				itemMinCost = 0
-			}
 		}
 
 		groups := make([]string, 0, len(itemGroupsMap))
@@ -458,6 +484,7 @@ func GetChannelModelRouting(c *gin.Context) {
 			EnabledCount:      itemEnabledCount,
 			TotalCount:        len(itemChannels),
 			MinCostMultiplier: itemMinCost,
+			SinglePoint:       singlePoint,
 			Groups:            groups,
 			Channels:          itemChannels,
 		})

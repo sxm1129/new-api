@@ -19,10 +19,25 @@ import (
 )
 
 const (
-	ttsBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
-	sttDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
-	maxTTSBillableChars      = 10_000_000
+	ttsBillableCharsHeader      = "X-New-API-TTS-Billable-Chars"
+	sttDurationSecondsHeader    = "X-New-API-STT-Duration-Seconds"
+	maxTTSBillableChars         = 10_000_000
+	maxPluginSTTDurationSeconds = 86400
+	// maxFiniteAudioDurationSeconds keeps ceil(d)/60*1000 strictly finite so
+	// absurd upstream durations saturate cleanly through QuotaRoundChecked
+	// without overflowing float64 to +Inf.
+	maxFiniteAudioDurationSeconds = 1e300
 )
+
+func audioDurationToTokens(durationSeconds float64) (int, *common.QuotaClamp) {
+	if math.IsNaN(durationSeconds) || durationSeconds <= 0 {
+		return 0, nil
+	}
+	if math.IsInf(durationSeconds, 1) || durationSeconds > maxFiniteAudioDurationSeconds {
+		durationSeconds = maxFiniteAudioDurationSeconds
+	}
+	return common.QuotaRoundChecked(math.Ceil(durationSeconds) / 60.0 * 1000)
+}
 
 func stripInternalAudioHeaders(resp *http.Response) {
 	if resp == nil || resp.Header == nil {
@@ -53,7 +68,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	// Fall back to counting the parsed AudioRequest input so character-billed TTS
 	// expressions (e.g. `p * rate`) still settle non-zero prompt tokens on both JSON
 	// and multipart /v1/audio/speech requests.
-	if usage.PromptTokens <= 0 && info != nil {
+	if usage.PromptTokens <= 0 && info != nil && c != nil {
 		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq != nil && audioReq.Input != "" {
 			if tokens, err := service.CountRequestToken(c, audioReq.GetTokenCountMeta(), info); err == nil && tokens > 0 {
 				usage.PromptTokens = tokens
@@ -162,7 +177,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		} else if duration > 0 {
 			// 计算 token: ceil(duration) / 60.0 * 1000，即每分钟 1000 tokens。
 			// duration 解析自上游返回的音频元数据，饱和转换防止 int 回绕。
-			completionTokens, clamp := common.QuotaRoundChecked(math.Ceil(duration) / 60.0 * 1000)
+			completionTokens, clamp := audioDurationToTokens(duration)
 			if clamp != nil && info != nil && info.QuotaClamp == nil {
 				info.QuotaClamp = clamp
 			}
@@ -190,7 +205,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	var pluginDurationSeconds float64
 	if info != nil && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin &&
 		!math.IsNaN(info.PluginSTTDurationSeconds) && !math.IsInf(info.PluginSTTDurationSeconds, 0) &&
-		info.PluginSTTDurationSeconds > 0 {
+		info.PluginSTTDurationSeconds > 0 && info.PluginSTTDurationSeconds <= maxPluginSTTDurationSeconds {
 		pluginDurationSeconds = info.PluginSTTDurationSeconds
 	}
 
@@ -250,7 +265,7 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 
 	usage := &dto.Usage{}
 	if billingDurationSeconds > 0 {
-		promptTokens, clamp := common.QuotaRoundChecked(math.Ceil(billingDurationSeconds) / 60.0 * 1000)
+		promptTokens, clamp := audioDurationToTokens(billingDurationSeconds)
 		if clamp != nil && info != nil && info.QuotaClamp == nil {
 			info.QuotaClamp = clamp
 		}

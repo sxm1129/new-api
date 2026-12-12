@@ -8,14 +8,17 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -499,15 +502,20 @@ func TestVolcAssetMultipartFieldsAndOutboundMultipartGuard(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// 1. Inbound multipart scans image[], mask, video, audio, and extra_body fields.
+	// 1. Inbound multipart scans image[], mask, mask[], video, audio, reference_videos[], reference_audios[], image_urls, image_urls[], and extra_body fields.
 	fieldCases := []struct {
 		field string
 		value string
 	}{
 		{"image[]", "asset://asset-u2-secret"},
 		{"mask", "asset://asset-u2-secret"},
+		{"mask[]", "asset://asset-u2-secret"},
 		{"video", "asset://asset-u2-secret"},
 		{"audio", "asset://asset-u2-secret"},
+		{"reference_videos[]", "asset://asset-u2-secret"},
+		{"reference_audios[]", "asset://asset-u2-secret"},
+		{"image_urls", "asset://asset-u2-secret"},
+		{"image_urls[]", "asset://asset-u2-secret"},
 		{"extra_body", `{"image":"asset://asset-u2-secret"}`},
 	}
 	for _, tc := range fieldCases {
@@ -552,4 +560,214 @@ func TestVolcAssetMultipartFieldsAndOutboundMultipartGuard(t *testing.T) {
 	require.NoError(t, cw.WriteField("extra_body", `{"nested_ref":"asset://asset-u2-secret"}`))
 	require.NoError(t, cw.Close())
 	assert.Error(t, ValidateOutboundVolcAssetsReader(cOut, bytes.NewReader(unverifiedCustomMP.Bytes())))
+}
+
+func TestOutboundVolcAssetMultipartBoundaryBypassAndNonJSONFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	newOutCtx := func(contentType string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		if contentType != "" {
+			c.Request.Header.Set("Content-Type", contentType)
+		}
+		c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
+		return c
+	}
+
+	// 1. P0-1: RFC-2046 boundary ending in "--" must NOT be stripped into a closing boundary.
+	suffixBoundary := "abc--"
+	var suffixedUnverified bytes.Buffer
+	sw := multipart.NewWriter(&suffixedUnverified)
+	require.NoError(t, sw.SetBoundary(suffixBoundary))
+	require.NoError(t, sw.WriteField("image", "asset://asset-u2-secret"))
+	require.NoError(t, sw.Close())
+
+	// With matching Content-Type header boundary.
+	assert.Error(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx(sw.FormDataContentType()),
+		bytes.NewReader(suffixedUnverified.Bytes()),
+	))
+	// Without matching Content-Type header (adaptor-rewritten boundary ending in "--").
+	assert.Error(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx("multipart/form-data; boundary=original-boundary"),
+		bytes.NewReader(suffixedUnverified.Bytes()),
+	))
+	assert.Error(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx(""),
+		bytes.NewReader(suffixedUnverified.Bytes()),
+	))
+
+	// Whitelisted asset under "--"-suffixed boundary passes cleanly.
+	var suffixedVerified bytes.Buffer
+	swOK := multipart.NewWriter(&suffixedVerified)
+	require.NoError(t, swOK.SetBoundary(suffixBoundary))
+	require.NoError(t, swOK.WriteField("image", "asset://asset-u1-ok"))
+	require.NoError(t, swOK.Close())
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx(swOK.FormDataContentType()),
+		bytes.NewReader(suffixedVerified.Bytes()),
+	))
+
+	// Genuine empty multipart closing line "--b--\r\n" passes cleanly.
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx("multipart/form-data; boundary=b"),
+		strings.NewReader("--b--\r\n"),
+	))
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx(""),
+		strings.NewReader("--b--\r\n"),
+	))
+
+	// 2. P1-5: Format-converted bodies (multipart -> x-www-form-urlencoded or plain text) are not misclassified as malformed multipart.
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx("multipart/form-data; boundary=orig"),
+		strings.NewReader("prompt=hello+world&size=1024x1024"),
+	))
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(
+		newOutCtx("multipart/form-data; boundary=orig"),
+		strings.NewReader("--not-a-multipart\njust plain text without mime headers"),
+	))
+
+	// 3. P1-5: Non-JSON text fields starting with "[" or "{" allow clean text and block unverified literal/escaped asset://.
+	var cleanTextMP bytes.Buffer
+	cleanW := multipart.NewWriter(&cleanTextMP)
+	require.NoError(t, cleanW.WriteField("style", "[scene 1] walk in the rain"))
+	require.NoError(t, cleanW.WriteField("caption", "{hero} smiles"))
+	require.NoError(t, cleanW.WriteField("note", "[scene 2] asset://asset-u1-ok"))
+	require.NoError(t, cleanW.Close())
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(newOutCtx(cleanW.FormDataContentType()), bytes.NewReader(cleanTextMP.Bytes())))
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"multipart literal asset", "[scene 1] asset://asset-u2-secret"},
+		{"multipart unicode escaped asset", `[scene 1] \u0061sset:\/\/asset-u2-secret`},
+		{"multipart truncated json asset", `{"image":"asset://asset-u2-secret"`},
+		{"multipart deep nesting hard limit", strings.Repeat("[", volcAssetMaxJSONScanDepth+5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			require.NoError(t, w.WriteField("style", tc.val))
+			require.NoError(t, w.Close())
+			assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx(w.FormDataContentType()), bytes.NewReader(buf.Bytes())))
+		})
+	}
+
+	// JSON metadata / extra_body non-JSON strings starting with "[" or "{".
+	assert.NoError(t, ValidateOutboundVolcAssets(newOutCtx("application/json"), []byte(`{"metadata":"[scene 1] walk","extra_body":"{hero} smiles"}`)))
+	assert.Error(t, ValidateOutboundVolcAssets(newOutCtx("application/json"), []byte(`{"metadata":"[scene 1] asset://asset-u2-secret"}`)))
+	assert.Error(t, ValidateOutboundVolcAssets(newOutCtx("application/json"), []byte(`{"extra_body":"{broken \\u0061sset:\\/\\/asset-u2-secret"}`)))
+	assert.Error(t, ValidateOutboundVolcAssets(newOutCtx("application/json"), []byte(`{"metadata":"`+strings.Repeat("[", volcAssetMaxJSONScanDepth+5)+`"}`)))
+}
+
+func TestDistributeReleasesHalfOpenProbeOnNonSettlingHandlerAndSetupError(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 81, common.ChannelStatusEnabled, false, "default", "probe-model")
+	seedAffinityChannel(t, db, 82, common.ChannelStatusEnabled, false, "default", "probe-model")
+
+	routingSetting := operation_setting.GetSmartRoutingSetting()
+	origSetting := *routingSetting
+	routingSetting.CircuitBreakerEnabled = true
+	routingSetting.FailureThreshold = 1
+	routingSetting.BaseCooldownSeconds = 1
+	routingSetting.MaxCooldownSeconds = 10
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	restoreClock := service.SetSmartRouterClockForTest(func() time.Time { return now })
+	t.Cleanup(func() {
+		restoreClock()
+		*routingSetting = origSetting
+		service.ResetSmartRouterForTest()
+	})
+	service.ResetSmartRouterForTest()
+
+	// Trip channel 81 and advance past cooldown so next selection claims a half-open probe on 81.
+	service.RecordRouteFailure(81, "probe-model", &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+	now = now.Add(2 * time.Second)
+
+	// 1. Non-settling downstream handler (e.g. CountClaudeTokens / RelayTaskFetch) must release the probe via Distribute's defer.
+	router := gin.New()
+	router.POST("/v1/messages/count_tokens", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	}, Distribute(), func(c *gin.Context) {
+		assert.Equal(t, 81, c.GetInt("channel_id"))
+		c.JSON(http.StatusOK, gin.H{"input_tokens": 12})
+	})
+
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"probe-model"}`))
+	req1.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusOK, rec1.Code)
+
+	// Because Distribute released the probe immediately, the very next selection can probe channel 81 again instead of routing to 82 for 60s.
+	cCheck, _ := gin.CreateTestContext(httptest.NewRecorder())
+	chNext, _, errNext := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+		Ctx: cCheck, TokenGroup: "default", ModelName: "probe-model",
+	})
+	require.NoError(t, errNext)
+	require.NotNil(t, chNext)
+	assert.Equal(t, 81, chNext.Id)
+	assert.True(t, service.ReleasePendingHalfOpenProbeForContext(cCheck))
+
+	// 2. SetupContextForSelectedChannel error (multi-key channel with all keys disabled) aborts cleanly and releases probe.
+	priority := int64(200)
+	weight := uint(100)
+	badMulti := &model.Channel{
+		Id:       83,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-k1\nsk-k2",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "all-keys-disabled-multi",
+		Models:   "probe-setup-err",
+		Group:    "default",
+		Priority: &priority,
+		Weight:   &weight,
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 2,
+			MultiKeyStatusList: map[int]int{
+				0: common.ChannelStatusAutoDisabled,
+				1: common.ChannelStatusAutoDisabled,
+			},
+		},
+	}
+	require.NoError(t, db.Create(badMulti).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "probe-setup-err", ChannelId: 83, Enabled: true, Priority: &priority, Weight: weight,
+	}).Error)
+	model.InitChannelCache()
+
+	service.RecordRouteFailure(83, "probe-setup-err", &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+	now = now.Add(2 * time.Second)
+
+	setupErrRouter := gin.New()
+	reachedHandler := false
+	setupErrRouter.POST("/v1/chat/completions", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	}, Distribute(), func(c *gin.Context) {
+		reachedHandler = true
+		c.Status(http.StatusOK)
+	})
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"probe-setup-err"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	setupErrRouter.ServeHTTP(rec2, req2)
+	assert.False(t, reachedHandler)
+	assert.GreaterOrEqual(t, rec2.Code, 400)
+
+	// Probe on channel 83 was released immediately so a follow-up selection claims half_open_probe again.
+	cCheck2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ch83, _, err83 := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+		Ctx: cCheck2, TokenGroup: "default", ModelName: "probe-setup-err",
+	})
+	require.NoError(t, err83)
+	require.NotNil(t, ch83)
+	assert.Equal(t, 83, ch83.Id)
+	assert.Equal(t, "half_open_probe", cCheck2.GetString("smart_route_decision"))
+	assert.True(t, service.ReleasePendingHalfOpenProbeForContext(cCheck2))
 }

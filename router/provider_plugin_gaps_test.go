@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/providerplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
@@ -355,15 +356,19 @@ export const meta = {apiVersion: 1, key: "gaps-config", name: "Config", version:
 	}
 
 	t.Run("a convertRequest url", func(t *testing.T) {
+		prevFetch := *system_setting.GetFetchSetting()
+		system_setting.GetFetchSetting().EnableSSRFProtection = false
+		t.Cleanup(func() { *system_setting.GetFetchSetting() = prevFetch })
+
 		harness := newRelayHarness(t)
 		other := newFakeUpstream(t)
-		registerRelayPlugin(t, strings.ReplaceAll(`
-export const meta = {apiVersion: 1, key: "gaps-url", name: "URL", version: "1.0.0", author: {name: "Test"}, relay: [
+		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "http://")).Replace(`
+export const meta = {apiVersion: 1, key: "gaps-url", name: "URL", version: "1.0.0", author: {name: "Test"}, allowedHosts: ["%OTHER_HOST%"], relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "/chat", converter: "plugin", auth: {type: "header", name: "X-Vendor-Key", value: "key {api_key}"}}
 ]};
 export function convertRequest(ctx, req) { return {body: req.body, url: "%OTHER%/v9/generate?region=eu"}; }
 export function signRequest(ctx, req) { return {headers: {"X-Signed-Url": req.url}}; }
-`, "%OTHER%", other.URL)+passThroughConverters)
+`)+passThroughConverters)
 		harness.install(t, harness.pluginChannel("gaps-url", "sk-static"))
 
 		outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
@@ -379,14 +384,18 @@ export function signRequest(ctx, req) { return {headers: {"X-Signed-Url": req.ur
 	})
 
 	t.Run("a prepareRequest url on a native route", func(t *testing.T) {
+		prevFetch := *system_setting.GetFetchSetting()
+		system_setting.GetFetchSetting().EnableSSRFProtection = false
+		t.Cleanup(func() { *system_setting.GetFetchSetting() = prevFetch })
+
 		harness := newRelayHarness(t)
 		other := newFakeUpstream(t)
-		registerRelayPlugin(t, strings.ReplaceAll(`
-export const meta = {apiVersion: 1, key: "gaps-prepare-url", name: "URL", version: "1.0.0", author: {name: "Test"}, relay: [
+		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "http://")).Replace(`
+export const meta = {apiVersion: 1, key: "gaps-prepare-url", name: "URL", version: "1.0.0", author: {name: "Test"}, allowedHosts: ["%OTHER_HOST%"], relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "/chat", auth: {type: "query", name: "key", value: "{api_key}"}}
 ]};
 export function prepareRequest(ctx, req) { return {url: "%OTHER%/native/" + req.model + "/chat"}; }
-`, "%OTHER%", other.URL))
+`))
 		harness.install(t, harness.pluginChannel("gaps-prepare-url", "sk-static"))
 
 		outcome := harness.post(t, "/v1/chat/completions", relayTestBody)

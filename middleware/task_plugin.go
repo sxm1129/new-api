@@ -551,10 +551,14 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
 		})
+		if channel != nil {
+			defer service.ReleasePendingHalfOpenProbeForContext(c)
+		}
 		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
 			Generation: generation, Channel: channel, Model: request.Model,
 		})
 		if selectErr != nil {
+			service.ReleasePendingHalfOpenProbeForContext(c)
 			// Keep the existing plugin diagnostics and canonical-model lookup
 			// when selection cannot resolve the client's original spelling.
 			pinEndpoint(c)

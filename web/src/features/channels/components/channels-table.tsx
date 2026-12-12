@@ -469,6 +469,32 @@ export function ChannelsTable() {
     [table]
   )
 
+  const handleToggleTreeSelectMany = useCallback(
+    (channelIds: number[], checked: boolean) => {
+      table.setRowSelection((prev) => {
+        const next = { ...prev }
+        for (const channelId of channelIds) {
+          const rowKey = `channel:${channelId}`
+          if (checked) {
+            next[rowKey] = true
+          } else {
+            delete next[rowKey]
+          }
+        }
+        return next
+      })
+    },
+    [table]
+  )
+
+  const treeAutoExpandKey = JSON.stringify([
+    globalFilter ?? '',
+    modelFilter,
+    groupFilter,
+    statusFilter,
+    typeFilter,
+  ])
+
   // Prepare filter options from existing channel types only.
   const typeFilterOptions = useMemo(() => {
     const counts = typeCounts || {}
@@ -695,8 +721,10 @@ export function ChannelsTable() {
                   isLoading={isLoading}
                   isFetching={isFetching}
                   autoExpand={shouldSearch}
+                  autoExpandKey={treeAutoExpandKey}
                   selectedIds={selectedIds}
                   onToggleSelect={handleToggleTreeSelect}
+                  onToggleSelectMany={handleToggleTreeSelectMany}
                   batchMode={batchMode}
                 />
               </div>

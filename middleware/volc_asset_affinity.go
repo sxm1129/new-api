@@ -259,26 +259,224 @@ func fallbackMultipartBoundary(c *gin.Context) string {
 }
 
 func detectOutboundMultipartStream(c *gin.Context, br *bufio.Reader) (string, io.Reader) {
-	if peek2, err := br.Peek(2); err == nil && len(peek2) == 2 && peek2[0] == '-' && peek2[1] == '-' {
-		line, readErr := br.ReadSlice('\n')
-		if readErr == nil && len(line) <= 256 {
-			lineCopy := append([]byte(nil), line...)
-			trimmed := strings.TrimRight(string(lineCopy), "\r\n")
-			if boundary, ok := strings.CutPrefix(trimmed, "--"); ok {
-				boundary = strings.TrimSpace(boundary)
-				boundary = strings.TrimSuffix(boundary, "--")
-				if isValidMultipartBoundaryToken(boundary) {
-					return boundary, io.MultiReader(bytes.NewReader(lineCopy), br)
-				}
-			}
-			return fallbackMultipartBoundary(c), io.MultiReader(bytes.NewReader(lineCopy), br)
-		}
-		if len(line) > 0 {
-			lineCopy := append([]byte(nil), line...)
-			return fallbackMultipartBoundary(c), io.MultiReader(bytes.NewReader(lineCopy), br)
+	peek2, err := br.Peek(2)
+	if err != nil || len(peek2) < 2 || peek2[0] != '-' || peek2[1] != '-' {
+		return "", br
+	}
+	line, readErr := br.ReadSlice('\n')
+	lineCopy := append([]byte(nil), line...)
+	stream := io.MultiReader(bytes.NewReader(lineCopy), br)
+	if (readErr != nil && !errors.Is(readErr, io.EOF)) || len(lineCopy) > 256 {
+		return "", stream
+	}
+
+	hasNewline := readErr == nil
+	trimmed := strings.TrimRight(strings.TrimRight(string(lineCopy), "\r\n"), " \t")
+	rawToken, ok := strings.CutPrefix(trimmed, "--")
+	if !ok {
+		return "", stream
+	}
+
+	var peekNext []byte
+	hasMoreNonWS := false
+	if hasNewline {
+		var peekErr error
+		peekNext, peekErr = br.Peek(512)
+		hasMoreNonWS = len(bytes.TrimSpace(peekNext)) > 0 || (peekErr == nil && len(peekNext) > 0)
+	}
+
+	// 1. Prefer the request's declared multipart boundary when the outbound
+	// stream begins with "--<hdrBoundary>" followed by CRLF/LF or closing "--".
+	if hdrBoundary := fallbackMultipartBoundary(c); hdrBoundary != "" {
+		if (rawToken == hdrBoundary && hasNewline) || (rawToken == hdrBoundary+"--" && !hasMoreNonWS) {
+			return hdrBoundary, stream
 		}
 	}
-	return fallbackMultipartBoundary(c), br
+
+	// 2. Otherwise sniff an adaptor-rewritten boundary. Only strip a trailing
+	// "--" when no non-whitespace bytes follow line 1 (genuine empty closing
+	// line "--<boundary>--"), never on an opening boundary that ends in "--".
+	if !hasNewline || !hasMoreNonWS {
+		if boundary, closed := strings.CutSuffix(rawToken, "--"); closed && isValidMultipartBoundaryToken(boundary) {
+			return boundary, stream
+		}
+		return "", stream
+	}
+
+	if !isValidMultipartBoundaryToken(rawToken) {
+		return "", stream
+	}
+	if looksLikeMultipartPartStart(peekNext, rawToken) {
+		return rawToken, stream
+	}
+	return "", stream
+}
+
+func looksLikeMultipartPartStart(peekNext []byte, boundary string) bool {
+	if len(peekNext) == 0 {
+		return false
+	}
+	if bytes.HasPrefix(peekNext, []byte("--"+boundary)) {
+		rest := peekNext[len(boundary)+2:]
+		if len(rest) == 0 || rest[0] == '\r' || rest[0] == '\n' ||
+			(len(rest) >= 2 && rest[0] == '-' && rest[1] == '-') {
+			return true
+		}
+	}
+	firstLine := peekNext
+	if lineEnd := bytes.IndexAny(peekNext, "\r\n"); lineEnd >= 0 {
+		firstLine = peekNext[:lineEnd]
+	}
+	colon := bytes.IndexByte(firstLine, ':')
+	if colon <= 0 || colon > 128 {
+		return false
+	}
+	name := firstLine[:colon]
+	first := name[0]
+	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		ch := name[i]
+		if !((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isVolcAssetHardLimitError(err error) bool {
+	return errors.Is(err, errVolcAssetJSONDepthExceeded) ||
+		errors.Is(err, errVolcAssetMetadataTooLarge) ||
+		errors.Is(err, errVolcAssetURITooLong) ||
+		errors.Is(err, errVolcAssetTooManyIDs)
+}
+
+func parseHex4Bytes(s string) (rune, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	var val rune
+	for i := range 4 {
+		b := s[i]
+		val <<= 4
+		switch {
+		case b >= '0' && b <= '9':
+			val |= rune(b - '0')
+		case b >= 'a' && b <= 'f':
+			val |= rune(b - 'a' + 10)
+		case b >= 'A' && b <= 'F':
+			val |= rune(b - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return val, true
+}
+
+func unescapeJSONTextOnce(raw string) string {
+	if !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			switch raw[i+1] {
+			case '/':
+				b.WriteByte('/')
+				i += 2
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i += 2
+				continue
+			case 'u':
+				if r1, ok := parseHex4Bytes(raw[i+2:]); ok {
+					decoded := r1
+					step := 6
+					if utf16.IsSurrogate(r1) && i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+						if r2, ok2 := parseHex4Bytes(raw[i+8:]); ok2 {
+							decoded = utf16.DecodeRune(r1, r2)
+							step = 12
+						}
+					}
+					b.WriteRune(decoded)
+					i += step
+					continue
+				}
+			}
+		}
+		b.WriteByte(raw[i])
+		i++
+	}
+	return b.String()
+}
+
+func indexASCIIFold(s, needle string) int {
+	n := len(needle)
+	if n == 0 || len(s) < n {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := range n {
+			a, b := s[i+j], needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func scanTextFallbackForVolcAssets(raw string, collector *assetIDCollector) error {
+	decoded := unescapeJSONTextOnce(raw)
+	if decoded != raw {
+		decoded = unescapeJSONTextOnce(decoded)
+	}
+	offset := 0
+	for offset < len(decoded) {
+		rel := indexASCIIFold(decoded[offset:], volcAssetPrefix)
+		if rel < 0 {
+			break
+		}
+		start := offset + rel + len(volcAssetPrefix)
+		for start < len(decoded) && (decoded[start] == ' ' || decoded[start] == '\t') {
+			start++
+		}
+		end := start
+		for end < len(decoded) {
+			ch := decoded[end]
+			if ch <= 0x20 || ch == '"' || ch == '\'' || ch == ',' || ch == '}' || ch == ']' || ch == '\\' || ch == ')' || ch == '>' {
+				break
+			}
+			end++
+		}
+		id := strings.TrimSpace(decoded[start:end])
+		if id == "" {
+			return errors.New("malformed asset:// reference in text field")
+		}
+		if len(id) > volcAssetMaxStringCaptureBytes {
+			return errVolcAssetURITooLong
+		}
+		collector.add(id)
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
+		offset = max(end, offset+rel+len(volcAssetPrefix))
+	}
+	return nil
 }
 
 func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDCollector) error {
@@ -324,7 +522,19 @@ func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDColle
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 			nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(trimmed), 0)
 			if parseErr != nil {
-				return parseErr
+				if isVolcAssetHardLimitError(parseErr) {
+					return parseErr
+				}
+				for _, id := range nested {
+					collector.add(id)
+					if collector.overflow {
+						return errVolcAssetTooManyIDs
+					}
+				}
+				if fallbackErr := scanTextFallbackForVolcAssets(trimmed, collector); fallbackErr != nil {
+					return fallbackErr
+				}
+				continue
 			}
 			for _, id := range nested {
 				collector.add(id)
@@ -484,12 +694,12 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 
 func isMultipartAssetTextField(name string) bool {
 	switch name {
-	case "image", "image[]", "images", "images[]", "mask",
+	case "image", "image[]", "images", "images[]", "mask", "mask[]",
 		"video", "video[]", "audio", "audio[]",
 		"input_reference", "reference_images", "reference_images[]",
-		"reference_videos", "reference_audios",
+		"reference_videos", "reference_videos[]", "reference_audios", "reference_audios[]",
 		"first_frame_image", "last_frame_image",
-		"image_url", "video_url", "audio_url",
+		"image_url", "image_urls", "image_urls[]", "video_url", "audio_url",
 		"metadata", "extra_body", "content", "input":
 		return true
 	default:
@@ -875,7 +1085,7 @@ func scanTopLevelObject(s *jsonStreamScanner, collector *assetIDCollector) error
 		case "image", "images", "mask", "video", "audio",
 			"input_reference", "reference_images", "reference_videos", "reference_audios",
 			"first_frame_image", "last_frame_image",
-			"image_url", "video_url", "audio_url":
+			"image_url", "image_urls", "video_url", "audio_url":
 			return scanMediaFieldValue(s, collector)
 		case "input":
 			return scanInputValue(s, collector)
@@ -1077,10 +1287,22 @@ func walkOutboundValue(s *jsonStreamScanner, parentKey string, collector *assetI
 			if strings.HasPrefix(val, "{") || strings.HasPrefix(val, "[") {
 				nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(val), s.depth)
 				if parseErr != nil {
-					return parseErr
+					if isVolcAssetHardLimitError(parseErr) {
+						return parseErr
+					}
+					for _, id := range nested {
+						collector.add(id)
+						if collector.overflow {
+							return errVolcAssetTooManyIDs
+						}
+					}
+					return scanTextFallbackForVolcAssets(val, collector)
 				}
 				for _, id := range nested {
 					collector.add(id)
+					if collector.overflow {
+						return errVolcAssetTooManyIDs
+					}
 				}
 			}
 			return nil

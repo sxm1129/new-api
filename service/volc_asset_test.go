@@ -1440,3 +1440,417 @@ func TestDisableChannelCascadeMultiLineSingleKeyAndCRLFMultiKey(t *testing.T) {
 	assert.Equal(t, common.ChannelStatusEnabled, reloadedPadded.Status)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, reloadedPadded.ChannelInfo.MultiKeyStatusList[0])
 }
+
+func TestVolcAssetCredentialCacheMultiKeyReenableListAuthAndUXErgonomics(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+
+	// 1. Contract #1: HasVolcAssetCredentialForChannel cache, invalidation, and fail-closed on DB error.
+	model.InvalidateVolcAssetCredentialCache()
+	hasZero, err := model.HasVolcAssetCredentialForChannel(0)
+	require.NoError(t, err)
+	assert.False(t, hasZero)
+
+	var mu sync.Mutex
+	var recordedCalls []struct {
+		Action string
+		Body   map[string]any
+		Host   string
+	}
+	makeUpstream := func(label string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			action := r.URL.Query().Get("Action")
+			raw, _ := io.ReadAll(r.Body)
+			body := map[string]any{}
+			if len(raw) > 0 {
+				_ = common.Unmarshal(raw, &body)
+			}
+			mu.Lock()
+			recordedCalls = append(recordedCalls, struct {
+				Action string
+				Body   map[string]any
+				Host   string
+			}{Action: action, Body: body, Host: label})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch action {
+			case "CreateAsset":
+				_, _ = w.Write([]byte(`{"ResponseMetadata":{"RequestId":"r1"},"Result":{"Id":"asset-created-ux","Status":"Active"}}`))
+			case "UpdateAsset":
+				_, _ = w.Write([]byte(`{"ResponseMetadata":{"RequestId":"r2"},"Result":{"Id":"asset-u1-move"}}`))
+			default:
+				_, _ = w.Write([]byte(`{"ResponseMetadata":{"RequestId":"r0"},"Result":{"Items":[]}}`))
+			}
+		}))
+	}
+	srvNoDef := makeUpstream("no-default")
+	defer srvNoDef.Close()
+	srvWithDef := makeUpstream("with-default")
+	defer srvWithDef.Close()
+
+	volcAssetTestHTTPClient = srvWithDef.Client()
+	volcAssetSkipBaseURLSSRFForTest = true
+
+	// Higher-priority channel 801 has NO DefaultGroup; lower-priority 802 HAS DefaultGroup; 803 is vip-only.
+	seedVolcAssetChannel(t, db, 801, "default", "doubao-seedance-2.5", 200, &model.VolcAssetCredential{
+		BaseURL:      srvNoDef.URL + "/api/v3/ark",
+		AccessKeyID:  "AK-801",
+		SecretKey:    "SK-801",
+		ProjectName:  "proj-801",
+		DefaultGroup: "",
+	})
+	seedVolcAssetChannel(t, db, 802, "default", "doubao-seedance-2.5", 100, &model.VolcAssetCredential{
+		BaseURL:      srvWithDef.URL + "/api/v3/ark",
+		AccessKeyID:  "AK-802",
+		SecretKey:    "SK-802",
+		ProjectName:  "proj-802",
+		DefaultGroup: "grp-def-802",
+	})
+	seedVolcAssetChannel(t, db, 803, "vip", "doubao-seedance-2.0", 100, &model.VolcAssetCredential{
+		BaseURL:      srvWithDef.URL + "/api/v3/ark",
+		AccessKeyID:  "AK-803",
+		SecretKey:    "SK-803",
+		DefaultGroup: "grp-def-803",
+	})
+	seedVolcAssetChannel(t, db, 804, "default", "doubao-seedance-2.5", 50, nil)
+
+	has801, err := model.HasVolcAssetCredentialForChannel(801)
+	require.NoError(t, err)
+	assert.True(t, has801)
+	has804, err := model.HasVolcAssetCredentialForChannel(804)
+	require.NoError(t, err)
+	assert.False(t, has804)
+
+	// Delete credential invalidates cache immediately.
+	require.NoError(t, model.DeleteVolcAssetCredentialByChannelId(803))
+	has803, err := model.HasVolcAssetCredentialForChannel(803)
+	require.NoError(t, err)
+	assert.False(t, has803)
+	// Re-insert 803 invalidates cache back to true.
+	_, err = model.UpsertVolcAssetCredential(&model.VolcAssetCredential{
+		ChannelId:    803,
+		BaseURL:      srvWithDef.URL + "/api/v3/ark",
+		AccessKeyID:  "AK-803",
+		SecretKey:    "SK-803",
+		DefaultGroup: "grp-def-803",
+	})
+	require.NoError(t, err)
+	has803, err = model.HasVolcAssetCredentialForChannel(803)
+	require.NoError(t, err)
+	assert.True(t, has803)
+
+	// 2. P2-18: UpdateChannelStatus persists single-key re-enable on a still-enabled multi-key channel.
+	for _, cacheEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("multikey_reenable_cache=%t", cacheEnabled), func(t *testing.T) {
+			common.MemoryCacheEnabled = cacheEnabled
+			chID := 810
+			if !cacheEnabled {
+				chID = 811
+			}
+			priority := int64(100)
+			weight := uint(100)
+			mk := &model.Channel{
+				Id:       chID,
+				Type:     constant.ChannelTypeOpenAI,
+				Key:      "sk-mk-a\nsk-mk-b",
+				Status:   common.ChannelStatusEnabled,
+				Name:     fmt.Sprintf("mk-reenable-%d", chID),
+				Models:   "gpt-5",
+				Group:    "default",
+				Priority: &priority,
+				Weight:   &weight,
+				ChannelInfo: model.ChannelInfo{
+					IsMultiKey:   true,
+					MultiKeySize: 2,
+				},
+			}
+			require.NoError(t, db.Create(mk).Error)
+			model.InitChannelCache()
+
+			require.True(t, model.UpdateChannelStatus(chID, "sk-mk-a", common.ChannelStatusAutoDisabled, "quota"))
+			afterDisable, err := model.GetChannelById(chID, false)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, afterDisable.Status)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, afterDisable.ChannelInfo.MultiKeyStatusList[0])
+
+			// Re-enable sk-mk-a while channel.Status is already Enabled -> MUST persist channel_info to DB!
+			require.True(t, model.UpdateChannelStatus(chID, "sk-mk-a", common.ChannelStatusEnabled, "test ok"))
+			afterReenable, err := model.GetChannelById(chID, false)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, afterReenable.Status)
+			_, stillDisabled := afterReenable.ChannelInfo.MultiKeyStatusList[0]
+			assert.False(t, stillDisabled, "re-enabled key must be persisted in DB")
+			model.InitChannelCache()
+			if cacheEnabled {
+				cached, err := model.CacheGetChannel(chID)
+				require.NoError(t, err)
+				_, stillDisabledCached := cached.ChannelInfo.MultiKeyStatusList[0]
+				assert.False(t, stillDisabledCached)
+			}
+		})
+	}
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+
+	// 3. UX-P2: CreateAsset with GroupId="default" prefers channel 802 (has DefaultGroup) over higher-priority 801 (empty DefaultGroup).
+	ctxDefault := newVolcAssetGinContext(1, 30, "default", "default")
+	_, createErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "CreateAsset",
+		Version: VolcAssetAPIVersion,
+		Body: map[string]any{
+			"GroupId": "default",
+			"URL":     "https://93.184.216.34/hero.png",
+			"Name":    "hero-face",
+		},
+	})
+	require.Nil(t, createErr)
+	mu.Lock()
+	require.NotEmpty(t, recordedCalls)
+	assert.Equal(t, "with-default", recordedCalls[len(recordedCalls)-1].Host)
+	assert.Equal(t, "grp-def-802", recordedCalls[len(recordedCalls)-1].Body["GroupId"])
+	mu.Unlock()
+
+	// 4. UX-P2: UpdateAsset resolves GroupId="default" to cred.DefaultGroup.
+	_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType:  model.VolcAssetResourceTypeAsset,
+		ResourceId:    "asset-u1-move",
+		ChannelId:     802,
+		UserId:        1,
+		TokenId:       30,
+		ParentGroupId: "grp-custom-1",
+		Name:          "AlphaPortrait",
+		Status:        "Active",
+	})
+	require.NoError(t, err)
+	_, updDefErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "UpdateAsset",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Id": "asset-u1-move", "GroupId": "default"},
+	})
+	require.Nil(t, updDefErr)
+	mu.Lock()
+	assert.Equal(t, "grp-def-802", recordedCalls[len(recordedCalls)-1].Body["GroupId"])
+	mu.Unlock()
+	moved, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeAsset, "asset-u1-move")
+	require.NoError(t, err)
+	assert.Equal(t, "grp-def-802", moved.ParentGroupId)
+
+	// 5. P2-19: Strict string type validation in normalizeVolcAssetBodyKeys & Filter.
+	for _, tc := range []struct {
+		name   string
+		action string
+		body   map[string]any
+	}{
+		{"numeric Id", "GetAsset", map[string]any{"Id": float64(123)}},
+		{"array CallbackURL", "CreateVisualValidateSession", map[string]any{"CallbackURL": []any{"https://evil.example"}}},
+		{"object URL", "CreateAsset", map[string]any{"URL": map[string]any{"href": "https://93.184.216.34/a.png"}}},
+		{"bool NextToken", "ListAssets", map[string]any{"NextToken": true}},
+		{"numeric Filter.NameContains", "ListAssets", map[string]any{"Filter": map[string]any{"NameContains": float64(42)}}},
+		{"string Filter.AssetIds", "ListAssets", map[string]any{"Filter": map[string]any{"AssetIds": "not-an-array"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, typeErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+				Action:  tc.action,
+				Version: VolcAssetAPIVersion,
+				Body:    tc.body,
+			})
+			require.NotNil(t, typeErr)
+			assert.Equal(t, http.StatusBadRequest, typeErr.StatusCode)
+			assert.Equal(t, "invalid_parameter", typeErr.Code)
+		})
+	}
+
+	// 6. P2-19 + UX-P2: ListAssets / ListAssetGroups enforce UsingGroup, PinSourceToken, TokenModelLimit, req.Model,
+	// plus NextToken/MaxResults pagination and Filter.NameContains / AssetIds / GroupTypes.
+	_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType:  model.VolcAssetResourceTypeAsset,
+		ResourceId:    "asset-vip-803",
+		ChannelId:     803,
+		UserId:        1,
+		TokenId:       31,
+		ParentGroupId: "grp-def-803",
+		Name:          "VipOnlyPortrait",
+		Status:        "Active",
+	})
+	require.NoError(t, err)
+	_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType: model.VolcAssetResourceTypeGroup,
+		ResourceId:   "grp-vip-803",
+		ChannelId:    803,
+		UserId:       1,
+		TokenId:      31,
+		Name:         "VipGroup",
+		Status:       "Active",
+	})
+	require.NoError(t, err)
+	_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType: model.VolcAssetResourceTypeGroup,
+		ResourceId:   "grp-def-user",
+		ChannelId:    802,
+		UserId:       1,
+		TokenId:      30,
+		Name:         "DefaultUserGroup",
+		Status:       "Active",
+	})
+	require.NoError(t, err)
+
+	// Default group caller must NOT see vip channel 803 assets or groups.
+	listDefBytes, listDefErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "ListAssets",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"MaxResults": 1},
+	})
+	require.Nil(t, listDefErr)
+	assert.NotContains(t, string(listDefBytes), "asset-vip-803")
+	var page1 struct {
+		Result struct {
+			TotalCount int64            `json:"TotalCount"`
+			PageSize   int              `json:"PageSize"`
+			NextToken  string           `json:"NextToken"`
+			Items      []map[string]any `json:"Items"`
+		} `json:"Result"`
+	}
+	require.NoError(t, common.Unmarshal(listDefBytes, &page1))
+	assert.Equal(t, int64(2), page1.Result.TotalCount)
+	assert.Equal(t, 1, page1.Result.PageSize)
+	assert.Equal(t, "2", page1.Result.NextToken)
+	require.Len(t, page1.Result.Items, 1)
+
+	// NextToken fetches page 2 cleanly.
+	listPage2Bytes, listPage2Err := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "ListAssets",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"MaxResults": 1, "NextToken": page1.Result.NextToken},
+	})
+	require.Nil(t, listPage2Err)
+	var page2 struct {
+		Result struct {
+			PageNumber int              `json:"PageNumber"`
+			NextToken  string           `json:"NextToken"`
+			Items      []map[string]any `json:"Items"`
+		} `json:"Result"`
+	}
+	require.NoError(t, common.Unmarshal(listPage2Bytes, &page2))
+	assert.Equal(t, 2, page2.Result.PageNumber)
+	assert.Empty(t, page2.Result.NextToken)
+	require.Len(t, page2.Result.Items, 1)
+	assert.NotEqual(t, page1.Result.Items[0]["Id"], page2.Result.Items[0]["Id"])
+
+	// Filter.NameContains + Filter.AssetIds + Filter.GroupTypes.
+	listFilterBytes, listFilterErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "ListAssets",
+		Version: VolcAssetAPIVersion,
+		Body: map[string]any{
+			"Filter": map[string]any{
+				"NameContains": "alpha",
+				"AssetIds":     []any{"asset-u1-move", "asset-created-ux"},
+			},
+		},
+	})
+	require.Nil(t, listFilterErr)
+	assert.Contains(t, string(listFilterBytes), "asset-u1-move")
+	assert.NotContains(t, string(listFilterBytes), "asset-created-ux")
+
+	listGrpBytes, listGrpErr := ProxyVolcAssetArkAction(ctxDefault, VolcAssetProxyRequest{
+		Action:  "ListAssetGroups",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Filter": map[string]any{"GroupTypes": []any{"AIGC"}}},
+	})
+	require.Nil(t, listGrpErr)
+	assert.Contains(t, string(listGrpBytes), "grp-def-user")
+	assert.NotContains(t, string(listGrpBytes), "grp-vip-803")
+
+	// PinSourceToken to accessible channel 801 hides bindings on 802.
+	ctxPin801 := newVolcAssetGinContext(1, 32, "default", "default")
+	GetChannelConstraints(ctxPin801).AddPin(taskdto.ChannelPin{
+		ChannelId: 801,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	listPin801, listPin801Err := ProxyVolcAssetArkAction(ctxPin801, VolcAssetProxyRequest{
+		Action:  "ListAssets",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{},
+	})
+	require.Nil(t, listPin801Err)
+	assert.NotContains(t, string(listPin801), "asset-u1-move")
+
+	// PinSourceToken to inaccessible vip channel 803 from default group returns 403.
+	ctxPin803Denied := newVolcAssetGinContext(1, 33, "default", "default")
+	GetChannelConstraints(ctxPin803Denied).AddPin(taskdto.ChannelPin{
+		ChannelId: 803,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	_, listPin803Err := ProxyVolcAssetArkAction(ctxPin803Denied, VolcAssetProxyRequest{
+		Action:  "ListAssets",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{},
+	})
+	require.NotNil(t, listPin803Err)
+	assert.Equal(t, http.StatusForbidden, listPin803Err.StatusCode)
+
+	// 7. P2-19: checkOrphanVolcAssetDeleteAllowed allows permitted req.Model OR creating token (binding.TokenId == tokenId).
+	for _, id := range []string{"asset-orphan-own-tok", "asset-orphan-by-model"} {
+		_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+			ResourceType: model.VolcAssetResourceTypeAsset,
+			ResourceId:   id,
+			ChannelId:    9997,
+			UserId:       1,
+			TokenId:      77,
+			Status:       "Active",
+		})
+		require.NoError(t, err)
+	}
+
+	// Same creating token (77) with limitEnabled can clean up its own orphan without specifying Model.
+	ctxOwnTok := newVolcAssetGinContext(1, 77, "default", "default")
+	common.SetContextKey(ctxOwnTok, constant.ContextKeyTokenModelLimitEnabled, true)
+	common.SetContextKey(ctxOwnTok, constant.ContextKeyTokenModelLimit, map[string]bool{"doubao-seedance-2.5": true})
+	_, ownDelErr := ProxyVolcAssetArkAction(ctxOwnTok, VolcAssetProxyRequest{
+		Action:  "DeleteAsset",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Id": "asset-orphan-own-tok"},
+	})
+	require.Nil(t, ownDelErr)
+
+	// Different token (88) with limitEnabled can delete orphan when req.Model is permitted by TokenModelLimitAllows.
+	ctxOtherTok := newVolcAssetGinContext(1, 88, "default", "default")
+	common.SetContextKey(ctxOtherTok, constant.ContextKeyTokenModelLimitEnabled, true)
+	common.SetContextKey(ctxOtherTok, constant.ContextKeyTokenModelLimit, map[string]bool{"doubao-seedance-2.5": true})
+	_, modelDelErr := ProxyVolcAssetArkAction(ctxOtherTok, VolcAssetProxyRequest{
+		Action:  "DeleteAsset",
+		Version: VolcAssetAPIVersion,
+		Model:   "doubao-seedance-2.5",
+		Body:    map[string]any{"Id": "asset-orphan-by-model"},
+	})
+	require.Nil(t, modelDelErr)
+
+	// 8. UX-P2: TestVolcAssetCredential applies override ProjectName/DefaultGroup/ProviderFlavor even when reusing stored AK/SK/BaseURL.
+	beforeTestCalls := len(recordedCalls)
+	testRes, testErr := TestVolcAssetCredential(context.Background(), 802, &VolcAssetCredentialTestOverride{
+		ProjectName:    "override-project-name",
+		DefaultGroup:   "override-group",
+		ProviderFlavor: model.VolcAssetProviderFlavorShanhai,
+	})
+	require.NoError(t, testErr)
+	assert.True(t, testRes.OK)
+	mu.Lock()
+	require.Greater(t, len(recordedCalls), beforeTestCalls)
+	assert.Equal(t, "override-project-name", recordedCalls[len(recordedCalls)-1].Body["ProjectName"])
+	mu.Unlock()
+
+	// Invalid provider flavor override is rejected even when reusing stored credentials.
+	_, badFlavorErr := TestVolcAssetCredential(context.Background(), 802, &VolcAssetCredentialTestOverride{
+		ProviderFlavor: "invalid-flavor",
+	})
+	assert.ErrorIs(t, badFlavorErr, ErrVolcAssetInvalidProviderFlavor)
+
+	// 9. Contract #1 fail-closed: dropping volc_asset_credentials causes HasVolcAssetCredentialForChannel to return (false, err).
+	model.InvalidateVolcAssetCredentialCache()
+	require.NoError(t, db.Migrator().DropTable(&model.VolcAssetCredential{}))
+	hasAfterDrop, dropErr := model.HasVolcAssetCredentialForChannel(801)
+	assert.False(t, hasAfterDrop)
+	assert.Error(t, dropErr)
+}

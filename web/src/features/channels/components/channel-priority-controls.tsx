@@ -53,7 +53,7 @@ export function ChannelPriorityHandle(props: { id: number }) {
   )
   if (controls.reason === 'sort') hint = t('Sort by priority to drag channels')
   if (controls.reason === 'tag') {
-    hint = t('Disable tag grouping to drag channels')
+    hint = t('Switch to Table or Card view to drag channels')
   }
   if (controls.reason === 'permission') {
     hint = t('You do not have permission to edit channels')
@@ -175,7 +175,9 @@ export function ChannelPriorityModeToggle(props: {
   }
   let hint = t('Drag mode')
   if (props.reason === 'sort') hint = t('Sort by priority to drag channels')
-  if (props.reason === 'tag') hint = t('Disable tag grouping to drag channels')
+  if (props.reason === 'tag') {
+    hint = t('Switch to Table or Card view to drag channels')
+  }
   if (props.reason === 'permission') {
     hint = t('You do not have permission to edit channels')
   }

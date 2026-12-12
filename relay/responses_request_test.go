@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
@@ -266,6 +268,15 @@ func TestResponsesHelperHandlesNilUsageWithoutPanic(t *testing.T) {
 	})
 }
 
+type failOnReadReader struct {
+	reads int
+}
+
+func (r *failOnReadReader) Read([]byte) (int, error) {
+	r.reads++
+	return 0, errors.New("unexpected body read")
+}
+
 func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -289,8 +300,10 @@ func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *tes
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, database.AutoMigrate(&model.VolcAssetCredential{}))
 	model.DB = database
+	model.InvalidateVolcAssetCredentialCache()
 	t.Cleanup(func() {
 		model.DB = previousDB
+		model.InvalidateVolcAssetCredentialCache()
 		_ = sqlDB.Close()
 	})
 	require.NoError(t, database.Create(&model.VolcAssetCredential{
@@ -299,8 +312,9 @@ func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *tes
 		AccessKeyID: "ak-test",
 		SecretKey:   "sk-test",
 	}).Error)
+	model.InvalidateVolcAssetCredentialCache()
 
-	t.Run("normal OpenAI channel without VolcAssetCredential allows asset URI text", func(t *testing.T) {
+	t.Run("normal OpenAI channel without VolcAssetCredential returns in O(1) without reading body", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		info := &relaycommon.RelayInfo{
@@ -310,8 +324,45 @@ func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *tes
 			},
 		}
 
-		_, apiErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"input":[{"type":"image_url","image_url":"asset://doc-example"}]}`))
+		unread := &failOnReadReader{}
+		gotBody, apiErr := validateRelayOutboundVolcAssets(c, info, unread)
 		assert.Nil(t, apiErr)
+		assert.Same(t, unread, gotBody)
+		assert.Zero(t, unread.reads, "non-VolcEngine channel without VolcAssetCredential must not read or scan body")
+
+		// Task platforms without VolcAssetCredential and without PinSourceVolcAsset are also skipped.
+		taskInfo := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: constant.ChannelTypeTaskPlugin,
+				ChannelId:   401,
+			},
+		}
+		needScan, scanErr := requiresOutboundVolcAssetValidation(c, taskInfo)
+		require.NoError(t, scanErr)
+		assert.False(t, needScan)
+
+		// VolcEngine / DoubaoVideo / PinSourceVolcAsset still require validation.
+		doubaoInfo := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: constant.ChannelTypeDoubaoVideo,
+				ChannelId:   401,
+			},
+		}
+		needScan, scanErr = requiresOutboundVolcAssetValidation(c, doubaoInfo)
+		require.NoError(t, scanErr)
+		assert.True(t, needScan)
+
+		cPinned, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cPinned.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		service.GetChannelConstraints(cPinned).AddPin(taskdto.ChannelPin{
+			ChannelId: 401,
+			Source:    taskdto.PinSourceVolcAsset,
+			Rank:      taskdto.PinRankVolcAsset,
+			RetryMode: taskdto.PinRetrySameChannel,
+		})
+		needScan, scanErr = requiresOutboundVolcAssetValidation(cPinned, taskInfo)
+		require.NoError(t, scanErr)
+		assert.True(t, needScan)
 	})
 
 	t.Run("non-VolcEngine channel holding VolcAssetCredential blocks unverified asset URIs including escapes", func(t *testing.T) {
@@ -339,8 +390,11 @@ func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *tes
 		assert.Nil(t, apiErr)
 	})
 
-	t.Run("DB lookup error fails closed when asset URI is present while clean body avoids DB", func(t *testing.T) {
-		require.NoError(t, database.Migrator().DropTable(&model.VolcAssetCredential{}))
+	t.Run("DB lookup error fails closed with 403 volc_asset_unverified before reading body", func(t *testing.T) {
+		rawDB, err := database.DB()
+		require.NoError(t, err)
+		require.NoError(t, rawDB.Close())
+		model.InvalidateVolcAssetCredentialCache()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		info := &relaycommon.RelayInfo{
@@ -350,14 +404,96 @@ func TestValidateRelayOutboundVolcAssetsNilChannelMetaAndCredentialLookup(t *tes
 			},
 		}
 
-		// Normal request without asset:// must not hit the broken table.
-		_, cleanErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"input":"normal prompt"}`))
-		assert.Nil(t, cleanErr)
-
-		// Request with unverified asset:// hits DB lookup and fails closed.
-		_, blockedErr := validateRelayOutboundVolcAssets(c, info, strings.NewReader(`{"image":"asset://unverified"}`))
+		unread := &failOnReadReader{}
+		_, blockedErr := validateRelayOutboundVolcAssets(c, info, unread)
 		require.NotNil(t, blockedErr)
 		assert.Equal(t, http.StatusForbidden, blockedErr.StatusCode)
 		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), blockedErr.GetErrorCode())
+		assert.Zero(t, unread.reads)
+	})
+}
+
+func TestResolveOriginTaskVolcAssetPinConflictAndProbeRelease(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Task{}))
+	model.DB = database
+	t.Cleanup(func() {
+		model.DB = previousDB
+		_ = sqlDB.Close()
+	})
+
+	chInitial := &model.Channel{Id: 501, Name: "ch-initial", Key: "sk-501", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	chOrigin := &model.Channel{Id: 502, Name: "ch-origin", Key: "sk-502", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	require.NoError(t, database.Create(chInitial).Error)
+	require.NoError(t, database.Create(chOrigin).Error)
+	require.NoError(t, database.Create(&model.Task{
+		TaskID:    "vid_origin_502",
+		UserId:    7,
+		ChannelId: 502,
+		Properties: model.Properties{
+			OriginModelName: "sora-2",
+		},
+	}).Error)
+
+	t.Run("rejects remix when PinSourceVolcAsset conflicts with origin task channel", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_origin_502/remix", nil)
+		c.Params = gin.Params{{Key: "video_id", Value: "vid_origin_502"}}
+		service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
+			ChannelId: 501,
+			Source:    taskdto.PinSourceVolcAsset,
+			Rank:      taskdto.PinRankVolcAsset,
+			RetryMode: taskdto.PinRetrySameChannel,
+		})
+
+		info := &relaycommon.RelayInfo{
+			UserId:          7,
+			OriginModelName: "sora-2",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId:   501,
+				ChannelType: constant.ChannelTypeOpenAI,
+			},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+		assert.Equal(t, "volc_asset_channel_conflict", taskErr.Code)
+		assert.True(t, taskErr.LocalError)
+		assert.Nil(t, info.LockedChannel)
+		assert.Equal(t, 501, info.ChannelId)
+	})
+
+	t.Run("releases initial channel half-open probe before switching to origin task channel", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_origin_502/remix", nil)
+		c.Params = gin.Params{{Key: "video_id", Value: "vid_origin_502"}}
+		c.Set("smart_route_decision", "half_open_probe")
+		c.Set("smart_route_probe_id", uint64(99))
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "sora-2")
+
+		info := &relaycommon.RelayInfo{
+			UserId:          7,
+			OriginModelName: "sora-2",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId:   501,
+				ChannelType: constant.ChannelTypeOpenAI,
+			},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.Nil(t, taskErr)
+		assert.Equal(t, 502, info.ChannelId)
+		assert.Equal(t, 502, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+		require.NotNil(t, info.LockedChannel)
+		probeVal, exists := c.Get("smart_route_probe_id")
+		require.True(t, exists)
+		assert.Equal(t, uint64(0), probeVal, "initial channel half-open probe must be released before overwriting ChannelId")
 	})
 }

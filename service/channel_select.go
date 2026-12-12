@@ -126,6 +126,9 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	if param != nil && param.Ctx != nil {
+		ReleasePendingHalfOpenProbeForContext(param.Ctx)
+	}
 	var channel *model.Channel
 	var err error
 	selectGroup := param.TokenGroup
@@ -183,14 +186,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				excludeIDs,
 			)
 			if channel != nil && param.Ctx != nil {
-				if routeDecision != "" {
-					param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
-				}
-				if routeDecision == smartRouteTagHalfOpenProbe && probeID > 0 {
-					param.Ctx.Set(ginKeySmartRouteProbeID, probeID)
-				} else {
-					param.Ctx.Set(ginKeySmartRouteProbeID, uint64(0))
-				}
+				setContextSmartRouteDecision(param.Ctx, channel.Id, param.ModelName, routeDecision, probeID)
 			}
 			if channel == nil {
 				// Current group has no available channel for this model, try next group
@@ -245,14 +241,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			return nil, param.TokenGroup, err
 		}
 		if channel != nil && param.Ctx != nil {
-			if routeDecision != "" {
-				param.Ctx.Set(ginKeySmartRouteDecision, routeDecision)
-			}
-			if routeDecision == smartRouteTagHalfOpenProbe && probeID > 0 {
-				param.Ctx.Set(ginKeySmartRouteProbeID, probeID)
-			} else {
-				param.Ctx.Set(ginKeySmartRouteProbeID, uint64(0))
-			}
+			setContextSmartRouteDecision(param.Ctx, channel.Id, param.ModelName, routeDecision, probeID)
 		}
 	}
 	return channel, selectGroup, nil
@@ -424,6 +413,7 @@ type ChannelSelectError struct {
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
+	ReleasePendingHalfOpenProbeForContext(c)
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		volcAssetPinned := constraints.HasPinSource(dto.PinSourceVolcAsset)
@@ -543,6 +533,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
+		ReleaseHalfOpenProbeForContext(c, channel.Id, modelName)
 		return nil, selectGroup, &ChannelSelectError{
 			StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
 			Params:     map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelName},

@@ -41,6 +41,11 @@ func attachEstimatedGeminiBillingUsage(usage *dto.Usage) *dto.Usage {
 	return usage
 }
 
+const (
+	geminiInlineImageFallbackTokens = 1400
+	minGeminiImageTokenDelta        = 200
+)
+
 // patchGeminiZeroCompletionUsage estimates completion tokens locally when upstream
 // usageMetadata was billable but reported zero completion tokens even though output
 // content was actually received. Typical case: the client aborts a stream before the
@@ -57,7 +62,7 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	estimated := service.ResponseText2Usage(c, responseText, modelName, usage.PromptTokens)
 	usage.CompletionTokens = estimated.CompletionTokens
 	if imageCount > 0 {
-		usage.CompletionTokens += imageCount * 1400
+		usage.CompletionTokens += imageCount * geminiInlineImageFallbackTokens
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	// Settlement prefers BillingUsage, so fill the missing completion in the
@@ -67,6 +72,46 @@ func patchGeminiZeroCompletionUsage(c *gin.Context, info *relaycommon.RelayInfo,
 	} else {
 		usage.BillingUsage = dto.NewEstimatedGeminiChatBillingUsage(usage)
 	}
+}
+
+func patchGeminiUnaccountedImages(c *gin.Context, usage *dto.Usage, unaccountedImageCount int) {
+	if usage == nil || unaccountedImageCount <= 0 {
+		return
+	}
+	addedTokens := unaccountedImageCount * geminiInlineImageFallbackTokens
+	usage.CompletionTokens += addedTokens
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	if usage.BillingUsage != nil {
+		clone := dto.CloneBillingUsage(usage.BillingUsage)
+		if clone != nil && clone.GeminiUsageMetadata != nil {
+			metadata := clone.GeminiUsageMetadata
+			metadata.CandidatesTokenCount += addedTokens
+			totalTokens := metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount + metadata.CandidatesTokenCount + metadata.ThoughtsTokenCount
+			if metadata.TotalTokenCount < totalTokens {
+				metadata.TotalTokenCount = totalTokens
+			}
+			clone.Estimated = true
+		}
+		usage.BillingUsage = clone
+	} else {
+		usage.BillingUsage = dto.NewEstimatedGeminiChatBillingUsage(usage)
+	}
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
+}
+
+func geminiImageModalityTokens(metadata *dto.GeminiUsageMetadata) int {
+	if metadata == nil {
+		return 0
+	}
+	total := 0
+	for _, detail := range metadata.CandidatesTokensDetails {
+		if strings.EqualFold(strings.TrimSpace(detail.Modality), "IMAGE") && detail.TokenCount > 0 {
+			total += detail.TokenCount
+		}
+	}
+	return total
 }
 
 func geminiResponseUsageText(response *dto.GeminiChatResponse) string {
@@ -149,16 +194,28 @@ func countGeminiBillableFunctionCalls(info *relaycommon.RelayInfo, response *dto
 }
 
 func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) dto.Usage {
+	return buildUsageFromGeminiResponseWithImageCount(c, info, response, -1)
+}
+
+func buildUsageFromGeminiResponseWithImageCount(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse, knownImageCount int) dto.Usage {
+	imageCount := func() int {
+		if knownImageCount >= 0 {
+			return knownImageCount
+		}
+		return geminiResponseInlineImageCount(response)
+	}
 	metadata := response.GetUsageMetadata()
 	if dto.HasGeminiUsageMetadataTokens(metadata) {
 		usage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
-		patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), geminiResponseInlineImageCount(response))
+		if usage.CompletionTokens == 0 {
+			patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), imageCount())
+		}
 		return usage
 	}
 	modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), modelName, info.GetEstimatePromptTokens())
-	if imageCount := geminiResponseInlineImageCount(response); imageCount > 0 {
-		usage.CompletionTokens += imageCount * 1400
+	if count := imageCount(); count > 0 {
+		usage.CompletionTokens += count * geminiInlineImageFallbackTokens
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
@@ -166,6 +223,14 @@ func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	attachEstimatedGeminiBillingUsage(usage)
 	return *usage
+}
+
+func isValidNonEmptyBase64(rawData string) bool {
+	if n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(rawData))); err == nil && n > 0 {
+		return true
+	}
+	n, err := io.Copy(io.Discard, base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(rawData)))
+	return err == nil && n > 0
 }
 
 func geminiInlineImagePayload(part dto.GeminiPart) (string, bool) {
@@ -178,14 +243,7 @@ func geminiInlineImagePayload(part dto.GeminiPart) (string, bool) {
 		return "", false
 	}
 	rawData := strings.TrimSpace(part.InlineData.Data)
-	if rawData == "" {
-		return "", false
-	}
-	decoded, err := base64.StdEncoding.DecodeString(rawData)
-	if err != nil {
-		decoded, err = base64.RawStdEncoding.DecodeString(rawData)
-	}
-	if err != nil || len(decoded) == 0 {
+	if rawData == "" || !isValidNonEmptyBase64(rawData) {
 		return "", false
 	}
 	return rawData, true
@@ -238,12 +296,16 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var imageCount int
+	var unaccountedImageCount int
+	var lastCandidatesTokens int
+	var lastImageModalityTokens int
 	var hasBillableUsageMetadata bool
 	var hasDeliveredOutput bool
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	var grounding geminiGroundingCounter
 	responseText := strings.Builder{}
+	unaccountedText := strings.Builder{}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
@@ -280,12 +342,17 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		countGeminiBillableFunctionCalls(info, &geminiResponse)
 
 		// 统计图片数量
-		imageCount += geminiResponseInlineImageCount(&geminiResponse)
+		chunkImageCount := geminiResponseInlineImageCount(&geminiResponse)
+		imageCount += chunkImageCount
+		unaccountedImageCount += chunkImageCount
 		chunkText := geminiResponseUsageText(&geminiResponse)
 		if chunkText != "" || imageCount > 0 {
 			hasDeliveredOutput = true
 		}
 		responseText.WriteString(chunkText)
+		if unaccountedImageCount > 0 && chunkText != "" {
+			unaccountedText.WriteString(chunkText)
+		}
 
 		// 更新使用量统计
 		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
@@ -293,6 +360,33 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			mappedUsage := buildUsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
 			*usage = mappedUsage
 			hasBillableUsageMetadata = true
+
+			currImageModalityTokens := geminiImageModalityTokens(accumulatedUsageMetadata)
+			currCandidates := accumulatedUsageMetadata.CandidatesTokenCount
+			if unaccountedImageCount > 0 {
+				if currImageModalityTokens > lastImageModalityTokens {
+					unaccountedImageCount = 0
+					unaccountedText.Reset()
+				} else if currCandidates > lastCandidatesTokens {
+					deltaCandidates := currCandidates - lastCandidatesTokens
+					estTextTokens := 0
+					if unaccountedText.Len() > 0 {
+						modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
+						estTextTokens = service.ResponseText2Usage(c, unaccountedText.String(), modelName, 0).CompletionTokens
+					}
+					if extraTokens := deltaCandidates - estTextTokens; extraTokens >= minGeminiImageTokenDelta {
+						accounted := min(unaccountedImageCount, extraTokens/minGeminiImageTokenDelta)
+						unaccountedImageCount -= accounted
+					}
+					unaccountedText.Reset()
+				}
+			}
+			if currImageModalityTokens > lastImageModalityTokens {
+				lastImageModalityTokens = currImageModalityTokens
+			}
+			if currCandidates > lastCandidatesTokens {
+				lastCandidatesTokens = currCandidates
+			}
 		}
 
 		if !callback(data, &geminiResponse) {
@@ -345,15 +439,17 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			usage = &dto.Usage{}
 		}
 		if imageCount > 0 {
-			usage.CompletionTokens += imageCount * 1400
+			usage.CompletionTokens += imageCount * geminiInlineImageFallbackTokens
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			if c != nil {
 				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 			}
 		}
 		attachEstimatedGeminiBillingUsage(usage)
-	} else {
+	} else if usage.CompletionTokens == 0 {
 		patchGeminiZeroCompletionUsage(c, info, usage, responseText.String(), imageCount)
+	} else if unaccountedImageCount > 0 {
+		patchGeminiUnaccountedImages(c, usage, unaccountedImageCount)
 	}
 
 	if streamErr != nil {
@@ -760,7 +856,7 @@ func GeminiGenerateContentImageHandler(c *gin.Context, info *relaycommon.RelayIn
 	}
 
 	info.UpdateImageCount(int64(len(openAIResponse.Data)))
-	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
+	usage := buildUsageFromGeminiResponseWithImageCount(c, info, &geminiResponse, len(openAIResponse.Data))
 
 	jsonResponse, jsonErr := common.Marshal(openAIResponse)
 	if jsonErr != nil {

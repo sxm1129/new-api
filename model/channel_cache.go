@@ -34,6 +34,7 @@ func InitChannelCache() {
 	channelCacheReloadLock.Lock()
 	defer channelCacheReloadLock.Unlock()
 	if !common.MemoryCacheEnabled {
+		InvalidateVolcAssetCredentialCache()
 		InvalidatePricingCache()
 		rebuildTaskAliasView()
 		return
@@ -109,6 +110,7 @@ func InitChannelCache() {
 	// GetPricing (holding updatePricingLock) nests channelSyncLock.RLock via
 	// loadPricingAdvancedCustomConfigs. channelSyncLock MUST be released before
 	// invalidating the pricing cache, otherwise the reversed order deadlocks.
+	InvalidateVolcAssetCredentialCache()
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
 	common.SysLog(common.LogText("channels synced from database"))

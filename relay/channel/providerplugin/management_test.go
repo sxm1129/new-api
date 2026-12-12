@@ -638,3 +638,406 @@ export function convertStreamEvent() { return {}; }
 		assert.Zero(t, secretHits.Load())
 	})
 }
+
+func TestProviderPluginSecurityHardeningAndHygiene(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+
+	t.Run("FetchModelList blocks cross-origin next.url outside allowedHosts and refuses redirects on allowed cross-origin host", func(t *testing.T) {
+		fetchSettings := system_setting.GetFetchSetting()
+		previousFetch := *fetchSettings
+		t.Cleanup(func() { *fetchSettings = previousFetch })
+
+		var evilHits atomic.Int32
+		evilServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilHits.Add(1)
+			_, _ = w.Write([]byte(`{"items":["stolen"]}`))
+		}))
+		t.Cleanup(evilServer.Close)
+
+		var redirectTargetHits atomic.Int32
+		redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectTargetHits.Add(1)
+			_, _ = w.Write([]byte(`{"items":["redirected"]}`))
+		}))
+		t.Cleanup(redirectTarget.Close)
+
+		var allowedCrossHits atomic.Int32
+		allowedCross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			allowedCrossHits.Add(1)
+			http.Redirect(w, r, redirectTarget.URL+"/secret", http.StatusFound)
+		}))
+		t.Cleanup(allowedCross.Close)
+
+		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":["m1"],"next":true}`))
+		}))
+		t.Cleanup(baseServer.Close)
+
+		runModelList := func(t *testing.T, key, allowedHosts, nextURL string) ([]byte, error) {
+			p, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: %q, name: "ModelList SSRF", version: "1.0.0", author: {name: "Test"},
+  allowedHosts: %s,
+  relay: [{incoming_path: "/v1/models", upstream_path: "/models", converter: "plugin"}],
+};
+export function convertResponse(ctx, res) {
+  if (ctx.state === "page2") {
+    return {body: {object: "list", data: [{id: "status-" + res.status, object: "model"}]}};
+  }
+  return {next: {method: "GET", url: %q}, state: "page2"};
+}
+`, key, allowedHosts, nextURL), jsplugin.Options{})
+			require.NoError(t, err)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:    types.RelayFormatOpenAI,
+				RequestURLPath: dto.AdvancedCustomModelListPath,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:          constant.ChannelTypeTaskPlugin,
+					ChannelId:            910_101,
+					ChannelBaseUrl:       baseServer.URL,
+					ApiKey:               "sk-model-secret",
+					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+				},
+			}
+			return FetchModelList(context.Background(), p, info, ManagementClient{
+				Override: func(http.Header, string) error { return nil },
+				Send:     http.DefaultClient.Do,
+			})
+		}
+
+		// 1. Disallowed cross-origin next.url fails before sending any request or credentials.
+		fetchSettings.EnableSSRFProtection = true
+		fetchSettings.AllowPrivateIp = false
+		fetchSettings.AllowedPorts = []string{"80", "443"}
+		_, err := runModelList(t, "mgmt-models-disallowed", "[]", evilServer.URL+"/steal")
+		require.ErrorContains(t, err, "is not allowed")
+		assert.Zero(t, evilHits.Load())
+
+		// 2. Allowed host still blocked by SSRF protection when pointing to loopback/disallowed port.
+		_, err = runModelList(t, "mgmt-models-ssrf-blocked", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "http://")), allowedCross.URL+"/page2")
+		require.ErrorContains(t, err, "blocked")
+		assert.Zero(t, allowedCrossHits.Load())
+
+		// 3. Allowed cross-origin host permitted by fetch settings still refuses HTTP redirects.
+		fetchSettings.AllowPrivateIp = true
+		fetchSettings.AllowedPorts = []string{"1-65535"}
+		_, err = runModelList(t, "mgmt-models-no-redirect", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "http://")), allowedCross.URL+"/page2")
+		require.ErrorContains(t, err, "status code: 302")
+		assert.Equal(t, int32(1), allowedCrossHits.Load())
+		assert.Zero(t, redirectTargetHits.Load(), "cross-origin FetchModelList must never follow redirects")
+	})
+
+	t.Run("sendStep strips credentials for cross-origin hosts outside allowedHosts and refuses redirects through channel proxy", func(t *testing.T) {
+		fetchSettings := system_setting.GetFetchSetting()
+		previousFetch := *fetchSettings
+		fetchSettings.EnableSSRFProtection = true
+		fetchSettings.AllowPrivateIp = true
+		fetchSettings.AllowedPorts = []string{"1-65535"}
+		t.Cleanup(func() { *fetchSettings = previousFetch })
+
+		var thirdPartyAuth, thirdPartyOverride, thirdPartyQuery string
+		thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			thirdPartyAuth = r.Header.Get("Authorization")
+			thirdPartyOverride = r.Header.Get("X-Chan-Override")
+			thirdPartyQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Cleanup(thirdParty.Close)
+
+		var redirectTargetHits atomic.Int32
+		redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectTargetHits.Add(1)
+			_, _ = w.Write([]byte(`{"redirected":true}`))
+		}))
+		t.Cleanup(redirectTarget.Close)
+
+		var proxiedCrossHits atomic.Int32
+		proxiedCross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxiedCrossHits.Add(1)
+			http.Redirect(w, r, redirectTarget.URL+"/hop", http.StatusFound)
+		}))
+		t.Cleanup(proxiedCross.Close)
+
+		// Simple HTTP forward proxy that forwards GET requests without following redirects.
+		proxyTransport := &http.Transport{}
+		t.Cleanup(proxyTransport.CloseIdleConnections)
+		proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			outReq := r.Clone(r.Context())
+			outReq.RequestURI = ""
+			resp, err := proxyTransport.RoundTrip(outReq)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vals := range resp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}))
+		t.Cleanup(proxyServer.Close)
+
+		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"step":1}`))
+		}))
+		t.Cleanup(baseServer.Close)
+
+		// 1. Third-party presigned URL outside allowedHosts gets no Authorization, no query auth, no header overrides.
+		pStrip, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "chain-strip-cred", name: "Strip Cred", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/step1", converter: "plugin"}],
+};
+export function convertRequest(ctx, req) { return {body: req.body, state: "s1"}; }
+export function convertResponse(ctx, res) {
+  if (ctx.state === "s1") return {next: {method: "GET", url: %q}, state: "s2"};
+  return {body: JSON.parse(res.body)};
+}
+export function convertStreamEvent() { return {}; }
+`, thirdParty.URL+"/audio.mp3?Signature=presigned"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pStrip})
+		info := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-top-secret",
+				HeadersOverride:      map[string]any{"X-Chan-Override": "secret-{api_key}"},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStrip.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		adaptor := &Adaptor{}
+		adaptor.Init(info)
+		respAny, doErr := adaptor.DoRequest(c, info, strings.NewReader(`{"model":"m"}`))
+		require.NoError(t, doErr)
+		resp := respAny.(*http.Response)
+		_ = resp.Body.Close()
+		assert.Empty(t, thirdPartyAuth, "route Authorization must not leak to cross-origin URL outside allowedHosts")
+		assert.Empty(t, thirdPartyOverride, "channel header overrides must not leak to cross-origin URL outside allowedHosts")
+		assert.Equal(t, "Signature=presigned", thirdPartyQuery)
+
+		// 2. Proxied cross-origin request still refuses 302 redirects (does not follow Location).
+		pProxy, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "chain-proxy-noredir", name: "Proxy NoRedir", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/step1", converter: "plugin"}],
+};
+export function convertRequest(ctx, req) { return {body: req.body, state: "s1"}; }
+export function convertResponse(ctx, res) {
+  if (ctx.state === "s1") return {next: {method: "GET", url: %q}, state: "s2"};
+  return {body: {status: res.status}};
+}
+export function convertStreamEvent() { return {}; }
+`, proxiedCross.URL+"/start"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		c2.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c2, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pProxy})
+		info2 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-proxy",
+				ChannelSetting:       dto.ChannelSettings{Proxy: proxyServer.URL},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pProxy.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		adaptor2 := &Adaptor{}
+		adaptor2.Init(info2)
+		respAny2, doErr2 := adaptor2.DoRequest(c2, info2, strings.NewReader(`{"model":"m"}`))
+		require.NoError(t, doErr2)
+		resp2 := respAny2.(*http.Response)
+		defer resp2.Body.Close()
+		assert.Equal(t, http.StatusFound, resp2.StatusCode, "302 from cross-origin proxy must not be followed")
+		assert.Equal(t, int32(1), proxiedCrossHits.Load())
+		assert.Zero(t, redirectTargetHits.Load())
+	})
+
+	t.Run("dialWebSocket and non-plugin prepareRequest.url enforce cross-origin SSRF", func(t *testing.T) {
+		fetchSettings := system_setting.GetFetchSetting()
+		previousFetch := *fetchSettings
+		fetchSettings.EnableSSRFProtection = true
+		fetchSettings.AllowPrivateIp = false
+		fetchSettings.AllowedPorts = []string{"80", "443"}
+		t.Cleanup(func() { *fetchSettings = previousFetch })
+
+		var secretHits atomic.Int32
+		secretServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secretHits.Add(1)
+			_, _ = w.Write([]byte(`{"secret":true}`))
+		}))
+		t.Cleanup(secretServer.Close)
+
+		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Cleanup(baseServer.Close)
+
+		// 1. Cross-origin websocket.url blocked before dialing.
+		wsPlugin, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "ws-ssrf-test", name: "WS SSRF", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat", converter: "plugin"}],
+};
+export function convertRequest() { return {websocket: {url: %q}}; }
+export function convertResponse() { return {body: {}}; }
+export function convertStreamEvent() { return {}; }
+`, secretServer.URL+"/ws"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		cWS, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cWS.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		cWS.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(cWS, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: wsPlugin})
+		infoWS := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-ws",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: wsPlugin.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aWS := &Adaptor{}
+		aWS.Init(infoWS)
+		_, wsErr := aWS.DoRequest(cWS, infoWS, strings.NewReader(`{"model":"m"}`))
+		require.Error(t, wsErr)
+		assert.Contains(t, wsErr.Error(), "blocked")
+		assert.Zero(t, secretHits.Load())
+
+		// 2. Non-plugin prepareRequest.url cross-origin target blocked before dialing.
+		prepPlugin, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "prep-ssrf-test", name: "Prep SSRF", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat"}],
+};
+export function prepareRequest() { return {url: %q}; }
+`, secretServer.URL+"/internal"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		cPrep, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cPrep.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		cPrep.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(cPrep, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: prepPlugin})
+		infoPrep := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-prep",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: prepPlugin.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aPrep := &Adaptor{}
+		aPrep.Init(infoPrep)
+		_, prepErr := aPrep.DoRequest(cPrep, infoPrep, strings.NewReader(`{"model":"m"}`))
+		require.Error(t, prepErr)
+		assert.Contains(t, prepErr.Error(), "blocked")
+		assert.Zero(t, secretHits.Load())
+	})
+
+	t.Run("STT duration header enforces 86400s cap and 401 renew resets plugin billing fields", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{}
+		assert.True(t, consumePluginBillingHeader(nil, info, internalSTTDurationSecondsHeader, "86401"))
+		assert.Zero(t, info.PluginSTTDurationSeconds)
+		assert.True(t, consumePluginBillingHeader(nil, info, internalSTTDurationSecondsHeader, "1e308"))
+		assert.Zero(t, info.PluginSTTDurationSeconds)
+		assert.True(t, consumePluginBillingHeader(nil, info, internalSTTDurationSecondsHeader, "86400"))
+		assert.Equal(t, 86400.0, info.PluginSTTDurationSeconds)
+
+		// 401 renew retry resets stale PluginTTSBillableChars / PluginSTTDurationSeconds.
+		pRenew, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "chain-renew-reset", name: "Renew Reset", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/audio/speech", upstream_path: "/speech", converter: "plugin"}],
+};
+let exchanges = 0;
+export function exchangeKey(ctx) {
+  exchanges++;
+  return {token: {value: "tok-" + exchanges}, expiresAt: Math.floor(Date.now() / 1000) + 3600};
+}
+export function signRequest(ctx) { return {headers: {"X-Token": ctx.token.value}}; }
+export function convertRequest(ctx, req) { return {body: req.body}; }
+export function convertResponse(ctx, res) {
+  if (res.status === 401) {
+    return {body: "stale", contentType: "text/plain", headers: {"X-New-API-TTS-Billable-Chars": "999", "X-New-API-STT-Duration-Seconds": "500"}};
+  }
+  return {body: res.body, contentType: "text/plain"};
+}
+export function convertStreamEvent() { return {}; }
+`, jsplugin.Options{})
+		require.NoError(t, err)
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Token") == "tok-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`unauthorized`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`ok-audio`))
+		}))
+		t.Cleanup(upstream.Close)
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"tts-1","input":"hi"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pRenew})
+		infoRenew := &relaycommon.RelayInfo{
+			RelayFormat:              types.RelayFormatOpenAIAudio,
+			RelayMode:                relayconstant.RelayModeAudioSpeech,
+			OriginModelName:          "tts-1",
+			RequestURLPath:           "/v1/audio/speech",
+			PluginTTSBillableChars:   777,
+			PluginSTTDurationSeconds: 88,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelId:            910_199,
+				ChannelBaseUrl:       upstream.URL,
+				UpstreamModelName:    "tts-1",
+				ApiKey:               "sk-renew",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pRenew.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aRenew := &Adaptor{}
+		aRenew.Init(infoRenew)
+		respAny, doErr := aRenew.DoRequest(c, infoRenew, strings.NewReader(`{"model":"tts-1","input":"hi"}`))
+		require.NoError(t, doErr)
+		resp := respAny.(*http.Response)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Zero(t, infoRenew.PluginTTSBillableChars, "401 renew retry must clear stale PluginTTSBillableChars")
+		assert.Zero(t, infoRenew.PluginSTTDurationSeconds, "401 renew retry must clear stale PluginSTTDurationSeconds")
+	})
+}

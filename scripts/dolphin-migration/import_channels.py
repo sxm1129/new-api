@@ -864,8 +864,8 @@ def build_and_validate_channel_plans(
     # former secondary channel clears stale `skip_balance_sync: true`.
     def _enforce_single_balance_primary(group_label: str, group_key: str, group_plans: list[ChannelPlan]) -> None:
         if len(group_plans) <= 1:
-            if len(group_plans) == 1 and group_plans[0].is_primary_balance_channel:
-                group_plans[0].settings["skip_balance_sync"] = False
+            if len(group_plans) == 1:
+                group_plans[0].settings["skip_balance_sync"] = not group_plans[0].is_primary_balance_channel
             return
         primaries = [p for p in group_plans if p.is_primary_balance_channel]
         if len(primaries) > 1:

@@ -134,8 +134,24 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 		}
+		if channel != nil {
+			selectedChannelID := channel.Id
+			selectedModel := modelRequest.Model
+			defer func() {
+				if !service.ReleaseHalfOpenProbeForContext(c, selectedChannelID, selectedModel) {
+					service.ReleasePendingHalfOpenProbeForContext(c)
+				}
+			}()
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); setupErr != nil && channel != nil {
+			statusCode := setupErr.StatusCode
+			if statusCode == 0 {
+				statusCode = http.StatusServiceUnavailable
+			}
+			abortWithOpenAiMessage(c, statusCode, setupErr.Error(), setupErr.GetErrorCode())
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)

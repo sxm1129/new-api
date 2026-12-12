@@ -112,6 +112,8 @@ describe('cost multiplier formatting and variants', () => {
     expect(formatCostMultiplierLabel(0.998, 'zh-CN', identityT)).toBe('0.998x')
     expect(formatCostMultiplierLabel(0.005, 'zh-CN', identityT)).toBe('0.1折')
     expect(formatCostMultiplierLabel(0.994, 'zh-CN', identityT)).toBe('9.9折')
+    expect(formatCostMultiplierLabel(0.331, 'zh-CN', identityT)).toBe('3.3折')
+    expect(formatCostMultiplierLabel(0.334, 'zh-CN', identityT)).toBe('3.3折')
   })
 
   test('assigns semantic variants by cost multiplier band', () => {

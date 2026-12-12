@@ -210,6 +210,7 @@ export interface SearchChannelsResponse {
   data?: {
     items: Channel[]
     total: number
+    page_size?: number
     type_counts?: Record<string, number>
   }
 }
@@ -368,6 +369,7 @@ export interface ModelRoutingChannel {
   response_time: number
   test_time: number
   upstream_model?: string
+  pool_id?: number
   tier_rank: number
   tier_role: ModelRoutingTierRole
   estimated_share: number
@@ -377,6 +379,7 @@ export interface ModelRoutingItem {
   model: string
   enabled_count: number
   total_count: number
+  single_point?: boolean
   min_cost_multiplier: number
   groups: string[]
   channels: ModelRoutingChannel[]
@@ -395,6 +398,7 @@ export interface GetModelRoutingParams {
   status?: string
   type?: number
   single_point_only?: boolean
+  disabled_only?: boolean
 }
 
 export interface GetModelRoutingResponse {

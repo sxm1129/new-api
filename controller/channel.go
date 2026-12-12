@@ -526,6 +526,8 @@ func SearchChannels(c *gin.Context) {
 		"data": gin.H{
 			"items":       pagedData,
 			"total":       total,
+			"page":        page,
+			"page_size":   pageSize,
 			"type_counts": typeCounts,
 		},
 	})

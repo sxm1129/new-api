@@ -29,7 +29,14 @@ const (
 	smartRouteTagHalfOpenProbe = "half_open_probe"
 	smartRouteTagFailOpen      = "fail_open"
 	ginKeySmartRouteProbeID    = "smart_route_probe_id"
+	ginKeySmartRouteProbeLease = "smart_route_probe_lease"
 )
+
+type smartRouteProbeLease struct {
+	channelID int
+	modelName string
+	probeID   uint64
+}
 
 // RouteHealthState represents the circuit-breaker state for a (channel, model) pair.
 type RouteHealthState int
@@ -214,6 +221,61 @@ func RecordRouteSuccess(channelID int, modelName string, ttftMs float64, tps flo
 	h.lastUpdated = now
 }
 
+// RecordRouteSuccessForContext records a successful upstream attempt for
+// (channelID, modelName) and clears any half-open probe lease stored on c.
+func RecordRouteSuccessForContext(c *gin.Context, channelID int, modelName string, ttftMs float64, tps float64) {
+	if c != nil {
+		clearContextHalfOpenProbe(c)
+	}
+	RecordRouteSuccess(channelID, modelName, ttftMs, tps)
+}
+
+func clearContextHalfOpenProbe(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(ginKeySmartRouteProbeID, uint64(0))
+	c.Set(ginKeySmartRouteProbeLease, smartRouteProbeLease{})
+}
+
+func setContextSmartRouteDecision(c *gin.Context, channelID int, modelName, decision string, probeID uint64) {
+	if c == nil {
+		return
+	}
+	ReleasePendingHalfOpenProbeForContext(c)
+	if decision != "" {
+		c.Set(ginKeySmartRouteDecision, decision)
+	}
+	if decision == smartRouteTagHalfOpenProbe && probeID > 0 {
+		c.Set(ginKeySmartRouteProbeID, probeID)
+		c.Set(ginKeySmartRouteProbeLease, smartRouteProbeLease{
+			channelID: channelID,
+			modelName: modelName,
+			probeID:   probeID,
+		})
+		return
+	}
+	clearContextHalfOpenProbe(c)
+}
+
+// ReleasePendingHalfOpenProbeForContext releases whatever unsettled half-open
+// probe lease is currently recorded on c, preventing leaks across channel
+// re-selection or middleware aborts.
+func ReleasePendingHalfOpenProbeForContext(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	rawLease, exists := c.Get(ginKeySmartRouteProbeLease)
+	if !exists {
+		return false
+	}
+	lease, ok := rawLease.(smartRouteProbeLease)
+	if !ok || lease.probeID == 0 || lease.channelID <= 0 || lease.modelName == "" {
+		return false
+	}
+	return ReleaseHalfOpenProbeForContext(c, lease.channelID, lease.modelName)
+}
+
 // ReleaseHalfOpenProbe releases an in-flight half-open probe for (channelID, modelName)
 // without penalizing EWMA metrics or extending backoff, so a subsequent request can
 // immediately probe the channel again. Prefer ReleaseHalfOpenProbeForContext or
@@ -249,7 +311,14 @@ func ReleaseHalfOpenProbeForContext(c *gin.Context, channelID int, modelName str
 	if !ok || probeID == 0 {
 		return false
 	}
-	c.Set(ginKeySmartRouteProbeID, uint64(0))
+	if rawLease, hasLease := c.Get(ginKeySmartRouteProbeLease); hasLease {
+		if lease, ok := rawLease.(smartRouteProbeLease); ok && lease.probeID == probeID && lease.channelID > 0 && lease.modelName != "" {
+			if makeRouteMetricKey(lease.channelID, lease.modelName) != makeRouteMetricKey(channelID, modelName) {
+				return false
+			}
+		}
+	}
+	clearContextHalfOpenProbe(c)
 	return ReleaseHalfOpenProbeWithID(channelID, modelName, probeID)
 }
 
@@ -291,7 +360,7 @@ func RecordRouteFailureForContext(c *gin.Context, channelID int, modelName strin
 		return
 	}
 	if c != nil {
-		c.Set(ginKeySmartRouteProbeID, uint64(0))
+		clearContextHalfOpenProbe(c)
 	}
 	RecordRouteFailure(channelID, modelName, err)
 }
@@ -907,4 +976,16 @@ func ResetSmartRouteChannelHealth(channelID int, modelName string) int {
 // ResetSmartRouterForTest clears all smart-router telemetry and circuit-breaker state.
 func ResetSmartRouterForTest() {
 	ResetSmartRouteChannelHealth(0, "")
+}
+
+// SetSmartRouterClockForTest overrides the smart-router clock for deterministic
+// tests and returns a callback that restores the previous clock.
+func SetSmartRouterClockForTest(fn func() time.Time) func() {
+	prev := smartRouterNow
+	if fn != nil {
+		smartRouterNow = fn
+	}
+	return func() {
+		smartRouterNow = prev
+	}
 }

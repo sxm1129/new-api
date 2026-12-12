@@ -1,6 +1,7 @@
 const VIDEO_MODELS = ["wan3.0-video"];
 const ALLOWED_RESOLUTIONS = ["480P", "720P", "1080P"];
 const MAX_VIDEO_SECONDS = 30;
+const MAX_SETTLE_VIDEO_SECONDS = 3600;
 const DEFAULT_VIDEO_SECONDS = 5;
 const DEFAULT_VIDEO_RESOLUTION = "1080P";
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -438,27 +439,102 @@ export function extractUsage(ctx) {
   };
 }
 
+function parsePositiveNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function parseNonNegativeNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
 export function extractUsageOnComplete(_task, _taskResult, body) {
   const obj = plainObject(body) || {};
   const data = plainObject(obj.data) || {};
+  const usage = plainObject(obj.usage) || plainObject(data.usage) || {};
   const metaObj = plainObject(obj.metadata) || plainObject(data.metadata) || {};
   const facts = {};
 
-  const durCandidates = [obj.duration, obj.duration_seconds, data.duration, data.duration_seconds, metaObj.duration, metaObj.duration_seconds];
-  for (const cand of durCandidates) {
-    const n = Number(cand);
-    if (Number.isFinite(n) && n > 0 && n <= MAX_VIDEO_SECONDS) {
-      facts.seconds = n;
-      break;
+  const rawInput = pickFirstDefined([
+    usage.input_video_duration,
+    obj.input_video_duration,
+    data.input_video_duration,
+    metaObj.input_video_duration,
+  ]);
+  const rawOutput = pickFirstDefined([
+    usage.output_video_duration,
+    obj.output_video_duration,
+    data.output_video_duration,
+    metaObj.output_video_duration,
+    usage.duration,
+    usage.duration_seconds,
+    obj.duration,
+    obj.duration_seconds,
+    data.duration,
+    data.duration_seconds,
+    metaObj.duration,
+    metaObj.duration_seconds,
+  ]);
+
+  if (rawInput !== undefined) {
+    const inputSec = parseNonNegativeNumber(rawInput);
+    const outputSec = parseNonNegativeNumber(rawOutput);
+    if (inputSec !== null && outputSec !== null) {
+      const total = inputSec + outputSec;
+      if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) {
+        facts.seconds = total;
+      }
+    }
+  } else {
+    const durCandidates = [
+      usage.output_video_duration,
+      usage.duration,
+      usage.duration_seconds,
+      obj.output_video_duration,
+      obj.duration,
+      obj.duration_seconds,
+      data.output_video_duration,
+      data.duration,
+      data.duration_seconds,
+      metaObj.output_video_duration,
+      metaObj.duration,
+      metaObj.duration_seconds,
+    ];
+    for (const cand of durCandidates) {
+      const n = parsePositiveNumber(cand);
+      if (n !== null && n <= MAX_SETTLE_VIDEO_SECONDS) {
+        facts.seconds = n;
+        break;
+      }
     }
   }
 
-  const resCandidates = [obj.resolution, data.resolution, metaObj.resolution];
+  const resCandidates = [usage.resolution, obj.resolution, data.resolution, metaObj.resolution];
   for (const cand of resCandidates) {
-    const upper = trimmed(String(cand || "")).toUpperCase();
+    if (typeof cand !== "string") continue;
+    const upper = cand.trim().toUpperCase();
     if (ALLOWED_RESOLUTIONS.includes(upper)) {
       facts.resolution = upper;
       break;
+    }
+  }
+  if (!facts.resolution) {
+    const rawSr = pickFirstDefined([usage.SR, usage.sr, obj.SR, obj.sr, data.SR, data.sr, metaObj.SR, metaObj.sr]);
+    const sr = parsePositiveNumber(rawSr);
+    if (sr !== null && Number.isInteger(sr)) {
+      const srLabel = String(sr) + "P";
+      if (ALLOWED_RESOLUTIONS.includes(srLabel)) {
+        facts.resolution = srLabel;
+      }
     }
   }
   return facts;

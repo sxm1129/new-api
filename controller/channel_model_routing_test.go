@@ -149,12 +149,16 @@ func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
 	require.Equal(t, http.StatusOK, recSearch.Code)
 	var searchResp struct {
 		Data struct {
-			Total int             `json:"total"`
-			Items []model.Channel `json:"items"`
+			Total    int             `json:"total"`
+			Page     int             `json:"page"`
+			PageSize int             `json:"page_size"`
+			Items    []model.Channel `json:"items"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recSearch.Body.Bytes(), &searchResp))
 	assert.Equal(t, 2, searchResp.Data.Total)
+	assert.Equal(t, 1, searchResp.Data.Page)
+	assert.Equal(t, 1, searchResp.Data.PageSize)
 	require.Len(t, searchResp.Data.Items, 1)
 	assert.Equal(t, 2, searchResp.Data.Items[0].Id)
 
@@ -437,4 +441,117 @@ func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 	assert.Equal(t, "co_primary", byID[12].TierRole)
 	assert.Equal(t, 2, byID[11].TierRank)
 	assert.Equal(t, "backup", byID[11].TierRole)
+
+	// Disjoint group pool with 1 enabled channel (vip ch15) marks the model single_point=true,
+	// and pools stay strictly contiguous (Pool 1 before Pool 2) without interleaving.
+	assert.True(t, opusDisjoint.SinglePoint)
+	assert.Equal(t, 1, opusDisjoint.Channels[0].PoolId)
+	assert.Equal(t, 15, opusDisjoint.Channels[0].ID)
+	assert.Equal(t, 2, opusDisjoint.Channels[1].PoolId)
+	assert.Equal(t, 2, opusDisjoint.Channels[2].PoolId)
+	assert.Equal(t, 2, opusDisjoint.Channels[3].PoolId)
+
+	// Add a backup vip channel (p400) + a disabled default channel to claude-opus-4.8:
+	// - vip pool now has 2 channels (p900 tier 1 + p400 tier 2), staying contiguous in Pool 1 before Pool 2!
+	// - single_point becomes false because every serving pool has >= 2 enabled channels!
+	// - status=disabled filters Channels to disabled only while preserving real enabled_count & min_cost_multiplier!
+	// - disabled_only=true returns ONLY truly unavailable models (enabled_count == 0 -> gemini-2.5-pro)!
+	p400 := int64(400)
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       16,
+		Name:     "VIP-Backup-Claude",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-top-secret-vip-2",
+		Models:   "claude-opus-4.8",
+		Group:    "vip",
+		Priority: &p400,
+		Weight:   &w100,
+	})
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       17,
+		Name:     "Disabled-Opus-Route",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusManuallyDisabled,
+		Key:      "sk-top-secret-disabled-opus",
+		Models:   "claude-opus-4.8",
+		Group:    "default",
+		Priority: &p200,
+		Weight:   &w100,
+	})
+
+	recPools := httptest.NewRecorder()
+	router.ServeHTTP(recPools, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing", nil))
+	require.Equal(t, http.StatusOK, recPools.Code)
+	var poolsResp struct {
+		Data struct {
+			Summary ModelRoutingSummary `json:"summary"`
+			Items   []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recPools.Body.Bytes(), &poolsResp))
+	var opusPools ModelRoutingItem
+	for _, item := range poolsResp.Data.Items {
+		if item.Model == "claude-opus-4.8" {
+			opusPools = item
+			break
+		}
+	}
+	require.Len(t, opusPools.Channels, 6)
+	assert.False(t, opusPools.SinglePoint)
+	assert.Equal(t, 5, opusPools.EnabledCount)
+	// Pool 1 (vip): ch15 (tier 1) then ch16 (tier 2) — strictly contiguous!
+	assert.Equal(t, []int{15, 16, 12, 10, 11, 17}, []int{
+		opusPools.Channels[0].ID,
+		opusPools.Channels[1].ID,
+		opusPools.Channels[2].ID,
+		opusPools.Channels[3].ID,
+		opusPools.Channels[4].ID,
+		opusPools.Channels[5].ID,
+	})
+	assert.Equal(t, []int{1, 1, 2, 2, 2, 0}, []int{
+		opusPools.Channels[0].PoolId,
+		opusPools.Channels[1].PoolId,
+		opusPools.Channels[2].PoolId,
+		opusPools.Channels[3].PoolId,
+		opusPools.Channels[4].PoolId,
+		opusPools.Channels[5].PoolId,
+	})
+
+	// status=disabled keeps real enabled_count (5) and min_cost_multiplier (0.39) on claude-opus-4.8.
+	recStatusDisabled := httptest.NewRecorder()
+	router.ServeHTTP(recStatusDisabled, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?status=disabled", nil))
+	require.Equal(t, http.StatusOK, recStatusDisabled.Code)
+	var statusDisabledResp struct {
+		Data struct {
+			Items []ModelRoutingItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recStatusDisabled.Body.Bytes(), &statusDisabledResp))
+	byModelDisabled := make(map[string]ModelRoutingItem, len(statusDisabledResp.Data.Items))
+	for _, item := range statusDisabledResp.Data.Items {
+		byModelDisabled[item.Model] = item
+	}
+	require.Contains(t, byModelDisabled, "claude-opus-4.8")
+	assert.Equal(t, 5, byModelDisabled["claude-opus-4.8"].EnabledCount)
+	assert.InDelta(t, 0.39, byModelDisabled["claude-opus-4.8"].MinCostMultiplier, 0.001)
+	require.Len(t, byModelDisabled["claude-opus-4.8"].Channels, 1)
+	assert.Equal(t, 17, byModelDisabled["claude-opus-4.8"].Channels[0].ID)
+	assert.Equal(t, 0, byModelDisabled["claude-opus-4.8"].Channels[0].PoolId)
+
+	// disabled_only=true returns ONLY gemini-2.5-pro (real enabled_count == 0), excluding healthy claude-opus-4.8.
+	recDisabledOnly := httptest.NewRecorder()
+	router.ServeHTTP(recDisabledOnly, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?disabled_only=true", nil))
+	require.Equal(t, http.StatusOK, recDisabledOnly.Code)
+	var disabledOnlyResp struct {
+		Data struct {
+			Summary ModelRoutingSummary `json:"summary"`
+			Items   []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recDisabledOnly.Body.Bytes(), &disabledOnlyResp))
+	assert.Equal(t, 1, disabledOnlyResp.Data.Summary.DisabledOnlyModels)
+	require.Len(t, disabledOnlyResp.Data.Items, 1)
+	assert.Equal(t, "gemini-2.5-pro", disabledOnlyResp.Data.Items[0].Model)
+	assert.Equal(t, 0, disabledOnlyResp.Data.Items[0].EnabledCount)
 }
