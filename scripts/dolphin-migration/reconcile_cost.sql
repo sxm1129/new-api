@@ -172,8 +172,11 @@ relay_normalized AS (
     (COALESCE(r.other_json #>> '{admin_info,local_count_tokens}', 'false') = 'true') AS is_local_count_tokens,
     (COALESCE(r.other_json #>> '{stream_status,status}', 'ok') <> 'ok')              AS is_stream_abnormal,
     (
-      jsonb_typeof(r.other_json #> '{admin_info,use_channel}') = 'array'
-      AND jsonb_array_length(r.other_json #> '{admin_info,use_channel}') > 1
+      CASE
+        WHEN jsonb_typeof(r.other_json #> '{admin_info,use_channel}') = 'array'
+        THEN jsonb_array_length(r.other_json #> '{admin_info,use_channel}')
+        ELSE 0
+      END > 1
     ) AS is_retried_request
   FROM relay_logs r
 ),
@@ -374,7 +377,7 @@ task_resolved AS (
     COALESCE(t.status, 'LOG_ONLY')                                              AS task_status,
     COALESCE(
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'origin_model_name'
              ELSE NULL
         END,
@@ -384,7 +387,7 @@ task_resolved AS (
     )                                                                           AS client_model_name,
     COALESCE(
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'upstream_model_name'
              ELSE NULL
         END,
@@ -392,7 +395,7 @@ task_resolved AS (
       ),
       NULLIF(d.log_upstream_model_name, ''),
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'origin_model_name'
              ELSE NULL
         END,
@@ -402,7 +405,7 @@ task_resolved AS (
     )                                                                           AS effective_upstream_model,
     COALESCE(
       NULLIF(
-        CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+        CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data::text), 1) = '{'
              THEN (t.private_data::jsonb)->>'upstream_task_id'
              ELSE NULL
         END,
@@ -417,7 +420,7 @@ task_resolved AS (
     d.refund_log_rows,
     -- Authoritative terminal usage_facts: prefer tasks.private_data over submit-time logs.other.
     COALESCE(
-      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data::text), 1) = '{'
            THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
            ELSE NULL
       END,
@@ -595,8 +598,11 @@ bucket_rows AS (
     pl.quota AS affected_quota
   FROM parsed_logs pl
   WHERE pl.type = 2
-    AND jsonb_typeof(pl.other_json #> '{admin_info,use_channel}') = 'array'
-    AND jsonb_array_length(pl.other_json #> '{admin_info,use_channel}') > 1
+    AND CASE
+          WHEN jsonb_typeof(pl.other_json #> '{admin_info,use_channel}') = 'array'
+          THEN jsonb_array_length(pl.other_json #> '{admin_info,use_channel}')
+          ELSE 0
+        END > 1
 
   UNION ALL
 
@@ -630,14 +636,14 @@ bucket_rows AS (
     t.channel_id,
     COALESCE(
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'upstream_model_name'
              ELSE NULL
         END,
         ''
       ),
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'origin_model_name'
              ELSE NULL
         END,
@@ -662,13 +668,13 @@ bucket_rows AS (
   JOIN tasks t ON t.task_id = td.task_id
   WHERE t.status = 'SUCCESS'
     AND (
-      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data::text), 1) = '{'
            THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
            ELSE NULL
       END
     ) IS NOT NULL
     AND (
-      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data), 1) = '{'
+      CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data::text), 1) = '{'
            THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'
            ELSE NULL
       END
@@ -685,14 +691,14 @@ bucket_rows AS (
     t.channel_id,
     COALESCE(
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'upstream_model_name'
              ELSE NULL
         END,
         ''
       ),
       NULLIF(
-        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties), 1) = '{'
+        CASE WHEN t.properties IS NOT NULL AND left(btrim(t.properties::text), 1) = '{'
              THEN (t.properties::jsonb)->>'origin_model_name'
              ELSE NULL
         END,
