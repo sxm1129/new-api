@@ -424,17 +424,22 @@ func TestResolveOriginTaskVolcAssetPinConflictAndProbeRelease(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Task{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
 	model.DB = database
+	prevCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = false
 	t.Cleanup(func() {
 		model.DB = previousDB
+		common.MemoryCacheEnabled = prevCache
 		_ = sqlDB.Close()
 	})
 
-	chInitial := &model.Channel{Id: 501, Name: "ch-initial", Key: "sk-501", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
-	chOrigin := &model.Channel{Id: 502, Name: "ch-origin", Key: "sk-502", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	chInitial := &model.Channel{Id: 501, Name: "ch-initial", Key: "sk-501", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: "sora-2"}
+	chOrigin := &model.Channel{Id: 502, Name: "ch-origin", Key: "sk-502", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: "sora-2"}
 	require.NoError(t, database.Create(chInitial).Error)
 	require.NoError(t, database.Create(chOrigin).Error)
+	require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "sora-2", ChannelId: 501, Enabled: true}).Error)
+	require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "sora-2", ChannelId: 502, Enabled: true}).Error)
 	require.NoError(t, database.Create(&model.Task{
 		TaskID:    "vid_origin_502",
 		UserId:    7,
@@ -498,6 +503,98 @@ func TestResolveOriginTaskVolcAssetPinConflictAndProbeRelease(t *testing.T) {
 		probeVal, exists := c.Get("smart_route_probe_id")
 		require.True(t, exists)
 		assert.Equal(t, uint64(0), probeVal, "initial channel half-open probe must be released before overwriting ChannelId")
+	})
+
+	t.Run("rejects remix when PinSourceToken conflicts with origin task channel unconditionally", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_origin_502/remix", nil)
+		c.Params = gin.Params{{Key: "video_id", Value: "vid_origin_502"}}
+		service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
+			ChannelId: 501,
+			Source:    taskdto.PinSourceToken,
+			Rank:      taskdto.PinRankToken,
+			RetryMode: taskdto.PinRetrySingleAttempt,
+		})
+		info := &relaycommon.RelayInfo{
+			UserId:          7,
+			OriginModelName: "sora-2",
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 501, ChannelType: constant.ChannelTypeOpenAI},
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusForbidden, taskErr.StatusCode)
+		assert.Equal(t, "channel_pin_conflict", taskErr.Code)
+	})
+
+	t.Run("enforces group/model check and propagates auto group + Type-61/60 plugin context", func(t *testing.T) {
+		// Register a minimal task plugin for Type-61 / Type-60 remix restoration.
+		const remixPluginSrc = `
+export const meta = {apiVersion:1,key:"remix-test-plugin",name:"Remix Test",version:"1.0.0",author:{name:"Test"},models:["remix-video"],fetchMode:"per_task"};
+export function buildSubmitRequest(){return {url:"https://example.com",method:"POST",body:{}};}
+export function parseSubmitResponse(){return {taskId:"1"};}
+export function buildQueryRequest(){return {url:"https://example.com"};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+		loaded, regErr := jsplugin.DefaultRegistry.Register(remixPluginSrc, jsplugin.Options{})
+		require.NoError(t, regErr)
+		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(loaded.Meta.Key) })
+
+		pluginSetting := `{"task_plugin_key":"remix-test-plugin"}`
+		ch61 := &model.Channel{Id: 503, Name: "ch-61", Key: "sk-503", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeTaskPlugin, Group: "vip", Models: "remix-video", Setting: &pluginSetting}
+		ch60 := &model.Channel{Id: 504, Name: "ch-60", Key: "sk-504", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeNewAPI, Group: "vip", Models: "remix-video"}
+		require.NoError(t, database.Create(ch61).Error)
+		require.NoError(t, database.Create(ch60).Error)
+		require.NoError(t, database.Create(&model.Ability{Group: "vip", Model: "remix-video", ChannelId: 503, Enabled: true}).Error)
+		require.NoError(t, database.Create(&model.Ability{Group: "vip", Model: "remix-video", ChannelId: 504, Enabled: true}).Error)
+		require.NoError(t, database.Create(&model.Task{
+			TaskID: "vid_origin_503", UserId: 7, ChannelId: 503, Platform: "remix-test-plugin",
+			Properties: model.Properties{OriginModelName: "remix-video"},
+		}).Error)
+		require.NoError(t, database.Create(&model.Task{
+			TaskID: "vid_origin_504", UserId: 7, ChannelId: 504, Platform: "remix-test-plugin",
+			Properties: model.Properties{OriginModelName: "remix-video"},
+		}).Error)
+
+		// Forbidden group ("default") is rejected unconditionally even without VolcAsset pin.
+		cForbid, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cForbid.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_origin_503/remix", nil)
+		cForbid.Params = gin.Params{{Key: "video_id", Value: "vid_origin_503"}}
+		common.SetContextKey(cForbid, constant.ContextKeyUsingGroup, "default")
+		infoForbid := &relaycommon.RelayInfo{UserId: 7, UsingGroup: "default", ChannelMeta: &relaycommon.ChannelMeta{}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+		forbidErr := ResolveOriginTask(cForbid, infoForbid)
+		require.NotNil(t, forbidErr)
+		assert.Equal(t, http.StatusForbidden, forbidErr.StatusCode)
+		assert.Equal(t, "origin_task_channel_forbidden", forbidErr.Code)
+
+		// Auto group resolves to "vip" and restores Type-61 and Type-60 plugin context so getTaskAdaptorForRequest succeeds.
+		for _, tc := range []struct {
+			name      string
+			videoID   string
+			channelID int
+		}{
+			{name: "type-61 task plugin", videoID: "vid_origin_503", channelID: 503},
+			{name: "type-60 newapi", videoID: "vid_origin_504", channelID: 504},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cAuto, _ := gin.CreateTestContext(httptest.NewRecorder())
+				cAuto.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/"+tc.videoID+"/remix", nil)
+				cAuto.Params = gin.Params{{Key: "video_id", Value: tc.videoID}}
+				common.SetContextKey(cAuto, constant.ContextKeyUsingGroup, "auto")
+				common.SetContextKey(cAuto, constant.ContextKeyUserGroup, "vip")
+				common.SetContextKey(cAuto, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+				infoAuto := &relaycommon.RelayInfo{UserId: 7, UsingGroup: "auto", ChannelMeta: &relaycommon.ChannelMeta{}, TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+				require.Nil(t, ResolveOriginTask(cAuto, infoAuto))
+				assert.Equal(t, tc.channelID, infoAuto.ChannelId)
+				assert.Equal(t, "vip", infoAuto.UsingGroup)
+				assert.Equal(t, "vip", common.GetContextKeyString(cAuto, constant.ContextKeyAutoGroup))
+				assert.Equal(t, "remix-test-plugin", cAuto.GetString("platform"))
+				assert.Equal(t, "remix-test-plugin", cAuto.GetString("task_plugin_key"))
+				plat, adaptor := getTaskAdaptorForRequest(cAuto, constant.TaskPlatform(cAuto.GetString("platform")))
+				assert.Equal(t, constant.TaskPlatform("remix-test-plugin"), plat)
+				assert.NotNil(t, adaptor)
+			})
+		}
 	})
 }
 
@@ -740,9 +837,9 @@ func TestGeminiAudioEmbeddingRerankValidateOutboundVolcAssets(t *testing.T) {
 	})
 
 	t.Run("AudioHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
-		raw := `{"model":"tts-1","input":"asset://unverified-audio","voice":"alloy"}`
+		raw := `{"model":"tts-1","input":"hello","voice":"asset://unverified-audio"}`
 		c := newCtx(t, "/v1/audio/speech", raw, constant.ChannelTypeOpenAI, "tts-1")
-		req := &dto.AudioRequest{Model: "tts-1", Input: "asset://unverified-audio", Voice: "alloy"}
+		req := &dto.AudioRequest{Model: "tts-1", Input: "hello", Voice: "asset://unverified-audio"}
 		info := &relaycommon.RelayInfo{
 			RelayMode:       relayconstant.RelayModeAudioSpeech,
 			OriginModelName: "tts-1",
@@ -756,9 +853,9 @@ func TestGeminiAudioEmbeddingRerankValidateOutboundVolcAssets(t *testing.T) {
 	})
 
 	t.Run("EmbeddingHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
-		raw := `{"model":"text-embedding-3-small","input":"asset://unverified-embedding"}`
+		raw := `{"model":"text-embedding-3-small","input":"hello","user":"asset://unverified-embedding"}`
 		c := newCtx(t, "/v1/embeddings", raw, constant.ChannelTypeOpenAI, "text-embedding-3-small")
-		req := &dto.EmbeddingRequest{Model: "text-embedding-3-small", Input: "asset://unverified-embedding"}
+		req := &dto.EmbeddingRequest{Model: "text-embedding-3-small", Input: "hello", User: "asset://unverified-embedding"}
 		info := &relaycommon.RelayInfo{
 			RelayMode:       relayconstant.RelayModeEmbeddings,
 			OriginModelName: "text-embedding-3-small",
@@ -772,9 +869,9 @@ func TestGeminiAudioEmbeddingRerankValidateOutboundVolcAssets(t *testing.T) {
 	})
 
 	t.Run("RerankHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
-		raw := `{"model":"jina-reranker-v2","query":"asset://unverified-rerank","documents":["doc1"]}`
+		raw := `{"model":"jina-reranker-v2","query":"hello","documents":[{"image_url":"asset://unverified-rerank"}]}`
 		c := newCtx(t, "/v1/rerank", raw, constant.ChannelTypeJina, "jina-reranker-v2")
-		req := &dto.RerankRequest{Model: "jina-reranker-v2", Query: "asset://unverified-rerank", Documents: []any{"doc1"}}
+		req := &dto.RerankRequest{Model: "jina-reranker-v2", Query: "hello", Documents: []any{map[string]any{"image_url": "asset://unverified-rerank"}}}
 		info := &relaycommon.RelayInfo{
 			RelayMode:       relayconstant.RelayModeRerank,
 			OriginModelName: "jina-reranker-v2",

@@ -944,3 +944,125 @@ func TestVolcAssetIngressNonJSONBraceTextFallbackAndUTF16Surrogates(t *testing.T
 	cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
 	assert.Error(t, ValidateOutboundVolcAssets(cOut, []byte(surrogateEscapePayload)))
 }
+
+func TestVolcAssetPureTextExemptionNonTaskRoutesAndOversizedMultipartJSON(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seed-1.6")
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ok", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-secret", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	// 1. P1-1: Pure-text keys starting with "asset://" must NOT trigger outbound 403.
+	pureTextPayloads := []string{
+		`{"model":"doubao-seed-1.6","messages":[{"role":"user","content":"asset://not-a-media-ref"}]}`,
+		`{"model":"doubao-seed-1.6","input":"asset://plain-string","instructions":"asset://sys-instr","system":"asset://sys"}`,
+		`{"model":"doubao-seed-1.6","input":["asset://str-1","asset://str-2"]}`,
+		`{"model":"doubao-seed-1.6","query":"asset://search-q","documents":["asset://doc-1","asset://doc-2"]}`,
+		`{"model":"doubao-seed-1.6","prompt":"asset://p","negative_prompt":"asset://np","text":"asset://t"}`,
+	}
+	for _, payload := range pureTextPayloads {
+		cOut, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
+		assert.NoError(t, ValidateOutboundVolcAssets(cOut, []byte(payload)), payload)
+	}
+
+	// Still reject unverified asset:// inside input object media fields.
+	cOutBad, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOutBad.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
+	assert.Error(t, ValidateOutboundVolcAssets(cOutBad, []byte(`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"asset://asset-u2-secret"}]}]}`)))
+
+	// 2. P1-1: Ingress scans "messages" (OpenAI & Claude) and "contents" (Gemini) media parts.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "openai chat messages image_url",
+			body: `{"model":"doubao-seed-1.6","messages":[{"role":"user","content":[{"type":"text","text":"asset://ignored"},{"type":"image_url","image_url":{"url":"asset://asset-u1-ok"}}]}]}`,
+		},
+		{
+			name: "claude messages source url",
+			body: `{"model":"doubao-seed-1.6","messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"asset://asset-u1-ok"}}]}]}`,
+		},
+		{
+			name: "gemini contents file_data file_uri",
+			body: `{"contents":[{"role":"user","parts":[{"text":"asset://ignored"},{"file_data":{"file_uri":"asset://asset-u1-ok"}}]}]}`,
+		},
+		{
+			name: "gemini contents fileData fileUri",
+			body: `{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"asset://asset-u1-ok"}}]}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := newAffinityRequestContext(http.MethodPost, "/v1/chat/completions", "application/json", tc.body, 1)
+			ResolveVolcAssetAffinity()(c)
+			require.False(t, c.IsAborted(), rec.Body.String())
+			pin, found, _ := service.GetChannelConstraints(c).ResolvedPin()
+			require.True(t, found)
+			assert.Equal(t, 10, pin.ChannelId)
+			assert.NoError(t, ValidateOutboundVolcAssets(c, []byte(tc.body)))
+		})
+	}
+
+	// 3. P1-2: >1 MiB non-asset:// multipart JSON fields stream through jsonStreamScanner instead of 400.
+	bigB64 := "data:image/png;base64," + strings.Repeat("QUJD", (volcAssetMaxMultipartFieldBytes/4)+1024)
+	for _, tc := range []struct {
+		name      string
+		fieldName string
+		value     string
+		wantAllow bool
+	}{
+		{
+			name:      "extra_body >1MiB object with base64",
+			fieldName: "extra_body",
+			value:     `{"image":"` + bigB64 + `"}`,
+			wantAllow: true,
+		},
+		{
+			name:      "reference_images >1MiB array with base64",
+			fieldName: "reference_images",
+			value:     `["` + bigB64 + `"]`,
+			wantAllow: true,
+		},
+		{
+			name:      "input_reference >1MiB object with base64",
+			fieldName: "input_reference",
+			value:     `{"url":"` + bigB64 + `"}`,
+			wantAllow: true,
+		},
+		{
+			name:      "reference_images >1MiB array with unowned asset:// still blocked",
+			fieldName: "reference_images",
+			value:     `["` + bigB64 + `","asset://asset-u2-secret"]`,
+			wantAllow: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			require.NoError(t, w.WriteField(tc.fieldName, tc.value))
+			require.NoError(t, w.Close())
+
+			cIn, recIn := newAffinityRequestContext(http.MethodPost, "/v1/videos", w.FormDataContentType(), buf.String(), 1)
+			ResolveVolcAssetAffinity()(cIn)
+
+			cOut, _ := gin.CreateTestContext(httptest.NewRecorder())
+			cOut.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			cOut.Request.Header.Set("Content-Type", w.FormDataContentType())
+			cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
+			outErr := ValidateOutboundVolcAssetsReader(cOut, bytes.NewReader(buf.Bytes()))
+
+			if tc.wantAllow {
+				assert.False(t, cIn.IsAborted(), recIn.Body.String())
+				assert.NoError(t, outErr)
+			} else {
+				assert.True(t, cIn.IsAborted())
+				assert.Error(t, outErr)
+			}
+		})
+	}
+}

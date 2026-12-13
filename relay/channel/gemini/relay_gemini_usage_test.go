@@ -1725,5 +1725,147 @@ func TestGeminiStreamHandlerUnaccountedInlineImagesOnAbortAndCompleteResponse(t 
 		assert.Equal(t, 1490, u3.CompletionTokens)
 		assert.False(t, u3.BillingUsage.Estimated)
 		assert.False(t, common.GetContextKeyBool(c3, constant.ContextKeyLocalCountTokens))
+
+		// 4. Thinking parts (part.Thought == true) + 1 billed inline image must NEVER trigger +1400 double-charge.
+		c4, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c4.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		longThought := strings.Repeat("Step-by-step internal reasoning before drawing the requested scene. ", 80)
+		respThoughtPlusImage := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: longThought, Thought: true},
+					{Text: "Done."},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 500,
+				ThoughtsTokenCount:   900,
+				TotalTokenCount:      1500,
+			},
+		}
+		u4 := buildUsageFromGeminiResponse(c4, info, respThoughtPlusImage)
+		assert.Equal(t, 1400, u4.CompletionTokens)
+		assert.False(t, u4.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c4, constant.ContextKeyLocalCountTokens))
+
+		// 5. Long CJK text + 1 billed 1290-token image must NOT double-charge when candidatesTokenCount >= 1000.
+		c5, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c5.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		longCJK := strings.Repeat("这是一段较长的中文说明文字，用于描述生成的图像细节和构图方案。", 60)
+		respLongCJKPlusImage := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: longCJK},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 1350,
+				TotalTokenCount:      1450,
+			},
+		}
+		u5 := buildUsageFromGeminiResponse(c5, info, respLongCJKPlusImage)
+		assert.Equal(t, 1350, u5.CompletionTokens)
+		assert.False(t, u5.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c5, constant.ContextKeyLocalCountTokens))
+
+		// 6. 2 inline images with only 1 standard 1290-token image billed -> +1400 for the 2nd image.
+		c6, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c6.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		respTwoImagesOneBilled := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 1290,
+				TotalTokenCount:      1390,
+				CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{
+					{Modality: "IMAGE", TokenCount: 1290},
+				},
+			},
+		}
+		u6 := buildUsageFromGeminiResponse(c6, info, respTwoImagesOneBilled)
+		assert.Equal(t, 1290+1400, u6.CompletionTokens)
+		assert.Equal(t, 1290+1400, u6.CompletionTokenDetails.ImageTokens)
+		assert.True(t, u6.BillingUsage.Estimated)
+	})
+
+	t.Run("stream with thought parts and billed inline image does not double-charge", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		stopReason := "STOP"
+		longThought := strings.Repeat("Internal thinking text that belongs in thoughtsTokenCount not candidatesTokenCount. ", 80)
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: longThought, Thought: true}}},
+			}},
+		})
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				FinishReason: &stopReason,
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 500,
+				ThoughtsTokenCount:   900,
+				TotalTokenCount:      1500,
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2 + "data: [DONE]\n")),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 1400, usage.CompletionTokens)
+		assert.False(t, usage.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("patchGeminiUnaccountedImages syncs OpenAIUsage when GeminiUsageMetadata is nil", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		usage := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 20,
+			TotalTokens:      120,
+			BillingUsage: &dto.BillingUsage{
+				Source:   dto.BillingUsageSourceOAIChat,
+				Semantic: dto.BillingUsageSemanticOpenAI,
+				OpenAIUsage: &dto.Usage{
+					PromptTokens:        100,
+					InputTokens:         100,
+					CompletionTokens:    20,
+					OutputTokens:        20,
+					TotalTokens:         120,
+					OutputTokensDetails: &dto.OutputTokenDetails{},
+				},
+			},
+		}
+		patchGeminiUnaccountedImages(c, usage, 1)
+		assert.Equal(t, 1420, usage.CompletionTokens)
+		assert.Equal(t, 1520, usage.TotalTokens)
+		require.NotNil(t, usage.BillingUsage)
+		require.NotNil(t, usage.BillingUsage.OpenAIUsage)
+		assert.True(t, usage.BillingUsage.Estimated)
+		assert.Equal(t, 1420, usage.BillingUsage.OpenAIUsage.CompletionTokens)
+		assert.Equal(t, 1420, usage.BillingUsage.OpenAIUsage.OutputTokens)
+		assert.Equal(t, 1520, usage.BillingUsage.OpenAIUsage.TotalTokens)
+		assert.Equal(t, 1400, usage.BillingUsage.OpenAIUsage.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, 1400, usage.BillingUsage.OpenAIUsage.OutputTokensDetails.ImageTokens)
 	})
 }

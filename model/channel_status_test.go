@@ -346,7 +346,7 @@ func TestUpdateChannelStatusBumpsChannelsOnlyForChangesByHand(t *testing.T) {
 			}{
 				{name: "a request disables a key", id: multi.Id, usingKey: "key-a", status: common.ChannelStatusAutoDisabled},
 				{name: "a request disables a single-key channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusAutoDisabled},
-				{name: "a test re-enables the channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusEnabled},
+				{name: "a test re-enables the channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusEnabled, bump: true},
 				{name: "an admin disables a channel", id: single.Id, status: common.ChannelStatusManuallyDisabled, bump: true},
 				{name: "an admin disables it again", id: single.Id, status: common.ChannelStatusManuallyDisabled},
 				{name: "an admin enables a channel", id: single.Id, status: common.ChannelStatusEnabled, bump: true},
@@ -560,4 +560,49 @@ func TestMultiKeyUpdateChannelStatusIdempotencyConcurrencyAndCascadeDelete(t *te
 	keepBind, err := GetVolcAssetBinding(VolcAssetResourceTypeAsset, fmt.Sprintf("asset-cascade-%d", enabledKeep.Id))
 	require.NoError(t, err)
 	assert.Equal(t, enabledKeep.Id, keepBind.ChannelId)
+}
+
+func TestUpdateChannelStatusAutoRecoveryRefreshesGroupModelCacheAndSearchEscapesWildcards(t *testing.T) {
+	setupChannelStatusTest(t)
+	common.MemoryCacheEnabled = true
+
+	ch := Channel{
+		Name:   "recover_100%!ch",
+		Key:    "sk-recover",
+		Status: common.ChannelStatusEnabled,
+		Models: "recover_model_100%,other-model",
+		Group:  "default",
+	}
+	require.NoError(t, ch.Insert())
+	other := Channel{
+		Name:   "recoverX1000Xch",
+		Key:    "sk-other",
+		Status: common.ChannelStatusEnabled,
+		Models: "recoverXmodelX1000",
+		Group:  "default",
+	}
+	require.NoError(t, other.Insert())
+	InitChannelCache()
+
+	// Auto-disable removes channel from group2model2channels.
+	require.True(t, UpdateChannelStatus(ch.Id, "sk-recover", common.ChannelStatusAutoDisabled, "upstream 503"))
+	cands, err := GetCandidateChannels("default", "recover_model_100%", 0, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, cands)
+
+	// Auto-recovery (Disabled -> Enabled with usingKey) immediately re-inserts into group2model2channels and bumps SyncTopicChannels.
+	beforeRev := channelsRevision(t)
+	require.True(t, UpdateChannelStatus(ch.Id, "sk-recover", common.ChannelStatusEnabled, "auto recovered"))
+	assert.NotEqual(t, beforeRev, channelsRevision(t))
+
+	cands, err = GetCandidateChannels("default", "recover_model_100%", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, cands, 1)
+	assert.Equal(t, ch.Id, cands[0].Id)
+
+	// P2-10: SearchChannels escapes !, %, and _ literally.
+	found, err := SearchChannels("recover_100%!", "", "recover_model_100%", true)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	assert.Equal(t, ch.Id, found[0].Id)
 }

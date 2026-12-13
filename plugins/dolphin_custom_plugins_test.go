@@ -2062,3 +2062,212 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 		require.Error(t, err, "decodeRequest must reject forbidden scheme %s", badSchemeURL)
 	}
 }
+
+func TestDolphinPlugins_Slice3Regressions(t *testing.T) {
+	// 1. [P1-11] shanhai-wan safe extra_body failover usability vs spoofed/conflicting rejection.
+	t.Run("shanhai-wan extra_body safe failover and spoof rejection", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("shanhai-wan")
+		require.True(t, found)
+
+		// Benign non-billing Wan options + matching non-conflicting overlapping fields succeed.
+		okBody := map[string]any{
+			"prompt":         "sunset over ocean",
+			"duration":       10,
+			"resolution":     "720P",
+			"ratio":          "16:9",
+			"generate_audio": true,
+			"extra_body": map[string]any{
+				"seed":            42,
+				"negative_prompt": "blurry",
+				"watermark":       false,
+				"prompt_extend":   true,
+				"shot_type":       "single",
+				"duration":        10,
+				"resolution":      "720P",
+				"size":            "1280x720",
+				"aspect_ratio":    "16:9",
+				"generate_audio":  true,
+				"audio":           "https://cdn.example/bgm.mp3",
+			},
+		}
+		_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": okBody},
+		})
+		require.NoError(t, err)
+		desc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+			"baseUrl": "https://nova.shanhaix.com", "apiKey": "sh-key", "model": "wan3.0-video",
+			"requestBody": okBody,
+		})
+		assert.Equal(t, "720P", desc["body"].(map[string]any)["resolution"])
+		assert.Equal(t, "10", desc["body"].(map[string]any)["duration"])
+
+		// Spoofed/conflicting/proto/forbidden-scheme extra_body still rejected with 400.
+		for _, badReq := range []map[string]any{
+			{"prompt": "sunset", "extra_body": map[string]any{"Resolution": "1080P", "Duration": 15}},
+			{"prompt": "sunset", "duration": 5, "extra_body": map[string]any{"duration": 10}},
+			{"prompt": "sunset", "resolution": "720P", "extra_body": map[string]any{"resolution": "1080P"}},
+			{"prompt": "sunset", "ratio": "16:9", "extra_body": map[string]any{"aspect_ratio": "9:16"}},
+			{"prompt": "sunset", "generate_audio": true, "extra_body": map[string]any{"generate_audio": false}},
+			{"prompt": "sunset", "extra_body": map[string]any{"quality": "4K"}},
+			{"prompt": "sunset", "extra_body": map[string]any{"n": 4}},
+			{"prompt": "sunset", "extra_body": map[string]any{"count": 2}},
+			{"prompt": "sunset", "extra_body": map[string]any{"audio": "file:///etc/passwd"}},
+			{"prompt": "sunset", "extra_body": map[string]any{"__proto__": map[string]any{"polluted": true}}},
+			{"prompt": "sunset", "extra_body": map[string]any{"__PROTO__": map[string]any{"polluted": true}}},
+			{"prompt": "sunset", "extra_body": map[string]any{"constructor": map[string]any{}}},
+			{"prompt": "sunset", "extra_body": map[string]any{"prototype": map[string]any{}}},
+		} {
+			_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": "wan3.0-video",
+				"body":  map[string]any{"kind": "json", "value": badReq},
+			})
+			require.Error(t, err, "shanhai-wan decodeRequest must reject %v", badReq)
+
+			_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"baseUrl": "https://nova.shanhaix.com", "apiKey": "sh-key", "model": "wan3.0-video",
+				"requestBody": badReq,
+			})
+			require.Error(t, err, "shanhai-wan buildSubmitRequest must reject %v", badReq)
+		}
+	})
+
+	// 2. [P1-12, P2-7, P2-8] visionular & linkmodel image URL scheme validation, stream: null, and linkmodel GPT_IMAGE_2_DIMENSIONS.
+	for _, pluginKey := range []string{"visionular", "linkmodel"} {
+		t.Run(pluginKey+" image URL schemes and stream null", func(t *testing.T) {
+			plugin, found := jsplugin.DefaultRegistry.Generation().Get(pluginKey)
+			require.True(t, found)
+
+			for _, badRef := range []string{"file:///etc/passwd", "javascript:alert(1)", "ftp://internal/a.png", "asset://secret"} {
+				_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+					"model": "gpt-image-2",
+					"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "edit", "image": badRef}},
+				})
+				require.Error(t, err, "%s decodeRequest must reject scheme %s", pluginKey, badRef)
+
+				_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+					"baseUrl": "https://api.example.com", "apiKey": "k", "model": "gpt-image-2",
+					"requestBody": map[string]any{"prompt": "edit", "images": []any{map[string]any{"url": badRef}}},
+				})
+				require.Error(t, err, "%s buildSubmitRequest must reject scheme %s", pluginKey, badRef)
+			}
+
+			// Allowed schemes + raw non-scheme base64 + stream: null.
+			for _, goodRef := range []string{"https://cdn.example/a.png", "http://cdn.example/a.png", "data:image/png;base64,iVBORw0KGgo=", "iVBORw0KGgoAAAANSUhEUg=="} {
+				_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+					"model": "gpt-image-2",
+					"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "edit", "image": goodRef, "stream": nil}},
+				})
+				require.NoError(t, err, "%s must allow ref %s and stream: null", pluginKey, goodRef)
+			}
+		})
+	}
+
+	t.Run("linkmodel gpt-image-2 1K dimensions alignment", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("linkmodel")
+		require.True(t, found)
+
+		for ratio, wantSize := range map[string]string{
+			"9:16": "720x1280",
+			"16:9": "1280x720",
+			"21:9": "1792x768",
+		} {
+			desc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+				"baseUrl": "https://api.linkmodel.ai", "apiKey": "k", "model": "gpt-image-2",
+				"requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": ratio},
+			})
+			assert.Equal(t, wantSize, desc["body"].(map[string]any)["size"], "ratio %s must not emit 4K/2K size", ratio)
+			usage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+				"model": "gpt-image-2", "requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": ratio},
+			})
+			assert.Equal(t, "1K", usage["quality"])
+		}
+	})
+
+	// 3. [P1-13, P2-7] qihu360-media Gemini 1K default & quality aliases, JSON null, extra_body.audio URL, multipart extra_body/input, promptless I2V.
+	t.Run("qihu360-media Gemini quality normalization and SDK null/multipart/promptless I2V", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("qihu360-media")
+		require.True(t, found)
+
+		// Omitted size/quality -> 1K; aspect_ratio 16:9 -> 1K; OpenAI aliases mapped consistently.
+		for _, tc := range []struct {
+			name string
+			req  map[string]any
+			want string
+		}{
+			{"omitted defaults to 1K", map[string]any{"prompt": "cat"}, "1K"},
+			{"aspect_ratio 16:9 stays 1K", map[string]any{"prompt": "cat", "aspect_ratio": "16:9"}, "1K"},
+			{"standard -> 1K", map[string]any{"prompt": "cat", "quality": "standard"}, "1K"},
+			{"low -> 1K", map[string]any{"prompt": "cat", "quality": "low"}, "1K"},
+			{"medium -> 1K", map[string]any{"prompt": "cat", "quality": "medium"}, "1K"},
+			{"auto -> 1K", map[string]any{"prompt": "cat", "quality": "auto"}, "1K"},
+			{"hd -> 2K", map[string]any{"prompt": "cat", "quality": "hd"}, "2K"},
+			{"high -> 2K", map[string]any{"prompt": "cat", "quality": "high"}, "2K"},
+			{"4K -> 4K", map[string]any{"prompt": "cat", "quality": "4K"}, "4K"},
+		} {
+			usage := callPluginMap(t, plugin, "extractUsage", map[string]any{
+				"model": "gemini-3.1-flash-image-preview", "requestBody": tc.req,
+			})
+			assert.Equal(t, tc.want, usage["quality"], tc.name)
+		}
+
+		// Unknown quality token rejected with 400.
+		_, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model":       "gemini-3.1-flash-image-preview",
+			"requestBody": map[string]any{"prompt": "cat", "quality": "ultra"},
+		})
+		require.Error(t, err)
+
+		// stream: null accepted on openai_image.
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+			"model": "gemini-3.1-flash-image-preview",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "cat", "stream": nil}},
+		})
+		require.NoError(t, err)
+
+		// generate_audio: null and extra_body.audio URL accepted on openai_video.
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body": map[string]any{"kind": "json", "value": map[string]any{
+				"prompt":         "ocean",
+				"generate_audio": nil,
+				"extra_body":     map[string]any{"audio": "https://cdn.example/bgm.mp3"},
+			}},
+		})
+		require.NoError(t, err)
+
+		// Multipart empty string and JSON-encoded extra_body / input accepted.
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
+			"model": "gemini-3.1-flash-image-preview",
+			"body": map[string]any{
+				"kind":   "multipart",
+				"fields": map[string][]string{"prompt": {"cat"}, "extra_body": {""}},
+			},
+		})
+		require.NoError(t, err)
+
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body": map[string]any{
+				"kind": "multipart",
+				"fields": map[string][]string{
+					"extra_body": {`{"seed": 42}`},
+					"input":      {`{"prompt": "from multipart input"}`},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		// Promptless media-only I2V accepted on wan3.0-video.
+		decodedI2VVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"image_url": "https://cdn.example/frame.png"}},
+		})
+		require.NoError(t, err)
+		i2vBytes, err := common.Marshal(decodedI2VVal)
+		require.NoError(t, err)
+		var decodedI2V map[string]any
+		require.NoError(t, common.Unmarshal(i2vBytes, &decodedI2V))
+		assert.Equal(t, "image_to_video", decodedI2V["action"])
+	})
+}

@@ -87,7 +87,7 @@ import {
 import { ChannelPriorityDropHint } from './channel-priority-drop-hint'
 import { ChannelTypeLogo } from './channel-type-badge'
 import {
-  CHANNELS_STATUS_FILTER_STORAGE_KEY,
+  readStoredChannelStatusFilter,
   syncChannelStatusFilterStorage,
   useChannelsColumns,
 } from './channels-columns'
@@ -141,9 +141,11 @@ export function ChannelsTable() {
         search: (prev) => ({
           ...prev,
           view: 'model-routing',
-          filter: trimmed,
-          model: undefined,
+          filter: undefined,
+          model: trimmed,
           vendor: '',
+          singlePointOnly: false,
+          disabledOnly: false,
           page: undefined,
         }),
       })
@@ -175,10 +177,8 @@ export function ChannelsTable() {
         type: 'array',
         deserialize: (value) => {
           if (value !== undefined) return value
-          const stored = localStorage.getItem(
-            CHANNELS_STATUS_FILTER_STORAGE_KEY
-          )
-          return stored === 'enabled' || stored === 'disabled' ? [stored] : []
+          const stored = readStoredChannelStatusFilter()
+          return stored ? [stored] : []
         },
       },
       { columnId: 'type', searchKey: 'type', type: 'array' },
@@ -750,7 +750,7 @@ export function ChannelsTable() {
                   channels={rawChannels}
                   isLoading={isLoading}
                   isFetching={isFetching}
-                  autoExpand={shouldSearch}
+                  autoExpand={hasActiveTreeFilters}
                   autoExpandKey={treeAutoExpandKey}
                   selectedIds={selectedIds}
                   onToggleSelect={handleToggleTreeSelect}

@@ -424,14 +424,14 @@ task_resolved AS (
     d.net_quota,
     d.consume_log_rows,
     d.refund_log_rows,
-    -- Authoritative terminal usage_facts: prefer tasks.private_data object over submit-time logs.other.
+    -- Authoritative terminal usage_facts: prefer settled latest_log_usage_facts over tasks.private_data fallback.
     COALESCE(
+      d.latest_log_usage_facts,
       CASE WHEN t.private_data IS NOT NULL AND left(btrim(t.private_data::text), 1) = '{'
            THEN CASE WHEN jsonb_typeof(t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}') = 'object'
                 THEN t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}' END
            ELSE NULL
       END,
-      d.latest_log_usage_facts,
       '{}'::jsonb
     )                                                                           AS terminal_usage_facts
   FROM task_logs_dedup d
@@ -447,20 +447,21 @@ SELECT
   tr.client_model_name,
   tr.effective_upstream_model,
   tr.billing_source,
-  COUNT(*)                                                                      AS total_tasks,
-  COUNT(*) FILTER (WHERE tr.task_status = 'SUCCESS')                            AS succeeded_tasks,
-  COUNT(*) FILTER (WHERE tr.task_status = 'FAILURE')                            AS failed_tasks,
-  -- Billable task usage facts (only count non-failed tasks or tasks with positive net_quota)
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  COUNT(*) FILTER (WHERE tr.consume_log_rows > 0)                               AS total_tasks,
+  COUNT(*) FILTER (WHERE tr.consume_log_rows > 0 AND tr.task_status = 'SUCCESS') AS succeeded_tasks,
+  COUNT(*) FILTER (WHERE tr.consume_log_rows > 0 AND tr.task_status = 'FAILURE') AS failed_tasks,
+  -- Billable task usage facts (gate on consume_log_rows > 0 so cross-midnight Day-2 refund-only Type=6 rows
+  -- adjust net_revenue without double-counting task volume or supplier cost)
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'seconds', '')::numeric, 0) ELSE 0 END)       AS total_video_seconds,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'tokens', '')::numeric, 0) ELSE 0 END)        AS total_seedance_tokens,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'image_count', '')::numeric, 0)
               + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_up_to_1_5k', '')::numeric, 0)
               + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_above_1_5k', '')::numeric, 0)
            ELSE 0 END)                                                                                  AS total_task_images,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'count', '')::numeric, 0) ELSE 0 END)         AS total_task_count_units,
   SUM(tr.net_quota)                                                             AS net_revenue_quota,
   ROUND(SUM(tr.net_quota) / p.quota_per_unit, 6)                                AS net_revenue_usd,
@@ -472,16 +473,16 @@ SELECT
   -- Exact finance-close supplier cost & margin (non-NULL once `provider_model_unit_cost` is populated)
   CASE
     WHEN pmuc.provider_tag IS NOT NULL THEN ROUND(
-      SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+      SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'seconds', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.video_usd_per_sec, 0)
-      + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+      + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                  THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'tokens', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.video_usd_per_1m_tokens, 0) / 1000000.0
-      + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+      + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                  THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'image_count', '')::numeric, 0)
                     + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_up_to_1_5k', '')::numeric, 0)
                     + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_above_1_5k', '')::numeric, 0)
                  ELSE 0 END) * COALESCE(pmuc.image_usd_per_unit, 0)
-      + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+      + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                  THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'count', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.task_count_usd_per_unit, 0),
       6
     )
@@ -490,16 +491,16 @@ SELECT
   CASE
     WHEN pmuc.provider_tag IS NOT NULL THEN ROUND(
       (SUM(tr.net_quota) / p.quota_per_unit) - (
-        SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+        SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                  THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'seconds', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.video_usd_per_sec, 0)
-        + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+        + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                    THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'tokens', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.video_usd_per_1m_tokens, 0) / 1000000.0
-        + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+        + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                    THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'image_count', '')::numeric, 0)
                       + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_up_to_1_5k', '')::numeric, 0)
                       + COALESCE(NULLIF(tr.terminal_usage_facts->>'images_above_1_5k', '')::numeric, 0)
                    ELSE 0 END) * COALESCE(pmuc.image_usd_per_unit, 0)
-        + SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+        + SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                    THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'count', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.task_count_usd_per_unit, 0)
       ),
       6
@@ -984,7 +985,9 @@ task_logs_dedup AS (
     MAX(tl.channel_id) AS channel_id,
     MAX(tl.model_name) AS log_model_name,
     MAX(NULLIF(IF(tl.other_valid, IF(JSON_TYPE(JSON_EXTRACT(tl.other, '$.upstream_model_name')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tl.other, '$.upstream_model_name')), NULL), NULL), '')) AS log_upstream_model_name,
-    SUM(CASE WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota ELSE 0 END) AS net_quota
+    SUM(CASE WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota ELSE 0 END) AS net_quota,
+    SUM(CASE WHEN tl.type = 2 THEN 1 ELSE 0 END) AS consume_log_rows,
+    SUM(CASE WHEN tl.type = 6 THEN 1 ELSE 0 END) AS refund_log_rows
   FROM task_log_rows tl
   GROUP BY tl.task_id
 ),
@@ -1000,9 +1003,11 @@ task_resolved AS (
       d.log_model_name
     ) AS effective_upstream_model,
     d.net_quota,
+    d.consume_log_rows,
+    d.refund_log_rows,
     COALESCE(
-      IF(JSON_VALID(t.private_data), IF(JSON_TYPE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')) = 'OBJECT', JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL), NULL),
       ltf.latest_log_usage_facts,
+      IF(JSON_VALID(t.private_data), IF(JSON_TYPE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')) = 'OBJECT', JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL), NULL),
       CAST('{}' AS JSON)
     ) AS terminal_usage_facts
   FROM task_logs_dedup d
@@ -1012,19 +1017,19 @@ task_resolved AS (
 SELECT
   tr.channel_id,
   tr.effective_upstream_model,
-  COUNT(*) AS total_tasks,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 THEN 1 ELSE 0 END) AS total_tasks,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.seconds')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.seconds')), NULL), '') AS DECIMAL(12,4)), 0)
            ELSE 0 END) AS total_video_seconds,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.tokens')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.tokens')), NULL), '') AS DECIMAL(18,4)), 0)
            ELSE 0 END) AS total_seedance_tokens,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.image_count')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.image_count')), NULL), '') AS DECIMAL(12,4)), 0)
               + COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_up_to_1_5k')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_up_to_1_5k')), NULL), '') AS DECIMAL(12,4)), 0)
               + COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_above_1_5k')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.images_above_1_5k')), NULL), '') AS DECIMAL(12,4)), 0)
            ELSE 0 END) AS total_task_images,
-  SUM(CASE WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.count')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.count')), NULL), '') AS DECIMAL(12,4)), 0)
            ELSE 0 END) AS total_task_count_units,
   SUM(tr.net_quota) AS net_revenue_quota,

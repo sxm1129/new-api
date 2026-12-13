@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -1590,5 +1591,382 @@ export function prepareRequest() { return {url: %q}; }
 		assert.Empty(t, rec.Header().Get("Content-Type"), "SSE Content-Type must not be set before SSRF check succeeds")
 		assert.False(t, c.Writer.Written(), "response writer must stay untouched when SSRF blocks cross-origin stream")
 		assert.Zero(t, rec.Body.Len())
+	})
+
+	t.Run("cross-origin meta.relay upstream_path enforces SSRF and credential boundary in native HTTP, chained HTTP, and DoWssRequest", func(t *testing.T) {
+		fetchSettings := system_setting.GetFetchSetting()
+		previousFetch := *fetchSettings
+		t.Cleanup(func() { *fetchSettings = previousFetch })
+
+		var crossHits atomic.Int32
+		var seenAuth, seenQuery string
+		crossServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			crossHits.Add(1)
+			seenAuth = r.Header.Get("Authorization")
+			seenQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[]}`))
+		}))
+		t.Cleanup(crossServer.Close)
+
+		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(baseServer.Close)
+
+		// 1. Dynamic convertRequest cross-origin URL is blocked by SSRF.
+		fetchSettings.EnableSSRFProtection = true
+		fetchSettings.AllowPrivateIp = false
+		fetchSettings.AllowedPorts = []string{"80", "443"}
+
+		pDynamicCross, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "dynamic-cross-url", name: "Dynamic Cross URL", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", converter: "plugin", auth: {type: "query", name: "api_key", value: "{api_key}"}}],
+};
+export function convertRequest(ctx, req) { return {body: req.body, url: %q}; }
+export function convertResponse(ctx, res) { return {body: res.body}; }
+export function convertStreamEvent() { return {}; }
+`, crossServer.URL+"/v1/chat/completions"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		c1.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c1, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pDynamicCross})
+		info1 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-native-secret",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDynamicCross.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		a1 := &Adaptor{}
+		a1.Init(info1)
+		body1, convErr := a1.ConvertOpenAIRequest(c1, info1, &dto.GeneralOpenAIRequest{Model: "m"})
+		require.NoError(t, convErr)
+		bodyBytes1, err := common.Marshal(body1)
+		require.NoError(t, err)
+		_, doErr := a1.DoRequest(c1, info1, bytes.NewReader(bodyBytes1))
+		require.Error(t, doErr)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, doErr, &apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Zero(t, crossHits.Load())
+
+		// 2. With SSRF disabled, dynamic cross-origin URL outside allowedHosts strips route query/header credentials.
+		fetchSettings.EnableSSRFProtection = false
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		c2.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c2, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pDynamicCross})
+		a2 := &Adaptor{}
+		a2.Init(info1)
+		body2, convErr := a2.ConvertOpenAIRequest(c2, info1, &dto.GeneralOpenAIRequest{Model: "m"})
+		require.NoError(t, convErr)
+		bodyBytes2, err := common.Marshal(body2)
+		require.NoError(t, err)
+		respAny, doErr := a2.DoRequest(c2, info1, bytes.NewReader(bodyBytes2))
+		require.NoError(t, doErr)
+		httpResp, ok := respAny.(*http.Response)
+		require.True(t, ok)
+		_ = httpResp.Body.Close()
+		assert.EqualValues(t, 1, crossHits.Load())
+		assert.Empty(t, seenAuth)
+		assert.NotContains(t, seenQuery, "sk-native-secret")
+
+		// 3. Chained HTTP route (follow-up step with dynamic step.URL) enforces SSRF.
+		fetchSettings.EnableSSRFProtection = true
+		pChainCross, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "chain-cross-step-url", name: "Chain Cross Step URL", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", converter: "plugin"}],
+};
+export function convertRequest(ctx, req) { return {body: req.body, state: "step0"}; }
+export function convertResponse(ctx, res) {
+  if (ctx.state === "step0") {
+    return {next: {method: "GET", url: %q}};
+  }
+  return {body: res.body};
+}
+export function convertStreamEvent() { return {}; }
+`, crossServer.URL+"/v1/chat/completions"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		c3, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c3.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		c3.Request.Header.Set("Content-Type", "application/json")
+		common.SetContextKey(c3, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pChainCross})
+		info3 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-chain-secret",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pChainCross.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		a3 := &Adaptor{}
+		a3.Init(info3)
+		body3, convErr := a3.ConvertOpenAIRequest(c3, info3, &dto.GeneralOpenAIRequest{Model: "m"})
+		require.NoError(t, convErr)
+		bodyBytes3, err := common.Marshal(body3)
+		require.NoError(t, err)
+		_, doErr = a3.DoRequest(c3, info3, bytes.NewReader(bodyBytes3))
+		require.Error(t, doErr)
+		require.ErrorAs(t, doErr, &apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.EqualValues(t, 1, crossHits.Load())
+
+		// 4. DoWssRequest enforces cross-origin allowedHosts, SSRF, and clears plugin_credential JSON before header overrides.
+		var wsHits atomic.Int32
+		var wsSeenOverrideHeader string
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			wsHits.Add(1)
+			wsSeenOverrideHeader = r.Header.Get("X-Custom-Key")
+			conn, upErr := upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}))
+		t.Cleanup(wsServer.Close)
+
+		// 4a. Cross-origin WS target not in allowedHosts -> 403.
+		pWSCrossDisallowed, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "ws-cross-disallowed", name: "WS Cross Disallowed", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/realtime", upstream_path: %q}],
+};
+`, wsServer.URL+"/v1/realtime"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		cWS1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cWS1.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+		common.SetContextKey(cWS1, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pWSCrossDisallowed})
+		infoWS1 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIRealtime,
+			RelayMode:       relayconstant.RelayModeRealtime,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/realtime",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-ws-secret",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossDisallowed.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aWS1 := &Adaptor{}
+		aWS1.Init(infoWS1)
+		_, wsErr := channel.DoWssRequest(aWS1, cWS1, infoWS1, nil)
+		require.Error(t, wsErr)
+		require.ErrorAs(t, wsErr, &apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Zero(t, wsHits.Load())
+
+		// 4b. Cross-origin WS target in allowedHosts but private IP with SSRF enabled -> 403.
+		wsHost := strings.TrimPrefix(wsServer.URL, "http://")
+		pWSCrossSSRF, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "ws-cross-ssrf", name: "WS Cross SSRF", version: "1.0.0", author: {name: "Test"},
+  allowedHosts: [%q],
+  relay: [{incoming_path: "/v1/realtime", upstream_path: %q}],
+};
+`, wsHost, wsServer.URL+"/v1/realtime"), jsplugin.Options{})
+		require.NoError(t, err)
+
+		cWS2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cWS2.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+		common.SetContextKey(cWS2, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pWSCrossSSRF})
+		infoWS2 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIRealtime,
+			RelayMode:       relayconstant.RelayModeRealtime,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/realtime",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       baseServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-ws-secret",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossSSRF.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aWS2 := &Adaptor{}
+		aWS2.Init(infoWS2)
+		_, wsErr = channel.DoWssRequest(aWS2, cWS2, infoWS2, nil)
+		require.Error(t, wsErr)
+		require.ErrorAs(t, wsErr, &apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Zero(t, wsHits.Load())
+
+		// 4c. Same-origin WS with plugin_credential line clears info.ApiKey before header overrides.
+		pWSSame, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "ws-same-cred", name: "WS Same Cred", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/realtime", upstream_path: "/v1/realtime"}],
+};
+`, jsplugin.Options{})
+		require.NoError(t, err)
+
+		credLine, err := (jsplugin.Credential{
+			Plugin:  "ws-same-cred",
+			Data:    []byte(`{"secret":"do-not-leak-raw-json"}`),
+			Headers: map[string]string{"Authorization": "Bearer cred-token"},
+		}).Line()
+		require.NoError(t, err)
+
+		cWS3, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cWS3.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+		common.SetContextKey(cWS3, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: pWSSame})
+		infoWS3 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIRealtime,
+			RelayMode:       relayconstant.RelayModeRealtime,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/realtime",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       wsServer.URL,
+				UpstreamModelName:    "m",
+				ApiKey:               credLine,
+				HeadersOverride:      map[string]any{"X-Custom-Key": "prefix-{api_key}"},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSSame.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		aWS3 := &Adaptor{}
+		aWS3.Init(infoWS3)
+		conn, wsErr := channel.DoWssRequest(aWS3, cWS3, infoWS3, nil)
+		require.NoError(t, wsErr)
+		require.NotNil(t, conn)
+		_ = conn.Close()
+		assert.EqualValues(t, 1, wsHits.Load())
+		assert.Equal(t, "prefix-", wsSeenOverrideHeader, "raw plugin_credential JSON must never leak into {api_key} header override")
+		assert.Equal(t, credLine, infoWS3.ApiKey, "info.ApiKey must be restored after DoWssRequest")
+	})
+
+	t.Run("management follows same-origin 3xx redirects with preserved auth headers", func(t *testing.T) {
+		var seenModelsAuth, seenBalanceAuth string
+		var sameHostServer *httptest.Server
+		sameHostServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/models":
+				http.Redirect(w, r, "/v2/models", http.StatusFound)
+			case "/v2/models":
+				seenModelsAuth = r.Header.Get("X-Api-Key")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"redirected-model"}]}`))
+			case "/balance":
+				http.Redirect(w, r, "/v2/balance", http.StatusTemporaryRedirect)
+			case "/v2/balance":
+				seenBalanceAuth = r.Header.Get("X-Api-Key")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"usd":42.5}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(sameHostServer.Close)
+
+		pSameOrigin3xx, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "mgmt-same-origin-3xx", name: "Same Origin 3xx", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/models", upstream_path: "/models", auth: {type: "header", name: "X-Api-Key", value: "{api_key}"}}],
+};
+export function buildBalanceRequest() { return {path: "/balance"}; }
+export function parseBalance(ctx, res) {
+  if (res.status !== 200) return {error: "status " + res.status};
+  return {amount: JSON.parse(res.body).usd, currency: "USD"};
+}
+`, jsplugin.Options{})
+		require.NoError(t, err)
+
+		info := &relaycommon.RelayInfo{
+			RelayFormat:    types.RelayFormatOpenAI,
+			RequestURLPath: dto.AdvancedCustomModelListPath,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       sameHostServer.URL,
+				ApiKey:               "sk-same-origin-3xx",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pSameOrigin3xx.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		modelsBody, err := FetchModelList(context.Background(), pSameOrigin3xx, info, ManagementClient{
+			Override: func(h http.Header, k string) error { h.Set("X-Api-Key", k); return nil },
+		})
+		require.NoError(t, err)
+		assert.Contains(t, string(modelsBody), "redirected-model")
+		assert.Equal(t, "sk-same-origin-3xx", seenModelsAuth)
+
+		bal, err := QueryBalance(context.Background(), pSameOrigin3xx, info, ManagementClient{
+			Override: func(h http.Header, k string) error { h.Set("X-Api-Key", k); return nil },
+		})
+		require.NoError(t, err)
+		require.NotNil(t, bal.Amount)
+		assert.InDelta(t, 42.5, *bal.Amount, 1e-9)
+		assert.Equal(t, "sk-same-origin-3xx", seenBalanceAuth)
+	})
+
+	t.Run("Adaptor.DoResponse does not leak a.tools on pre-output failover error", func(t *testing.T) {
+		p, err := jsplugin.NewRegistry().Register(`
+export const meta = {
+  apiVersion: 1, key: "tools-pre-output-failover", name: "Tools Failover", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat"}],
+};
+`, jsplugin.Options{})
+		require.NoError(t, err)
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAI,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			OriginModelName: "m",
+			RequestURLPath:  "/v1/chat/completions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       "http://127.0.0.1:1",
+				UpstreamModelName:    "m",
+				ApiKey:               "sk-test",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		a := &Adaptor{}
+		a.Init(info)
+		a.addTools(map[string]int{"web_search": 2})
+
+		// Malformed upstream JSON causes DoResponse error with SendResponseCount == 0.
+		badResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{invalid-json`)),
+		}
+		_, respErr := a.DoResponse(c, badResp, info)
+		require.NotNil(t, respErr)
+		assert.Zero(t, info.SendResponseCount)
+		assert.Nil(t, info.ResponsesUsageInfo, "pre-output failover must not commit a.tools")
+
+		// Once partial output has been sent (SendResponseCount > 0), a.tools is committed even on error.
+		info.SendResponseCount = 1
+		badResp2 := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{invalid-json`)),
+		}
+		_, respErr2 := a.DoResponse(c, badResp2, info)
+		require.NotNil(t, respErr2)
+		require.NotNil(t, info.ResponsesUsageInfo)
+		require.NotNil(t, info.ResponsesUsageInfo.BuiltInTools["web_search"])
+		assert.Equal(t, 2, info.ResponsesUsageInfo.BuiltInTools["web_search"].CallCount)
 	})
 }

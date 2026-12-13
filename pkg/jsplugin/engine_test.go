@@ -1321,6 +1321,9 @@ func TestValidateRequestURL(t *testing.T) {
 		{name: "subdomain is not implicit", requestURL: "https://evil.api.example.com/task", baseURL: "https://api.example.com", wantError: "not allowed"},
 		{name: "userinfo trick", requestURL: "https://api.example.com@evil.example/task", baseURL: "https://api.example.com", wantError: "not allowed"},
 		{name: "relative URL", requestURL: "/v1/task", baseURL: "https://api.example.com", wantError: "absolute"},
+		{name: "same host https to http downgrade", requestURL: "http://api.example.com/v1/task", baseURL: "https://api.example.com/v1", wantError: "scheme downgrade from https to http"},
+		{name: "same host https to http downgrade even if in allowedHosts", requestURL: "http://api.example.com:80/v1/task", baseURL: "https://api.example.com", allowedHosts: []string{"api.example.com"}, wantError: "scheme downgrade from https to http"},
+		{name: "same host http base stays allowed", requestURL: "http://api.example.com/v1/task", baseURL: "http://api.example.com"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

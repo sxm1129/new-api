@@ -215,10 +215,12 @@ export function PriorityCell({ channel }: { channel: Channel }) {
 function TagPriorityCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { sensitiveVisible } = useChannels()
   const priority = channel.priority
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = (channel.tag || '').trim()
+  const displayTag = sensitiveVisible ? tag : SENSITIVE_MASK
   const channelCount = channel.children?.length || 0
 
   if (!tag) {
@@ -241,12 +243,19 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         title={t('Confirm Batch Update')}
         desc={t(
           'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'priority', pendingValue, queryClient)
+            handleUpdateTagField(
+              tag,
+              'priority',
+              pendingValue,
+              queryClient,
+              undefined,
+              displayTag
+            )
           }
           setConfirmOpen(false)
         }}
@@ -308,10 +317,12 @@ export function WeightCell({ channel }: { channel: Channel }) {
 function TagWeightCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { sensitiveVisible } = useChannels()
   const weight = channel.weight
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = (channel.tag || '').trim()
+  const displayTag = sensitiveVisible ? tag : SENSITIVE_MASK
   const channelCount = channel.children?.length || 0
 
   if (!tag) {
@@ -334,12 +345,19 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         title={t('Confirm Batch Update')}
         desc={t(
           'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'weight', pendingValue, queryClient)
+            handleUpdateTagField(
+              tag,
+              'weight',
+              pendingValue,
+              queryClient,
+              undefined,
+              displayTag
+            )
           }
           setConfirmOpen(false)
         }}
@@ -356,6 +374,21 @@ const MAX_INLINE_BALANCE_CHARS = 8
 const SENSITIVE_MASK = '••••'
 
 export const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
+
+export function readStoredChannelStatusFilter():
+  | 'enabled'
+  | 'disabled'
+  | undefined {
+  if (typeof window === 'undefined') return undefined
+  try {
+    const stored = window.localStorage.getItem(
+      CHANNELS_STATUS_FILTER_STORAGE_KEY
+    )
+    return stored === 'enabled' || stored === 'disabled' ? stored : undefined
+  } catch {
+    return undefined
+  }
+}
 
 export function syncChannelStatusFilterStorage(status?: string | null): void {
   if (typeof window === 'undefined') return
@@ -508,7 +541,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       setOpen('inference-status')
       return
     }
-    if (isUpdating) {
+    if (!sensitiveVisible || isUpdating) {
       return
     }
 
@@ -534,11 +567,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       if (response.success && response.balance !== undefined) {
         toast.success(
           t('Balance updated: {{balance}}', {
-            balance: formatChannelBalanceSummary(
-              response.balance_detail,
-              response.balance,
-              { digitsLarge: 2, digitsSmall: 4, abbreviate: false, locale }
-            ),
+            balance: sensitiveVisible
+              ? formatChannelBalanceSummary(
+                  response.balance_detail,
+                  response.balance,
+                  { digitsLarge: 2, digitsSmall: 4, abbreviate: false, locale }
+                )
+              : SENSITIVE_MASK,
           })
         )
         void queryClient.invalidateQueries({
@@ -573,7 +608,9 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     remainingTooltipLabel = inferenceStatusLabel
   }
   let remainingBadgeVariant: StatusBadgeProps['variant'] = variant
-  if (channel.type === 57 || isInferenceChannel) {
+  if (!sensitiveVisible) {
+    remainingBadgeVariant = 'neutral'
+  } else if (channel.type === 57 || isInferenceChannel) {
     remainingBadgeVariant = 'info'
   } else if (isUpdating || !balanceQueryable) {
     remainingBadgeVariant = 'neutral'
@@ -584,7 +621,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     if (usedPercent >= 70) remainingBadgeVariant = 'warning'
     if (usedPercent >= 90) remainingBadgeVariant = 'danger'
   }
-  const balanceClickable = !isInferenceChannel && balanceQueryable
+  const balanceClickable =
+    sensitiveVisible && !isInferenceChannel && balanceQueryable
   const remainingBadge = (
     <StatusBadge
       label={remainingBadgeLabel}

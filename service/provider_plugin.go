@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -52,6 +53,22 @@ func PluginOfChannel(channel *model.Channel) (*jsplugin.LoadedPlugin, bool) {
 		return nil, false
 	}
 	return jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
+}
+
+// NewSSRFProtectedDialContext wraps dialer with the active fetch SSRF policy.
+func NewSSRFProtectedDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	protected := &protectedFetchDialer{
+		resolver:      net.DefaultResolver,
+		dialContext:   dialer.DialContext,
+		getProtection: currentFetchProtection,
+	}
+	return protected.DialContext
 }
 
 // PluginFetcher returns the utils.fetch of a plugin's hooks on a channel: the

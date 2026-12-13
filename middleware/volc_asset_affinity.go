@@ -915,6 +915,37 @@ func scanOversizedMultipartField(initialData []byte, restPart io.Reader, collect
 	return nil
 }
 
+func scanOversizedMultipartJSONField(initialData []byte, restPart io.Reader, collector *assetIDCollector, scanJSON func(io.Reader) ([]string, error)) error {
+	var fallback volcAssetStreamTextScanner
+	fallback.collector.maxCount = maxVolcAssetIDsPerRequest
+	combined := io.MultiReader(bytes.NewReader(initialData), restPart)
+	nested, parseErr := scanJSON(io.TeeReader(combined, &fallback))
+	for _, id := range nested {
+		collector.add(id)
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
+	}
+	if parseErr != nil {
+		if isVolcAssetHardLimitError(parseErr) {
+			return parseErr
+		}
+		if _, drainErr := io.Copy(&fallback, combined); drainErr != nil {
+			return drainErr
+		}
+		if fbErr := fallback.finish(); fbErr != nil {
+			return fbErr
+		}
+		for _, id := range fallback.collector.ids {
+			collector.add(id)
+			if collector.overflow {
+				return errVolcAssetTooManyIDs
+			}
+		}
+	}
+	return nil
+}
+
 func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDCollector) (int, error) {
 	mr := multipart.NewReader(r, boundary)
 	partsRead := 0
@@ -943,7 +974,15 @@ func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDColle
 			return partsRead, readErr
 		}
 		if len(data) > volcAssetMaxMultipartFieldBytes {
-			overErr := scanOversizedMultipartField(data, part, collector)
+			trimmedInitial := bytes.TrimLeft(data, " \t\r\n")
+			var overErr error
+			if len(trimmedInitial) > 0 && (trimmedInitial[0] == '{' || trimmedInitial[0] == '[') {
+				overErr = scanOversizedMultipartJSONField(data, part, collector, func(r io.Reader) ([]string, error) {
+					return extractOutboundVolcAssetIDsFromJSONWithDepth(r, 0)
+				})
+			} else {
+				overErr = scanOversizedMultipartField(data, part, collector)
+			}
 			_ = part.Close()
 			if overErr != nil {
 				return partsRead, overErr
@@ -1081,47 +1120,41 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			return collector.ids, readErr
 		}
 		if len(data) > volcAssetMaxMultipartFieldBytes {
-			if fieldName == "metadata" {
-				var fallback volcAssetStreamTextScanner
-				fallback.collector.maxCount = maxVolcAssetIDsPerRequest
-				nested, parseErr := extractVolcAssetIDsFromJSON(io.TeeReader(io.MultiReader(bytes.NewReader(data), part), &fallback))
-				if parseErr != nil {
-					if isVolcAssetHardLimitError(parseErr) {
-						_ = part.Close()
-						return collector.ids, parseErr
-					}
-					_, drainErr := io.Copy(&fallback, part)
-					_ = part.Close()
-					if drainErr != nil {
-						return collector.ids, drainErr
-					}
-					for _, id := range nested {
-						collector.add(id)
-						if collector.overflow {
-							return collector.ids, errVolcAssetTooManyIDs
+			trimmedInitial := bytes.TrimLeft(data, " \t\r\n")
+			var overErr error
+			if len(trimmedInitial) > 0 && trimmedInitial[0] == '{' {
+				if fieldName == "metadata" || fieldName == "extra_body" {
+					overErr = scanOversizedMultipartJSONField(data, part, &collector, extractVolcAssetIDsFromJSON)
+				} else {
+					overErr = scanOversizedMultipartJSONField(data, part, &collector, func(r io.Reader) ([]string, error) {
+						c := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
+						s := newJSONStreamScanner(r)
+						err := scanMediaFieldValue(s, &c)
+						if err == nil && c.overflow {
+							err = errVolcAssetTooManyIDs
 						}
-					}
-					if fbErr := fallback.finish(); fbErr != nil {
-						return collector.ids, fbErr
-					}
-					for _, id := range fallback.collector.ids {
-						collector.add(id)
-						if collector.overflow {
-							return collector.ids, errVolcAssetTooManyIDs
+						return c.ids, err
+					})
+				}
+			} else if len(trimmedInitial) > 0 && trimmedInitial[0] == '[' {
+				if fieldName == "metadata" || fieldName == "extra_body" {
+					overErr = scanOversizedMultipartJSONField(data, part, &collector, func(r io.Reader) ([]string, error) {
+						return extractOutboundVolcAssetIDsFromJSONWithDepth(r, 0)
+					})
+				} else {
+					overErr = scanOversizedMultipartJSONField(data, part, &collector, func(r io.Reader) ([]string, error) {
+						c := assetIDCollector{maxCount: maxVolcAssetIDsPerRequest}
+						s := newJSONStreamScanner(r)
+						err := scanMediaFieldValue(s, &c)
+						if err == nil && c.overflow {
+							err = errVolcAssetTooManyIDs
 						}
-					}
-					continue
+						return c.ids, err
+					})
 				}
-				_ = part.Close()
-				for _, id := range nested {
-					collector.add(id)
-					if collector.overflow {
-						return collector.ids, errVolcAssetTooManyIDs
-					}
-				}
-				continue
+			} else {
+				overErr = scanOversizedMultipartField(data, part, &collector)
 			}
-			overErr := scanOversizedMultipartField(data, part, &collector)
 			_ = part.Close()
 			if overErr != nil {
 				return collector.ids, overErr
@@ -1587,14 +1620,14 @@ func extractVolcAssetIDsFromJSONWithDepth(r io.Reader, initialDepth int) ([]stri
 func scanTopLevelObject(s *jsonStreamScanner, collector *assetIDCollector) error {
 	return s.walkObject(func(key string) error {
 		switch key {
-		case "content":
+		case "content", "parts":
 			return scanContentValue(s, collector)
 		case "image", "images", "mask", "video", "audio",
 			"input_reference", "reference_images", "reference_videos", "reference_audios",
 			"first_frame_image", "last_frame_image",
 			"image_url", "image_urls", "video_url", "audio_url":
 			return scanMediaFieldValue(s, collector)
-		case "input":
+		case "input", "messages", "contents":
 			return scanInputValue(s, collector)
 		case "metadata", "extra_body":
 			return scanMetadataValue(s, collector)
@@ -1691,7 +1724,7 @@ func scanMediaFieldValue(s *jsonStreamScanner, collector *assetIDCollector) erro
 	case '{':
 		return s.walkObject(func(key string) error {
 			switch key {
-			case "url", "uri", "image_url", "video_url", "audio_url":
+			case "url", "uri", "file_uri", "fileUri", "image_url", "video_url", "audio_url":
 				return scanMediaFieldValue(s, collector)
 			default:
 				return s.skipValue()
@@ -1729,7 +1762,7 @@ func scanContentItem(s *jsonStreamScanner, collector *assetIDCollector) error {
 	}
 	return s.walkObject(func(key string) error {
 		switch key {
-		case "image_url", "video_url", "audio_url", "image", "video", "audio", "url":
+		case "image_url", "video_url", "audio_url", "image", "video", "audio", "url", "source", "file_data", "fileData":
 			return scanMediaFieldValue(s, collector)
 		default:
 			return s.skipValue()
@@ -1764,7 +1797,7 @@ func scanInputItem(s *jsonStreamScanner, collector *assetIDCollector) error {
 	}
 	return s.walkObject(func(key string) error {
 		switch key {
-		case "content":
+		case "content", "parts":
 			return scanContentValue(s, collector)
 		case "image_url", "video_url", "audio_url", "image", "images", "url":
 			return scanMediaFieldValue(s, collector)
@@ -1802,7 +1835,8 @@ func walkOutboundValue(s *jsonStreamScanner, parentKey string, collector *assetI
 	}
 	switch b {
 	case '"':
-		if parentKey == "text" || parentKey == "prompt" || parentKey == "negative_prompt" {
+		switch parentKey {
+		case "content", "input", "instructions", "system", "query", "documents", "text", "prompt", "negative_prompt":
 			_, _, err = s.readString(0, false)
 			return err
 		}
@@ -1861,8 +1895,12 @@ func walkOutboundValue(s *jsonStreamScanner, parentKey string, collector *assetI
 			return walkOutboundValue(s, key, collector)
 		})
 	case '[':
+		elemParentKey := ""
+		if parentKey == "input" || parentKey == "documents" {
+			elemParentKey = parentKey
+		}
 		return s.walkArray(func() error {
-			return walkOutboundValue(s, "", collector)
+			return walkOutboundValue(s, elemParentKey, collector)
 		})
 	default:
 		return s.skipPrimitive()

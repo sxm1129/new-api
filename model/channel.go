@@ -475,9 +475,18 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	// 构造基础查询
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 
+	escapeLike := func(s string) string {
+		s = strings.ReplaceAll(s, "!", "!!")
+		s = strings.ReplaceAll(s, "%", "!%")
+		s = strings.ReplaceAll(s, "_", "!_")
+		return s
+	}
+	escapedKeyword := "%" + escapeLike(keyword) + "%"
+	escapedModel := "%" + escapeLike(model) + "%"
+
 	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + tagCol + " LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
+	whereClause := "(id = ? OR name LIKE ? ESCAPE '!' OR " + tagCol + " LIKE ? ESCAPE '!' OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
+	args := []any{common.String2Int(keyword), escapedKeyword, escapedKeyword, keyword, escapedKeyword, escapedModel}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 
 	// 执行查询
@@ -941,13 +950,25 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 
 func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
 	// A status set by hand names no key and is never an automatic disable; it
-	// reaches every node within seconds. An automatic change, a disable after a
-	// failure or the re-enable after a test of the key it used, is left to the
-	// periodic channel sync: the keys of busy channels change status often, and
-	// each bump reloads the whole channel cache on every node.
+	// reaches every node within seconds. A channel-level Disabled -> Enabled
+	// transition (including automatic recovery) also refreshes the cache and
+	// bumps the channels topic so every node re-admits the channel immediately.
+	// Per-key changes that leave the channel status unchanged are left to the
+	// periodic channel sync.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
-	// Runs after the ability update deferred below.
+	shouldUpdateAbilities := false
+	shouldRefreshCache := false
+	finalStatus := status
+	// Runs LAST, outside channelStatusLock and pollingLock.
 	defer func() {
+		if shouldUpdateAbilities && changed {
+			if err := UpdateAbilityStatus(channelId, finalStatus == common.ChannelStatusEnabled); err != nil {
+				common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
+			}
+		}
+		if shouldRefreshCache && changed && common.MemoryCacheEnabled {
+			InitChannelCache()
+		}
 		if changed && bump {
 			BumpSyncTopic(SyncTopicChannels)
 		}
@@ -983,17 +1004,6 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 	}
 
-	shouldUpdateAbilities := false
-	finalStatus := status
-	defer func() {
-		if shouldUpdateAbilities {
-			err := UpdateAbilityStatus(channelId, finalStatus == common.ChannelStatusEnabled)
-			if err != nil {
-				common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
-			}
-		}
-	}()
-
 	var written bool
 	var err error
 	if !isKnownMultiKey {
@@ -1015,6 +1025,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			if channel.Status == status {
 				return nil, nil
 			}
+			beforeStatus := channel.Status
 			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
@@ -1022,13 +1033,19 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			channel.Status = status
 			finalStatus = channel.Status
 			shouldUpdateAbilities = true
+			if beforeStatus != common.ChannelStatusEnabled && channel.Status == common.ChannelStatusEnabled {
+				bump = true
+				shouldRefreshCache = true
+			}
 			return map[string]any{"status": channel.Status}, nil
 		})
 		if errors.Is(err, errMultiKeyRowLockRequired) {
 			isKnownMultiKey = true
 			err = nil
 		} else if written && common.MemoryCacheEnabled {
-			CacheUpdateChannelStatus(channelId, finalStatus)
+			if cacheUpdateChannelStatusInMemory(channelId, finalStatus) {
+				shouldRefreshCache = true
+			}
 		}
 	}
 
@@ -1081,6 +1098,10 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			written = true
 			shouldUpdateAbilities = beforeStatus != stored.Status
 			finalStatus = stored.Status
+			if beforeStatus != common.ChannelStatusEnabled && stored.Status == common.ChannelStatusEnabled {
+				bump = true
+				shouldRefreshCache = true
+			}
 			finalChannel = stored
 			return nil
 		})
@@ -1093,7 +1114,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 				cached.OtherInfo = finalChannel.OtherInfo
 			}
 			channelSyncLock.Unlock()
-			CacheUpdateChannelStatus(channelId, finalStatus)
+			if cacheUpdateChannelStatusInMemory(channelId, finalStatus) {
+				shouldRefreshCache = true
+			}
 		}
 	}
 

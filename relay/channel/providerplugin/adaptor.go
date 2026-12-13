@@ -371,8 +371,10 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		stripInternalBillingHeaders(resp.Header)
 	}
 	usage, err := a.Adaptor.DoResponse(c, resp, info)
-	for name, count := range a.tools {
-		info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
+	if err == nil || info.SendResponseCount > 0 {
+		for name, count := range a.tools {
+			info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
+		}
 	}
 	return usage, err
 }
@@ -753,8 +755,14 @@ func (a *Adaptor) send(c *gin.Context, info *relaycommon.RelayInfo, body io.Read
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
-	if a.overrideURL != "" && !sameOrigin(a.overrideURL, info.ChannelBaseUrl) {
-		return a.sendCrossOrigin(c, info, body)
+	if info.RelayMode != relayconstant.RelayModeRealtime {
+		resolvedURL, crossOrigin, allowCredentials, err := a.resolveTargetURL(info)
+		if err != nil {
+			return nil, fmt.Errorf("get request url failed: %w", err)
+		}
+		if crossOrigin {
+			return a.sendCrossOrigin(c, info, body, resolvedURL, allowCredentials)
+		}
 	}
 	resp, err := a.Adaptor.DoRequestWith(a, c, info, body)
 	if httpResp, ok := resp.(*http.Response); ok && httpResp != nil {
@@ -763,18 +771,7 @@ func (a *Adaptor) send(c *gin.Context, info *relaycommon.RelayInfo, body io.Read
 	return resp, err
 }
 
-func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
-	allowCredentials := a.isCredentialTargetAllowed(a.overrideURL, info.ChannelBaseUrl)
-	var requestURL string
-	var err error
-	if allowCredentials {
-		requestURL, err = a.GetRequestURL(info)
-		if err != nil {
-			return nil, fmt.Errorf("get request url failed: %w", err)
-		}
-	} else {
-		requestURL = a.overrideURL
-	}
+func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader, requestURL string, allowCredentials bool) (any, error) {
 	method := http.MethodPost
 	if c != nil && c.Request != nil && c.Request.Method != "" {
 		method = c.Request.Method
@@ -982,4 +979,13 @@ func upstreamErrorResponse(upstreamErr *jsplugin.UpstreamError, upstreamStatus i
 	}
 }
 
-var _ channel.RequestSigner = (*Adaptor)(nil)
+// IsCrossOriginCredentialAllowed reports whether targetURL may receive
+// channel credentials for a cross-origin request (such as DoWssRequest).
+func (a *Adaptor) IsCrossOriginCredentialAllowed(targetURL, baseURL string) bool {
+	return a.isCredentialTargetAllowed(targetURL, baseURL)
+}
+
+var (
+	_ channel.RequestSigner                = (*Adaptor)(nil)
+	_ channel.CrossOriginCredentialChecker = (*Adaptor)(nil)
+)

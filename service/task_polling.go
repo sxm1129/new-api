@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -785,8 +786,15 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		if result.Clamp != nil {
 			logger.LogWarn(ctx, common.LogText("task %s expression settlement quota was clamped: %+v", task.TaskID, result.Clamp))
 		}
+		factsChanged := !reflect.DeepEqual(bc.TieredSnapshot.UsageFacts, usageFacts) ||
+			bc.TieredSnapshot.EstimatedTier != result.MatchedTier
 		bc.TieredSnapshot.UsageFacts = usageFacts
 		bc.TieredSnapshot.EstimatedTier = result.MatchedTier
+		if result.ActualQuotaAfterGroup == task.Quota && factsChanged {
+			if err := task.UpdatePrivateData(); err != nil {
+				logger.LogError(ctx, common.LogText("failed to write back the settled task private_data, task %s: %s", task.TaskID, err.Error()))
+			}
+		}
 		RecalculateTaskQuota(ctx, task, result.ActualQuotaAfterGroup, common.NewMessage("Settled by the task usage expression"), result.Clamp)
 		return true
 	}

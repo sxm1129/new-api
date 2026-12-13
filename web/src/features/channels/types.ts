@@ -389,6 +389,7 @@ export interface ModelRoutingItem {
   total_count: number
   single_point?: boolean
   single_point_groups?: string[]
+  unavailable_groups?: string[]
   min_cost_multiplier: number
   groups: string[]
   channels: ModelRoutingChannel[]
@@ -399,10 +400,12 @@ export interface ModelRoutingSummary {
   active_models: number
   single_point_models: number
   disabled_only_models: number
+  partial_outage_models?: number
 }
 
 export interface GetModelRoutingParams {
   keyword?: string
+  model?: string
   group?: string
   status?: string
   type?: number

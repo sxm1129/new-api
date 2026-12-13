@@ -45,6 +45,7 @@ func attachEstimatedGeminiBillingUsage(usage *dto.Usage) *dto.Usage {
 const (
 	geminiInlineImageFallbackTokens = 1400
 	minGeminiImageTokenDelta        = 200
+	geminiImageTokensPerImage       = 1000
 )
 
 func addBillingUsageFallbackImageTokens(billingUsage *dto.BillingUsage, imageTokens int) {
@@ -128,6 +129,16 @@ func patchGeminiUnaccountedImages(c *gin.Context, usage *dto.Usage, unaccountedI
 			}
 			clone.Estimated = true
 		} else if clone != nil {
+			if clone.OpenAIUsage != nil {
+				clone.OpenAIUsage.CompletionTokens += addedTokens
+				if clone.OpenAIUsage.OutputTokens > 0 {
+					clone.OpenAIUsage.OutputTokens += addedTokens
+				}
+				clone.OpenAIUsage.TotalTokens += addedTokens
+				if minTotal := max(clone.OpenAIUsage.PromptTokens, clone.OpenAIUsage.InputTokens) + max(clone.OpenAIUsage.CompletionTokens, clone.OpenAIUsage.OutputTokens); clone.OpenAIUsage.TotalTokens < minTotal {
+					clone.OpenAIUsage.TotalTokens = minTotal
+				}
+			}
 			addBillingUsageFallbackImageTokens(clone, addedTokens)
 			clone.Estimated = true
 		}
@@ -154,12 +165,23 @@ func geminiImageModalityTokens(metadata *dto.GeminiUsageMetadata) int {
 }
 
 func geminiResponseUsageText(response *dto.GeminiChatResponse) string {
+	return geminiResponseUsageTextFiltered(response, true)
+}
+
+func geminiResponseCandidateUsageText(response *dto.GeminiChatResponse) string {
+	return geminiResponseUsageTextFiltered(response, false)
+}
+
+func geminiResponseUsageTextFiltered(response *dto.GeminiChatResponse, includeThoughts bool) string {
 	if response == nil {
 		return ""
 	}
 	var text strings.Builder
 	for _, candidate := range response.Candidates {
 		for _, part := range candidate.Content.Parts {
+			if !includeThoughts && part.Thought {
+				continue
+			}
 			if part.Text != "" {
 				text.WriteString(part.Text)
 			}
@@ -241,17 +263,23 @@ func geminiUnaccountedInlineImageCount(info *relaycommon.RelayInfo, response *dt
 		return 0
 	}
 	if usage.CompletionTokenDetails.ImageTokens > 0 {
-		accounted := max(1, usage.CompletionTokenDetails.ImageTokens/minGeminiImageTokenDelta)
+		accounted := max(1, usage.CompletionTokenDetails.ImageTokens/geminiImageTokensPerImage)
 		return max(validImageCount-accounted, 0)
 	}
 	candidateCompletionTokens := max(usage.CompletionTokens-usage.CompletionTokenDetails.ReasoningTokens, 0)
+	if candidateCompletionTokens >= validImageCount*geminiImageTokensPerImage {
+		return 0
+	}
 	estTextTokens := 0
-	if text := geminiResponseUsageText(response); text != "" {
+	if text := geminiResponseCandidateUsageText(response); text != "" {
 		modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
 		estTextTokens = tokenkit.Estimate(modelName, text)
 	}
 	extraTokens := max(candidateCompletionTokens-estTextTokens, 0)
-	accounted := extraTokens / minGeminiImageTokenDelta
+	accounted := 0
+	if extraTokens >= minGeminiImageTokenDelta {
+		accounted = max(1, extraTokens/geminiImageTokensPerImage)
+	}
 	return max(validImageCount-accounted, 0)
 }
 
@@ -409,12 +437,15 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		imageCount += chunkImageCount
 		unaccountedImageCount += chunkImageCount
 		chunkText := geminiResponseUsageText(&geminiResponse)
+		chunkCandidateText := geminiResponseCandidateUsageText(&geminiResponse)
 		if chunkText != "" || imageCount > 0 {
 			hasDeliveredOutput = true
 		}
 		if chunkText != "" {
 			responseText.WriteString(chunkText)
-			unaccountedText.WriteString(chunkText)
+		}
+		if chunkCandidateText != "" {
+			unaccountedText.WriteString(chunkCandidateText)
 		}
 
 		// 更新使用量统计
@@ -430,7 +461,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			candidatesAdvanced := currCandidates > lastCandidatesTokens
 			if unaccountedImageCount > 0 {
 				if imageModalityAdvanced {
-					accounted := max(1, (currImageModalityTokens-lastImageModalityTokens)/minGeminiImageTokenDelta)
+					accounted := max(1, (currImageModalityTokens-lastImageModalityTokens)/geminiImageTokensPerImage)
 					unaccountedImageCount = max(0, unaccountedImageCount-accounted)
 				} else if candidatesAdvanced {
 					deltaCandidates := currCandidates - lastCandidatesTokens
@@ -440,7 +471,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 						estTextTokens = tokenkit.Estimate(modelName, unaccountedText.String())
 					}
 					if extraTokens := deltaCandidates - estTextTokens; extraTokens >= minGeminiImageTokenDelta {
-						accounted := min(unaccountedImageCount, extraTokens/minGeminiImageTokenDelta)
+						accounted := min(unaccountedImageCount, max(1, extraTokens/geminiImageTokensPerImage))
 						unaccountedImageCount -= accounted
 					}
 				}

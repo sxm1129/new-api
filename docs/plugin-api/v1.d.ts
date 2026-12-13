@@ -228,7 +228,7 @@ export declare function exchangeKey(ctx: {baseUrl: string; config: Readonly<Reco
 export declare function checkKey(ctx: {baseUrl: string; config: Readonly<Record<string, JSONValue>>}, key: string): void | {error: LocalizedText};
 /** ctx of the balance hooks: state is the last state a balance request set, null without one. */
 export interface BalanceContext extends CredentialHookContext {state: JSONValue | null}
-/** A balance request: path joins the channel Base URL, url is a whole address. method defaults to POST with a body and GET without, contentType to application/json. */
+/** A balance request: path joins the channel Base URL, url is a whole address (must be same-origin with baseUrl or in meta.allowedHosts, rejects HTTPS-to-HTTP downgrade and userinfo, and cross-origin targets enforce SSRF protection without following redirects; same-origin targets follow up to 10 same-origin 3xx redirects only). method defaults to POST with a body and GET without, contentType to application/json. */
 export interface BalanceRequest {method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"; path?: string; url?: string; headers?: Record<string, string>; body?: JSONValue | string; contentType?: string}
 /** amount is in currency, a three-letter code required with an amount. A result needs an amount, unlimited or windows (at most 32): used of limit in unit (at most 32 characters), resetAt in unix seconds. */
 export interface Balance {amount?: number | null; currency?: string; unlimited?: boolean; windows?: readonly {name: LocalizedText; used: number; limit: number; unit?: string; resetAt?: number}[]}

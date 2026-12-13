@@ -20,6 +20,11 @@ func ValidateRequestURL(requestURL, baseURL string, allowedHosts []string) error
 	if err != nil || base.Host == "" {
 		return fmt.Errorf("channel base URL is invalid")
 	}
+	if strings.EqualFold(base.Scheme, "https") &&
+		strings.EqualFold(request.Scheme, "http") &&
+		strings.EqualFold(request.Hostname(), base.Hostname()) {
+		return fmt.Errorf("plugin request scheme downgrade from https to http for host %q is not allowed", request.Host)
+	}
 	if canonicalHost(request) == canonicalHost(base) || hostAllowed(request, allowedHosts) {
 		return nil
 	}
@@ -79,7 +84,7 @@ func ValidateRequestHeaders(headers map[string]string) error {
 func canonicalHost(value *url.URL) string {
 	host := strings.ToLower(value.Hostname())
 	port := value.Port()
-	if port == "" || port == "80" && value.Scheme == "http" || port == "443" && value.Scheme == "https" {
+	if port == "" || port == "80" && strings.EqualFold(value.Scheme, "http") || port == "443" && strings.EqualFold(value.Scheme, "https") {
 		return host
 	}
 	return net.JoinHostPort(host, port)

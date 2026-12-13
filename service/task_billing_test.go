@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1807,6 +1808,81 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 
 			assert.Equal(t, testCase.wantSettled, settled)
 			assert.Equal(t, testCase.wantQuota, task.Quota)
+		})
+	}
+}
+
+func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
+	expression := `u("resolution") == "1080P" ? tier("1080P", u("seconds") * 10) : tier("720P", u("seconds") * 5)`
+
+	tests := []struct {
+		name            string
+		preConsumed     int
+		submitFacts     map[string]any
+		completionFacts map[string]any
+		wantQuota       int
+		wantTier        string
+		wantFacts       map[string]any
+	}{
+		{
+			name:            "nonzero delta persists both quota and settled private_data",
+			preConsumed:     25,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(5)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(5)},
+			wantQuota:       50,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(5)},
+		},
+		{
+			name:            "zero delta with updated usage facts still persists private_data",
+			preConsumed:     50,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(10)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(5)},
+			wantQuota:       50,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(5)},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			userID := 40 + i
+			seedUser(t, userID, 10_000)
+
+			task := makeTask(userID, 0, tc.preConsumed, 0, BillingSourceWallet, 0)
+			task.TaskID = fmt.Sprintf("task_persist_%d", i)
+			task.Status = model.TaskStatusSuccess
+			task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+				ExprString:       expression,
+				ExprHash:         billingexpr.ExprHashString(expression),
+				GroupRatio:       1,
+				QuotaPerUnit:     1,
+				ExprVersion:      1,
+				TaskUsageBilling: true,
+				UsageFacts:       tc.submitFacts,
+				EstimatedTier:    "720P",
+			}
+			require.NoError(t, model.DB.Create(task).Error)
+
+			settled := settleTaskBillingOnComplete(
+				context.Background(),
+				&mockAdaptor{},
+				task,
+				&relaycommon.TaskInfo{
+					Status:     model.TaskStatusSuccess,
+					UsageFacts: tc.completionFacts,
+				},
+			)
+			require.True(t, settled)
+
+			var reloaded model.Task
+			require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
+			assert.Equal(t, tc.wantQuota, reloaded.Quota)
+			require.NotNil(t, reloaded.PrivateData.BillingContext)
+			require.NotNil(t, reloaded.PrivateData.BillingContext.TieredSnapshot)
+			assert.Equal(t, tc.wantTier, reloaded.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+			assert.Equal(t, tc.wantFacts, reloaded.PrivateData.BillingContext.TieredSnapshot.UsageFacts)
 		})
 	}
 }

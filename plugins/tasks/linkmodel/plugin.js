@@ -47,13 +47,13 @@ const GPT_IMAGE_25_DIMENSIONS = {
 
 const GPT_IMAGE_2_DIMENSIONS = {
   "1:1": "1024x1024",
-  "16:9": "2048x1152",
-  "9:16": "2160x3840",
+  "16:9": "1280x720",
+  "9:16": "720x1280",
   "3:2": "1536x1024",
   "2:3": "1024x1536",
   "4:3": "1536x1024",
   "3:4": "1024x1536",
-  "21:9": "2048x1152",
+  "21:9": "1792x768",
   auto: "auto",
 };
 
@@ -115,22 +115,28 @@ function isFilePlaceholder(value) {
   return Boolean(obj && typeof obj.__fileRef === "string" && obj.__fileRef.trim());
 }
 
+function assertAllowedImageRef(raw) {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:)/i.test(s)) {
+    throw new Error("Unsupported image URL scheme");
+  }
+  return s;
+}
+
 function extractSingleImageRef(item) {
   if (isFilePlaceholder(item)) return item;
-  if (typeof item === "string") {
-    const s = item.trim();
-    return s || null;
-  }
+  if (typeof item === "string") return assertAllowedImageRef(item);
   const obj = plainObject(item);
   if (!obj) return null;
   if (isFilePlaceholder(obj.url)) return obj.url;
-  if (typeof obj.url === "string" && obj.url.trim()) return obj.url.trim();
+  if (typeof obj.url === "string" && obj.url.trim()) return assertAllowedImageRef(obj.url);
   if (isFilePlaceholder(obj.image_url)) return obj.image_url;
-  if (typeof obj.image_url === "string" && obj.image_url.trim()) return obj.image_url.trim();
+  if (typeof obj.image_url === "string" && obj.image_url.trim()) return assertAllowedImageRef(obj.image_url);
   const nested = plainObject(obj.image_url);
   if (nested) {
     if (isFilePlaceholder(nested.url)) return nested.url;
-    if (typeof nested.url === "string" && nested.url.trim()) return nested.url.trim();
+    if (typeof nested.url === "string" && nested.url.trim()) return assertAllowedImageRef(nested.url);
   }
   return null;
 }
@@ -576,7 +582,7 @@ export const protocols = {
         throw new Error("JSON or multipart body required");
       }
 
-      if (req.stream !== undefined && req.stream !== false && req.stream !== "false") {
+      if (req.stream !== undefined && req.stream !== null && req.stream !== false && req.stream !== "false") {
         throw new Error("stream is not supported for this model");
       }
       if (req.response_format !== undefined && req.response_format !== null && req.response_format !== "url" && req.response_format !== "b64_json") {

@@ -21,10 +21,13 @@ import (
 // MaxBalanceResponseBytes bounds a reply parseBalance reads.
 const MaxBalanceResponseBytes = 1 << 20
 
-// ManagementClient sends the channel management requests of a plugin, the
+// ManagementClient configures the channel management requests of a plugin, the
 // model list fetch and the balance query. Override applies the channel's
-// header overrides with the value {api_key} stands for; Send sends a request
-// through the channel proxy and TLS setting.
+// header overrides with the value {api_key} stands for.
+//
+// Deprecated: Send is retained for caller compatibility only; management
+// requests always use the redirect- and SSRF-enforcing transport built from
+// info.ChannelSetting.
 type ManagementClient struct {
 	Override func(header http.Header, apiKey string) error
 	Send     func(request *http.Request) (*http.Response, error)
@@ -378,11 +381,40 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 	if err != nil {
 		return nil, err
 	}
-	noRedirectClient := *httpClient
-	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
+	managedClient := *httpClient
+	managedClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if next == nil || next.URL == nil || next.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 && via[0].URL != nil &&
+			strings.EqualFold(via[0].URL.Scheme, "https") &&
+			strings.EqualFold(next.URL.Scheme, "http") {
+			return http.ErrUseLastResponse
+		}
+		if !sameOrigin(next.URL.String(), info.ChannelBaseUrl) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 {
+			for name, values := range via[0].Header {
+				if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding") {
+					continue
+				}
+				if (next.Method == http.MethodGet || next.Method == http.MethodHead) && strings.EqualFold(name, "Content-Type") {
+					continue
+				}
+				if len(next.Header.Values(name)) == 0 {
+					for _, value := range values {
+						next.Header.Add(name, value)
+					}
+				}
+			}
+		}
+		return nil
 	}
-	resp, doErr := noRedirectClient.Do(request)
+	resp, doErr := managedClient.Do(request)
 	return resp, sanitizeManagementError(doErr)
 }
 

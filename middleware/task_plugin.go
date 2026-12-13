@@ -1054,10 +1054,44 @@ func filterEligibleTaskPluginCandidates(
 		pinnedChannel = ch
 	}
 
+	hasEligibleChannelInGroup := func(g string, filters []dto.ChannelFilter) bool {
+		chans, err := model.GetCandidateChannels(g, modelName, 0, filters, nil)
+		if err == nil && len(chans) > 0 {
+			return true
+		}
+		if !common.MemoryCacheEnabled && model.DB != nil {
+			var dbChans []*model.Channel
+			if err := model.ApplyChannelGroupFilter(
+				model.DB.Where("status = ?", common.ChannelStatusEnabled),
+				g,
+			).Find(&dbChans).Error; err == nil {
+				for _, ch := range dbChans {
+					if !slices.ContainsFunc(ch.GetModels(), func(m string) bool {
+						return strings.EqualFold(m, modelName)
+					}) {
+						continue
+					}
+					if ok, _ := model.ChannelSatisfiesFilters(ch, modelName, filters); ok {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
 	var groups []string
 	if !hasPin {
 		if usingGroup == "auto" {
 			groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+			if !common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry) {
+				for _, g := range groups {
+					if hasEligibleChannelInGroup(g, baseFilters) {
+						groups = []string{g}
+						break
+					}
+				}
+			}
 		} else if usingGroup != "" {
 			groups = []string{usingGroup}
 		}
@@ -1094,8 +1128,7 @@ func filterEligibleTaskPluginCandidates(
 			continue
 		}
 		for _, g := range groups {
-			chans, err := model.GetCandidateChannels(g, modelName, 0, candFilters, nil)
-			if err == nil && len(chans) > 0 {
+			if hasEligibleChannelInGroup(g, candFilters) {
 				eligible = append(eligible, candidate)
 				break
 			}

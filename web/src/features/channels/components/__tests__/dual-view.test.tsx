@@ -38,18 +38,25 @@ import { Route as ChannelsRoute } from '@/routes/_authenticated/channels'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CHANNEL_STATUS } from '../../constants'
-import { channelsQueryKeys } from '../../lib'
+import { channelsQueryKeys, handleUpdateChannelField } from '../../lib'
 import type { Channel } from '../../types'
 import { SupplierCostRangeBadge } from '../channel-cost-badge'
 import { ChannelGroupBadge } from '../channel-group-badge'
+import { ChannelModelsPreview } from '../channel-models-preview'
 import { ChannelPriorityContext } from '../channel-priority-context'
 import {
   ChannelPriorityHandle,
   ChannelPriorityModeToggle,
 } from '../channel-priority-controls'
+import {
+  ChannelProtocolTag,
+  TaskPluginChannelBadge,
+} from '../channel-type-badge'
+import { BalanceCell } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
 import { DataTableRowActions } from '../data-table-row-actions'
+import { DataTableTagRowActions } from '../data-table-tag-row-actions'
 import { ModelRoutingView } from '../model-routing-view'
 import { ProviderGroupTree } from '../provider-group-tree'
 
@@ -1227,21 +1234,21 @@ describe('ModelRoutingView', () => {
       </QueryClientProvider>
     )
 
-    // Seeded from search.model and passes type filter through
-    const searchInput = await screen.findByPlaceholderText(
-      'Filter by model, supplier, or channel...'
-    )
-    expect(searchInput).toHaveValue('gpt-5.2')
+    // Exact search.model passes model param + renders removable chip while preserving type filter
+    const clearModelChip = await screen.findByRole('button', {
+      name: 'Clear model filter: gpt-5.2',
+    })
+    expect(clearModelChip).toHaveTextContent('Model:gpt-5.2')
     await waitFor(() => {
       expect(routingParams.at(-1)).toMatchObject({
-        keyword: 'gpt-5.2',
+        model: 'gpt-5.2',
         type: 60,
       })
     })
 
-    // Clearing keyword syncs back to URL and clears stale search.model while preserving type
+    // Removing the exact-model chip clears search.model while preserving type
     const user = userEvent.setup()
-    await user.clear(searchInput)
+    await user.click(clearModelChip)
     await waitFor(() => {
       expect(router.state.location.search).toMatchObject({
         type: ['60'],
@@ -1716,10 +1723,12 @@ describe('ModelRoutingView', () => {
       ).toBeUndefined()
     })
 
-    // Switching to All Vendors reveals gpt-5.2 (weight=0 omits W0) and clears vendor scope indicator
+    // Switching to All Vendors reveals gpt-5.2 (weight=0 renders clickable W0 for writers) and clears vendor scope indicator
     await user.click(screen.getByRole('button', { name: /All Vendors/ }))
     expect(await screen.findByText('gpt-5.2')).toBeVisible()
-    expect(screen.queryByText('W0')).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Edit weight (current: 0)' })
+    ).toHaveTextContent('W0')
     expect(
       document.querySelector('[data-slot="vendor-scope-indicator"]')
     ).toBeNull()
@@ -2090,13 +2099,18 @@ describe('ModelRoutingView', () => {
       screen.getByRole('button', { name: /Page2Supplier/ })
     ).toHaveAttribute('aria-expanded', 'true')
 
-    // 1-click drill-down on model chip switches back to By Model Routing filtered to gpt-5.2
+    // 1-click drill-down on model chip switches back to By Model Routing with exact model param and resets flags
     await user.click(screen.getByRole('button', { name: 'gpt-5.2' }))
     await waitFor(() => {
       expect(router.state.location.search).toMatchObject({
         view: 'model-routing',
-        filter: 'gpt-5.2',
+        model: 'gpt-5.2',
+        singlePointOnly: false,
+        disabledOnly: false,
       })
+      expect(
+        (router.state.location.search as Record<string, unknown>).filter
+      ).toBeUndefined()
     })
   })
 })
@@ -2201,5 +2215,447 @@ describe('Channel badges, privacy, drag hints, and search schema edge cases', ()
     expect(schema.parse({ pageSize: 40 }).pageSize).toBe(40)
     expect(schema.parse({}).pageSize).toBeUndefined()
     expect(schema.parse({ disabledOnly: true }).disabledOnly).toBe(true)
+  })
+
+  test('renders Partial Outage badge with affected groups tooltip, surfaces single_point_groups tooltip, enforces priority/weight bounds, and lifts bridge channel busy state across dual pools', async () => {
+    const testDeferred: { resolve?: (val: unknown) => void } = {}
+    const routingParams: Array<Record<string, unknown> | undefined> = []
+    localStorage.setItem('channel-status-filter', 'enabled')
+
+    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default', 'vip'] } }
+      }
+      if (url === '/api/channel/model-routing') {
+        routingParams.push(
+          config?.params as Record<string, unknown> | undefined
+        )
+        return {
+          data: {
+            success: true,
+            data: {
+              summary: {
+                total_models: 2,
+                active_models: 2,
+                single_point_models: 1,
+                disabled_only_models: 0,
+                partial_outage_models: 1,
+              },
+              items: [
+                {
+                  model: 'claude-opus-4.8',
+                  enabled_count: 2,
+                  total_count: 3,
+                  unavailable_groups: ['vip'],
+                  min_cost_multiplier: 0.5,
+                  groups: ['default', 'vip'],
+                  channels: [
+                    {
+                      id: 10,
+                      name: 'Bridge-Channel',
+                      tag: 'Acme',
+                      type: 60,
+                      status: 1,
+                      priority: 500,
+                      weight: 0,
+                      cost_multiplier: 0.5,
+                      group: 'default,vip',
+                      response_time: 200,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      pool_group: 'default',
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                    {
+                      id: 10,
+                      name: 'Bridge-Channel',
+                      tag: 'Acme',
+                      type: 60,
+                      status: 1,
+                      priority: 500,
+                      weight: 0,
+                      cost_multiplier: 0.5,
+                      group: 'default,vip',
+                      response_time: 200,
+                      test_time: 1700000000,
+                      pool_id: 2,
+                      pool_group: 'vip',
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                  ],
+                },
+                {
+                  model: 'gpt-5.2',
+                  enabled_count: 2,
+                  total_count: 2,
+                  single_point: true,
+                  single_point_groups: ['vip'],
+                  min_cost_multiplier: 0.4,
+                  groups: ['default', 'vip'],
+                  channels: [
+                    {
+                      id: 20,
+                      name: 'SinglePoint-Ch',
+                      tag: 'Beta',
+                      type: 60,
+                      status: 1,
+                      priority: 400,
+                      weight: 50,
+                      cost_multiplier: 0.4,
+                      group: 'vip',
+                      response_time: 150,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      pool_group: 'vip',
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url === '/api/channel/test/10') {
+        return await new Promise((resolve) => {
+          testDeferred.resolve = resolve
+        })
+      }
+      return { data: { success: true, data: [] } }
+    })
+    const putSpy = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, message: '' } })
+
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: ChannelsRoute.options.validateSearch,
+      component: () => (
+        <ChannelsProvider>
+          <ModelRoutingView />
+        </ChannelsProvider>
+      ),
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history: createMemoryHistory({
+        initialEntries: ['/channels/?view=model-routing'],
+      }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    // Partial Outage badge replaces green "2 routes" when unavailable_groups is non-empty
+    const partialOutageBadge = await screen.findByText('Partial Outage')
+    expect(partialOutageBadge).toBeVisible()
+    expect(screen.queryByText('2 routes')).not.toBeInTheDocument()
+
+    // ModelRoutingView honors stored channel-status-filter when search.status is undefined
+    expect(routingParams.at(-1)).toMatchObject({ status: 'enabled' })
+
+    const user = userEvent.setup()
+
+    // Hovering Partial Outage reveals affected group tooltip
+    await user.hover(partialOutageBadge)
+    expect(
+      await screen.findByText('Unavailable in groups: vip')
+    ).toBeInTheDocument()
+    await user.unhover(partialOutageBadge)
+
+    // Hovering Single-Point on gpt-5.2 reveals single_point_groups tooltip
+    const gptSection = screen.getByText('gpt-5.2').closest('section')
+    if (!gptSection) {
+      throw new Error('Expected gpt-5.2 section to exist')
+    }
+    const cardSinglePoint = within(gptSection).getByText('Single-Point')
+    await user.hover(cardSinglePoint)
+    expect(
+      await screen.findByText('Single-point in groups: vip')
+    ).toBeInTheDocument()
+    await user.unhover(cardSinglePoint)
+
+    // Bare channel-name button carries focus-visible ring classes
+    const bridgeNameButtons = screen.getAllByRole('button', {
+      name: 'Bridge-Channel',
+    })
+    expect(bridgeNameButtons[0]).toHaveClass(
+      'focus-visible:ring-2',
+      'focus-visible:ring-ring'
+    )
+
+    // Priority upper bound rejects > 999999
+    const priorityButtons = screen.getAllByRole('button', {
+      name: 'Edit priority (current: 500)',
+    })
+    await user.click(priorityButtons[0])
+    const priorityInput = await screen.findByLabelText('Priority')
+    expect(priorityInput).toHaveAttribute('max', '999999')
+    await user.clear(priorityInput)
+    await user.type(priorityInput, '1000000')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    await user.keyboard('{Escape}')
+
+    // Inline weight quick-edit is clickable when weight === 0, bounded 0..999999, and saves
+    const weightButtons = screen.getAllByRole('button', {
+      name: 'Edit weight (current: 0)',
+    })
+    await user.click(weightButtons[0])
+    const weightInput = await screen.findByLabelText('Weight')
+    expect(weightInput).toHaveAttribute('min', '0')
+    expect(weightInput).toHaveAttribute('max', '999999')
+    await user.clear(weightInput)
+    await user.type(weightInput, '1000000')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    await user.clear(weightInput)
+    await user.type(weightInput, '25')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        '/api/channel/',
+        { id: 10, weight: 25 },
+        expect.anything()
+      )
+    })
+
+    // Lifted busy state: clicking Test on bridge channel in pool 1 disables pool 2's controls too
+    const bridgeTestButtons = screen
+      .getAllByRole('button', { name: 'Test Model' })
+      .slice(0, 2)
+    await user.click(bridgeTestButtons[0])
+    expect(bridgeTestButtons[0]).toBeDisabled()
+    expect(bridgeTestButtons[1]).toBeDisabled()
+
+    testDeferred.resolve?.({
+      data: { success: true, message: '', data: { response_time: 100 } },
+    })
+    await waitFor(() => {
+      expect(bridgeTestButtons[0]).not.toBeDisabled()
+      expect(bridgeTestButtons[1]).not.toBeDisabled()
+    })
+  })
+
+  test('masks tag toasts in DataTableTagRowActions, disables and neutralizes BalanceCell when hidden, localizes plugin names and field labels, and adds focus-visible ring on ChannelModelsPreview button', async () => {
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { success: true, message: '' } })
+    const putSpy = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, message: '' } })
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/task_plugin_options') {
+        return {
+          data: {
+            success: true,
+            data: [
+              {
+                key: 'demo-plugin',
+                name: 'Demo Plugin',
+                name_i18n: { zh: '示例插件' },
+                models: [],
+                task: true,
+                provider: true,
+              },
+            ],
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+    const toastSuccess = vi.spyOn(toast, 'success')
+    const ch = makeChannel({
+      id: 88,
+      type: 1,
+      tag: 'SecretVendor',
+      balance: 250,
+    })
+
+    function PrivacyHarness() {
+      const { setSensitiveVisible } = useChannels()
+      return (
+        <TooltipProvider>
+          <button type='button' onClick={() => setSensitiveVisible(false)}>
+            HideAll
+          </button>
+          <DataTableTagRowActions
+            row={{ original: { ...ch, tag: 'SecretVendor' } }}
+          />
+          <BalanceCell channel={ch} />
+          <ChannelModelsPreview
+            models={['m1', 'm2', 'm3', 'm4']}
+            onModelClick={() => {}}
+          />
+          <TaskPluginChannelBadge pluginKey='demo-plugin' />
+          <ChannelProtocolTag type={61} pluginKey='demo-plugin' />
+        </TooltipProvider>
+      )
+    }
+
+    const prevLang = i18n.language
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>
+          <PrivacyHarness />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+
+    const user = userEvent.setup()
+
+    // Mask sensitive data
+    await user.click(screen.getByRole('button', { name: 'HideAll' }))
+
+    // BalanceCell neutralizes variant and ignores clicks when hidden
+    const maskedBadges = screen.getAllByText('••••')
+    expect(maskedBadges.length).toBeGreaterThanOrEqual(2)
+    await user.click(maskedBadges[1])
+    expect(getSpy).not.toHaveBeenCalledWith(
+      '/api/channel/update_balance/88',
+      expect.anything()
+    )
+    expect(
+      maskedBadges[1].closest('[data-slot="tooltip-trigger"]')
+    ).toHaveClass('text-muted-foreground')
+
+    // DataTableTagRowActions masks tag name in Enable All toast
+    await user.click(screen.getByRole('button', { name: 'Open menu' }))
+    await user.click(await screen.findByText('Enable All'))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/api/channel/tag/enabled',
+        { tag: 'SecretVendor' },
+        expect.anything()
+      )
+      expect(toastSuccess).toHaveBeenCalledWith(
+        'Enabled all channels with tag: ••••'
+      )
+    })
+
+    // ChannelModelsPreview popover model item button has focus-visible ring
+    await user.click(screen.getByRole('button', { name: '+1 more' }))
+    const popoverModelBtn = await screen.findByRole('button', { name: 'm4' })
+    expect(popoverModelBtn).toHaveClass(
+      'focus-visible:ring-2',
+      'focus-visible:ring-ring'
+    )
+    await user.keyboard('{Escape}')
+
+    // i18n: localizedPluginName in zhCN & translated fieldLabel in handleUpdateChannelField
+    i18n.addResourceBundle(
+      'zhCN',
+      'translation',
+      {
+        Priority: '优先级',
+        '{{field}} updated to {{value}}': '{{field}}已更新为 {{value}}',
+      },
+      true,
+      true
+    )
+    await i18n.changeLanguage('zhCN')
+    try {
+      expect((await screen.findAllByText('示例插件')).length).toBe(2)
+
+      toastSuccess.mockClear()
+      await handleUpdateChannelField(88, 'priority', 123, client)
+      expect(putSpy).toHaveBeenCalledWith(
+        '/api/channel/',
+        { id: 88, priority: 123 },
+        expect.anything()
+      )
+      expect(toastSuccess).toHaveBeenCalledWith('优先级已更新为 123')
+    } finally {
+      await i18n.changeLanguage(prevLang)
+    }
+  })
+
+  test('ChannelsTable auto-expands Supplier Tree when status filter is active without search text', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default'] } }
+      }
+      if (url === '/api/channel') {
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [
+                makeChannel({
+                  id: 31,
+                  name: 'Disabled-Node',
+                  tag: 'DisabledSupplier',
+                  status: CHANNEL_STATUS.MANUAL_DISABLED,
+                }),
+              ],
+              total: 1,
+              page: 1,
+              page_size: 20,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: ChannelsRoute.options.validateSearch,
+      component: () => (
+        <TooltipProvider>
+          <ChannelsProvider>
+            <ChannelsTable />
+          </ChannelsProvider>
+        </TooltipProvider>
+      ),
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history: createMemoryHistory({
+        initialEntries: [
+          '/channels/?view=provider&status=%5B%22disabled%22%5D',
+        ],
+      }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Disabled-Node')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /DisabledSupplier/ })
+    ).toHaveAttribute('aria-expanded', 'true')
   })
 })

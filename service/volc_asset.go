@@ -1515,6 +1515,16 @@ func isChannelAllowedForUserGroups(c *gin.Context, channel *model.Channel, model
 	return false
 }
 
+func isOrphanVolcAssetChannel(channelId int) bool {
+	if _, err := model.GetChannelById(channelId, false); errors.Is(err, gorm.ErrRecordNotFound) {
+		return true
+	}
+	if _, err := model.GetVolcAssetCredentialByChannelId(channelId); errors.Is(err, gorm.ErrRecordNotFound) {
+		return true
+	}
+	return false
+}
+
 func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, binding *model.VolcAssetBinding, tokenId int) *VolcAssetError {
 	if binding == nil {
 		return newVolcAssetError(http.StatusForbidden, "asset_forbidden", "asset binding not found")
@@ -1960,15 +1970,13 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
-			if action == "DeleteAssetGroup" {
-				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
-						return nil, orphanErr
-					}
-					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
-					_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
-					return buildLocalDeleteResponse(c, action, version, targetId)
+			if action == "DeleteAssetGroup" && isOrphanVolcAssetChannel(binding.ChannelId) {
+				if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
+					return nil, orphanErr
 				}
+				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
+				_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+				return buildLocalDeleteResponse(c, action, version, targetId)
 			}
 			return nil, chErr
 		}
@@ -2117,14 +2125,12 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
-			if action == "DeleteAsset" {
-				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
-						return nil, orphanErr
-					}
-					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
-					return buildLocalDeleteResponse(c, action, version, targetId)
+			if action == "DeleteAsset" && isOrphanVolcAssetChannel(binding.ChannelId) {
+				if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
+					return nil, orphanErr
 				}
+				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+				return buildLocalDeleteResponse(c, action, version, targetId)
 			}
 			return nil, chErr
 		}

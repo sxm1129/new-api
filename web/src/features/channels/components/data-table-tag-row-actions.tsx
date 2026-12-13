@@ -42,20 +42,24 @@ interface DataTableTagRowActionsProps {
   row: Pick<Row<Channel & { tag?: string }>, 'original'>
 }
 
+const SENSITIVE_MASK = '••••'
+
 export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const { t } = useTranslation()
   const tag = row.original.tag
-  const { setOpen, setCurrentTag } = useChannels()
+  const { setOpen, setCurrentTag, sensitiveVisible } = useChannels()
   const queryClient = useQueryClient()
 
   if (!tag) return null
 
+  const displayTag = sensitiveVisible ? tag : SENSITIVE_MASK
+
   const handleEnableAll = () => {
-    handleEnableTagChannels(tag, queryClient)
+    handleEnableTagChannels(tag, queryClient, undefined, displayTag)
   }
 
   const handleDisableAll = () => {
-    handleDisableTagChannels(tag, queryClient)
+    handleDisableTagChannels(tag, queryClient, undefined, displayTag)
   }
 
   const handleBatchEdit = () => {

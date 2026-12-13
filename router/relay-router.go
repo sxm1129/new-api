@@ -79,7 +79,7 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		// Responses WebSocket route. Channel selection happens after the first
 		// response.create event; each event runs the ordinary request limiter.
-		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
+		relayV1Router.GET("/responses", middleware.ResolveVolcAssetAffinity(), controller.ResponsesWebSocket)
 	}
 	relayV1Router.Use(middleware.ModelRequestRateLimit())
 	{
@@ -94,6 +94,7 @@ func SetRelayRouter(router *gin.Engine) {
 		//http router
 		httpRouter := relayV1Router.Group("")
 		httpRouter.Use(middleware.MaaSLanguageAdmissionByPath())
+		httpRouter.Use(middleware.ResolveVolcAssetAffinity())
 		httpRouter.Use(middleware.Distribute())
 
 		// claude related routes
@@ -217,6 +218,7 @@ func SetRelayRouter(router *gin.Engine) {
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
 	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
+	relayGeminiRouter.Use(middleware.ResolveVolcAssetAffinity())
 	relayGeminiRouter.Use(middleware.Distribute())
 	{
 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}

@@ -24,6 +24,7 @@ import { StatusBadge } from '@/components/status-badge'
 import { Badge } from '@/components/ui/badge'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
+import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
@@ -62,11 +63,18 @@ export function ChannelTypeLogo(props: {
 }
 
 export function TaskPluginChannelBadge(props: { pluginKey?: string }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const plugin = useTaskPluginOption(props.pluginKey)
   // Plugins that serve relay routes are not only task plugins.
   const kind = plugin?.provider ? t('Plugin') : t('Task Plugin')
-  const label = plugin?.name || props.pluginKey || kind
+  const label =
+    (plugin &&
+      localizedPluginName(
+        plugin,
+        i18n?.resolvedLanguage || i18n?.language || ''
+      )) ||
+    props.pluginKey ||
+    kind
   const iconInput =
     plugin ?? (props.pluginKey ? { key: props.pluginKey } : undefined)
 
@@ -115,13 +123,19 @@ export function ChannelProtocolTag(props: {
   pluginKey?: string
   className?: string
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const plugin = useTaskPluginOption(
     props.type === CHANNEL_TYPE_TASK_PLUGIN ? props.pluginKey : undefined
   )
   const label =
     props.type === CHANNEL_TYPE_TASK_PLUGIN
-      ? plugin?.name || props.pluginKey || t('Task Plugin')
+      ? (plugin &&
+          localizedPluginName(
+            plugin,
+            i18n?.resolvedLanguage || i18n?.language || ''
+          )) ||
+        props.pluginKey ||
+        t('Task Plugin')
       : t(getChannelTypeLabel(props.type))
   const iconInput =
     props.type === CHANNEL_TYPE_TASK_PLUGIN

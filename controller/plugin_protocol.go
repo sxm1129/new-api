@@ -329,6 +329,17 @@ func serveTaskPluginProtocol(
 		respondPluginProtocolSubmissionError(c, taskErr)
 		return
 	}
+	// Cross-plugin failover may switch ContextKeyPinnedEndpoint during submit;
+	// re-read it so platform verification and observation hooks use the winning plugin.
+	if value, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if updated, ok := value.(pluginruntime.PinnedEndpoint); ok && updated.Plugin != nil && updated.Protocol == pinned.Protocol {
+			pinned = updated
+			pluginKey = pinned.Plugin.Meta.Key
+			if pinned.Generation != nil {
+				generation = pinned.Generation.Number
+			}
+		}
+	}
 	if outcome == nil || outcome.Task == nil || outcome.RelayInfo == nil ||
 		outcome.Task.UserId != relayInfo.UserId ||
 		outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {

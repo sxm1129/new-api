@@ -2243,3 +2243,44 @@ def test_p1_12_p2_13_p2_16_reconcile_sql_and_migration_regressions() -> None:
     assert omitted_plans[0].settings.get("skip_balance_sync") is False
     assert omitted_plans[1].is_primary_balance_channel is False
     assert omitted_plans[1].settings.get("skip_balance_sync") is True
+
+
+def test_p0_1_reconcile_sql_settled_usage_facts_precedence_and_cross_midnight_gating() -> None:
+    """[P0-1] Regression tests for settled latest_log_usage_facts precedence over tasks.private_data
+    and consume_log_rows > 0 cross-UTC-midnight double-count gating in PG Section 2 & MySQL Section 4."""
+    sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
+    pg_section, mysql_and_rest = sql.split("SECTION 4 (MySQL", 1)
+    pg_sec2 = pg_section.split("SECTION 2 (PostgreSQL)", 1)[1].split("SECTION 3 (PostgreSQL)", 1)[0]
+    mysql_task_sec = (
+        mysql_and_rest.split("MySQL 8.0+ Task Deduplicated Reconciliation", 1)[1]
+        .split("MySQL 8.0+ Section 3: Anomaly & Variance Buckets", 1)[0]
+    )
+
+    # 1. PG Section 2: latest_log_usage_facts precedes tasks.private_data in terminal_usage_facts COALESCE
+    pg_facts_idx = pg_sec2.index("d.latest_log_usage_facts")
+    pg_private_idx = pg_sec2.index("t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'")
+    assert pg_facts_idx < pg_private_idx, "PG Section 2 must prefer d.latest_log_usage_facts over t.private_data"
+
+    # 2. PG Section 2: task volume, usage facts, and exact_cost_usd gated on consume_log_rows > 0
+    assert "COUNT(*) FILTER (WHERE tr.consume_log_rows > 0)" in pg_sec2
+    assert "COUNT(*) FILTER (WHERE tr.consume_log_rows > 0 AND tr.task_status = 'SUCCESS')" in pg_sec2
+    assert "COUNT(*) FILTER (WHERE tr.consume_log_rows > 0 AND tr.task_status = 'FAILURE')" in pg_sec2
+    assert "WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)" in pg_sec2
+    # Ensure no ungated task_status <> 'FAILURE' remains in PG Section 2
+    assert "WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0" not in pg_sec2
+    # Net revenue still sums all rows (including Day-2 refund-only Type=6 rows)
+    assert "SUM(tr.net_quota)                                                             AS net_revenue_quota" in pg_sec2
+
+    # 3. MySQL Section 4: latest_log_usage_facts precedes tasks.private_data in terminal_usage_facts COALESCE
+    mysql_facts_idx = mysql_task_sec.index("ltf.latest_log_usage_facts")
+    mysql_private_idx = mysql_task_sec.index("$.billing_context.tiered_snapshot.usage_facts")
+    assert mysql_facts_idx < mysql_private_idx, (
+        "MySQL Section 4 must prefer ltf.latest_log_usage_facts over t.private_data"
+    )
+
+    # 4. MySQL Section 4: tracks consume_log_rows and gates task volume/usage on consume_log_rows > 0
+    assert "SUM(CASE WHEN tl.type = 2 THEN 1 ELSE 0 END) AS consume_log_rows" in mysql_task_sec
+    assert "SUM(CASE WHEN tr.consume_log_rows > 0 THEN 1 ELSE 0 END) AS total_tasks" in mysql_task_sec
+    assert "WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)" in mysql_task_sec
+    assert "WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0" not in mysql_task_sec
+    assert "SUM(tr.net_quota) AS net_revenue_quota" in mysql_task_sec

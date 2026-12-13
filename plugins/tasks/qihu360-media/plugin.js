@@ -488,6 +488,49 @@ function normalizeGptQuality(value, rawSize) {
   throw new Error('Unsupported quality "' + value + '"');
 }
 
+function normalizeGeminiQualityToken(value) {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string") {
+    throw new Error('Unsupported quality "' + value + '"');
+  }
+  const upper = value.trim().toUpperCase();
+  if (!upper) return "";
+  if (upper === "4K") return "4K";
+  if (upper === "2K" || upper === "HD" || upper === "HIGH") return "2K";
+  if (upper === "1K" || upper === "STANDARD" || upper === "LOW" || upper === "MEDIUM" || upper === "AUTO") return "1K";
+  throw new Error('Unsupported quality "' + value + '"');
+}
+
+function classifyGeminiResolutionTier(value) {
+  const tier = classifySizeTier(value);
+  if (tier) return tier;
+  if (typeof value !== "string") return "";
+  const upper = value.trim().toUpperCase();
+  if (upper === "HD" || upper === "HIGH") return "2K";
+  if (upper === "STANDARD" || upper === "LOW" || upper === "MEDIUM" || upper === "AUTO") return "1K";
+  return "";
+}
+
+function parseMultipartJsonObjectField(req, fieldName, label) {
+  if (typeof req[fieldName] !== "string") return;
+  const raw = req[fieldName].trim();
+  if (raw === "") {
+    delete req[fieldName];
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (_err) {
+    throw new Error(label + " must be a JSON object");
+  }
+  const obj = plainObject(parsed);
+  if (!obj) {
+    throw new Error(label + " must be a JSON object");
+  }
+  req[fieldName] = obj;
+}
+
 function classifySizeTier(value) {
   const s = trimmed(value);
   if (!s) return "";
@@ -919,18 +962,24 @@ function normalizeVideoBillingAxes(req, wan3) {
     resolution = parsed[0];
   }
 
+  const checkAudioField = function (val) {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val === "boolean") return val;
+    if (typeof val === "string") return undefined;
+    throw new Error("Invalid 360 video audio flag");
+  };
   const rawAudio = [
-    typeof req.audio === "boolean" ? req.audio : undefined,
+    checkAudioField(req.audio),
     req.generate_audio,
     plainObject(req.metadata) ? req.metadata.generate_audio : undefined,
     parameters.generate_audio,
-    parameters.audio,
+    checkAudioField(parameters.audio),
     extra.generate_audio,
-    extra.audio,
+    checkAudioField(extra.audio),
     extraParams.generate_audio,
-    extraParams.audio,
+    checkAudioField(extraParams.audio),
   ].filter(function (v) {
-    return v !== undefined;
+    return v !== undefined && v !== null;
   });
   let generateAudio;
   if (rawAudio.length > 0) {
@@ -1366,9 +1415,16 @@ function prepareImageOutbound(ctx, imageProto) {
         req.resolution,
       ]) || "2K";
   } else {
-    // Gemini image models on 360: normalize aspect_ratio / resolution consistently with DolphinLitePark.
-    const topTiers = [classifySizeTier(req.quality), classifySizeTier(req.resolution), classifySizeTier(req.size)].filter(Boolean);
-    const extraTiers = [classifySizeTier(extraBody.quality), classifySizeTier(extraBody.resolution), classifySizeTier(extraBody.size)].filter(Boolean);
+    // Gemini image models on 360: align quality normalization and 1K default with visionular/linkmodel.
+    const topQualityTier = normalizeGeminiQualityToken(req.quality);
+    const extraQualityTier = normalizeGeminiQualityToken(extraBody.quality);
+    const topResTier = classifyGeminiResolutionTier(req.resolution);
+    const extraResTier = classifyGeminiResolutionTier(extraBody.resolution);
+    const topSizeTier = classifySizeTier(req.size);
+    const extraSizeTier = classifySizeTier(extraBody.size);
+
+    const topTiers = [topQualityTier, topResTier, topSizeTier].filter(Boolean);
+    const extraTiers = [extraQualityTier, extraResTier, extraSizeTier].filter(Boolean);
     if (extraTiers.length > 0) {
       for (let i = 1; i < extraTiers.length; i++) {
         if (extraTiers[i] !== extraTiers[0]) {
@@ -1384,33 +1440,31 @@ function prepareImageOutbound(ctx, imageProto) {
 
     const rawDim = req.resolution !== undefined ? req.resolution : req.aspect_ratio !== undefined ? req.aspect_ratio : req.aspectRatio !== undefined ? req.aspectRatio : req.ratio;
     if (req.size !== undefined && req.size !== null && req.size !== "") {
-      const sizeTier = classifySizeTier(req.size);
-      body.size = sizeTier ? req.size : normalizeGptSize(req) || req.size;
+      body.size = topSizeTier ? req.size : normalizeGptSize(req) || req.size;
     } else if (rawDim !== undefined && rawDim !== null && rawDim !== "") {
-      const dimTier = classifySizeTier(rawDim);
+      const dimTier = classifyGeminiResolutionTier(rawDim);
       const norm = normalizeGptSize(req);
       if (norm) body.size = norm;
       else if (dimTier) body.size = dimTier;
     }
-    if (req.quality !== undefined && req.quality !== null && req.quality !== "") {
-      body.quality = req.quality;
-    } else if (req.resolution !== undefined && req.resolution !== null && req.resolution !== "" && classifySizeTier(req.resolution)) {
-      body.quality = classifySizeTier(req.resolution);
+    if (topQualityTier) {
+      body.quality = topQualityTier;
+    } else if (topResTier) {
+      body.quality = topResTier;
     }
     if (req.style !== undefined && req.style !== null) body.style = req.style;
     if (req.response_format !== undefined && req.response_format !== null) body.response_format = req.response_format;
 
     billingQuality =
       highestSizeTier([
-        extraBody.quality,
-        extraBody.resolution,
-        extraBody.size,
-        body.quality,
+        extraQualityTier,
+        extraResTier,
+        extraSizeTier,
+        topQualityTier,
+        topResTier,
         body.size,
-        req.quality,
-        req.resolution,
         req.size,
-      ]) || "2K";
+      ]) || "1K";
   }
 
   if (references.length > 0) {
@@ -1703,7 +1757,9 @@ function buildVideoSubmitRequest(ctx) {
       delete wanParameters.aspect_ratio;
     }
     if (wanParameters.generate_audio !== undefined) {
-      if (wanParameters.audio === undefined) wanParameters.audio = wanParameters.generate_audio;
+      if (wanParameters.generate_audio !== null && wanParameters.audio === undefined) {
+        wanParameters.audio = wanParameters.generate_audio;
+      }
       delete wanParameters.generate_audio;
     }
     if (wanParameters.enable_prompt_expansion !== undefined) {
@@ -2042,6 +2098,7 @@ export const protocols = {
           if (typeof req.n === "string" && req.n.trim() === "") delete req.n;
           else req.n = Number(req.n);
         }
+        parseMultipartJsonObjectField(req, "extra_body", "360 image extra_body");
         for (const file of ctx.body.files || []) {
           if (!/^image(\[\d*\])?$|^mask$/.test(file.field)) {
             throw new Error(file.field + " is not supported");
@@ -2063,7 +2120,7 @@ export const protocols = {
         throw new Error("JSON or multipart body required");
       }
 
-      if (req.stream !== undefined && req.stream !== false && req.stream !== "false") {
+      if (req.stream !== undefined && req.stream !== null && req.stream !== false && req.stream !== "false") {
         throw new Error("stream is not supported for this model");
       }
       const prompt = trimmed(req.prompt);
@@ -2155,6 +2212,9 @@ export const protocols = {
             req.seed = parsedSeed;
           }
         }
+        parseMultipartJsonObjectField(req, "extra_body", "360 video extra_body");
+        parseMultipartJsonObjectField(req, "input", "360 video input");
+        parseMultipartJsonObjectField(req, "parameters", "360 video parameters");
         for (const file of ctx.body.files || []) {
           if (file.field === "input_reference" || file.field === "image") {
             const mimeType = trimmed(file.mimeType).toLowerCase();
@@ -2184,11 +2244,17 @@ export const protocols = {
         Boolean(trimmed(req.prompt)) ||
         (Array.isArray(req.content) && req.content.length > 0) ||
         Boolean(wan3 && (trimmed(reqInput && reqInput.prompt) || trimmed(extraInput && extraInput.prompt)));
-      if (!hasPrompt) throw new Error("prompt is required");
+      const hasWan3Media =
+        wan3 &&
+        (extractWan3MediaFromSources([requestBody, reqInput || {}, reqExtra, extraInput || {}]).length > 0 ||
+          (Array.isArray(reqInput && reqInput.media) && reqInput.media.length > 0) ||
+          (Array.isArray(extraInput && extraInput.media) && extraInput.media.length > 0) ||
+          (Array.isArray(reqExtra.media) && reqExtra.media.length > 0));
+      if (!hasPrompt && !hasWan3Media) throw new Error("prompt is required");
       return {
         kind: "submit",
         model: model,
-        action: "text_to_video",
+        action: hasWan3Media ? "image_to_video" : "text_to_video",
         requestBody: requestBody,
       };
     },

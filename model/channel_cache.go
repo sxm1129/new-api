@@ -146,6 +146,16 @@ func GetCandidateChannels(
 		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], modelName, filters)
 	}
 
+	// Fallback: case-insensitive match when a channel stores uppercase model variants.
+	if len(channels) == 0 {
+		for cachedModel, ids := range group2model2channels[group] {
+			if strings.EqualFold(cachedModel, modelName) {
+				matched, _ := filterCandidateIDs(ids, modelName, filters)
+				channels = append(channels, matched...)
+			}
+		}
+	}
+
 	if len(channels) == 0 {
 		return nil, nil
 	}
@@ -309,14 +319,17 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	return &c.ChannelInfo, nil
 }
 
-func CacheUpdateChannelStatus(id int, status int) {
+func cacheUpdateChannelStatusInMemory(id int, status int) (transitionedToEnabled bool) {
 	if !common.MemoryCacheEnabled {
-		return
+		return false
 	}
 	channelSyncLock.Lock()
 	defer channelSyncLock.Unlock()
 	if channel, ok := channelsIDM[id]; ok {
+		transitionedToEnabled = channel.Status != common.ChannelStatusEnabled && status == common.ChannelStatusEnabled
 		channel.Status = status
+	} else if status == common.ChannelStatusEnabled {
+		transitionedToEnabled = true
 	}
 	if status != common.ChannelStatusEnabled {
 		// delete the channel from group2model2channels
@@ -331,6 +344,13 @@ func CacheUpdateChannelStatus(id int, status int) {
 				}
 			}
 		}
+	}
+	return transitionedToEnabled
+}
+
+func CacheUpdateChannelStatus(id int, status int) {
+	if cacheUpdateChannelStatusInMemory(id, status) {
+		InitChannelCache()
 	}
 }
 

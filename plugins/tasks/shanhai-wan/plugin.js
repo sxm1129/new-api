@@ -97,10 +97,28 @@ function pickFirstDefined(list) {
   return undefined;
 }
 
-function parseRequestedDuration(req) {
-  const paramsObj = plainObject(req.parameters) || {};
-  const raw = pickFirstDefined([req.duration, req.duration_seconds, req.seconds, paramsObj.duration, paramsObj.duration_seconds]);
-  if (raw === undefined) return { provided: false, value: null, reserveSeconds: DEFAULT_VIDEO_SECONDS };
+const ALLOWED_EXTRA_BODY_BENIGN_KEYS = new Set([
+  "seed",
+  "negative_prompt",
+  "watermark",
+  "prompt_extend",
+  "shot_type",
+]);
+
+const ALLOWED_EXTRA_BODY_OVERLAP_KEYS = new Set([
+  "duration",
+  "duration_seconds",
+  "seconds",
+  "resolution",
+  "size",
+  "ratio",
+  "aspect_ratio",
+  "generate_audio",
+  "generateaudio",
+  "audio",
+]);
+
+function parseDurationToken(raw) {
   if (typeof raw !== "number" && (typeof raw !== "string" || !raw.trim())) {
     throw new Error("duration must be -1 or an integer between 1 and " + MAX_VIDEO_SECONDS);
   }
@@ -118,16 +136,129 @@ function parseRequestedDuration(req) {
   return { provided: true, value: num, reserveSeconds: num };
 }
 
-function assertNoUnsupportedExtraBody(req) {
+function parseRequestedDuration(req) {
+  const paramsObj = plainObject(req.parameters) || {};
+  const raw = pickFirstDefined([req.duration, req.duration_seconds, req.seconds, paramsObj.duration, paramsObj.duration_seconds]);
+  if (raw === undefined) return { provided: false, value: null, reserveSeconds: DEFAULT_VIDEO_SECONDS };
+  return parseDurationToken(raw);
+}
+
+function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInfo, topGenerateAudio) {
   const obj = plainObject(req);
   if (!obj) return;
-  for (const key of ["extra_body", "extraBody"]) {
-    const raw = obj[key];
+  const paramsObj = plainObject(obj.parameters) || {};
+  const topRatio = pickFirstDefined([obj.ratio, obj.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio]);
+  const topRatioNorm = topRatio !== undefined ? trimmed(String(topRatio)) : "";
+
+  for (const fieldKey of ["extra_body", "extraBody"]) {
+    const raw = obj[fieldKey];
     if (raw === undefined || raw === null) continue;
-    if (typeof raw === "string" && raw.trim() === "") continue;
-    const extraObj = plainObject(raw);
-    if (!extraObj || Object.getOwnPropertyNames(extraObj).length > 0) {
-      throw new Error("extra_body is not supported by Shanhai Wan");
+    let extraObj = null;
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (s === "") continue;
+      if (allowStringBoolean) {
+        try {
+          extraObj = plainObject(JSON.parse(s));
+        } catch (_err) {
+          throw new Error(fieldKey + " must be a JSON object");
+        }
+      }
+      if (!extraObj) {
+        throw new Error(fieldKey + " must be an object");
+      }
+    } else {
+      extraObj = plainObject(raw);
+      if (!extraObj) {
+        throw new Error(fieldKey + " must be an object");
+      }
+    }
+
+    const seenKeys = new Set();
+    let extraRatio = "";
+    for (const key of Object.getOwnPropertyNames(extraObj)) {
+      const lower = key.toLowerCase();
+      if (lower === "__proto__" || lower === "constructor" || lower === "prototype") {
+        throw new Error("Forbidden key in " + fieldKey + ": " + key);
+      }
+      if (seenKeys.has(lower)) {
+        throw new Error("Duplicate key in " + fieldKey + ": " + key);
+      }
+      seenKeys.add(lower);
+
+      const val = extraObj[key];
+      if (val === undefined || val === null) continue;
+
+      if (ALLOWED_EXTRA_BODY_BENIGN_KEYS.has(lower)) {
+        if (lower === "seed") {
+          const seedNum = Number(val);
+          if ((typeof val !== "number" && (typeof val !== "string" || !val.trim())) || !Number.isInteger(seedNum)) {
+            throw new Error("extra_body.seed must be an integer");
+          }
+        } else if (lower === "negative_prompt" || lower === "shot_type") {
+          if (typeof val !== "string") {
+            throw new Error("extra_body." + lower + " must be a string");
+          }
+        } else if (lower === "watermark" || lower === "prompt_extend") {
+          parseStrictOptionalBoolean(val, "extra_body." + lower, allowStringBoolean);
+        }
+        continue;
+      }
+
+      if (!ALLOWED_EXTRA_BODY_OVERLAP_KEYS.has(lower)) {
+        throw new Error("Unsupported extra_body field '" + key + "' for Shanhai Wan");
+      }
+
+      if (lower === "duration" || lower === "duration_seconds" || lower === "seconds") {
+        const parsedDur = parseDurationToken(val);
+        const expectedValue = durationInfo.provided ? durationInfo.value : DEFAULT_VIDEO_SECONDS;
+        if (parsedDur.value !== expectedValue) {
+          throw new Error("Conflicting " + fieldKey + "." + key + " parameter");
+        }
+      } else if (lower === "resolution" || lower === "size") {
+        const parsedRes = parseResolutionToken(val);
+        if (!parsedRes || parsedRes.resolution !== resInfo.value) {
+          throw new Error("Conflicting " + fieldKey + "." + key + " parameter");
+        }
+      } else if (lower === "ratio" || lower === "aspect_ratio") {
+        if (typeof val !== "string") {
+          throw new Error("extra_body." + lower + " must be a string");
+        }
+        const ratioVal = val.trim();
+        if (!ratioVal) continue;
+        if (topRatioNorm && ratioVal !== topRatioNorm) {
+          throw new Error("Conflicting " + fieldKey + "." + key + " parameter");
+        }
+        if (extraRatio && ratioVal !== extraRatio) {
+          throw new Error("Conflicting " + fieldKey + " ratio parameters");
+        }
+        extraRatio = ratioVal;
+      } else if (lower === "generate_audio" || lower === "generateaudio") {
+        const parsedBool = parseStrictOptionalBoolean(val, fieldKey + "." + key, allowStringBoolean);
+        if (parsedBool !== undefined && topGenerateAudio !== undefined && parsedBool !== topGenerateAudio) {
+          throw new Error("Conflicting generate_audio parameters");
+        }
+      } else if (lower === "audio") {
+        if (typeof val === "boolean") {
+          if (topGenerateAudio !== undefined && val !== topGenerateAudio) {
+            throw new Error("Conflicting generate_audio parameters");
+          }
+        } else if (typeof val === "string") {
+          const s = val.trim();
+          if (!s) continue;
+          const lowerAudio = s.toLowerCase();
+          if (allowStringBoolean && (lowerAudio === "true" || lowerAudio === "false")) {
+            const b = lowerAudio === "true";
+            if (topGenerateAudio !== undefined && b !== topGenerateAudio) {
+              throw new Error("Conflicting generate_audio parameters");
+            }
+          } else {
+            assertAllowedShanhaiMediaRef(s);
+          }
+        } else {
+          throw new Error(fieldKey + ".audio must be a boolean or URL string");
+        }
+      }
     }
   }
 }
@@ -351,7 +482,6 @@ function extractPrompt(req) {
 
 export function buildSubmitRequest(ctx) {
   const req = plainObject(ctx.requestBody) || {};
-  assertNoUnsupportedExtraBody(req);
   if (req.prompt !== undefined && req.prompt !== null && typeof req.prompt !== "string") {
     throw new Error("prompt must be a string");
   }
@@ -361,6 +491,7 @@ export function buildSubmitRequest(ctx) {
   const durationInfo = parseRequestedDuration(req);
   const resInfo = parseRequestedResolution(req);
   const generateAudio = resolveGenerateAudio(req, false);
+  validateAndParseExtraBody(req, false, durationInfo, resInfo, generateAudio);
   const media = extractMediaInputs(req);
 
   if (!prompt && !media.hasMedia) {
@@ -486,9 +617,10 @@ export function parseTaskResult(_ctx, body) {
 
 export function extractUsage(ctx) {
   const req = plainObject(ctx.requestBody) || {};
-  assertNoUnsupportedExtraBody(req);
   const durationInfo = parseRequestedDuration(req);
   const resInfo = parseRequestedResolution(req);
+  const generateAudio = resolveGenerateAudio(req, false);
+  validateAndParseExtraBody(req, false, durationInfo, resInfo, generateAudio);
   // Reference videos can expand billable duration; reserve max length and settle on completion.
   const seconds = hasReferenceVideos(req) ? MAX_VIDEO_SECONDS : durationInfo.reserveSeconds;
   return {
@@ -700,7 +832,6 @@ export const protocols = {
         throw new Error("JSON or multipart body required");
       }
 
-      assertNoUnsupportedExtraBody(req);
       if (req.prompt !== undefined && req.prompt !== null && typeof req.prompt !== "string") {
         throw new Error("prompt must be a string");
       }
@@ -712,8 +843,18 @@ export const protocols = {
       }
 
       const requestBody = Object.assign({}, req, { model: model });
-      parseRequestedDuration(requestBody);
-      parseRequestedResolution(requestBody);
+      const durationInfo = parseRequestedDuration(requestBody);
+      const resInfo = parseRequestedResolution(requestBody);
+      validateAndParseExtraBody(requestBody, isMultipart, durationInfo, resInfo, resolvedAudio);
+      if (isMultipart) {
+        for (const extraKey of ["extra_body", "extraBody"]) {
+          if (typeof requestBody[extraKey] === "string") {
+            const trimmedExtra = requestBody[extraKey].trim();
+            if (trimmedExtra === "") delete requestBody[extraKey];
+            else requestBody[extraKey] = JSON.parse(trimmedExtra);
+          }
+        }
+      }
       const media = extractMediaInputs(requestBody);
       const prompt = extractPrompt(requestBody);
       if (!prompt && !media.hasMedia) {

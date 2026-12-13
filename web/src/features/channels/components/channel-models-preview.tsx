@@ -228,7 +228,7 @@ export function ChannelModelsPreview(props: ChannelModelsPreviewProps) {
                               title={t('View routing for {{model}}', {
                                 model: modelName,
                               })}
-                              className='hover:text-primary flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left transition-colors'
+                              className='hover:text-primary focus-visible:ring-ring flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-sm text-left transition-colors outline-none focus-visible:ring-2'
                             >
                               {modelLabelContent}
                             </button>

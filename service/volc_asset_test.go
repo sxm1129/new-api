@@ -2029,4 +2029,25 @@ func TestVolcAssetListDefaultGroupFilterPaginationOverflowEscapeAndUpdateStrip(t
 	assert.Equal(t, "UpdateAsset", lastAction)
 	_, sentGroupID := lastBody["GroupId"]
 	assert.False(t, sentGroupID, "whitespace-only GroupId must be stripped before upstream call")
+
+	// 5. P2-6: Deleting a channel's VolcAssetCredential makes existing bindings orphan-deletable.
+	require.NoError(t, model.DeleteVolcAssetCredentialByChannelId(910))
+	ctxOrphan := newVolcAssetGinContext(1, 50, "default", "default")
+	_, delAssetErr := ProxyVolcAssetArkAction(ctxOrphan, VolcAssetProxyRequest{
+		Action:  "DeleteAsset",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Id": "asset-def-910"},
+	})
+	require.Nil(t, delAssetErr)
+	_, err := model.GetVolcAssetBinding(model.VolcAssetResourceTypeAsset, "asset-def-910")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	_, delGrpErr := ProxyVolcAssetArkAction(ctxOrphan, VolcAssetProxyRequest{
+		Action:  "DeleteAssetGroup",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Id": "grp-custom-910"},
+	})
+	require.Nil(t, delGrpErr)
+	_, err = model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, "grp-custom-910")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }

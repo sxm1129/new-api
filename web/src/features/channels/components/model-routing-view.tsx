@@ -33,7 +33,7 @@ import {
   TestTube,
   X,
 } from 'lucide-react'
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -103,12 +103,21 @@ import type {
 import { ChannelCostBadge } from './channel-cost-badge'
 import { ChannelGroupBadge } from './channel-group-badge'
 import { ChannelProtocolTag, ChannelTypeLogo } from './channel-type-badge'
-import { syncChannelStatusFilterStorage } from './channels-columns'
+import {
+  readStoredChannelStatusFilter,
+  syncChannelStatusFilterStorage,
+} from './channels-columns'
 import { useChannels } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
 const OTHER_VENDOR_KEY = '__other__'
 const SENSITIVE_MASK = '••••'
+const PRIORITY_MIN = -999
+const PRIORITY_MAX = 999999
+const WEIGHT_MIN = 0
+const WEIGHT_MAX = 999999
+
+type ChannelBusyAction = 'toggle' | 'test' | 'priority' | 'weight'
 
 function collectPoolGroups(channels: ModelRoutingChannel[]): string[] {
   const unique = new Set<string>()
@@ -213,6 +222,12 @@ function RoutingChannelNode(props: {
   canWrite: boolean
   canOperate: boolean
   isEditing: boolean
+  busyAction: ChannelBusyAction | null
+  onRunAction: (
+    channelId: number,
+    action: ChannelBusyAction,
+    task: () => Promise<void>
+  ) => Promise<void>
   onEditChannel: (channelId: number) => void
   onSupplierClick: (supplierTag: string) => void
 }) {
@@ -220,10 +235,14 @@ function RoutingChannelNode(props: {
   const queryClient = useQueryClient()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const priorityInputId = useId()
-  const [busyAction, setBusyAction] = useState<'toggle' | 'test' | null>(null)
+  const weightInputId = useId()
   const [priorityOpen, setPriorityOpen] = useState(false)
   const [priorityDraft, setPriorityDraft] = useState('')
-  const [prioritySaving, setPrioritySaving] = useState(false)
+  const [weightOpen, setWeightOpen] = useState(false)
+  const [weightDraft, setWeightDraft] = useState('')
+  const busyAction = props.busyAction
+  const prioritySaving = busyAction === 'priority'
+  const weightSaving = busyAction === 'weight'
   const busy = busyAction !== null || props.isEditing
   const node = props.node
   const isEnabled = node.status === CHANNEL_STATUS.ENABLED
@@ -245,19 +264,27 @@ function RoutingChannelNode(props: {
   const parsedPriority = Number(trimmedPriorityDraft)
   const isPriorityDraftValid =
     trimmedPriorityDraft !== '' &&
-    Number.isInteger(parsedPriority) &&
-    parsedPriority >= -999
+    Number.isSafeInteger(parsedPriority) &&
+    parsedPriority >= PRIORITY_MIN &&
+    parsedPriority <= PRIORITY_MAX
+
+  const trimmedWeightDraft = weightDraft.trim()
+  const parsedWeight = Number(trimmedWeightDraft)
+  const isWeightDraftValid =
+    trimmedWeightDraft !== '' &&
+    Number.isSafeInteger(parsedWeight) &&
+    parsedWeight >= WEIGHT_MIN &&
+    parsedWeight <= WEIGHT_MAX
 
   const handleSavePriority = async () => {
-    if (!isPriorityDraftValid || prioritySaving) {
+    if (!isPriorityDraftValid || busy) {
       return
     }
     if (parsedPriority === node.priority) {
       setPriorityOpen(false)
       return
     }
-    setPrioritySaving(true)
-    try {
+    await props.onRunAction(node.id, 'priority', async () => {
       await handleUpdateChannelField(
         node.id,
         'priority',
@@ -267,23 +294,38 @@ function RoutingChannelNode(props: {
           setPriorityOpen(false)
         }
       )
-    } finally {
-      setPrioritySaving(false)
+    })
+  }
+
+  const handleSaveWeight = async () => {
+    if (!isWeightDraftValid || busy) {
+      return
     }
+    if (parsedWeight === node.weight) {
+      setWeightOpen(false)
+      return
+    }
+    await props.onRunAction(node.id, 'weight', async () => {
+      await handleUpdateChannelField(
+        node.id,
+        'weight',
+        parsedWeight,
+        queryClient,
+        () => {
+          setWeightOpen(false)
+        }
+      )
+    })
   }
 
   const handleToggle = async () => {
-    setBusyAction('toggle')
-    try {
+    await props.onRunAction(node.id, 'toggle', async () => {
       await handleToggleChannelStatus(node.id, node.status, queryClient)
-    } finally {
-      setBusyAction(null)
-    }
+    })
   }
 
   const handleTest = async () => {
-    setBusyAction('test')
-    try {
+    await props.onRunAction(node.id, 'test', async () => {
       await handleTestChannel(
         node.id,
         {
@@ -294,9 +336,7 @@ function RoutingChannelNode(props: {
           void invalidateChannelQueries(queryClient)
         }
       )
-    } finally {
-      setBusyAction(null)
-    }
+    })
   }
 
   let toggleIcon = (
@@ -357,7 +397,7 @@ function RoutingChannelNode(props: {
             onClick={() => props.onEditChannel(node.id)}
             disabled={!props.canWrite || props.isEditing}
             aria-busy={props.isEditing || undefined}
-            className='hover:text-primary max-w-[180px] truncate text-left font-medium transition-colors disabled:cursor-default disabled:hover:text-current'
+            className='hover:text-primary focus-visible:ring-ring max-w-[180px] truncate rounded-sm text-left font-medium transition-colors outline-none focus-visible:ring-2 disabled:cursor-default disabled:hover:text-current'
             title={props.sensitiveVisible ? node.name : SENSITIVE_MASK}
           >
             {props.sensitiveVisible ? node.name : SENSITIVE_MASK}
@@ -504,11 +544,12 @@ function RoutingChannelNode(props: {
                   <Input
                     id={priorityInputId}
                     type='number'
-                    min={-999}
+                    min={PRIORITY_MIN}
+                    max={PRIORITY_MAX}
                     step={1}
                     value={priorityDraft}
                     onChange={(e) => setPriorityDraft(e.target.value)}
-                    disabled={prioritySaving}
+                    disabled={busy}
                     className='h-7 w-24 font-mono text-xs tabular-nums'
                     autoFocus
                   />
@@ -516,7 +557,7 @@ function RoutingChannelNode(props: {
                     type='submit'
                     size='sm'
                     className='h-7 px-2.5 text-xs'
-                    disabled={prioritySaving || !isPriorityDraftValid}
+                    disabled={busy || !isPriorityDraftValid}
                   >
                     {prioritySaving ? (
                       <Loader2
@@ -539,14 +580,91 @@ function RoutingChannelNode(props: {
             P{node.priority}
           </Badge>
         )}
-        {node.weight > 0 && (
-          <Badge
-            variant='outline'
-            className='text-muted-foreground h-5 px-1.5 font-mono text-[11px] font-normal tabular-nums'
-            title={`${t('Weight')}: ${node.weight}`}
+        {props.canWrite ? (
+          <Popover
+            open={weightOpen}
+            onOpenChange={(nextOpen) => {
+              setWeightOpen(nextOpen)
+              if (nextOpen) {
+                setWeightDraft(String(node.weight))
+              }
+            }}
           >
-            W{node.weight}
-          </Badge>
+            <PopoverTrigger
+              render={
+                <Badge
+                  variant='outline'
+                  render={
+                    <button
+                      type='button'
+                      disabled={busy}
+                      aria-label={t('Edit weight (current: {{weight}})', {
+                        weight: node.weight,
+                      })}
+                    />
+                  }
+                  className='text-muted-foreground hover:border-primary/50 hover:text-primary h-5 cursor-pointer px-1.5 font-mono text-[11px] font-normal tabular-nums transition-colors'
+                  title={t('Edit weight (current: {{weight}})', {
+                    weight: node.weight,
+                  })}
+                />
+              }
+            >
+              W{node.weight}
+            </PopoverTrigger>
+            <PopoverContent align='start' className='w-auto p-2.5'>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void handleSaveWeight()
+                }}
+                className='flex flex-col gap-2'
+              >
+                <Label htmlFor={weightInputId} className='text-xs font-medium'>
+                  {t('Weight')}
+                </Label>
+                <div className='flex items-center gap-1.5'>
+                  <Input
+                    id={weightInputId}
+                    type='number'
+                    min={WEIGHT_MIN}
+                    max={WEIGHT_MAX}
+                    step={1}
+                    value={weightDraft}
+                    onChange={(e) => setWeightDraft(e.target.value)}
+                    disabled={busy}
+                    className='h-7 w-24 font-mono text-xs tabular-nums'
+                    autoFocus
+                  />
+                  <Button
+                    type='submit'
+                    size='sm'
+                    className='h-7 px-2.5 text-xs'
+                    disabled={busy || !isWeightDraftValid}
+                  >
+                    {weightSaving ? (
+                      <Loader2
+                        className='size-3.5 animate-spin'
+                        aria-hidden='true'
+                      />
+                    ) : (
+                      t('Save')
+                    )}
+                  </Button>
+                </div>
+              </form>
+            </PopoverContent>
+          </Popover>
+        ) : (
+          node.weight > 0 && (
+            <Badge
+              variant='outline'
+              className='text-muted-foreground h-5 px-1.5 font-mono text-[11px] font-normal tabular-nums'
+              title={`${t('Weight')}: ${node.weight}`}
+            >
+              W{node.weight}
+            </Badge>
+          )
         )}
         <ChannelProtocolTag type={node.type} pluginKey={node.task_plugin_key} />
         {node.response_time > 0 && (
@@ -616,10 +734,15 @@ export function ModelRoutingView() {
     ADMIN_PERMISSION_ACTIONS.OPERATE
   )
 
-  const urlKeyword = search.filter?.trim() || search.model?.trim() || ''
+  const exactModel = search.model?.trim() || ''
+  const urlKeyword = search.filter?.trim() || ''
   const [keywordInput, setKeywordInput] = useState(urlKeyword)
   const [pendingKeyword, setPendingKeyword] = useState(urlKeyword)
   const [editingChannelId, setEditingChannelId] = useState<number | null>(null)
+  const [busyChannelActions, setBusyChannelActions] = useState<
+    Record<number, ChannelBusyAction>
+  >({})
+  const inFlightChannelIdsRef = useRef<Set<number>>(new Set())
   const editRequestSeqRef = useRef(0)
   const isMountedRef = useRef(true)
   const isComposingRef = useRef(false)
@@ -634,9 +757,40 @@ export function ModelRoutingView() {
     }
   }, [])
 
+  const runChannelAction = useCallback(
+    async (
+      channelId: number,
+      action: ChannelBusyAction,
+      task: () => Promise<void>
+    ) => {
+      if (inFlightChannelIdsRef.current.has(channelId)) {
+        return
+      }
+      inFlightChannelIdsRef.current.add(channelId)
+      setBusyChannelActions((prev) => ({ ...prev, [channelId]: action }))
+      try {
+        await task()
+      } finally {
+        inFlightChannelIdsRef.current.delete(channelId)
+        if (isMountedRef.current) {
+          setBusyChannelActions((prev) => {
+            if (!(channelId in prev)) return prev
+            const next = { ...prev }
+            delete next[channelId]
+            return next
+          })
+        }
+      }
+    },
+    []
+  )
+
   const rawGroup = search.group?.[0]?.trim() ?? ''
   const groupFilter = rawGroup && rawGroup !== 'all' ? rawGroup : 'all'
-  const rawStatus = search.status?.[0]
+  const rawStatus =
+    search.status !== undefined
+      ? search.status[0]
+      : readStoredChannelStatusFilter()
   const statusFilter =
     rawStatus === 'enabled' || rawStatus === 'disabled' ? rawStatus : 'all'
   const rawType = search.type?.[0]
@@ -685,6 +839,7 @@ export function ModelRoutingView() {
   const queryParams = useMemo(
     () => ({
       keyword: debouncedKeyword.trim() || undefined,
+      model: exactModel || undefined,
       group: groupFilter !== 'all' ? groupFilter : undefined,
       status: statusFilter !== 'all' ? statusFilter : undefined,
       type: typeFilter,
@@ -693,6 +848,7 @@ export function ModelRoutingView() {
     }),
     [
       debouncedKeyword,
+      exactModel,
       groupFilter,
       statusFilter,
       typeFilter,
@@ -793,6 +949,7 @@ export function ModelRoutingView() {
     vendor?: string
     singlePointOnly?: boolean
     disabledOnly?: boolean
+    model?: string | undefined
     group?: string[] | undefined
     status?: string[] | undefined
     type?: string[] | undefined
@@ -809,16 +966,46 @@ export function ModelRoutingView() {
     })
   }
 
-  const getModelHealthBadge = (item: ModelRoutingItem) => {
+  const formatGroupTooltipList = (groups: string[]): string =>
+    sensitiveVisible
+      ? groups.map((g) => getChannelGroupFilterOptionLabel(g, t)).join(', ')
+      : SENSITIVE_MASK
+
+  const getModelHealthBadge = (
+    item: ModelRoutingItem
+  ): {
+    label: string
+    variant: 'danger' | 'warning' | 'success'
+    tooltip?: string
+  } => {
     if (item.enabled_count === 0) {
-      return { label: t('Unavailable'), variant: 'danger' as const }
+      return { label: t('Unavailable'), variant: 'danger' }
+    }
+    if ((item.unavailable_groups?.length ?? 0) > 0) {
+      return {
+        label: t('Partial Outage'),
+        variant: 'danger',
+        tooltip: t('Unavailable in groups: {{groups}}', {
+          groups: formatGroupTooltipList(item.unavailable_groups ?? []),
+        }),
+      }
     }
     if (item.single_point || item.enabled_count === 1) {
-      return { label: t('Single-Point'), variant: 'warning' as const }
+      const singlePointGroups = item.single_point_groups ?? []
+      return {
+        label: t('Single-Point'),
+        variant: 'warning',
+        tooltip:
+          singlePointGroups.length > 0
+            ? t('Single-point in groups: {{groups}}', {
+                groups: formatGroupTooltipList(singlePointGroups),
+              })
+            : undefined,
+      }
     }
     return {
       label: t('{{count}} routes', { count: item.enabled_count }),
-      variant: 'success' as const,
+      variant: 'success',
     }
   }
 
@@ -868,6 +1055,8 @@ export function ModelRoutingView() {
               canWrite={canWrite}
               canOperate={canOperate}
               isEditing={editingChannelId === node.id}
+              busyAction={busyChannelActions[node.id] ?? null}
+              onRunAction={runChannelAction}
               onEditChannel={(id) => void handleEditChannel(id)}
               onSupplierClick={handleSupplierDrillDown}
             />
@@ -902,6 +1091,8 @@ export function ModelRoutingView() {
             canWrite={canWrite}
             canOperate={canOperate}
             isEditing={editingChannelId === node.id}
+            busyAction={busyChannelActions[node.id] ?? null}
+            onRunAction={runChannelAction}
             onEditChannel={(id) => void handleEditChannel(id)}
             onSupplierClick={handleSupplierDrillDown}
           />
@@ -1021,12 +1212,31 @@ export function ModelRoutingView() {
                     className='size-6'
                     iconClassName='size-3'
                   />
-                  <StatusBadge
-                    label={healthBadge.label}
-                    variant={healthBadge.variant}
-                    size='sm'
-                    copyable={false}
-                  />
+                  {healthBadge.tooltip ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={<span className='inline-flex shrink-0' />}
+                      >
+                        <StatusBadge
+                          label={healthBadge.label}
+                          variant={healthBadge.variant}
+                          size='sm'
+                          copyable={false}
+                          className='cursor-help'
+                        />
+                      </TooltipTrigger>
+                      <TooltipContent side='top' className='max-w-xs'>
+                        {healthBadge.tooltip}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : (
+                    <StatusBadge
+                      label={healthBadge.label}
+                      variant={healthBadge.variant}
+                      size='sm'
+                      copyable={false}
+                    />
+                  )}
                   {item.min_cost_multiplier > 0 && (
                     <ChannelCostBadge multiplier={item.min_cost_multiplier} />
                   )}
@@ -1156,7 +1366,8 @@ export function ModelRoutingView() {
               !singlePointOnly &&
               !disabledOnly &&
               statusFilter === 'all' &&
-              typeFilter === undefined
+              typeFilter === undefined &&
+              !exactModel
                 ? 'secondary'
                 : 'outline'
             }
@@ -1166,6 +1377,7 @@ export function ModelRoutingView() {
               updateRouteFilters({
                 status: undefined,
                 type: undefined,
+                model: undefined,
                 singlePointOnly: false,
                 disabledOnly: false,
               })
@@ -1334,6 +1546,9 @@ export function ModelRoutingView() {
                 setKeywordInput(next)
                 if (!isComposingRef.current) {
                   setPendingKeyword(next)
+                  if (exactModel) {
+                    updateRouteFilters({ model: undefined })
+                  }
                 }
               }}
               onCompositionStart={() => {
@@ -1344,11 +1559,35 @@ export function ModelRoutingView() {
                 const next = e.currentTarget.value
                 setKeywordInput(next)
                 setPendingKeyword(next)
+                if (exactModel) {
+                  updateRouteFilters({ model: undefined })
+                }
               }}
               placeholder={t('Filter by model, supplier, or channel...')}
               className='h-8 pl-8 text-xs'
             />
           </div>
+
+          {exactModel && (
+            <Button
+              type='button'
+              variant='secondary'
+              size='sm'
+              data-slot='active-model-filter-chip'
+              className='h-8 max-w-[260px] gap-1.5 px-2.5 text-xs'
+              onClick={() => updateRouteFilters({ model: undefined })}
+              aria-label={t('Clear model filter: {{model}}', {
+                model: exactModel,
+              })}
+            >
+              <span className='shrink-0'>{t('Model')}:</span>
+              <span className='truncate font-mono'>{exactModel}</span>
+              <X
+                className='text-muted-foreground size-3.5 shrink-0'
+                aria-hidden='true'
+              />
+            </Button>
+          )}
 
           <Select
             value={groupFilter}

@@ -208,6 +208,8 @@
         "auth": true,
         "credential": true,
         "upstream": {"$ref": "#/$defs/upstreamContext"},
+        "config": {"type": "object"},
+        "channelOther": {"type": "string"},
         "data": true,
         "state": true
       }
@@ -223,6 +225,8 @@
         "auth": true,
         "credential": true,
         "upstream": {"$ref": "#/$defs/upstreamContext"},
+        "config": {"type": "object"},
+        "channelOther": {"type": "string"},
         "tasks": {"type": "array", "items": {"$ref": "#/$defs/taskQueryContext"}}
       }
     },

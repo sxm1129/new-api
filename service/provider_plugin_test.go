@@ -1587,3 +1587,66 @@ func TestScheduledOwnDisableDoesNotBecomeScanTrigger(t *testing.T) {
 	s.workers.Wait()
 	assert.EqualValues(t, 1, calls.Load())
 }
+
+func TestPluginFetcherAndRequestPluginFetcherHostAndDowngradeProtection(t *testing.T) {
+	var allowedHits atomic.Int32
+	allowedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer allowedServer.Close()
+
+	var otherHits atomic.Int32
+	otherServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherServer.Close()
+
+	allowedHost := strings.TrimPrefix(allowedServer.URL, "http://")
+	plugin, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "fetch-policy-test", name: "Fetch Policy Test", version: "1.0.0", author: {name: "Test"},
+  allowedHosts: [%q],
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions"}],
+};
+`, allowedHost), jsplugin.Options{})
+	require.NoError(t, err)
+
+	// Same-host https -> http downgrade is rejected by PluginFetcher.
+	fetcher := PluginFetcher(plugin, "https://api.example.com", "", dto.ChannelSettings{})
+	_, err = fetcher(context.Background(), jsplugin.FetchRequest{
+		Method: http.MethodGet,
+		URL:    "http://api.example.com/v1/token",
+		Hook:   "login",
+	})
+	require.ErrorContains(t, err, "scheme downgrade")
+
+	// Unallowlisted host is rejected by both PluginFetcher and RequestPluginFetcher.
+	_, err = fetcher(context.Background(), jsplugin.FetchRequest{
+		Method: http.MethodGet,
+		URL:    otherServer.URL + "/secret",
+		Hook:   "login",
+	})
+	require.Error(t, err)
+	assert.Zero(t, otherHits.Load())
+
+	reqFetcher := RequestPluginFetcher(plugin, nil)
+	_, err = reqFetcher(context.Background(), jsplugin.FetchRequest{
+		Method: http.MethodGet,
+		URL:    otherServer.URL + "/hook",
+		Hook:   "ingress",
+	})
+	require.Error(t, err)
+	assert.Zero(t, otherHits.Load())
+
+	// Explicitly allowlisted service host remains reachable for self-hosted services.
+	resp, err := reqFetcher(context.Background(), jsplugin.FetchRequest{
+		Method: http.MethodGet,
+		URL:    allowedServer.URL + "/ok",
+		Hook:   "ingress",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.Status)
+	assert.EqualValues(t, 1, allowedHits.Load())
+}

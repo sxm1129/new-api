@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	common2 "github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -444,21 +446,55 @@ type WebSocketPreparer interface {
 	PrepareWebSocket(c *gin.Context, info *common.RelayInfo) error
 }
 
+// CrossOriginCredentialChecker is an optional interface for adaptors that
+// restrict which cross-origin hosts may receive channel credentials.
+type CrossOriginCredentialChecker interface {
+	IsCrossOriginCredentialAllowed(targetURL, baseURL string) bool
+}
+
 // DoWssRequest dials the adaptor's upstream over WebSocket for the realtime
 // and Responses WebSocket relays. It honors the channel proxy, is bound to the
-// request context, and reports a rejected handshake as a *types.NewAPIError
-// carrying the upstream status code (types.NewError preserves it).
+// request context, enforces cross-origin allowedHosts and SSRF checks, clears
+// plugin credential JSON before header overrides, and reports a rejected
+// handshake as a *types.NewAPIError carrying the upstream status code.
 func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*websocket.Conn, error) {
 	if preparer, ok := a.(WebSocketPreparer); ok {
 		if err := preparer.PrepareWebSocket(c, info); err != nil {
 			return nil, err
 		}
 	}
+	if _, isPluginCredential := jsplugin.ParseCredential(info.ApiKey); isPluginCredential {
+		line := info.ApiKey
+		info.ApiKey = ""
+		defer func() { info.ApiKey = line }()
+	}
 	fullRequestURL, err := a.GetRequestURL(info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	fullRequestURL = toWebSocketURL(fullRequestURL)
+	checkURL := wsOriginCheckURL(fullRequestURL)
+	crossOrigin := strings.TrimSpace(info.ChannelBaseUrl) != "" && !sameHTTPOrigin(checkURL, info.ChannelBaseUrl)
+	checker, hasPluginOriginPolicy := a.(CrossOriginCredentialChecker)
+	enforcePluginCrossOriginSSRF := hasPluginOriginPolicy && crossOrigin
+	if enforcePluginCrossOriginSSRF {
+		if !checker.IsCrossOriginCredentialAllowed(checkURL, info.ChannelBaseUrl) {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("cross-origin WebSocket target %q is not allowed", common.SanitizeURLForLog(fullRequestURL)),
+				types.ErrorCodeDoRequestFailed,
+				http.StatusForbidden,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		if err := service.ValidateSSRFProtectedFetchURL(checkURL); err != nil {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("cross-origin WebSocket request blocked: %w", err),
+				types.ErrorCodeDoRequestFailed,
+				http.StatusForbidden,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	}
 	if targetURL, parseErr := url.Parse(fullRequestURL); parseErr == nil {
 		common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, targetURL.Scheme+"://"+targetURL.Host)
 	}
@@ -486,6 +522,16 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 			return nil, err
 		}
 		fullRequestURL = targetURL.String()
+		if enforcePluginCrossOriginSSRF {
+			if err := service.ValidateSSRFProtectedFetchURL(wsOriginCheckURL(fullRequestURL)); err != nil {
+				return nil, types.NewErrorWithStatusCode(
+					fmt.Errorf("cross-origin WebSocket request blocked: %w", err),
+					types.ErrorCodeDoRequestFailed,
+					http.StatusForbidden,
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
+		}
 	}
 	dialer := *websocket.DefaultDialer
 	if info.ChannelSetting.Proxy != "" {
@@ -494,6 +540,15 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 			return nil, proxyErr
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
+	} else if enforcePluginCrossOriginSSRF {
+		probeReq, _ := http.NewRequest(http.MethodGet, wsOriginCheckURL(fullRequestURL), nil)
+		envProxy, proxyErr := http.ProxyFromEnvironment(probeReq)
+		if proxyErr != nil || envProxy == nil {
+			dialer.NetDialContext = service.NewSSRFProtectedDialContext(&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			})
+		}
 	}
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
@@ -510,6 +565,38 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
 	}
 	return targetConn, nil
+}
+
+func wsOriginCheckURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(strings.ToLower(trimmed), "wss://"):
+		return "https://" + trimmed[len("wss://"):]
+	case strings.HasPrefix(strings.ToLower(trimmed), "ws://"):
+		return "http://" + trimmed[len("ws://"):]
+	default:
+		return trimmed
+	}
+}
+
+func sameHTTPOrigin(targetURL, baseURL string) bool {
+	target, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return false
+	}
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return false
+	}
+	canonical := func(u *url.URL) string {
+		host := strings.ToLower(u.Hostname())
+		port := u.Port()
+		if port == "" || (port == "80" && strings.EqualFold(u.Scheme, "http")) || (port == "443" && strings.EqualFold(u.Scheme, "https")) {
+			return host
+		}
+		return net.JoinHostPort(host, port)
+	}
+	return strings.EqualFold(target.Scheme, base.Scheme) && canonical(target) == canonical(base)
 }
 
 // toWebSocketURL maps an http(s) endpoint to ws(s). Realtime adaptors already

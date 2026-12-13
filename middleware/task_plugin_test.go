@@ -2806,4 +2806,58 @@ func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.
 	router.ServeHTTP(recScoped, reqScoped)
 	require.Equal(t, http.StatusOK, recScoped.Code, recScoped.Body.String())
 	assert.JSONEq(t, `{"plugin":"scope-beta","candidates":["scope-beta"],"request":{"decoded_by":"scope-beta","beta_only":false}}`, recScoped.Body.String())
+
+	// 3. P2-5: auto group with CrossGroupRetry=false stops at the first group with any eligible channel,
+	// and uppercase model variants match case-insensitively.
+	vipUpperBeta := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "vip-upper-beta",
+		Key:    "k-vip-beta",
+		Models: "SHARED-SCOPE-IMAGE",
+		Group:  "vip",
+	}
+	vipUpperBeta.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-beta"})
+	require.NoError(t, vipUpperBeta.Insert())
+
+	defaultAlpha := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "default-alpha",
+		Key:    "k-def-alpha",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	defaultAlpha.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-alpha"})
+	require.NoError(t, defaultAlpha.Insert())
+	model.InitChannelCache()
+
+	gen := jsplugin.DefaultRegistry.Generation()
+	alphaLoaded, ok := gen.Get("scope-alpha")
+	require.True(t, ok)
+	betaLoaded, ok := gen.Get("scope-beta")
+	require.True(t, ok)
+	allCandidates := []jsplugin.ProtocolBinding{
+		{Plugin: alphaLoaded, Protocol: jsplugin.ProtocolOpenAIImage},
+		{Plugin: betaLoaded, Protocol: jsplugin.ProtocolOpenAIImage},
+	}
+
+	cAutoNoRetry, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAutoNoRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyUsingGroup, "auto")
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyUserGroup, "vip")
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenCrossGroupRetry, false)
+	filteredNoRetry := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, filteredNoRetry, 1)
+	assert.Equal(t, "scope-beta", filteredNoRetry[0].Plugin.Meta.Key)
+
+	cAutoRetry, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAutoRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	common.SetContextKey(cAutoRetry, constant.ContextKeyUsingGroup, "auto")
+	common.SetContextKey(cAutoRetry, constant.ContextKeyUserGroup, "vip")
+	common.SetContextKey(cAutoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(cAutoRetry, constant.ContextKeyTokenCrossGroupRetry, true)
+	filteredRetry := filterEligibleTaskPluginCandidates(cAutoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, filteredRetry, 2)
 }

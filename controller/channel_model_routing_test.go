@@ -726,3 +726,58 @@ func TestChannelModelRoutingSelectivePoolExpansionStrategyAndCounts(t *testing.T
 	assert.True(t, grpResp.Data.Items[0].SinglePoint)
 	assert.Equal(t, []string{"internal"}, grpResp.Data.Items[0].SinglePointGroups)
 }
+
+func TestChannelModelRoutingPartialOutageAndExactModelFilter(t *testing.T) {
+	db := setupChannelRoutingTestDB(t)
+	p100 := int64(100)
+	w100 := uint(100)
+
+	// Model with partial group outage: enabled in "vip", disabled in "default" and "beta".
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id: 101, Name: "gpt-4o-channel-vip", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled, Key: "k1", Models: "gpt-4o,unrelated-model", Group: "vip",
+		Priority: &p100, Weight: &w100,
+	})
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id: 102, Name: "gpt-4o-channel-default", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusAutoDisabled, Key: "k2", Models: "gpt-4o", Group: "beta,default",
+		Priority: &p100, Weight: &w100,
+	})
+
+	router := gin.New()
+	router.GET("/api/channel/model-routing", GetChannelModelRouting)
+
+	// 1. All-groups query reports unavailable_groups=["default", "beta"] and partial_outage_models=1.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Data struct {
+			Summary ModelRoutingSummary `json:"summary"`
+			Items   []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, 1, resp.Data.Summary.PartialOutageModels)
+	byModel := make(map[string]ModelRoutingItem, len(resp.Data.Items))
+	for _, it := range resp.Data.Items {
+		byModel[it.Model] = it
+	}
+	assert.Equal(t, []string{"default", "beta"}, byModel["gpt-4o"].UnavailableGroups)
+	assert.Empty(t, byModel["unrelated-model"].UnavailableGroups)
+
+	// 2. Exact (case-insensitive) model=GPT-4O returns ONLY gpt-4o (not unrelated-model whose channel name contains gpt-4o).
+	recExact := httptest.NewRecorder()
+	router.ServeHTTP(recExact, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?model=GPT-4O", nil))
+	require.Equal(t, http.StatusOK, recExact.Code)
+	var exactResp struct {
+		Data struct {
+			Summary ModelRoutingSummary `json:"summary"`
+			Items   []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recExact.Body.Bytes(), &exactResp))
+	require.Len(t, exactResp.Data.Items, 1)
+	assert.Equal(t, "gpt-4o", exactResp.Data.Items[0].Model)
+	assert.Equal(t, 1, exactResp.Data.Summary.TotalModels)
+}

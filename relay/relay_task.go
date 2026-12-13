@@ -81,11 +81,9 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		return service.TaskErrorWrapperLocal(errors.New("task_origin_not_exist"), "task_not_exist", http.StatusBadRequest)
 	}
 
-	// 校验 VolcAsset 渠道锁定，防止 remix/continuation 覆盖资产所属渠道造成跨渠道泄露或状态分裂
+	// 校验渠道约束（VolcAsset / Token Pin），防止 remix/continuation 覆盖绑定渠道造成跨渠道泄露或绕过令牌绑定
 	volcAssetPinned := false
-	hasAnyPin := false
 	if constraints := service.GetChannelConstraints(c); constraints != nil {
-		_, hasAnyPin, _ = constraints.ResolvedPin()
 		for _, pin := range constraints.Pins {
 			if pin.Source == dto.PinSourceVolcAsset {
 				volcAssetPinned = true
@@ -98,15 +96,23 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 				}
 			}
 		}
-		if volcAssetPinned {
-			for _, pin := range constraints.Pins {
-				if pin.Source != dto.PinSourceVolcAsset && pin.ChannelId != originTask.ChannelId {
-					return service.TaskErrorWrapperLocal(
-						fmt.Errorf("referenced asset channel (%d) conflicts with channel constraint (%d)", originTask.ChannelId, pin.ChannelId),
-						"volc_asset_channel_conflict",
-						http.StatusBadRequest,
-					)
-				}
+		for _, pin := range constraints.Pins {
+			if pin.ChannelId == originTask.ChannelId {
+				continue
+			}
+			if volcAssetPinned && pin.Source != dto.PinSourceVolcAsset {
+				return service.TaskErrorWrapperLocal(
+					fmt.Errorf("referenced asset channel (%d) conflicts with channel constraint (%d)", originTask.ChannelId, pin.ChannelId),
+					"volc_asset_channel_conflict",
+					http.StatusBadRequest,
+				)
+			}
+			if pin.Source == dto.PinSourceToken {
+				return service.TaskErrorWrapperLocal(
+					fmt.Errorf("token channel pin (%d) conflicts with origin task channel (%d)", pin.ChannelId, originTask.ChannelId),
+					"channel_pin_conflict",
+					http.StatusForbidden,
+				)
 			}
 		}
 	}
@@ -128,7 +134,7 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 
 	// 当 Distribute 因请求体未携带 model（如 /v1/videos/:video_id/remix）延后了令牌模型限制校验时，
 	// 在解析出原始任务模型后补做校验。
-	if (!hasAnyPin || volcAssetPinned) && common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+	if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
 		rawLimits, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
 		if !ok {
 			return service.TaskErrorWrapperLocal(
@@ -162,26 +168,34 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		}
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
-	if volcAssetPinned {
-		usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
-		if usingGroup == "" && info != nil {
-			usingGroup = info.UsingGroup
-		}
-		if usingGroup == "" {
-			usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-		}
-		if usingGroup == "" {
-			usingGroup = "default"
-		}
-		selectedGroup, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, info.OriginModelName, ch.Id)
-		if !allowed {
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" && info != nil {
+		usingGroup = info.UsingGroup
+	}
+	if usingGroup == "" {
+		usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	if usingGroup == "" {
+		usingGroup = "default"
+	}
+	selectedGroup, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, info.OriginModelName, ch.Id)
+	if !allowed {
+		if volcAssetPinned {
 			return service.TaskErrorWrapperLocal(
 				errors.New("referenced asset channel is not enabled for the requested group or model"),
 				"volc_asset_channel_forbidden",
 				http.StatusForbidden,
 			)
 		}
-		if selectedGroup != "" && info != nil && info.UsingGroup == "auto" {
+		return service.TaskErrorWrapperLocal(
+			errors.New("origin task channel is not enabled for the requested group or model"),
+			"origin_task_channel_forbidden",
+			http.StatusForbidden,
+		)
+	}
+	if usingGroup == "auto" && selectedGroup != "" {
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, selectedGroup)
+		if info != nil && (info.UsingGroup == "" || info.UsingGroup == "auto") {
 			info.UsingGroup = selectedGroup
 		}
 	}
@@ -199,16 +213,26 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 			}
 			service.ReleaseHalfOpenProbeForContext(c, info.ChannelId, releaseModel)
 		}
+		if c.Keys != nil {
+			delete(c.Keys, "platform")
+			delete(c.Keys, "task_plugin_key")
+			delete(c.Keys, "expected_task_plugin_key")
+			delete(c.Keys, jsplugin.ContextKeyPinnedPlugin)
+		}
+		channelSetting := ch.GetSetting()
+		channelOtherSetting := ch.GetOtherSettings()
+		paramOverride := ch.GetParamOverride()
+		headerOverride := ch.GetHeaderOverride()
 		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
 		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
 		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
 		common.SetContextKey(c, constant.ContextKeyChannelName, ch.Name)
 		common.SetContextKey(c, constant.ContextKeyChannelCreateTime, ch.CreatedTime)
-		common.SetContextKey(c, constant.ContextKeyChannelSetting, ch.GetSetting())
-		common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, ch.GetOtherSettings())
-		common.SetContextKey(c, constant.ContextKeyChannelParamOverride, ch.GetParamOverride())
-		common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, ch.GetHeaderOverride())
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, channelSetting)
+		common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channelOtherSetting)
+		common.SetContextKey(c, constant.ContextKeyChannelParamOverride, paramOverride)
+		common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, headerOverride)
 		common.SetContextKey(c, constant.ContextKeyChannelAutoBan, ch.GetAutoBan())
 		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, ch.GetModelMapping())
 		common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, ch.GetStatusCodeMapping())
@@ -229,6 +253,42 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		info.ChannelId = originTask.ChannelId
 		info.ChannelType = ch.Type
 		info.ApiKey = key
+		info.ChannelCreateTime = ch.CreatedTime
+		info.ChannelSetting = channelSetting
+		info.ChannelOtherSettings = channelOtherSetting
+		info.ParamOverride = paramOverride
+		info.HeadersOverride = headerOverride
+		info.ChannelIsMultiKey = ch.ChannelInfo.IsMultiKey
+		if ch.ChannelInfo.IsMultiKey {
+			info.ChannelMultiKeyIndex = keyIdx
+		} else {
+			info.ChannelMultiKeyIndex = 0
+		}
+	}
+
+	if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
+		pluginKey := ""
+		if ch.Type == constant.ChannelTypeTaskPlugin {
+			pluginKey = strings.TrimSpace(ch.GetSetting().TaskPluginKey)
+		}
+		platform := originTask.Platform
+		if pluginKey != "" {
+			platform = constant.TaskPlatform(pluginKey)
+		}
+		if platform != "" {
+			c.Set("platform", string(platform))
+			generation := jsplugin.DefaultRegistry.Generation()
+			if plugin, ok := ResolveTaskPluginForPlatform(generation, platform); ok && plugin != nil {
+				c.Set("task_plugin_key", plugin.Meta.Key)
+				c.Set("platform", plugin.Meta.Key)
+				c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+					Generation: generation,
+					Plugin:     plugin,
+				})
+			} else if pluginKey != "" {
+				c.Set("task_plugin_key", pluginKey)
+			}
+		}
 	}
 
 	// 提取 remix 参数（时长、分辨率 → OtherRatios）

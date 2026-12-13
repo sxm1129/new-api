@@ -245,7 +245,7 @@ export async function handleUpdateChannelField(
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
         })
       )
@@ -267,7 +267,8 @@ export async function handleUpdateTagField(
   fieldName: 'priority' | 'weight',
   value: number,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  displayTag?: string
 ): Promise<void> {
   try {
     const params = { tag, [fieldName]: value }
@@ -278,9 +279,9 @@ export async function handleUpdateTagField(
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}} for tag: {{tag}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
-          tag,
+          tag: displayTag ?? tag,
         })
       )
       void invalidateChannelQueries(queryClient)
@@ -548,13 +549,16 @@ export async function handleBatchSetTag(
 export async function handleEnableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  displayTag?: string
 ): Promise<void> {
   try {
     const response = await enableTagChannels(tag)
     if (response.success) {
       toast.success(
-        i18next.t('Enabled all channels with tag: {{tag}}', { tag })
+        i18next.t('Enabled all channels with tag: {{tag}}', {
+          tag: displayTag ?? tag,
+        })
       )
       void invalidateChannelQueries(queryClient)
       onSuccess?.()
@@ -572,13 +576,16 @@ export async function handleEnableTagChannels(
 export async function handleDisableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  displayTag?: string
 ): Promise<void> {
   try {
     const response = await disableTagChannels(tag)
     if (response.success) {
       toast.success(
-        i18next.t('Disabled all channels with tag: {{tag}}', { tag })
+        i18next.t('Disabled all channels with tag: {{tag}}', {
+          tag: displayTag ?? tag,
+        })
       )
       void invalidateChannelQueries(queryClient)
       onSuccess?.()

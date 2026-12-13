@@ -94,6 +94,13 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		respondTaskPluginImageError(c, taskErr)
 		return
 	}
+	// Cross-plugin failover may switch ContextKeyPinnedEndpoint during submit;
+	// re-read it so platform verification and the render hook use the winning plugin.
+	if value, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if updated, ok := value.(pluginruntime.PinnedEndpoint); ok && updated.Plugin != nil && updated.Protocol == pinned.Protocol {
+			pinned = updated
+		}
+	}
 	if outcome == nil || outcome.Task == nil || outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")

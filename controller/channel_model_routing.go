@@ -42,15 +42,17 @@ type ModelRoutingItem struct {
 	MinCostMultiplier float64               `json:"min_cost_multiplier"`
 	SinglePoint       bool                  `json:"single_point"`
 	SinglePointGroups []string              `json:"single_point_groups,omitempty"`
+	UnavailableGroups []string              `json:"unavailable_groups,omitempty"`
 	Groups            []string              `json:"groups"`
 	Channels          []ModelRoutingChannel `json:"channels"`
 }
 
 type ModelRoutingSummary struct {
-	TotalModels        int `json:"total_models"`
-	ActiveModels       int `json:"active_models"`
-	SinglePointModels  int `json:"single_point_models"`
-	DisabledOnlyModels int `json:"disabled_only_models"`
+	TotalModels         int `json:"total_models"`
+	ActiveModels        int `json:"active_models"`
+	SinglePointModels   int `json:"single_point_models"`
+	PartialOutageModels int `json:"partial_outage_models"`
+	DisabledOnlyModels  int `json:"disabled_only_models"`
 }
 
 func effectiveChannelCostMultiplier(cost float64) float64 {
@@ -372,6 +374,7 @@ func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupSc
 func GetChannelModelRouting(c *gin.Context) {
 	keyword := strings.TrimSpace(c.Query("keyword"))
 	lowerKeyword := strings.ToLower(keyword)
+	exactModel := strings.TrimSpace(c.Query("model"))
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
 	statusFilter := parseStatusFilter(c.Query("status"))
 	singlePointOnly, _ := strconv.ParseBool(c.Query("single_point_only"))
@@ -439,10 +442,12 @@ func GetChannelModelRouting(c *gin.Context) {
 				}
 				buckets[modelName] = bucket
 			}
-			if lowerKeyword == "" ||
+			modelMatches := exactModel == "" || strings.EqualFold(modelName, exactModel)
+			keywordMatches := lowerKeyword == "" ||
 				channelMatchesKeyword ||
 				strings.Contains(strings.ToLower(modelName), lowerKeyword) ||
-				(upstreamModel != "" && strings.Contains(strings.ToLower(upstreamModel), lowerKeyword)) {
+				(upstreamModel != "" && strings.Contains(strings.ToLower(upstreamModel), lowerKeyword))
+			if modelMatches && keywordMatches {
 				bucket.matched = true
 			}
 
@@ -532,11 +537,24 @@ func GetChannelModelRouting(c *gin.Context) {
 			singlePoint = enabledCount > 0 && (enabledCount == 1 || len(singlePointGroups) > 0 || emptyGroupEnabledCount == 1)
 		}
 
+		var unavailableGroups []string
+		if groupFilter == "" && enabledCount > 0 {
+			for g := range bucket.groups {
+				if groupEnabledCounts[g] == 0 {
+					unavailableGroups = append(unavailableGroups, g)
+				}
+			}
+			slices.SortFunc(unavailableGroups, compareRoutingGroupNames)
+		}
+
 		summary.TotalModels++
 		if enabledCount > 0 {
 			summary.ActiveModels++
 			if singlePoint {
 				summary.SinglePointModels++
+			}
+			if len(unavailableGroups) > 0 {
+				summary.PartialOutageModels++
 			}
 		} else {
 			summary.DisabledOnlyModels++
@@ -594,6 +612,7 @@ func GetChannelModelRouting(c *gin.Context) {
 			MinCostMultiplier: minCost,
 			SinglePoint:       singlePoint,
 			SinglePointGroups: singlePointGroups,
+			UnavailableGroups: unavailableGroups,
 			Groups:            groups,
 			Channels:          itemChannels,
 		})
