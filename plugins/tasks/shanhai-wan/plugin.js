@@ -57,16 +57,25 @@ function resolveOpenApiBase(baseUrl) {
   return stripped + "/open/v1";
 }
 
+function assertAllowedShanhaiMediaRef(raw) {
+  const s = raw.trim();
+  if (!s) return "";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:|asset:\/\/)/i.test(s)) {
+    throw new Error("Unsupported media URL scheme");
+  }
+  return s;
+}
+
 function toMediaRef(value) {
   if (isFileRefObject(value)) return value;
-  if (typeof value === "string") return value.trim();
+  if (typeof value === "string") return assertAllowedShanhaiMediaRef(value);
   const obj = plainObject(value);
   if (!obj) return "";
-  if (typeof obj.url === "string" && obj.url.trim()) return obj.url.trim();
+  if (typeof obj.url === "string" && obj.url.trim()) return assertAllowedShanhaiMediaRef(obj.url);
   if (isFileRefObject(obj.url)) return obj.url;
   const nested = plainObject(obj.image_url) || plainObject(obj.video_url) || plainObject(obj.audio_url);
   if (nested) {
-    if (typeof nested.url === "string" && nested.url.trim()) return nested.url.trim();
+    if (typeof nested.url === "string" && nested.url.trim()) return assertAllowedShanhaiMediaRef(nested.url);
     if (isFileRefObject(nested.url)) return nested.url;
   }
   return "";

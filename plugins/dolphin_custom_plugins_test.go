@@ -2052,4 +2052,13 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	})
 	_, hasGenerateAudio := nullAudioDesc["body"].(map[string]any)["generateAudio"]
 	assert.False(t, hasGenerateAudio, "null generate_audio must be treated as omitted")
+
+	// Forbidden non-HTTP(S)/data/asset schemes (e.g. file://, javascript:, ftp://) must be rejected in decodeRequest & buildSubmitRequest.
+	for _, badSchemeURL := range []string{"file:///etc/passwd", "javascript:alert(1)", "ftp://internal.host/v.mp4"} {
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "edit", "input": map[string]any{"video_url": badSchemeURL}}},
+		})
+		require.Error(t, err, "decodeRequest must reject forbidden scheme %s", badSchemeURL)
+	}
 }
