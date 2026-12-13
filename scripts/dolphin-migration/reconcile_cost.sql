@@ -170,7 +170,13 @@ relay_normalized AS (
     CASE WHEN r.type = 2 THEN COALESCE(NULLIF(r.other_json->>'image_count', '')::bigint, 0) ELSE 0 END               AS billed_image_count,
     -- Anomaly flags for visibility
     (COALESCE(r.other_json #>> '{admin_info,local_count_tokens}', 'false') = 'true') AS is_local_count_tokens,
-    (COALESCE(r.other_json #>> '{stream_status,status}', 'ok') <> 'ok')              AS is_stream_abnormal,
+    (
+      jsonb_typeof(r.other_json->'stream_status') = 'object'
+      AND (
+        COALESCE(r.other_json #>> '{stream_status,status}', 'ok') <> 'ok'
+        OR COALESCE(r.other_json #>> '{stream_status,end_reason}', '') NOT IN ('', 'done', 'eof', 'handler_stop')
+      )
+    ) AS is_stream_abnormal,
     (
       CASE
         WHEN jsonb_typeof(r.other_json #> '{admin_info,use_channel}') = 'array'
@@ -672,15 +678,31 @@ bucket_rows AS (
   LEFT JOIN LATERAL (
     SELECT
       SUM(CASE WHEN l_all.type = 2 THEN l_all.quota WHEN l_all.type = 6 THEN -l_all.quota ELSE 0 END) AS net_quota,
-      (ARRAY_AGG(l_all.other::jsonb->'usage_facts' ORDER BY l_all.id DESC)
-         FILTER (WHERE jsonb_typeof(l_all.other::jsonb->'usage_facts') = 'object'))[1] AS latest_log_usage_facts
+      (ARRAY_AGG(
+         CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+              THEN l_all.other::jsonb->'usage_facts'
+         END
+         ORDER BY l_all.id DESC
+       ) FILTER (
+         WHERE CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+                    THEN jsonb_typeof(l_all.other::jsonb->'usage_facts') = 'object'
+                    ELSE FALSE
+               END
+       ))[1] AS latest_log_usage_facts
     FROM logs l_all
     WHERE l_all.type IN (2, 6)
       AND l_all.created_at >= COALESCE(NULLIF(t.submit_time, 0), NULLIF(t.created_at, 0), p.start_ts) - 60
-      AND l_all.other IS NOT NULL
-      AND left(btrim(l_all.other), 1) = '{'
-      AND COALESCE((l_all.other::jsonb)->>'is_task', 'false') = 'true'
-      AND (l_all.other::jsonb)->>'task_id' = td.task_id
+      AND COALESCE(
+        CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+             THEN (l_all.other::jsonb)->>'is_task'
+        END,
+        'false'
+      ) = 'true'
+      AND (
+        CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+             THEN (l_all.other::jsonb)->>'task_id'
+        END
+      ) = td.task_id
   ) lifecycle ON TRUE
   WHERE t.status = 'SUCCESS'
     AND (
@@ -740,10 +762,17 @@ bucket_rows AS (
     FROM logs l_all
     WHERE l_all.type IN (2, 6)
       AND l_all.created_at >= COALESCE(NULLIF(t.submit_time, 0), NULLIF(t.created_at, 0), p.start_ts) - 60
-      AND l_all.other IS NOT NULL
-      AND left(btrim(l_all.other), 1) = '{'
-      AND COALESCE((l_all.other::jsonb)->>'is_task', 'false') = 'true'
-      AND (l_all.other::jsonb)->>'task_id' = window_tasks.task_id
+      AND COALESCE(
+        CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+             THEN (l_all.other::jsonb)->>'is_task'
+        END,
+        'false'
+      ) = 'true'
+      AND (
+        CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
+             THEN (l_all.other::jsonb)->>'task_id'
+        END
+      ) = window_tasks.task_id
   ) lifecycle ON TRUE
   WHERE t.status = 'FAILURE'
     AND COALESCE(lifecycle.net_quota, 0) > 0
@@ -855,7 +884,10 @@ relay_norm AS (
     CASE
       WHEN NOT JSON_VALID(l.other) THEN 0
       WHEN JSON_TYPE(JSON_EXTRACT(l.other, '$.stream_status')) = 'OBJECT'
-           AND COALESCE(IF(JSON_TYPE(JSON_EXTRACT(l.other, '$.stream_status.status')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.stream_status.status')), NULL), 'ok') <> 'ok'
+           AND (
+             COALESCE(IF(JSON_TYPE(JSON_EXTRACT(l.other, '$.stream_status.status')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.stream_status.status')), NULL), 'ok') <> 'ok'
+             OR COALESCE(IF(JSON_TYPE(JSON_EXTRACT(l.other, '$.stream_status.end_reason')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l.other, '$.stream_status.end_reason')), NULL), '') NOT IN ('', 'done', 'eof', 'handler_stop')
+           )
         THEN 1
       ELSE 0
     END AS is_stream_abnormal,
@@ -1101,7 +1133,7 @@ bucket_rows AS (
       NULLIF(IF(JSON_VALID(t.properties), IF(JSON_TYPE(JSON_EXTRACT(t.properties, '$.origin_model_name')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(t.properties, '$.origin_model_name')), NULL), NULL), ''),
       td.log_model_name
     ) AS effective_upstream_model,
-    td.net_quota AS affected_quota
+    COALESCE(lifecycle.net_quota, td.net_quota) AS affected_quota
   FROM (
     SELECT
       IF(pl.other_valid, IF(JSON_TYPE(JSON_EXTRACT(pl.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')), NULL), NULL) AS task_id,
@@ -1113,6 +1145,19 @@ bucket_rows AS (
       AND NULLIF(IF(pl.other_valid, IF(JSON_TYPE(JSON_EXTRACT(pl.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
     GROUP BY IF(pl.other_valid, IF(JSON_TYPE(JSON_EXTRACT(pl.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(pl.other, '$.task_id')), NULL), NULL)
   ) td
+  JOIN tasks t ON t.task_id = td.task_id
+  LEFT JOIN (
+    SELECT
+      IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL) AS task_id,
+      SUM(CASE WHEN l_all.type = 2 THEN l_all.quota WHEN l_all.type = 6 THEN -l_all.quota ELSE 0 END) AS net_quota
+    FROM logs l_all
+    CROSS JOIN params p2
+    WHERE l_all.type IN (2, 6)
+      AND l_all.created_at >= p2.start_ts - 259260
+      AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
+      AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
+    GROUP BY IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL)
+  ) lifecycle ON lifecycle.task_id = td.task_id
   LEFT JOIN (
     SELECT
       task_id,
@@ -1128,14 +1173,13 @@ bucket_rows AS (
       FROM logs l_all
       CROSS JOIN params p2
       WHERE l_all.type IN (2, 6)
-        AND l_all.created_at >= p2.start_ts - 86400
+        AND l_all.created_at >= p2.start_ts - 259260
         AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
         AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
         AND IF(JSON_VALID(l_all.other), JSON_TYPE(JSON_EXTRACT(l_all.other, '$.usage_facts')) = 'OBJECT', FALSE)
     ) ranked
     WHERE rn = 1
   ) ltf ON ltf.task_id = td.task_id
-  JOIN tasks t ON t.task_id = td.task_id
   WHERE t.status = 'SUCCESS'
     AND IF(JSON_VALID(t.private_data), IF(JSON_TYPE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')) = 'OBJECT', JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts'), NULL), NULL) IS NOT NULL
     AND NOT (
@@ -1170,8 +1214,8 @@ bucket_rows AS (
       SUM(CASE WHEN l_all.type = 2 THEN l_all.quota WHEN l_all.type = 6 THEN -l_all.quota ELSE 0 END) AS net_quota
     FROM logs l_all
     CROSS JOIN params p2
-    WHERE l_all.type IN (2, 6)
-      AND l_all.created_at >= p2.start_ts - 86400
+      WHERE l_all.type IN (2, 6)
+      AND l_all.created_at >= p2.start_ts - 259260
       AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
       AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
     GROUP BY IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL)
@@ -1213,7 +1257,7 @@ ORDER BY b.variance_bucket, event_count DESC;
 --     5. `COUNT(*) FILTER (WHERE cond)` is supported on SQLite >= 3.30; for maximum
 --        compatibility use `SUM(CASE WHEN cond THEN 1 ELSE 0 END)`.
 --     6. Replace `JOIN LATERAL (...)` in Buckets 6 and 7 with a correlated subquery or grouped
---        CTE matching `json_extract(l_all.other, '$.task_id')` across `l_all.created_at >= start_ts - 86400`
+--        CTE matching `json_extract(l_all.other, '$.task_id')` across `l_all.created_at >= start_ts - 259260`
 --        (no `< end_ts` upper bound).
 --     7. SQLite stores JSON booleans as 1/0 via `json_extract`; check
 --        `json_extract(l.other, '$.is_task') IN (1, 'true')`.

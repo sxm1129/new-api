@@ -22,9 +22,10 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  getRouteApi,
   RouterProvider,
 } from '@tanstack/react-router'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18n from 'i18next'
 import { useState } from 'react'
@@ -47,6 +48,7 @@ import {
   ChannelPriorityModeToggle,
 } from '../channel-priority-controls'
 import { ChannelsProvider, useChannels } from '../channels-provider'
+import { ChannelsTable } from '../channels-table'
 import { DataTableRowActions } from '../data-table-row-actions'
 import { ModelRoutingView } from '../model-routing-view'
 import { ProviderGroupTree } from '../provider-group-tree'
@@ -454,6 +456,12 @@ describe('ProviderGroupTree', () => {
     const supplierLabel = screen.getByTitle(longSupplierName)
     expect(supplierLabel).toHaveClass('truncate')
     expect(screen.getByText('3/5')).toBeVisible()
+
+    // 1280px laptop density: row defers flex-nowrap to xl breakpoint and uses compact 96px balance min-width
+    const rowTitle = screen.getByText('多Key渠道')
+    const flexRow = rowTitle.closest('.xl\\:flex-nowrap')
+    expect(flexRow).not.toBeNull()
+    expect(flexRow?.querySelector('.min-w-\\[96px\\]')).not.toBeNull()
   })
 })
 
@@ -1058,9 +1066,6 @@ describe('ModelRoutingView', () => {
       throw new Error('Expected model routing card section')
     }
 
-    // Even with enabled_count >= 2, a single-channel serving pool displays Single-Point badge
-    expect(within(claudeCard).getByText('Single-Point')).toBeVisible()
-
     // Pools are cleanly separated: Pool 1 renders internal "+" connector, Pool 2 has none, and nothing bridges pools
     const pool1 = claudeCard.querySelector<HTMLElement>(
       '[data-routing-pool="1"]'
@@ -1077,6 +1082,11 @@ describe('ModelRoutingView', () => {
     if (!pool1 || !pool2) {
       throw new Error('Expected pool containers')
     }
+
+    // Model header AND the single-channel serving pool (pool2) display Single-Point badge, while redundant pool1 does not
+    expect(within(claudeCard).getAllByText('Single-Point')).toHaveLength(2)
+    expect(within(pool2).getByText('Single-Point')).toBeVisible()
+    expect(within(pool1).queryByText('Single-Point')).not.toBeInTheDocument()
     expect(
       within(pool1).getAllByTitle('Same priority tier (weighted split)')
     ).toHaveLength(1)
@@ -1281,6 +1291,812 @@ describe('ModelRoutingView', () => {
     toggleDeferred.resolve?.({ data: { success: true, message: '' } })
     await waitFor(() => {
       expect(disableButton).toHaveAttribute('aria-busy', 'false')
+    })
+  })
+
+  test('never draws failover arrows into or between disabled channels in single-pool and disabled-only cards', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default'] } }
+      }
+      if (url === '/api/channel/model-routing') {
+        return {
+          data: {
+            success: true,
+            data: {
+              summary: {
+                total_models: 2,
+                active_models: 1,
+                single_point_models: 1,
+                disabled_only_models: 1,
+              },
+              items: [
+                {
+                  model: 'gpt-5.2',
+                  enabled_count: 1,
+                  total_count: 3,
+                  single_point: true,
+                  min_cost_multiplier: 0.5,
+                  groups: ['default'],
+                  channels: [
+                    {
+                      id: 1,
+                      name: 'Active-Primary',
+                      tag: 'SupplierA',
+                      type: 1,
+                      status: 1,
+                      priority: 700,
+                      weight: 100,
+                      cost_multiplier: 0.5,
+                      group: 'default',
+                      response_time: 200,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                    {
+                      id: 2,
+                      name: 'Manual-Disabled-A',
+                      tag: 'SupplierB',
+                      type: 1,
+                      status: 2,
+                      priority: 600,
+                      weight: 50,
+                      cost_multiplier: 0.8,
+                      group: 'default',
+                      response_time: 0,
+                      test_time: 0,
+                      pool_id: 0,
+                      tier_rank: 0,
+                      tier_role: 'disabled',
+                      estimated_share: 0,
+                    },
+                    {
+                      id: 3,
+                      name: 'Auto-Disabled-B',
+                      tag: 'SupplierC',
+                      type: 1,
+                      status: 3,
+                      priority: 500,
+                      weight: 0,
+                      cost_multiplier: 1,
+                      group: 'default',
+                      response_time: 0,
+                      test_time: 0,
+                      pool_id: 0,
+                      tier_rank: 0,
+                      tier_role: 'disabled',
+                      estimated_share: 0,
+                    },
+                  ],
+                },
+                {
+                  model: 'deepseek-r1',
+                  enabled_count: 0,
+                  total_count: 2,
+                  min_cost_multiplier: 0,
+                  groups: ['default'],
+                  channels: [
+                    {
+                      id: 4,
+                      name: 'Offline-1',
+                      tag: 'SupplierD',
+                      type: 1,
+                      status: 2,
+                      priority: 500,
+                      weight: 0,
+                      cost_multiplier: 1,
+                      group: 'default',
+                      response_time: 0,
+                      test_time: 0,
+                      pool_id: 0,
+                      tier_rank: 0,
+                      tier_role: 'disabled',
+                      estimated_share: 0,
+                    },
+                    {
+                      id: 5,
+                      name: 'Offline-2',
+                      tag: 'SupplierE',
+                      type: 1,
+                      status: 3,
+                      priority: 400,
+                      weight: 0,
+                      cost_multiplier: 1,
+                      group: 'default',
+                      response_time: 0,
+                      test_time: 0,
+                      pool_id: 0,
+                      tier_rank: 0,
+                      tier_role: 'disabled',
+                      estimated_share: 0,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: (s) => ({
+        view: 'model-routing' as const,
+        vendor: '',
+        singlePointOnly: false,
+        disabledOnly: false,
+        ...s,
+      }),
+      component: () => (
+        <ChannelsProvider>
+          <ModelRoutingView />
+        </ChannelsProvider>
+      ),
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history: createMemoryHistory({
+        initialEntries: ['/channels/?view=model-routing'],
+      }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    const gptCard = (await screen.findByText('gpt-5.2')).closest('section')
+    const deepseekCard = screen.getByText('deepseek-r1').closest('section')
+    if (!gptCard || !deepseekCard) {
+      throw new Error('Expected model routing card sections')
+    }
+
+    // Mixed single-pool card puts disabled nodes in dashed disabled container with zero failover/split connectors
+    const gptDisabledPool = gptCard.querySelector<HTMLElement>(
+      '[data-routing-pool="disabled"]'
+    )
+    expect(gptDisabledPool).not.toBeNull()
+    if (!gptDisabledPool) {
+      throw new Error('Expected disabled pool container on gpt-5.2')
+    }
+    expect(within(gptDisabledPool).getByText('Manual-Disabled-A')).toBeVisible()
+    expect(within(gptDisabledPool).getByText('Auto-Disabled-B')).toBeVisible()
+    expect(
+      within(gptCard).queryByTitle('Failover to next priority tier')
+    ).not.toBeInTheDocument()
+    expect(
+      within(gptCard).queryByTitle('Same priority tier (weighted split)')
+    ).not.toBeInTheDocument()
+
+    // Disabled-only card also has zero failover/split connectors
+    const deepseekDisabledPool = deepseekCard.querySelector<HTMLElement>(
+      '[data-routing-pool="disabled"]'
+    )
+    expect(deepseekDisabledPool).not.toBeNull()
+    if (!deepseekDisabledPool) {
+      throw new Error('Expected disabled pool container on deepseek-r1')
+    }
+    expect(within(deepseekDisabledPool).getByText('Offline-1')).toBeVisible()
+    expect(within(deepseekDisabledPool).getByText('Offline-2')).toBeVisible()
+    expect(
+      within(deepseekCard).queryByTitle('Failover to next priority tier')
+    ).not.toBeInTheDocument()
+  })
+
+  test('renders bridge channel across selective pool_group pools without React key collision, displays strategy and weight badges, and removes visible type filter chip', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error')
+    const routingParams: Array<Record<string, unknown> | undefined> = []
+
+    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default', 'vip'] } }
+      }
+      if (url === '/api/channel/model-routing') {
+        routingParams.push(
+          config?.params as Record<string, unknown> | undefined
+        )
+        return {
+          data: {
+            success: true,
+            data: {
+              strategy: 'cost_first',
+              summary: {
+                total_models: 2,
+                active_models: 2,
+                single_point_models: 1,
+                disabled_only_models: 0,
+              },
+              items: [
+                {
+                  model: 'claude-opus-4.8',
+                  enabled_count: 2,
+                  total_count: 2,
+                  single_point: true,
+                  single_point_groups: ['vip'],
+                  min_cost_multiplier: 0.4,
+                  groups: ['default', 'vip'],
+                  channels: [
+                    {
+                      id: 99,
+                      name: 'Bridge-MultiGroup',
+                      tag: 'BridgeSupplier',
+                      type: 60,
+                      status: 1,
+                      priority: 700,
+                      weight: 100,
+                      cost_multiplier: 0.4,
+                      group: 'default,vip',
+                      response_time: 300,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      pool_group: 'default',
+                      tier_rank: 1,
+                      tier_role: 'co_primary',
+                      estimated_share: 0.68,
+                    },
+                    {
+                      id: 100,
+                      name: 'Default-Only-Backup',
+                      tag: 'DefaultSupplier',
+                      type: 60,
+                      status: 1,
+                      priority: 700,
+                      weight: 47,
+                      cost_multiplier: 0.5,
+                      group: 'default',
+                      response_time: 350,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      pool_group: 'default',
+                      tier_rank: 1,
+                      tier_role: 'co_primary',
+                      estimated_share: 0.32,
+                    },
+                    {
+                      id: 99,
+                      name: 'Bridge-MultiGroup',
+                      tag: 'BridgeSupplier',
+                      type: 60,
+                      status: 1,
+                      priority: 700,
+                      weight: 100,
+                      cost_multiplier: 0.4,
+                      group: 'default,vip',
+                      response_time: 300,
+                      test_time: 1700000000,
+                      pool_id: 2,
+                      pool_group: 'vip',
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                  ],
+                },
+                {
+                  model: 'gpt-5.2',
+                  enabled_count: 1,
+                  total_count: 1,
+                  single_point: true,
+                  min_cost_multiplier: 1,
+                  groups: ['default'],
+                  channels: [
+                    {
+                      id: 101,
+                      name: 'Zero-Weight-Node',
+                      tag: 'OpenAISupplier',
+                      type: 60,
+                      status: 1,
+                      priority: 500,
+                      weight: 0,
+                      cost_multiplier: 1,
+                      group: 'default',
+                      response_time: 210,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: (s) => ({
+        view: 'model-routing' as const,
+        vendor: '',
+        singlePointOnly: false,
+        disabledOnly: false,
+        ...s,
+      }),
+      component: () => (
+        <ChannelsProvider>
+          <ModelRoutingView />
+        </ChannelsProvider>
+      ),
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history: createMemoryHistory({
+        initialEntries: [
+          '/channels/?view=model-routing&type=%5B%2260%22%5D&vendor=Anthropic',
+        ],
+      }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('claude-opus-4.8')).toBeVisible()
+
+    // No duplicate React key warnings despite bridge channel id=99 appearing in pool 1 and pool 2
+    const duplicateKeyErrors = consoleErrorSpy.mock.calls.filter((args) =>
+      args.some(
+        (arg) =>
+          typeof arg === 'string' &&
+          arg.includes('Encountered two children with the same key')
+      )
+    )
+    expect(duplicateKeyErrors).toHaveLength(0)
+
+    // Global strategy badge and vendor-scoped cue are rendered
+    const strategyBadge = document.querySelector(
+      '[data-slot="routing-strategy-badge"]'
+    )
+    expect(strategyBadge).toHaveTextContent('Routing Strategy:')
+    expect(strategyBadge).toHaveTextContent('Cost First')
+    expect(
+      document.querySelector('[data-slot="vendor-scope-indicator"]')
+    ).toHaveTextContent('Filtered by vendor: Claude (1)')
+
+    // Weight badges appear for weight > 0 (W100, W47) and are omitted when weight === 0
+    const claudeCard = screen.getByText('claude-opus-4.8').closest('section')
+    if (!claudeCard) {
+      throw new Error('Expected claude model routing section')
+    }
+    expect(within(claudeCard).getAllByText('W100')).toHaveLength(2)
+    expect(within(claudeCard).getByText('W47')).toBeVisible()
+
+    // Pool headers use pool_group ('default' -> Public Plaza on pool 1, 'vip' on pool 2)
+    const pool1 = claudeCard.querySelector('[data-routing-pool="1"]')
+    const pool2 = claudeCard.querySelector('[data-routing-pool="2"]')
+    if (!pool1 || !pool2) {
+      throw new Error('Expected pool 1 and pool 2 containers')
+    }
+    expect(pool1.firstElementChild).toHaveTextContent('Public Plaza')
+    expect(pool1.firstElementChild).not.toHaveTextContent('vip')
+    expect(pool2.firstElementChild).toHaveTextContent('vip')
+    expect(pool2.firstElementChild).toHaveTextContent('Single-Point')
+
+    // Visible type filter chip removes phantom type filter in 1 click
+    const user = userEvent.setup()
+    const clearTypeChip = screen.getByRole('button', {
+      name: 'Clear type filter: New API',
+    })
+    expect(clearTypeChip).toHaveTextContent('Type: New API')
+    await user.click(clearTypeChip)
+    await waitFor(() => {
+      expect(routingParams.at(-1)?.type).toBeUndefined()
+      expect(
+        (router.state.location.search as Record<string, unknown>).type
+      ).toBeUndefined()
+    })
+
+    // Switching to All Vendors reveals gpt-5.2 (weight=0 omits W0) and clears vendor scope indicator
+    await user.click(screen.getByRole('button', { name: /All Vendors/ }))
+    expect(await screen.findByText('gpt-5.2')).toBeVisible()
+    expect(screen.queryByText('W0')).not.toBeInTheDocument()
+    expect(
+      document.querySelector('[data-slot="vendor-scope-indicator"]')
+    ).toBeNull()
+  })
+
+  test('guards handleEditChannel against out-of-order responses, renders ErrorState with retry on API failure, and supports inline priority quick-edit', async () => {
+    let shouldFailRouting = true
+    const channel10Deferred: { resolve?: (val: unknown) => void } = {}
+    const channel11Deferred: { resolve?: (val: unknown) => void } = {}
+
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default'] } }
+      }
+      if (url === '/api/channel/model-routing') {
+        if (shouldFailRouting) {
+          throw new Error('Network unavailable')
+        }
+        return {
+          data: {
+            success: true,
+            data: {
+              summary: {
+                total_models: 1,
+                active_models: 1,
+                single_point_models: 0,
+                disabled_only_models: 0,
+              },
+              items: [
+                {
+                  model: 'claude-opus-4.8',
+                  enabled_count: 2,
+                  total_count: 2,
+                  min_cost_multiplier: 0.4,
+                  groups: ['default'],
+                  channels: [
+                    {
+                      id: 10,
+                      name: 'Channel-A',
+                      tag: 'SupplierA',
+                      type: 60,
+                      status: 1,
+                      priority: 650,
+                      weight: 100,
+                      cost_multiplier: 0.4,
+                      group: 'default',
+                      response_time: 300,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      tier_rank: 1,
+                      tier_role: 'co_primary',
+                      estimated_share: 0.5,
+                    },
+                    {
+                      id: 11,
+                      name: 'Channel-B',
+                      tag: 'SupplierB',
+                      type: 60,
+                      status: 1,
+                      priority: 650,
+                      weight: 100,
+                      cost_multiplier: 0.4,
+                      group: 'default',
+                      response_time: 320,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      tier_rank: 1,
+                      tier_role: 'co_primary',
+                      estimated_share: 0.5,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url === '/api/channel/10') {
+        return await new Promise((resolve) => {
+          channel10Deferred.resolve = resolve
+        })
+      }
+      if (url === '/api/channel/11') {
+        return await new Promise((resolve) => {
+          channel11Deferred.resolve = resolve
+        })
+      }
+      return { data: { success: true, data: [] } }
+    })
+
+    const putSpy = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, message: '' } })
+
+    function RoutingStateProbe() {
+      const { currentRow, open } = useChannels()
+      return (
+        <output data-testid='edit-target'>
+          {open ?? 'closed'}:{currentRow?.id ?? 'none'}
+        </output>
+      )
+    }
+
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: (s) => ({
+        view: 'model-routing' as const,
+        vendor: '',
+        singlePointOnly: false,
+        disabledOnly: false,
+        ...s,
+      }),
+      component: () => (
+        <ChannelsProvider>
+          <ModelRoutingView />
+          <RoutingStateProbe />
+        </ChannelsProvider>
+      ),
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history: createMemoryHistory({
+        initialEntries: ['/channels/?view=model-routing'],
+      }),
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    // Initial failure renders ErrorState instead of misleading "No matching models"
+    expect(
+      await screen.findByText('Failed to load model routing')
+    ).toBeVisible()
+    expect(screen.queryByText('No matching models')).not.toBeInTheDocument()
+
+    const user = userEvent.setup()
+    shouldFailRouting = false
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Channel-A')).toBeVisible()
+
+    // Click Edit on Channel-A, then immediately click Edit on Channel-B before A resolves
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' })
+    await user.click(editButtons[0])
+    expect(editButtons[0]).toHaveAttribute('aria-busy', 'true')
+    expect(editButtons[0]).toBeDisabled()
+
+    await user.click(editButtons[1])
+    expect(editButtons[1]).toHaveAttribute('aria-busy', 'true')
+
+    // Channel-B resolves first, then stale Channel-A resolves later
+    channel11Deferred.resolve?.({
+      data: { success: true, data: makeChannel({ id: 11, name: 'Channel-B' }) },
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('edit-target')).toHaveTextContent(
+        'update-channel:11'
+      )
+    })
+
+    channel10Deferred.resolve?.({
+      data: { success: true, data: makeChannel({ id: 10, name: 'Channel-A' }) },
+    })
+    await waitFor(() => {
+      expect(editButtons[1]).toHaveAttribute('aria-busy', 'false')
+    })
+    expect(screen.getByTestId('edit-target')).toHaveTextContent(
+      'update-channel:11'
+    )
+
+    // Inline priority quick-edit updates priority in 1 step via PUT /api/channel/
+    const priorityTriggers = screen.getAllByRole('button', {
+      name: 'Edit priority (current: 650)',
+    })
+    await user.click(priorityTriggers[0])
+    const priorityInput = await screen.findByLabelText('Priority')
+    await user.clear(priorityInput)
+    await user.type(priorityInput, '800')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        '/api/channel/',
+        { id: 10, priority: 800 },
+        expect.anything()
+      )
+    })
+  })
+
+  test('syncs channel-status-filter localStorage on reset, auto-expands Page 2 search results in Supplier Tree, hides View options in Tree mode, and supports 1-click cross-view drill-downs', async () => {
+    localStorage.setItem('channel-status-filter', 'disabled')
+    const listCalls: Array<{ url: string; params?: Record<string, unknown> }> =
+      []
+
+    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+      if (url === '/api/group/') {
+        return { data: { success: true, data: ['default'] } }
+      }
+      if (url === '/api/channel/model-routing') {
+        return {
+          data: {
+            success: true,
+            data: {
+              summary: {
+                total_models: 1,
+                active_models: 1,
+                single_point_models: 1,
+                disabled_only_models: 0,
+              },
+              items: [
+                {
+                  model: 'claude-opus-4.8',
+                  enabled_count: 1,
+                  total_count: 1,
+                  single_point: true,
+                  min_cost_multiplier: 0.5,
+                  groups: ['default'],
+                  channels: [
+                    {
+                      id: 10,
+                      name: 'Acme-Claude',
+                      tag: 'AcmeCloud',
+                      type: 60,
+                      status: 1,
+                      priority: 700,
+                      weight: 100,
+                      cost_multiplier: 0.5,
+                      group: 'default',
+                      response_time: 250,
+                      test_time: 1700000000,
+                      pool_id: 1,
+                      tier_rank: 1,
+                      tier_role: 'primary',
+                      estimated_share: 1,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }
+      }
+      if (url === '/api/channel' || url === '/api/channel/search') {
+        const params = config?.params as Record<string, unknown> | undefined
+        listCalls.push({ url, params })
+        const page = Number(params?.p ?? 1)
+        const items =
+          page === 2
+            ? [
+                makeChannel({
+                  id: 22,
+                  name: 'Page2-Channel',
+                  tag: 'Page2Supplier',
+                  models: 'gpt-5.2',
+                }),
+              ]
+            : [
+                makeChannel({
+                  id: 10,
+                  name: 'Acme-Claude',
+                  tag: 'AcmeCloud',
+                  models: 'claude-opus-4.8',
+                }),
+              ]
+        return {
+          data: {
+            success: true,
+            data: {
+              items,
+              total: 25,
+              page,
+              page_size: 20,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+
+    const channelsRouteApi = getRouteApi('/_authenticated/channels/')
+    const history = createMemoryHistory({
+      initialEntries: [
+        '/channels/?view=model-routing&status=%5B%22disabled%22%5D&type=%5B%2260%22%5D',
+      ],
+    })
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const channelsRoute = createRoute({
+      getParentRoute: () => authenticated,
+      path: '/channels/',
+      validateSearch: ChannelsRoute.options.validateSearch,
+      component: function DualViewHarness() {
+        const search = channelsRouteApi.useSearch()
+        return (
+          <TooltipProvider>
+            <ChannelsProvider>
+              {search.view === 'model-routing' ? (
+                <ModelRoutingView />
+              ) : (
+                <ChannelsTable />
+              )}
+            </ChannelsProvider>
+          </TooltipProvider>
+        )
+      },
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([authenticated.addChildren([channelsRoute])]),
+      history,
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('claude-opus-4.8')).toBeVisible()
+    const user = userEvent.setup()
+
+    // Clicking Total Models resets status + type AND clears stale localStorage['channel-status-filter']
+    await user.click(screen.getByRole('button', { name: /Total Models/ }))
+    await waitFor(() => {
+      expect(localStorage.getItem('channel-status-filter')).toBeNull()
+      expect(
+        (router.state.location.search as Record<string, unknown>).type
+      ).toBeUndefined()
+    })
+
+    // 1-click drill-down on supplier tag switches to By Supplier filtered to AcmeCloud without resurrecting stale status='disabled'
+    await user.click(screen.getByRole('button', { name: 'AcmeCloud' }))
+    expect(await screen.findByText('Acme-Claude')).toBeVisible()
+    expect(router.state.location.search).toMatchObject({
+      view: 'provider',
+      filter: 'AcmeCloud',
+    })
+    expect(listCalls.at(-1)?.params?.status).toBeUndefined()
+
+    // In Supplier Tree mode, table column View dropdown is hidden
+    expect(
+      screen.queryByRole('button', { name: 'View' })
+    ).not.toBeInTheDocument()
+
+    // Navigating to Page 2 while search is active auto-expands Page 2 suppliers
+    await act(async () => {
+      history.push('/channels/?view=provider&filter=AcmeCloud&page=2')
+      await router.load()
+    })
+    expect(await screen.findByText('Page2-Channel')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /Page2Supplier/ })
+    ).toHaveAttribute('aria-expanded', 'true')
+
+    // 1-click drill-down on model chip switches back to By Model Routing filtered to gpt-5.2
+    await user.click(screen.getByRole('button', { name: 'gpt-5.2' }))
+    await waitFor(() => {
+      expect(router.state.location.search).toMatchObject({
+        view: 'model-routing',
+        filter: 'gpt-5.2',
+      })
     })
   })
 })

@@ -55,7 +55,8 @@ func Distribute() func(c *gin.Context) {
 		}
 		_, pinned, _ := constraints.ResolvedPin()
 		volcAssetPinned := constraints.HasPinSource(taskdto.PinSourceVolcAsset)
-		if !pinned || volcAssetPinned {
+		deferOriginChannelCheck := !shouldSelectChannel && modelRequest.Model == ""
+		if (!pinned || volcAssetPinned) && !deferOriginChannelCheck {
 			// Select a channel for the user
 			// check token model mapping
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
@@ -101,7 +102,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		if pinned || shouldSelectChannel {
+		if (pinned || shouldSelectChannel) && !deferOriginChannelCheck {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {

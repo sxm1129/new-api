@@ -6,9 +6,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -41,6 +43,7 @@ const (
 	volcAssetMaxAssetTypeRunes     = 32
 	volcAssetMaxErrorMessageRunes  = 512
 	volcAssetMaxErrorCodeLen       = 64
+	volcAssetMaxPageNumber         = 1_000_000
 	volcAssetMaxResponseBodyBytes  = 4 << 20
 	volcAssetHTTPTimeout           = 30 * time.Second
 	volcAssetRollbackTimeout       = 5 * time.Second
@@ -710,6 +713,12 @@ var (
 		"NextToken":   {},
 	}
 
+	volcAssetIntFields = map[string]struct{}{
+		"PageNumber": {},
+		"PageSize":   {},
+		"MaxResults": {},
+	}
+
 	volcAssetFilterStringFields = map[string]struct{}{
 		"GroupId":      {},
 		"GroupType":    {},
@@ -893,9 +902,44 @@ func normalizeVolcAssetBodyKeys(action string, raw map[string]any) (map[string]a
 				return nil, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("%s must be a string", canonical))
 			}
 		}
+		if _, mustBeInt := volcAssetIntFields[canonical]; mustBeInt && val != nil {
+			parsedInt, intErr := parseStrictVolcAssetPositiveInt(val, canonical, volcAssetMaxPageNumber)
+			if intErr != nil {
+				return nil, intErr
+			}
+			out[canonical] = parsedInt
+			continue
+		}
 		out[canonical] = val
 	}
 	return out, nil
+}
+
+func parseStrictVolcAssetPositiveInt(raw any, field string, maxAllowed int) (int, *VolcAssetError) {
+	var parsed int64
+	switch v := raw.(type) {
+	case int:
+		parsed = int64(v)
+	case int64:
+		parsed = v
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > float64(maxAllowed) {
+			return 0, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("%s must be a positive integer within range", field))
+		}
+		parsed = int64(v)
+	case json.Number:
+		n, err := v.Int64()
+		if err != nil {
+			return 0, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("%s must be an integer", field))
+		}
+		parsed = n
+	default:
+		return 0, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("%s must be an integer", field))
+	}
+	if parsed < 1 || parsed > int64(maxAllowed) {
+		return 0, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", fmt.Sprintf("%s must be between 1 and %d", field, maxAllowed))
+	}
+	return int(parsed), nil
 }
 
 func stringFromBody(body map[string]any, keys ...string) string {
@@ -951,28 +995,85 @@ func stringSliceFromMap(m map[string]any, key string) []string {
 	return out
 }
 
-func resolveVolcAssetListPagination(body map[string]any) (pageNumber int, pageSize int) {
-	pageSize = intFromBody(body, "PageSize", 0)
-	if pageSize <= 0 {
-		pageSize = intFromBody(body, "MaxResults", 50)
-	}
-	if pageSize <= 0 {
+func resolveVolcAssetListPagination(body map[string]any) (pageNumber int, pageSize int, err *VolcAssetError) {
+	if rawSize, exists := body["PageSize"]; exists && rawSize != nil {
+		parsedSize, sizeErr := parseStrictVolcAssetPositiveInt(rawSize, "PageSize", volcAssetMaxPageNumber)
+		if sizeErr != nil {
+			return 0, 0, sizeErr
+		}
+		pageSize = parsedSize
+	} else if rawMax, exists := body["MaxResults"]; exists && rawMax != nil {
+		parsedMax, maxErr := parseStrictVolcAssetPositiveInt(rawMax, "MaxResults", volcAssetMaxPageNumber)
+		if maxErr != nil {
+			return 0, 0, maxErr
+		}
+		pageSize = parsedMax
+	} else {
 		pageSize = 50
-	} else if pageSize > 200 {
+	}
+	if pageSize > 200 {
 		pageSize = 200
 	}
-	pageNumber = intFromBody(body, "PageNumber", 0)
-	if pageNumber <= 0 {
-		if token := stringFromBody(body, "NextToken", "Cursor"); token != "" {
-			if parsed, err := strconv.Atoi(token); err == nil && parsed >= 1 {
-				pageNumber = parsed
+
+	if rawPage, exists := body["PageNumber"]; exists && rawPage != nil {
+		parsedPage, pageErr := parseStrictVolcAssetPositiveInt(rawPage, "PageNumber", volcAssetMaxPageNumber)
+		if pageErr != nil {
+			return 0, 0, pageErr
+		}
+		pageNumber = parsedPage
+	} else if token := stringFromBody(body, "NextToken", "Cursor"); token != "" {
+		parsed, convErr := strconv.Atoi(token)
+		if convErr != nil || parsed < 1 || parsed > volcAssetMaxPageNumber {
+			return 0, 0, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "NextToken is invalid or out of range")
+		}
+		pageNumber = parsed
+	} else {
+		pageNumber = 1
+	}
+	return pageNumber, pageSize, nil
+}
+
+func buildVolcAssetDefaultGroupCondition(allowedChannelIDs []int, colName string, errCode, errMsg string) (*gorm.DB, *VolcAssetError) {
+	creds, err := model.ListVolcAssetCredentialsByChannelIds(allowedChannelIDs)
+	if err != nil {
+		return nil, newVolcAssetError(http.StatusInternalServerError, errCode, errMsg)
+	}
+	defaultByChannel := make(map[int]string, len(allowedChannelIDs))
+	for _, chID := range allowedChannelIDs {
+		defaultByChannel[chID] = "default"
+	}
+	for _, cred := range creds {
+		if cred == nil {
+			continue
+		}
+		if dg := strings.TrimSpace(cred.DefaultGroup); dg != "" {
+			defaultByChannel[cred.ChannelId] = dg
+		}
+	}
+	const maxFilterInBatch = 200
+	groupOrder := make([]string, 0, 4)
+	channelsByGroup := make(map[string][]int)
+	for _, chID := range allowedChannelIDs {
+		dg := defaultByChannel[chID]
+		if _, exists := channelsByGroup[dg]; !exists {
+			groupOrder = append(groupOrder, dg)
+		}
+		channelsByGroup[dg] = append(channelsByGroup[dg], chID)
+	}
+	var cond *gorm.DB
+	for _, dg := range groupOrder {
+		chIDs := channelsByGroup[dg]
+		for start := 0; start < len(chIDs); start += maxFilterInBatch {
+			end := min(start+maxFilterInBatch, len(chIDs))
+			clause := model.DB.Where("channel_id IN ? AND "+colName+" = ?", chIDs[start:end], dg)
+			if cond == nil {
+				cond = clause
+			} else {
+				cond = cond.Or(clause)
 			}
 		}
 	}
-	if pageNumber < 1 {
-		pageNumber = 1
-	}
-	return pageNumber, pageSize
+	return cond, nil
 }
 
 func listAuthorizedVolcAssetBindings(
@@ -984,7 +1085,10 @@ func listAuthorizedVolcAssetBindings(
 	errCode string,
 	errMsg string,
 ) ([]*model.VolcAssetBinding, int64, int, int, *VolcAssetError) {
-	pageNumber, pageSize := resolveVolcAssetListPagination(body)
+	pageNumber, pageSize, pageErr := resolveVolcAssetListPagination(body)
+	if pageErr != nil {
+		return nil, 0, 0, 0, pageErr
+	}
 
 	tokenLimit, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
 	if limitEnabled {
@@ -1043,36 +1147,71 @@ func listAuthorizedVolcAssetBindings(
 		query = query.Where(chCond)
 	}
 
+	groupCol := "resource_id"
 	if resourceType == model.VolcAssetResourceTypeAsset {
-		if topGroupID := stringFromBody(body, "GroupId"); topGroupID != "" && !strings.EqualFold(topGroupID, "default") {
-			query = query.Where("parent_group_id = ?", topGroupID)
+		groupCol = "parent_group_id"
+	}
+	var defaultGroupCond *gorm.DB
+	getDefaultGroupCond := func() (*gorm.DB, *VolcAssetError) {
+		if defaultGroupCond != nil {
+			return defaultGroupCond, nil
+		}
+		var defErr *VolcAssetError
+		defaultGroupCond, defErr = buildVolcAssetDefaultGroupCondition(allowedChannelIDs, groupCol, errCode, errMsg)
+		return defaultGroupCond, defErr
+	}
+
+	if resourceType == model.VolcAssetResourceTypeAsset {
+		if topGroupID := stringFromBody(body, "GroupId"); topGroupID != "" {
+			if strings.EqualFold(topGroupID, "default") {
+				defCond, defErr := getDefaultGroupCond()
+				if defErr != nil {
+					return nil, 0, pageNumber, pageSize, defErr
+				}
+				query = query.Where(defCond)
+			} else {
+				query = query.Where("parent_group_id = ?", topGroupID)
+			}
 		}
 	}
 
 	if filterMap, ok := body["Filter"].(map[string]any); ok {
-		if gid := stringFromBody(filterMap, "GroupId"); gid != "" && !strings.EqualFold(gid, "default") {
-			if resourceType == model.VolcAssetResourceTypeAsset {
-				query = query.Where("parent_group_id = ?", gid)
+		if gid := stringFromBody(filterMap, "GroupId"); gid != "" {
+			if strings.EqualFold(gid, "default") {
+				defCond, defErr := getDefaultGroupCond()
+				if defErr != nil {
+					return nil, 0, pageNumber, pageSize, defErr
+				}
+				query = query.Where(defCond)
 			} else {
-				query = query.Where("resource_id = ?", gid)
+				query = query.Where(groupCol+" = ?", gid)
 			}
 		}
 		if rawGroupIDs := stringSliceFromMap(filterMap, "GroupIds"); len(rawGroupIDs) > 0 {
+			if len(rawGroupIDs) > maxFilterInBatch {
+				return nil, 0, pageNumber, pageSize, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "Filter.GroupIds exceeds maximum length")
+			}
+			hasDefault := false
 			gids := make([]string, 0, len(rawGroupIDs))
 			for _, g := range rawGroupIDs {
-				if !strings.EqualFold(g, "default") {
+				if strings.EqualFold(g, "default") {
+					hasDefault = true
+				} else {
 					gids = append(gids, g)
 				}
 			}
-			if len(gids) > maxFilterInBatch {
-				return nil, 0, pageNumber, pageSize, newVolcAssetError(http.StatusBadRequest, "invalid_parameter", "Filter.GroupIds exceeds maximum length")
-			}
-			if len(gids) > 0 {
-				if resourceType == model.VolcAssetResourceTypeAsset {
-					query = query.Where("parent_group_id IN ?", gids)
-				} else {
-					query = query.Where("resource_id IN ?", gids)
+			if hasDefault {
+				defCond, defErr := getDefaultGroupCond()
+				if defErr != nil {
+					return nil, 0, pageNumber, pageSize, defErr
 				}
+				if len(gids) > 0 {
+					query = query.Where(model.DB.Where(defCond).Or(groupCol+" IN ?", gids))
+				} else {
+					query = query.Where(defCond)
+				}
+			} else if len(gids) > 0 {
+				query = query.Where(groupCol+" IN ?", gids)
 			}
 		}
 		if ids := stringSliceFromMap(filterMap, "Ids"); len(ids) > 0 {
@@ -1091,7 +1230,12 @@ func listAuthorizedVolcAssetBindings(
 			query = query.Where("name = ?", name)
 		}
 		if nameContains := stringFromBody(filterMap, "NameContains"); nameContains != "" {
-			query = query.Where("LOWER(name) LIKE ?", "%"+strings.ToLower(nameContains)+"%")
+			escaped := strings.NewReplacer(
+				`!`, `!!`,
+				`%`, `!%`,
+				`_`, `!_`,
+			).Replace(strings.ToLower(nameContains))
+			query = query.Where(`LOWER(name) LIKE ? ESCAPE '!'`, "%"+escaped+"%")
 		}
 		if status := stringFromBody(filterMap, "Status"); status != "" {
 			query = query.Where("status = ?", status)
@@ -1371,23 +1515,17 @@ func isChannelAllowedForUserGroups(c *gin.Context, channel *model.Channel, model
 	return false
 }
 
-func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, binding *model.VolcAssetBinding, tokenId int, modelName string) *VolcAssetError {
+func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, binding *model.VolcAssetBinding, tokenId int) *VolcAssetError {
 	if binding == nil {
 		return newVolcAssetError(http.StatusForbidden, "asset_forbidden", "asset binding not found")
 	}
 	if pin, found, _ := GetChannelConstraints(c).ResolvedPin(); found && pin.Source == taskdto.PinSourceToken && pin.ChannelId != binding.ChannelId {
 		return newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "token channel pin does not match the bound asset channel")
 	}
-	tokenLimit, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
+	_, limitEnabled, limitValid := getVolcAssetTokenModelLimit(c)
 	if limitEnabled {
 		if !limitValid {
 			return newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no model access")
-		}
-		if modelName != "" {
-			if volcAssetTokenModelLimitAllows(tokenLimit, modelName) {
-				return nil
-			}
-			return newVolcAssetError(http.StatusForbidden, "token_model_forbidden", "token has no access to the requested model")
 		}
 		if tokenId > 0 && binding.TokenId == tokenId {
 			return nil
@@ -1824,7 +1962,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		if chErr != nil {
 			if action == "DeleteAssetGroup" {
 				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId, req.Model); orphanErr != nil {
+					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
 						return nil, orphanErr
 					}
 					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
@@ -1896,6 +2034,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 			groupId = strings.TrimSpace(cred.DefaultGroup)
 			body["GroupId"] = groupId
 		} else {
+			body["GroupId"] = groupId
 			isDefault, err := model.IsVolcAssetDefaultGroup(groupId)
 			if err != nil {
 				return nil, newVolcAssetError(http.StatusInternalServerError, "volc_asset_lookup_failed", "failed to verify asset group")
@@ -1980,7 +2119,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		if chErr != nil {
 			if action == "DeleteAsset" {
 				if _, lookupErr := model.GetChannelById(binding.ChannelId, false); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId, req.Model); orphanErr != nil {
+					if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
 						return nil, orphanErr
 					}
 					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
@@ -1998,6 +2137,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 				body["Name"] = truncateVolcAssetName(name, volcAssetMaxNameRunes)
 			}
 			if newGroupId := stringFromBody(body, "GroupId"); newGroupId != "" {
+				body["GroupId"] = newGroupId
 				if strings.EqualFold(newGroupId, "default") {
 					defaultGroup := strings.TrimSpace(cred.DefaultGroup)
 					if defaultGroup == "" {
@@ -2012,6 +2152,8 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 						return nil, newVolcAssetError(http.StatusForbidden, "asset_group_forbidden", "target asset group is not owned on the same channel")
 					}
 				}
+			} else {
+				delete(body, "GroupId")
 			}
 			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
 			if upErr != nil {

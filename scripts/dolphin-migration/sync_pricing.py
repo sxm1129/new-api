@@ -910,12 +910,22 @@ def build_relay_expression(
     elif pricing_unit == "image":
         quality_prices = entry.get("quality_prices")
         if isinstance(quality_prices, Mapping) and quality_prices:
-            ordered = list(quality_prices.items())
+            priced_tiers = [
+                (
+                    str(q_label),
+                    convert_to_usd(
+                        _to_decimal(q_price, f"{model_name}.quality_prices.{q_label}"),
+                        currency,
+                        fx_rate,
+                    ),
+                )
+                for q_label, q_price in quality_prices.items()
+            ]
+            priced_tiers.sort(key=lambda item: (item[1], item[0]))
             parts: list[str] = []
-            for idx, (q_label, q_price) in enumerate(ordered):
-                usd = convert_to_usd(_to_decimal(q_price, f"{model_name}.quality_prices.{q_label}"), currency, fx_rate)
+            for idx, (q_label, usd) in enumerate(priced_tiers):
                 leaf = f'tier("{q_label}", fixed({format_price_decimal(usd)}))'
-                if idx < len(ordered) - 1:
+                if idx < len(priced_tiers) - 1:
                     parts.append(f'param("quality") == "{q_label}" ? {leaf} : ')
                 else:
                     parts.append(leaf)

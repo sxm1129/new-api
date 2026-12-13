@@ -354,6 +354,13 @@ export type ModelRoutingTierRole =
   | 'fallback'
   | 'disabled'
 
+export type ModelRoutingStrategy =
+  | 'cost_first'
+  | 'weighted_random'
+  | 'adaptive_ewma'
+  | 'latency_p2c'
+  | (string & {})
+
 export interface ModelRoutingChannel {
   id: number
   name: string
@@ -370,6 +377,7 @@ export interface ModelRoutingChannel {
   test_time: number
   upstream_model?: string
   pool_id?: number
+  pool_group?: string
   tier_rank: number
   tier_role: ModelRoutingTierRole
   estimated_share: number
@@ -380,6 +388,7 @@ export interface ModelRoutingItem {
   enabled_count: number
   total_count: number
   single_point?: boolean
+  single_point_groups?: string[]
   min_cost_multiplier: number
   groups: string[]
   channels: ModelRoutingChannel[]
@@ -405,6 +414,7 @@ export interface GetModelRoutingResponse {
   success: boolean
   message?: string
   data?: {
+    strategy?: ModelRoutingStrategy
     summary: ModelRoutingSummary
     items: ModelRoutingItem[]
   }

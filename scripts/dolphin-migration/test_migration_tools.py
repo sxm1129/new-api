@@ -2112,3 +2112,134 @@ def test_p2_27_resolution_sort_fail_on_issues_fx_rate_and_single_channel_skip_ba
     plans = ic.build_and_validate_channel_plans(min_ssot)
     assert len(plans) == 1
     assert plans[0].settings.get("skip_balance_sync") is True
+
+
+def test_p1_12_p2_13_p2_16_reconcile_sql_and_migration_regressions() -> None:
+    """[P1-12, P2-13, P2-16] Regression tests for PG ::jsonb CASE guards, MySQL 72h+ lifecycle Bucket 6/7,
+    stream_status end_reason parity, ascending relay image quality_prices sort, and multi-channel all-False skip_balance_sync."""
+    sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
+
+    # 1. [P1-12] Every PG `column::jsonb` cast (including `l_all.other::jsonb`) MUST sit inside a CASE `THEN` branch
+    # so PostgreSQL predicate reordering can never evaluate `''::jsonb` (`22P02`).
+    for line_no, line in enumerate(sql.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("--"):
+            continue
+        if re.search(r"\b(?:l|l_all|c|t)\.[a-z_]+::jsonb", stripped):
+            assert stripped.startswith("THEN "), (
+                f"reconcile_cost.sql:{line_no} has unguarded PG column::jsonb cast outside CASE THEN: {stripped}"
+            )
+
+    # 2. [P2-13] MySQL Section 4 Buckets 6 & 7 use >=72h lookback (259260s, never 24h 86400s),
+    # MySQL Bucket 6 computes full-lifecycle net_quota via COALESCE(lifecycle.net_quota, td.net_quota),
+    # and PG Section 1 + MySQL Relay check end_reason NOT IN ('', 'done', 'eof', 'handler_stop').
+    assert "86400" not in sql
+    pg_section, mysql_and_rest = sql.split("SECTION 4 (MySQL", 1)
+    mysql_section = mysql_and_rest.split("SECTION 5 (SQLite", 1)[0]
+
+    pg_sec1 = pg_section.split("SECTION 2 (PostgreSQL)", 1)[0]
+    assert "NOT IN ('', 'done', 'eof', 'handler_stop')" in pg_sec1
+
+    mysql_relay = mysql_section.split("MySQL 8.0+ Task Deduplicated Reconciliation", 1)[0]
+    assert "NOT IN ('', 'done', 'eof', 'handler_stop')" in mysql_relay
+
+    mysql_bucket6 = mysql_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
+    mysql_bucket7 = mysql_section.split("Bucket 7:", 1)[1]
+    assert "COALESCE(lifecycle.net_quota, td.net_quota) AS affected_quota" in mysql_bucket6
+    assert "p2.start_ts - 259260" in mysql_bucket6
+    assert "p2.start_ts - 259260" in mysql_bucket7
+
+    # 3. [P2-16a] sync_pricing.build_relay_expression sorts quality_prices ascending by (price, tier_name)
+    # so the highest-priced tier is always the fallback `else` branch.
+    relay_img_expr = sp.build_relay_expression(
+        "demo-relay-image",
+        {"modality": "image"},
+        {
+            "pricing_unit": "image",
+            "quality_prices": {
+                "4K": "1.46",
+                "1K": "0.365",
+                "2K": "0.73",
+            },
+        },
+        "CNY",
+        Decimal("7.3"),
+    )
+    assert relay_img_expr == (
+        '(param("quality") == "1K" ? tier("1K", fixed(0.05)) : '
+        'param("quality") == "2K" ? tier("2K", fixed(0.1)) : '
+        'tier("4K", fixed(0.2))) * image_count'
+    )
+
+    tie_relay_img_expr = sp.build_relay_expression(
+        "demo-relay-image-tie",
+        {"modality": "image"},
+        {
+            "pricing_unit": "image",
+            "quality_prices": {
+                "z_tier": "0.73",
+                "low": "0.365",
+                "a_tier": "0.73",
+            },
+        },
+        "CNY",
+        Decimal("7.3"),
+    )
+    assert tie_relay_img_expr == (
+        '(param("quality") == "low" ? tier("low", fixed(0.05)) : '
+        'param("quality") == "a_tier" ? tier("a_tier", fixed(0.1)) : '
+        'tier("z_tier", fixed(0.1))) * image_count'
+    )
+
+    # 4. [P2-16b] Multi-channel provider where ALL sub-channels explicitly set is_primary_balance_channel=False
+    # preserves skip_balance_sync=True on ALL sub-channels; omitted None defaults group_plans[0] to False.
+    multi_false_ssot = make_minimal_ssot()
+    multi_false_ssot["models"]["qwen-flash"] = {
+        "visibility": "public_plaza",
+        "topology": "relay",
+        "modality": "text",
+        "legacy_lf_names": ["lf/qwen-flash"],
+    }
+    multi_false_ssot["channels"] = [
+        {
+            "name": "no-balance-sub1",
+            "provider_code": "p_nobal",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "p_nobal",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.45,
+            "weight": 100,
+            "is_primary_balance_channel": False,
+            "remark": "sub1",
+            "models": ["qwen-max"],
+        },
+        {
+            "name": "no-balance-sub2",
+            "provider_code": "p_nobal",
+            "type": 1,
+            "base_url": "https://api.example.com/v1",
+            "tag": "p_nobal",
+            "group": "default,authorized,internal",
+            "cost_multiplier": 0.60,
+            "weight": 100,
+            "is_primary_balance_channel": False,
+            "remark": "sub2",
+            "models": ["qwen-flash"],
+        },
+    ]
+    nobal_secrets = {"p_nobal": ic.ProviderSecret(api_key="sk-test-nobal-shared-key")}
+    nobal_plans = ic.build_and_validate_channel_plans(multi_false_ssot, nobal_secrets, require_secrets=True)
+    assert len(nobal_plans) == 2
+    assert all(p.is_primary_balance_channel is False for p in nobal_plans)
+    assert all(p.settings.get("skip_balance_sync") is True for p in nobal_plans)
+
+    # Omitted is_primary_balance_channel (None) on multi-channel provider defaults first sub-channel to primary.
+    multi_omitted_ssot = copy.deepcopy(multi_false_ssot)
+    for ch_cfg in multi_omitted_ssot["channels"]:
+        ch_cfg.pop("is_primary_balance_channel", None)
+    omitted_plans = ic.build_and_validate_channel_plans(multi_omitted_ssot, nobal_secrets, require_secrets=True)
+    assert omitted_plans[0].is_primary_balance_channel is True
+    assert omitted_plans[0].settings.get("skip_balance_sync") is False
+    assert omitted_plans[1].is_primary_balance_channel is False
+    assert omitted_plans[1].settings.get("skip_balance_sync") is True

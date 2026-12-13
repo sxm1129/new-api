@@ -223,7 +223,7 @@ func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 		Key:          "sk-top-secret-jc",
 		Models:       "claude-opus-4.8,claude-sonnet-4.6",
 		ModelMapping: &mapping,
-		Group:        "default,authorized",
+		Group:        "default",
 		Priority:     &p650,
 		Weight:       &w100,
 		Setting:      &s039,
@@ -534,6 +534,7 @@ func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 	}
 	require.Contains(t, byModelDisabled, "claude-opus-4.8")
 	assert.Equal(t, 5, byModelDisabled["claude-opus-4.8"].EnabledCount)
+	assert.Equal(t, 6, byModelDisabled["claude-opus-4.8"].TotalCount)
 	assert.InDelta(t, 0.39, byModelDisabled["claude-opus-4.8"].MinCostMultiplier, 0.001)
 	require.Len(t, byModelDisabled["claude-opus-4.8"].Channels, 1)
 	assert.Equal(t, 17, byModelDisabled["claude-opus-4.8"].Channels[0].ID)
@@ -545,13 +546,183 @@ func TestChannelModelRoutingTiersMappingAndFiltering(t *testing.T) {
 	require.Equal(t, http.StatusOK, recDisabledOnly.Code)
 	var disabledOnlyResp struct {
 		Data struct {
-			Summary ModelRoutingSummary `json:"summary"`
-			Items   []ModelRoutingItem  `json:"items"`
+			Strategy string              `json:"strategy"`
+			Summary  ModelRoutingSummary `json:"summary"`
+			Items    []ModelRoutingItem  `json:"items"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recDisabledOnly.Body.Bytes(), &disabledOnlyResp))
+	assert.Equal(t, operation_setting.SmartRoutingStrategyWeightedRandom, disabledOnlyResp.Data.Strategy)
 	assert.Equal(t, 1, disabledOnlyResp.Data.Summary.DisabledOnlyModels)
 	require.Len(t, disabledOnlyResp.Data.Items, 1)
 	assert.Equal(t, "gemini-2.5-pro", disabledOnlyResp.Data.Items[0].Model)
 	assert.Equal(t, 0, disabledOnlyResp.Data.Items[0].EnabledCount)
+	assert.Equal(t, 1, disabledOnlyResp.Data.Items[0].TotalCount)
+}
+
+func TestChannelModelRoutingSelectivePoolExpansionStrategyAndCounts(t *testing.T) {
+	db := setupChannelRoutingTestDB(t)
+	routingSetting := operation_setting.GetSmartRoutingSetting()
+	origStrategy := routingSetting.Strategy
+	t.Cleanup(func() {
+		routingSetting.Strategy = origStrategy
+	})
+
+	p600 := int64(600)
+	p300 := int64(300)
+	w0 := uint(0)
+	w300 := uint(300)
+
+	// Model 1 ("bridge-model"): Ch 21 {default} + Ch 22 {default, internal} + Ch 23 disabled {default}.
+	// Overlapping distinct group sets -> selectively expands into Pool 1 (default: Ch 22 + Ch 21) and Pool 2 (internal: Ch 22 only -> single-point!).
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       21,
+		Name:     "Default-Only",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-21",
+		Models:   "bridge-model",
+		Group:    "default",
+		Priority: &p600,
+		Weight:   &w0,
+	})
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       22,
+		Name:     "Bridge-Default-Internal",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-22",
+		Models:   "bridge-model",
+		Group:    "default,internal",
+		Priority: &p600,
+		Weight:   &w300,
+	})
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       23,
+		Name:     "Bridge-Disabled",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusManuallyDisabled,
+		Key:      "sk-23",
+		Models:   "bridge-model",
+		Group:    "default",
+		Priority: &p300,
+		Weight:   &w0,
+	})
+
+	// Model 2 ("homogeneous-multi-group"): Ch 31 {default, internal} + Ch 32 {default, internal}.
+	// Identical group sets -> 1 deduplicated pool (PoolGroup=""), SinglePoint=false.
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       31,
+		Name:     "Homo-1",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-31",
+		Models:   "homogeneous-multi-group",
+		Group:    "default,internal",
+		Priority: &p600,
+		Weight:   &w300,
+	})
+	seedRoutingTestChannel(t, db, model.Channel{
+		Id:       32,
+		Name:     "Homo-2",
+		Type:     constant.ChannelTypeOpenAI,
+		Status:   common.ChannelStatusEnabled,
+		Key:      "sk-32",
+		Models:   "homogeneous-multi-group",
+		Group:    "internal,default",
+		Priority: &p300,
+		Weight:   &w0,
+	})
+
+	router := gin.New()
+	router.GET("/api/channel/model-routing", GetChannelModelRouting)
+
+	// 1. adaptive_ewma strategy: wBase = max(ch.Weight, 100) -> w0=100 vs w300=300 => 25% vs 75%!
+	routingSetting.Strategy = operation_setting.SmartRoutingStrategyAdaptiveEWMA
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data struct {
+			Strategy string              `json:"strategy"`
+			Summary  ModelRoutingSummary `json:"summary"`
+			Items    []ModelRoutingItem  `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, operation_setting.SmartRoutingStrategyAdaptiveEWMA, resp.Data.Strategy)
+	assert.Equal(t, 1, resp.Data.Summary.SinglePointModels)
+
+	byModel := make(map[string]ModelRoutingItem, len(resp.Data.Items))
+	for _, it := range resp.Data.Items {
+		byModel[it.Model] = it
+	}
+
+	bridge := byModel["bridge-model"]
+	assert.Equal(t, 2, bridge.EnabledCount)
+	assert.Equal(t, 3, bridge.TotalCount, "TotalCount must be distinct bucket channels (never expanded len)")
+	assert.True(t, bridge.SinglePoint)
+	assert.Equal(t, []string{"internal"}, bridge.SinglePointGroups)
+	// Pool 1 ("default"): Ch 22 (75%) + Ch 21 (25%); Pool 2 ("internal"): Ch 22 (100%); Disabled: Ch 23 (Pool 0).
+	require.Len(t, bridge.Channels, 4)
+	assert.Equal(t, 1, bridge.Channels[0].PoolId)
+	assert.Equal(t, "default", bridge.Channels[0].PoolGroup)
+	assert.Equal(t, 22, bridge.Channels[0].ID)
+	assert.InDelta(t, 0.75, bridge.Channels[0].EstimatedShare, 0.0001)
+	assert.Equal(t, 1, bridge.Channels[1].PoolId)
+	assert.Equal(t, "default", bridge.Channels[1].PoolGroup)
+	assert.Equal(t, 21, bridge.Channels[1].ID)
+	assert.InDelta(t, 0.25, bridge.Channels[1].EstimatedShare, 0.0001)
+	assert.Equal(t, 2, bridge.Channels[2].PoolId)
+	assert.Equal(t, "internal", bridge.Channels[2].PoolGroup)
+	assert.Equal(t, 22, bridge.Channels[2].ID)
+	assert.Equal(t, "primary", bridge.Channels[2].TierRole)
+	assert.InDelta(t, 1.0, bridge.Channels[2].EstimatedShare, 0.0001)
+	assert.Equal(t, 0, bridge.Channels[3].PoolId)
+	assert.Equal(t, 23, bridge.Channels[3].ID)
+
+	homo := byModel["homogeneous-multi-group"]
+	assert.Equal(t, 2, homo.EnabledCount)
+	assert.Equal(t, 2, homo.TotalCount)
+	assert.False(t, homo.SinglePoint)
+	assert.Empty(t, homo.SinglePointGroups)
+	require.Len(t, homo.Channels, 2)
+	assert.Equal(t, "", homo.Channels[0].PoolGroup)
+	assert.Equal(t, 1, homo.Channels[0].PoolId)
+	assert.Equal(t, 1, homo.Channels[1].PoolId)
+
+	// 2. latency_p2c strategy: static share is uniform 1.0 (50% vs 50% regardless of weight 300 vs 0).
+	routingSetting.Strategy = operation_setting.SmartRoutingStrategyLatencyP2C
+	recP2C := httptest.NewRecorder()
+	router.ServeHTTP(recP2C, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?keyword=bridge-model&status=enabled", nil))
+	require.Equal(t, http.StatusOK, recP2C.Code)
+	var p2cResp struct {
+		Data struct {
+			Strategy string             `json:"strategy"`
+			Items    []ModelRoutingItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recP2C.Body.Bytes(), &p2cResp))
+	assert.Equal(t, operation_setting.SmartRoutingStrategyLatencyP2C, p2cResp.Data.Strategy)
+	require.Len(t, p2cResp.Data.Items, 1)
+	assert.Equal(t, 2, p2cResp.Data.Items[0].EnabledCount)
+	assert.Equal(t, 3, p2cResp.Data.Items[0].TotalCount)
+	require.Len(t, p2cResp.Data.Items[0].Channels, 3)
+	assert.InDelta(t, 0.5, p2cResp.Data.Items[0].Channels[0].EstimatedShare, 0.0001)
+	assert.InDelta(t, 0.5, p2cResp.Data.Items[0].Channels[1].EstimatedShare, 0.0001)
+
+	// 3. Group filter "internal" reports single_point=true with single_point_groups=["internal"].
+	recGrp := httptest.NewRecorder()
+	router.ServeHTTP(recGrp, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?keyword=bridge-model&group=internal", nil))
+	require.Equal(t, http.StatusOK, recGrp.Code)
+	var grpResp struct {
+		Data struct {
+			Items []ModelRoutingItem `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recGrp.Body.Bytes(), &grpResp))
+	require.Len(t, grpResp.Data.Items, 1)
+	assert.True(t, grpResp.Data.Items[0].SinglePoint)
+	assert.Equal(t, []string{"internal"}, grpResp.Data.Items[0].SinglePointGroups)
 }

@@ -41,12 +41,22 @@ func InvalidateVolcAssetCredentialCache() {
 }
 
 // HasVolcAssetCredentialForChannel reports whether channelId has a stored
-// VolcAssetCredential using an in-memory cache loaded lazily via Pluck.
-// If the DB query fails it returns (false, err) so callers fail closed.
+// VolcAssetCredential. When MemoryCacheEnabled is true it uses an in-memory
+// cache loaded lazily via Pluck; when MemoryCacheEnabled is false it queries
+// the primary database directly so multi-replica clusters without local cache
+// never serve stale state. Any DB error returns (false, err) so callers fail closed.
 func HasVolcAssetCredentialForChannel(channelId int) (bool, error) {
 	db := DB
 	if channelId <= 0 || db == nil {
 		return false, nil
+	}
+
+	if !common.MemoryCacheEnabled {
+		var ids []int64
+		if err := db.Model(&VolcAssetCredential{}).Where("channel_id = ?", channelId).Limit(1).Pluck("id", &ids).Error; err != nil {
+			return false, err
+		}
+		return len(ids) > 0, nil
 	}
 
 	for attempt := range 2 {
@@ -61,12 +71,6 @@ func HasVolcAssetCredentialForChannel(channelId int) (bool, error) {
 
 		var channelIDs []int
 		if err := db.Model(&VolcAssetCredential{}).Pluck("channel_id", &channelIDs).Error; err != nil {
-			errLower := strings.ToLower(err.Error())
-			if strings.Contains(errLower, "no such table") ||
-				strings.Contains(errLower, "doesn't exist") ||
-				strings.Contains(errLower, "does not exist") {
-				return false, nil
-			}
 			return false, err
 		}
 		set := make(map[int]struct{}, len(channelIDs))

@@ -2709,3 +2709,101 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.T) {
+	setupTaskPluginRouteDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+
+	previousMemoryCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = previousMemoryCache
+	})
+
+	alphaSrc := taskProtocolPluginSource(
+		"scope-alpha",
+		"1.0.0",
+		`["shared-scope-image"]`,
+		"/v1/images/generations",
+		`if (ctx.requestBody && ctx.requestBody.beta_only) throw new Error("alpha rejects beta_only");
+		 return {model: ctx.model, requestBody: {decoded_by: "scope-alpha"}};`,
+	)
+	betaSrc := taskProtocolPluginSource(
+		"scope-beta",
+		"1.0.0",
+		`["shared-scope-image"]`,
+		"/v1/images/generations",
+		`if (ctx.requestBody && ctx.requestBody.invalid_all) throw new Error("beta rejects invalid_all");
+		 return {model: ctx.model, requestBody: {decoded_by: "scope-beta", beta_only: Boolean(ctx.requestBody && ctx.requestBody.beta_only)}};`,
+	)
+	for _, src := range []string{alphaSrc, betaSrc} {
+		loaded, err := jsplugin.DefaultRegistry.Register(src, jsplugin.Options{})
+		require.NoError(t, err)
+		key := loaded.Meta.Key
+		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(key) })
+	}
+
+	buildRouter := func() *gin.Engine {
+		r := gin.New()
+		r.POST("/v1/images/generations", func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			c.Next()
+		}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+			pinned := c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint)
+			keys := make([]string, 0, len(pinned.Candidates))
+			for _, cand := range pinned.Candidates {
+				keys = append(keys, cand.Plugin.Meta.Key)
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"plugin":     pinned.Plugin.Meta.Key,
+				"candidates": keys,
+				"request":    c.MustGet("task_request"),
+			})
+		})
+		return r
+	}
+
+	// 1. With NO seeded channels, eligibleCandidates is empty so original candidates stay intact and 400 validation still runs.
+	model.InitChannelCache()
+	router := buildRouter()
+	recInvalid := httptest.NewRecorder()
+	reqInvalid := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"shared-scope-image","beta_only":true,"invalid_all":true}`))
+	reqInvalid.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recInvalid, reqInvalid)
+	assert.Equal(t, http.StatusBadRequest, recInvalid.Code)
+	assert.Contains(t, recInvalid.Body.String(), "scope-alpha: alpha rejects beta_only")
+	assert.Contains(t, recInvalid.Body.String(), "scope-beta: beta rejects invalid_all")
+
+	// 2. Seed an enabled channel ONLY for scope-beta in "default" group (and a disabled channel for scope-alpha).
+	alphaChannel := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusManuallyDisabled,
+		Name:   "disabled-alpha",
+		Key:    "k-alpha",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	alphaChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-alpha"})
+	require.NoError(t, alphaChannel.Insert())
+
+	betaChannel := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "enabled-beta",
+		Key:    "k-beta",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	betaChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-beta"})
+	require.NoError(t, betaChannel.Insert())
+	model.InitChannelCache()
+
+	// PrepareTaskPluginEndpoint scopes candidates to [scope-beta], so scope-alpha never hijacks requestBody normalization.
+	recScoped := httptest.NewRecorder()
+	reqScoped := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"shared-scope-image"}`))
+	reqScoped.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recScoped, reqScoped)
+	require.Equal(t, http.StatusOK, recScoped.Code, recScoped.Body.String())
+	assert.JSONEq(t, `{"plugin":"scope-beta","candidates":["scope-beta"],"request":{"decoded_by":"scope-beta","beta_only":false}}`, recScoped.Body.String())
+}

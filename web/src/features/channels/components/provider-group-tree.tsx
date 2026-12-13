@@ -91,6 +91,7 @@ export interface ProviderGroupTreeProps {
   selectedIds: Set<number>
   onToggleSelect: (channelId: number, checked: boolean) => void
   onToggleSelectMany?: (channelIds: number[], checked: boolean) => void
+  onModelClick?: (modelName: string) => void
   batchMode: boolean
 }
 
@@ -196,6 +197,7 @@ function SupplierChannelRow(props: {
   batchMode: boolean
   isSelected: boolean
   onToggleSelect: (channelId: number, checked: boolean) => void
+  onModelClick?: (modelName: string) => void
   sensitiveVisible: boolean
 }) {
   const { t } = useTranslation()
@@ -245,7 +247,7 @@ function SupplierChannelRow(props: {
           props.isSelected && 'bg-primary/5'
         )}
       >
-        <div className='flex flex-wrap items-start justify-between gap-2 lg:flex-nowrap lg:items-center'>
+        <div className='flex flex-wrap items-start justify-between gap-2 xl:flex-nowrap xl:items-center'>
           {/* Left: selection + ID + name + protocol + cost + status */}
           <div className='flex min-w-0 flex-1 items-start gap-2.5'>
             {props.batchMode && (
@@ -346,6 +348,7 @@ function SupplierChannelRow(props: {
                   models={models}
                   modelMapping={channel.model_mapping}
                   maxVisible={3}
+                  onModelClick={props.onModelClick}
                 />
                 {groups.length > 0 && (
                   <div className='flex flex-wrap items-center gap-1'>
@@ -383,7 +386,7 @@ function SupplierChannelRow(props: {
           </div>
 
           {/* Right: Priority, Weight, Balance, Response Time, Row Actions */}
-          <div className='flex flex-wrap items-center gap-2.5 lg:shrink-0'>
+          <div className='flex flex-wrap items-center gap-2.5 xl:shrink-0'>
             <div className='flex items-center gap-1'>
               <span className='text-muted-foreground text-[11px]'>
                 {t('Priority')}
@@ -396,7 +399,7 @@ function SupplierChannelRow(props: {
               </span>
               <WeightCell channel={channel} />
             </div>
-            <div className='min-w-[120px]'>
+            <div className='min-w-[96px]'>
               <BalanceCell channel={channel} />
             </div>
             <StatusBadge
@@ -733,6 +736,7 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
                     <ChannelModelsPreview
                       models={summary.uniqueModels}
                       summaryOnly
+                      onModelClick={props.onModelClick}
                     />
                     <StatusBadge
                       label={`${t('Used:')} ${usedDisplay}`}
@@ -768,6 +772,7 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
                         batchMode={props.batchMode}
                         isSelected={props.selectedIds.has(ch.id)}
                         onToggleSelect={props.onToggleSelect}
+                        onModelClick={props.onModelClick}
                         sensitiveVisible={sensitiveVisible}
                       />
                     ))}

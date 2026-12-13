@@ -748,7 +748,7 @@ function convertTtsRelayRequest(modelName, input) {
   const isTts25 = !isVoxCpm && /tts25|indextts[-_.]?2\.?5/i.test(lowerModel);
   const service = isVoxCpm ? "voxcpm" : isTts25 ? "tts25" : "tts";
 
-  const text = trimmed(rawReq.input !== undefined ? rawReq.input : rawReq.text);
+  const text = trimmed(rawReq.input != null ? rawReq.input : rawReq.text);
   if (!text) throw new Error("input is required");
   const params = { text: text };
 
@@ -793,7 +793,7 @@ function convertTtsRelayRequest(modelName, input) {
       throw new Error("max_len must be greater than or equal to min_len");
     }
 
-    const rawOutFmt = rawReq.output_format !== undefined ? rawReq.output_format : rawReq.response_format;
+    const rawOutFmt = rawReq.output_format != null ? rawReq.output_format : rawReq.response_format;
     if (rawOutFmt !== undefined && rawOutFmt !== null && rawOutFmt !== "") {
       const normFmt = trimmed(rawOutFmt).toLowerCase();
       if (normFmt !== "wav" && normFmt !== "mp3") {
@@ -830,7 +830,7 @@ function convertTtsRelayRequest(modelName, input) {
     }
     if (isTts25) {
       if (!isEmptyField(rawReq.lang)) params.lang = rawReq.lang;
-      const factor = rawReq.duration_factor !== undefined ? rawReq.duration_factor : rawReq.speed;
+      const factor = rawReq.duration_factor != null ? rawReq.duration_factor : rawReq.speed;
       if (!isEmptyField(factor)) params.duration_factor = parseStrictNumber(factor, "duration_factor");
     }
     const rawFmt = trimmed(rawReq.response_format || rawReq.output_format).toLowerCase();
@@ -1132,7 +1132,7 @@ function resolveVideoBillingDuration(req, modelName) {
     return { explicitSeconds: null, frameSeconds: null, reserveSeconds: MAX_VIDEO_SECONDS };
   }
 
-  const rawDuration = req.duration !== undefined ? req.duration : req.duration_seconds !== undefined ? req.duration_seconds : req.seconds;
+  const rawDuration = !isEmptyField(req.duration) ? req.duration : !isEmptyField(req.duration_seconds) ? req.duration_seconds : req.seconds;
   let explicitSeconds = null;
   if (!isEmptyField(rawDuration)) {
     const d = parseStrictInteger(rawDuration, "duration");
@@ -1281,7 +1281,7 @@ function buildVideoSubmit(ctx) {
 
     if (!isEmptyField(req.inference_steps)) params.inference_steps = parseStrictInteger(req.inference_steps, "inference_steps");
     else if (!isEmptyField(req.num_inference_steps)) params.inference_steps = parseStrictInteger(req.num_inference_steps, "num_inference_steps");
-    const guidanceVal = req.guidance_scale !== undefined ? req.guidance_scale : req.guidance;
+    const guidanceVal = req.guidance_scale != null ? req.guidance_scale : req.guidance;
     if (!isEmptyField(guidanceVal)) params.guidance_scale = parseStrictNumber(guidanceVal, "guidance_scale");
     if (!isEmptyField(req.seed)) params.seed = parseStrictInteger(req.seed, "seed");
     if (!isEmptyField(req.enable_deepcache)) params.enable_deepcache = parseStrictBoolean(req.enable_deepcache, "enable_deepcache");
@@ -1477,7 +1477,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   const fps = explicitFps > 0 ? explicitFps : paramFrames > 0 ? 24 : 0;
   const derived = effectiveFrames > 0 && fps > 0 ? Math.round((effectiveFrames / fps) * 100) / 100 : 0;
   const paramDuration = parseOptionalPositiveNumber(params.duration);
-  const clampedParamDuration = paramDuration <= MAX_SETTLE_VIDEO_SECONDS ? paramDuration : 0;
+  const clampedParamDuration = Math.min(paramDuration, MAX_SETTLE_VIDEO_SECONDS);
   const best = Math.max(derived, clampedParamDuration);
   if (best > 0) {
     return { seconds: Math.min(best, MAX_SETTLE_VIDEO_SECONDS) };

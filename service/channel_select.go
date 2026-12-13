@@ -447,7 +447,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				usingGroup = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			}
 			var allowed bool
-			selectGroup, allowed = matchPinnedChannelGroupModel(c, usingGroup, modelName, channel.Id)
+			selectGroup, allowed = MatchPinnedChannelGroupModel(c, usingGroup, modelName, channel.Id)
 			if !allowed {
 				return nil, "", &ChannelSelectError{
 					StatusCode: http.StatusForbidden,
@@ -543,7 +543,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	return channel, selectGroup, nil
 }
 
-func matchPinnedChannelGroupModel(c *gin.Context, usingGroup, modelName string, channelID int) (string, bool) {
+// MatchPinnedChannelGroupModel checks whether channelID is enabled and permitted
+// for usingGroup (including "auto" group expansion) and modelName.
+func MatchPinnedChannelGroupModel(c *gin.Context, usingGroup, modelName string, channelID int) (string, bool) {
 	if modelName == "" || channelID <= 0 {
 		return "", false
 	}

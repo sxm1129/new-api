@@ -49,6 +49,7 @@ function ChannelCardComponent(props: {
   row: Row<Channel>
   isSelected: boolean
   reorderEnabled?: boolean
+  onModelClick?: (modelName: string) => void
 }) {
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
@@ -187,6 +188,7 @@ function ChannelCardComponent(props: {
               models={models}
               modelMapping={channel.model_mapping}
               maxVisible={3}
+              onModelClick={props.onModelClick}
             />
           </div>
         )}

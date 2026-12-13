@@ -862,6 +862,11 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		if len(candidates) == 0 {
 			candidates = []pluginruntime.ProtocolBinding{{Plugin: pinned.Plugin, Protocol: pinned.Protocol, Operation: pinned.Operation, Model: pinned.Model}}
 		}
+		if len(candidates) > 1 {
+			if eligibleCandidates := filterEligibleTaskPluginCandidates(c, pinned.Model, candidates); len(eligibleCandidates) > 0 {
+				candidates = eligibleCandidates
+			}
+		}
 		accepted := make([]pluginruntime.ProtocolBinding, 0, len(candidates))
 		var resolved map[string]any
 		var resolvedBodyText json.RawMessage
@@ -992,6 +997,111 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		)
 		c.Next()
 	}
+}
+
+func filterEligibleTaskPluginCandidates(
+	c *gin.Context,
+	modelName string,
+	candidates []pluginruntime.ProtocolBinding,
+) []pluginruntime.ProtocolBinding {
+	if c == nil || modelName == "" || len(candidates) <= 1 {
+		return candidates
+	}
+	if !common.MemoryCacheEnabled && (model.DB == nil || !model.DB.Migrator().HasTable(&model.Ability{})) {
+		return nil
+	}
+
+	constraints := service.GetChannelConstraints(c)
+	requestPath := ""
+	if c.Request != nil && c.Request.URL != nil {
+		requestPath = c.Request.URL.Path
+	}
+	hasRequestPath := false
+	baseFilters := make([]dto.ChannelFilter, 0, len(constraints.Filters)+2)
+	for _, f := range constraints.Filters {
+		if f.Kind == dto.FilterTaskPluginIdentity {
+			continue
+		}
+		if f.Kind == dto.FilterRequestPath {
+			hasRequestPath = true
+		}
+		baseFilters = append(baseFilters, f)
+	}
+	if !hasRequestPath && requestPath != "" {
+		baseFilters = append(baseFilters, dto.ChannelFilter{
+			Kind:        dto.FilterRequestPath,
+			RequestPath: requestPath,
+		})
+	}
+
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" {
+		usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+
+	var pinnedChannel *model.Channel
+	pin, hasPin, _ := constraints.ResolvedPin()
+	if hasPin {
+		ch, err := model.CacheGetChannel(pin.ChannelId)
+		if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+			return nil
+		}
+		if constraints.HasPinSource(dto.PinSourceVolcAsset) {
+			if _, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, modelName, ch.Id); !allowed {
+				return nil
+			}
+		}
+		pinnedChannel = ch
+	}
+
+	var groups []string
+	if !hasPin {
+		if usingGroup == "auto" {
+			groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+		} else if usingGroup != "" {
+			groups = []string{usingGroup}
+		}
+		if len(groups) == 0 {
+			return nil
+		}
+	}
+
+	eligible := make([]pluginruntime.ProtocolBinding, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.Plugin == nil {
+			continue
+		}
+		channelTypes := make([]int, 0, len(candidate.Plugin.Meta.ChannelTypes))
+		for _, ct := range candidate.Plugin.Meta.ChannelTypes {
+			if ct == 0 || ct == constant.ChannelTypeTaskPlugin {
+				continue
+			}
+			channelTypes = append(channelTypes, ct)
+		}
+		candFilters := make([]dto.ChannelFilter, len(baseFilters)+1)
+		copy(candFilters, baseFilters)
+		candFilters[len(baseFilters)] = dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginIdentity,
+			TaskPluginKey:          candidate.Plugin.Meta.Key,
+			TaskPluginKeys:         []string{candidate.Plugin.Meta.Key},
+			TaskPluginChannelTypes: channelTypes,
+			RequestPath:            requestPath,
+		}
+		if hasPin {
+			if ok, _ := model.ChannelSatisfiesFilters(pinnedChannel, modelName, candFilters); ok {
+				eligible = append(eligible, candidate)
+			}
+			continue
+		}
+		for _, g := range groups {
+			chans, err := model.GetCandidateChannels(g, modelName, 0, candFilters, nil)
+			if err == nil && len(chans) > 0 {
+				eligible = append(eligible, candidate)
+				break
+			}
+		}
+	}
+	return eligible
 }
 
 // RefreshTaskPluginRequest decodes a task submission again after a request

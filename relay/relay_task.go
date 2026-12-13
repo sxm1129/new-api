@@ -82,14 +82,31 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	}
 
 	// 校验 VolcAsset 渠道锁定，防止 remix/continuation 覆盖资产所属渠道造成跨渠道泄露或状态分裂
+	volcAssetPinned := false
+	hasAnyPin := false
 	if constraints := service.GetChannelConstraints(c); constraints != nil {
+		_, hasAnyPin, _ = constraints.ResolvedPin()
 		for _, pin := range constraints.Pins {
-			if pin.Source == dto.PinSourceVolcAsset && pin.ChannelId != originTask.ChannelId {
-				return service.TaskErrorWrapperLocal(
-					fmt.Errorf("referenced asset channel (%d) conflicts with origin task channel (%d)", pin.ChannelId, originTask.ChannelId),
-					"volc_asset_channel_conflict",
-					http.StatusBadRequest,
-				)
+			if pin.Source == dto.PinSourceVolcAsset {
+				volcAssetPinned = true
+				if pin.ChannelId != originTask.ChannelId {
+					return service.TaskErrorWrapperLocal(
+						fmt.Errorf("referenced asset channel (%d) conflicts with origin task channel (%d)", pin.ChannelId, originTask.ChannelId),
+						"volc_asset_channel_conflict",
+						http.StatusBadRequest,
+					)
+				}
+			}
+		}
+		if volcAssetPinned {
+			for _, pin := range constraints.Pins {
+				if pin.Source != dto.PinSourceVolcAsset && pin.ChannelId != originTask.ChannelId {
+					return service.TaskErrorWrapperLocal(
+						fmt.Errorf("referenced asset channel (%d) conflicts with channel constraint (%d)", originTask.ChannelId, pin.ChannelId),
+						"volc_asset_channel_conflict",
+						http.StatusBadRequest,
+					)
+				}
 			}
 		}
 	}
@@ -109,18 +126,69 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		}
 	}
 
+	// 当 Distribute 因请求体未携带 model（如 /v1/videos/:video_id/remix）延后了令牌模型限制校验时，
+	// 在解析出原始任务模型后补做校验。
+	if (!hasAnyPin || volcAssetPinned) && common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+		rawLimits, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+		if !ok {
+			return service.TaskErrorWrapperLocal(
+				errors.New(i18n.T(c, i18n.MsgDistributorTokenNoModelAccess)),
+				"token_model_forbidden",
+				http.StatusForbidden,
+			)
+		}
+		tokenModelLimit, _ := rawLimits.(map[string]bool)
+		if !middleware.TokenModelLimitAllows(tokenModelLimit, info.OriginModelName) {
+			return service.TaskErrorWrapperLocal(
+				errors.New(i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": info.OriginModelName})),
+				"token_model_forbidden",
+				http.StatusForbidden,
+			)
+		}
+	}
+
 	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
 	ch, err := model.GetChannelById(originTask.ChannelId, true)
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "channel_not_found", http.StatusBadRequest)
 	}
 	if ch.Status != common.ChannelStatusEnabled {
+		if volcAssetPinned {
+			return service.TaskErrorWrapperLocal(
+				errors.New("referenced asset channel is not enabled for the requested group or model"),
+				"volc_asset_channel_forbidden",
+				http.StatusForbidden,
+			)
+		}
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
+	}
+	if volcAssetPinned {
+		usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+		if usingGroup == "" && info != nil {
+			usingGroup = info.UsingGroup
+		}
+		if usingGroup == "" {
+			usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+		}
+		if usingGroup == "" {
+			usingGroup = "default"
+		}
+		selectedGroup, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, info.OriginModelName, ch.Id)
+		if !allowed {
+			return service.TaskErrorWrapperLocal(
+				errors.New("referenced asset channel is not enabled for the requested group or model"),
+				"volc_asset_channel_forbidden",
+				http.StatusForbidden,
+			)
+		}
+		if selectedGroup != "" && info != nil && info.UsingGroup == "auto" {
+			info.UsingGroup = selectedGroup
+		}
 	}
 	info.LockedChannel = ch
 
 	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
+		key, keyIdx, newAPIError := ch.GetNextEnabledKey()
 		if newAPIError != nil {
 			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode, common.UpstreamAddresses(c)...)
 		}
@@ -135,7 +203,28 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
 		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
+		common.SetContextKey(c, constant.ContextKeyChannelName, ch.Name)
+		common.SetContextKey(c, constant.ContextKeyChannelCreateTime, ch.CreatedTime)
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, ch.GetSetting())
+		common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, ch.GetOtherSettings())
+		common.SetContextKey(c, constant.ContextKeyChannelParamOverride, ch.GetParamOverride())
+		common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, ch.GetHeaderOverride())
+		common.SetContextKey(c, constant.ContextKeyChannelAutoBan, ch.GetAutoBan())
+		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, ch.GetModelMapping())
+		common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, ch.GetStatusCodeMapping())
+		if ch.ChannelInfo.IsMultiKey {
+			common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, true)
+			common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, keyIdx)
+		} else {
+			common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, false)
+		}
+		if common.GetContextKeyString(c, constant.ContextKeyOriginalModel) == "" && info.OriginModelName != "" {
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, info.OriginModelName)
+		}
 
+		if info.ChannelMeta == nil {
+			info.ChannelMeta = &relaycommon.ChannelMeta{}
+		}
 		info.ChannelBaseUrl = ch.GetBaseURL()
 		info.ChannelId = originTask.ChannelId
 		info.ChannelType = ch.Type

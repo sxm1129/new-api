@@ -221,10 +221,30 @@ func RecordRouteSuccess(channelID int, modelName string, ttftMs float64, tps flo
 	h.lastUpdated = now
 }
 
+func releaseMismatchedPendingProbeForContext(c *gin.Context, channelID int, modelName string) {
+	if c == nil {
+		return
+	}
+	rawLease, exists := c.Get(ginKeySmartRouteProbeLease)
+	if !exists {
+		return
+	}
+	lease, ok := rawLease.(smartRouteProbeLease)
+	if !ok || lease.probeID == 0 || lease.channelID <= 0 || lease.modelName == "" {
+		return
+	}
+	if channelID <= 0 || makeRouteMetricKey(lease.channelID, lease.modelName) != makeRouteMetricKey(channelID, modelName) {
+		ReleasePendingHalfOpenProbeForContext(c)
+	}
+}
+
 // RecordRouteSuccessForContext records a successful upstream attempt for
 // (channelID, modelName) and clears any half-open probe lease stored on c.
+// If c held a pending probe lease for a different (channel, model) metric key,
+// that pending probe lease is released first so it does not leak.
 func RecordRouteSuccessForContext(c *gin.Context, channelID int, modelName string, ttftMs float64, tps float64) {
 	if c != nil {
+		releaseMismatchedPendingProbeForContext(c, channelID, modelName)
 		clearContextHalfOpenProbe(c)
 	}
 	RecordRouteSuccess(channelID, modelName, ttftMs, tps)
@@ -350,11 +370,14 @@ func releaseHalfOpenProbe(channelID int, modelName string, probeID uint64, requi
 
 // RecordRouteFailureForContext records a failed upstream attempt for (channelID, modelName)
 // scoped to the request context c. Non-penalizable client errors only release the half-open
-// probe if c itself owns the active probeID.
+// probe if c itself owns the active probeID. If c held a pending probe lease for a different
+// (channel, model) metric key, that pending probe lease is released before clearing context.
 func RecordRouteFailureForContext(c *gin.Context, channelID int, modelName string, err *types.NewAPIError) {
 	if channelID <= 0 {
+		ReleasePendingHalfOpenProbeForContext(c)
 		return
 	}
+	releaseMismatchedPendingProbeForContext(c, channelID, modelName)
 	if !isPenalizableRouteError(err) {
 		ReleaseHalfOpenProbeForContext(c, channelID, modelName)
 		return

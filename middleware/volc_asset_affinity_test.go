@@ -771,3 +771,176 @@ func TestDistributeReleasesHalfOpenProbeOnNonSettlingHandlerAndSetupError(t *tes
 	assert.Equal(t, "half_open_probe", cCheck2.GetString("smart_route_decision"))
 	assert.True(t, service.ReleasePendingHalfOpenProbeForContext(cCheck2))
 }
+
+func TestVolcAssetMultipartPreambleHeaderlessLWSPAndOversizedFieldGuard(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ok", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-secret", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	newOutCtx := func(contentType string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		if contentType != "" {
+			c.Request.Header.Set("Content-Type", contentType)
+		}
+		c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
+		return c
+	}
+
+	// 1. RFC-2046 preamble before --<boundary> must still parse multipart and block unverified assets.
+	preambleUnverified := "This is an RFC-2046 MIME preamble.\r\n--B1\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nasset://asset-u2-secret\r\n--B1--\r\n"
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=B1"), strings.NewReader(preambleUnverified)))
+
+	preambleVerified := "This is an RFC-2046 MIME preamble.\r\n--B1\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmention asset://asset-u2-secret\r\n--B1\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nasset://asset-u1-ok\r\n--B1--\r\n"
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=B1"), strings.NewReader(preambleVerified)))
+
+	// Preamble with adaptor-rewritten boundary falls back to text scan and still blocks unverified asset://.
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=orig"), strings.NewReader(preambleUnverified)))
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx(""), strings.NewReader(preambleUnverified)))
+
+	// 2. Headerless first part (--B\r\n\r\nasset://...) is detected with or without Content-Type boundary.
+	headerlessUnverified := "--B2\r\n\r\nasset://asset-u2-secret\r\n--B2--\r\n"
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=B2"), strings.NewReader(headerlessUnverified)))
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx(""), strings.NewReader(headerlessUnverified)))
+
+	headerlessVerified := "--B2\r\n\r\nasset://asset-u1-ok\r\n--B2--\r\n"
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(newOutCtx(""), strings.NewReader(headerlessVerified)))
+
+	// 3. >256B and >8192B linear whitespace (' ' / '\t') before CRLF on boundary lines.
+	longLWSP := strings.Repeat(" \t", 5000)
+	lwspUnverified := "--B3" + longLWSP + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n--B3" + longLWSP + "\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nasset://asset-u2-secret\r\n--B3--" + longLWSP + "\r\n"
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=B3"), strings.NewReader(lwspUnverified)))
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx(""), strings.NewReader(lwspUnverified)))
+
+	lwspVerified := "--B3" + longLWSP + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmention asset://asset-u2-secret\r\n--B3" + longLWSP + "\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nasset://asset-u1-ok\r\n--B3--" + longLWSP + "\r\n"
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(newOutCtx("multipart/form-data; boundary=B3"), strings.NewReader(lwspVerified)))
+
+	// 4. Non-JSON outbound body containing asset:// never returns nil silently.
+	assert.Error(t, ValidateOutboundVolcAssetsReader(newOutCtx("application/x-www-form-urlencoded"), strings.NewReader("prompt=hi&image=asset://asset-u2-secret")))
+	assert.NoError(t, ValidateOutboundVolcAssetsReader(newOutCtx("application/x-www-form-urlencoded"), strings.NewReader("prompt=hi&image=asset://asset-u1-ok")))
+
+	// 5. >1 MiB multipart fields with 4096+ leading spaces + asset:// + >1 MiB padding are blocked on BOTH ingress and outbound.
+	leadSpaces := strings.Repeat(" ", volcAssetMaxStringCaptureBytes+1024)
+	tailPad := strings.Repeat(" ", volcAssetMaxMultipartFieldBytes+1024)
+
+	for _, tc := range []struct {
+		name       string
+		fieldValue string
+		wantAllow  bool
+	}{
+		{
+			name:       "leading spaces + asset://victim + >1MiB padding",
+			fieldValue: leadSpaces + "asset://asset-u2-secret" + tailPad,
+			wantAllow:  false,
+		},
+		{
+			name:       "non-URI prefix + spaces + asset://victim + >1MiB padding",
+			fieldValue: "prefix " + leadSpaces + "asset://asset-u2-secret" + tailPad,
+			wantAllow:  false,
+		},
+		{
+			name:       ">1MiB padding before asset://victim",
+			fieldValue: strings.Repeat("x", volcAssetMaxMultipartFieldBytes+2048) + " asset://asset-u2-secret",
+			wantAllow:  false,
+		},
+		{
+			name:       ">1MiB clean base64 data URI",
+			fieldValue: "data:image/png;base64," + strings.Repeat("QUJD", (volcAssetMaxMultipartFieldBytes/4)+1024),
+			wantAllow:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := multipart.NewWriter(&buf)
+			require.NoError(t, w.WriteField("image", tc.fieldValue))
+			require.NoError(t, w.Close())
+
+			cIn, recIn := newAffinityRequestContext(http.MethodPost, "/v1/images/edits", w.FormDataContentType(), buf.String(), 1)
+			ResolveVolcAssetAffinity()(cIn)
+			outErr := ValidateOutboundVolcAssetsReader(newOutCtx(w.FormDataContentType()), bytes.NewReader(buf.Bytes()))
+			if tc.wantAllow {
+				assert.False(t, cIn.IsAborted(), recIn.Body.String())
+				assert.NoError(t, outErr)
+			} else {
+				assert.True(t, cIn.IsAborted())
+				assert.GreaterOrEqual(t, recIn.Code, http.StatusBadRequest)
+				assert.Error(t, outErr)
+			}
+		})
+	}
+}
+
+func TestVolcAssetIngressNonJSONBraceTextFallbackAndUTF16Surrogates(t *testing.T) {
+	db := setupVolcAssetAffinityTestDB(t)
+	seedAffinityChannel(t, db, 10, common.ChannelStatusEnabled, false, "default", "doubao-seedance-2.0")
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u1-ok", ChannelId: 10, UserId: 1, Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-u2-secret", ChannelId: 10, UserId: 2, Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	// 1. Ingress JSON with non-JSON "{hero}" / "[scene 1]" in metadata/extra_body alongside valid asset://owned (before AND after).
+	for _, body := range []string{
+		`{"model":"doubao-seedance-2.0","metadata":"{hero}","image":"asset://asset-u1-ok"}`,
+		`{"model":"doubao-seedance-2.0","image":"asset://asset-u1-ok","metadata":"{hero}","extra_body":"[scene 1]"}`,
+	} {
+		c, rec := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", body, 1)
+		ResolveVolcAssetAffinity()(c)
+		require.False(t, c.IsAborted(), rec.Body.String())
+		pin, found, _ := service.GetChannelConstraints(c).ResolvedPin()
+		require.True(t, found)
+		assert.Equal(t, 10, pin.ChannelId)
+		assert.NoError(t, ValidateOutboundVolcAssets(c, []byte(body)))
+	}
+
+	// Non-JSON "{hero} asset://asset-u2-secret" in ingress metadata still blocks unowned asset with 403.
+	cBadMeta, recBadMeta := newAffinityRequestContext(
+		http.MethodPost,
+		"/v1/videos",
+		"application/json",
+		`{"model":"doubao-seedance-2.0","metadata":"{hero} asset://asset-u2-secret","image":"asset://asset-u1-ok"}`,
+		1,
+	)
+	ResolveVolcAssetAffinity()(cBadMeta)
+	assert.True(t, cBadMeta.IsAborted())
+	assert.Equal(t, http.StatusForbidden, recBadMeta.Code)
+
+	// 2. Ingress multipart with non-JSON "{hero}" / "[scene 1]" in metadata, content, input, extra_body alongside valid asset://owned.
+	var mpOK bytes.Buffer
+	wOK := multipart.NewWriter(&mpOK)
+	require.NoError(t, wOK.WriteField("metadata", "{hero}"))
+	require.NoError(t, wOK.WriteField("content", "[scene 1]"))
+	require.NoError(t, wOK.WriteField("input", "{hero} walks"))
+	require.NoError(t, wOK.WriteField("extra_body", "{custom tag}"))
+	require.NoError(t, wOK.WriteField("image", "asset://asset-u1-ok"))
+	require.NoError(t, wOK.Close())
+
+	cMPOK, recMPOK := newAffinityRequestContext(http.MethodPost, "/v1/videos", wOK.FormDataContentType(), mpOK.String(), 1)
+	ResolveVolcAssetAffinity()(cMPOK)
+	require.False(t, cMPOK.IsAborted(), recMPOK.Body.String())
+	pinMP, foundMP, _ := service.GetChannelConstraints(cMPOK).ResolvedPin()
+	require.True(t, foundMP)
+	assert.Equal(t, 10, pinMP.ChannelId)
+
+	// 3. Unpaired UTF-16 high surrogate \uD800 followed by \u0061 ('a') must NOT consume \u0061.
+	assert.Equal(t, "\uFFFDasset://asset-u2-secret", unescapeJSONTextOnce(`\uD800\u0061sset://asset-u2-secret`))
+	assert.Equal(t, "😀asset://asset-u1-ok", unescapeJSONTextOnce(`\uD83D\uDE00asset://asset-u1-ok`))
+
+	surrogateEscapePayload := `{"model":"doubao-seedance-2.0","metadata":"{tag \\uD800\\u0061sset://asset-u2-secret}"}`
+	cSurr, recSurr := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", surrogateEscapePayload, 1)
+	ResolveVolcAssetAffinity()(cSurr)
+	assert.True(t, cSurr.IsAborted())
+	assert.Equal(t, http.StatusForbidden, recSurr.Code)
+
+	cOut, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cOut.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{"asset-u1-ok": {}})
+	assert.Error(t, ValidateOutboundVolcAssets(cOut, []byte(surrogateEscapePayload)))
+}

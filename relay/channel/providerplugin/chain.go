@@ -377,9 +377,9 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
 			return nil, err
 		}
-	}
-	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
-		return nil, fmt.Errorf("sign request failed: %w", err)
+		if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
 	}
 	var resp *http.Response
 	if crossOrigin {
@@ -491,7 +491,7 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		converter := a.newStreamConverter(c, info, state, resp.Body, nil)
 		converter.source = converter.streamSource(resp)
 		response, err := converter.respond(c, resp.Header)
-		return stepOutcome{response: response}, err
+		return stepOutcome{response: response, tools: converter.tools}, err
 	}
 	header := resp.Header.Clone()
 	header.Del("Content-Length")
@@ -584,7 +584,11 @@ func (a *Adaptor) openWebSocket(c *gin.Context, info *relaycommon.RelayInfo, con
 			return nil, types.NewError(fmt.Errorf("upstream WebSocket write failed: %w", err), types.ErrorCodeDoRequestFailed)
 		}
 	}
-	return converter.respond(c, http.Header{})
+	response, err := converter.respond(c, http.Header{})
+	if err == nil {
+		a.addTools(converter.tools)
+	}
+	return response, err
 }
 
 // dialWebSocket opens the upstream session of request.
@@ -642,9 +646,9 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		for name, value := range overrides {
 			header.Set(name, value)
 		}
-	}
-	if err = a.sign(c.Request.Context(), info, http.MethodGet, target, header); err != nil {
-		return nil, fmt.Errorf("sign request failed: %w", err)
+		if err = a.sign(c.Request.Context(), info, http.MethodGet, target, header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
 	}
 	if crossOrigin {
 		if err := service.ValidateSSRFProtectedFetchURL(httpOriginCheckURL(target.String())); err != nil {

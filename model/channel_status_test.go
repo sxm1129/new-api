@@ -400,3 +400,164 @@ func TestAutoDisableOfAScheduledPluginKeyBumpsChannelsOnFollowers(t *testing.T) 
 		})
 	}
 }
+
+func TestMultiKeyUpdateChannelStatusIdempotencyConcurrencyAndCascadeDelete(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, DB.AutoMigrate(&VolcAssetCredential{}, &VolcAssetBinding{}))
+
+	for _, cacheEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%t", cacheEnabled), func(t *testing.T) {
+			common.MemoryCacheEnabled = cacheEnabled
+			channel := Channel{
+				Name:   "multi-key-idempotent",
+				Key:    "key-0\nkey-1\nkey-2",
+				Status: common.ChannelStatusEnabled,
+				Models: "gpt-4o",
+				Group:  "default",
+				ChannelInfo: ChannelInfo{
+					IsMultiKey:   true,
+					MultiKeySize: 3,
+					MultiKeyMode: constant.MultiKeyModePolling,
+				},
+			}
+			require.NoError(t, channel.Insert())
+			InitChannelCache()
+
+			// 1. Disabling key-0 once returns true; repeating with same status returns false.
+			require.True(t, UpdateChannelStatus(channel.Id, "key-0", common.ChannelStatusAutoDisabled, "quota 0"))
+			assert.False(t, UpdateChannelStatus(channel.Id, "key-0", common.ChannelStatusAutoDisabled, "duplicate quota 0"))
+
+			// 2. Enabling an already-enabled key-1 returns false.
+			assert.False(t, UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusEnabled, ""))
+
+			// 3. Disabling remaining keys transitions channel to AutoDisabled; repeating returns false.
+			require.True(t, UpdateChannelStatus(channel.Id, "key-1", common.ChannelStatusAutoDisabled, "quota 1"))
+			require.True(t, UpdateChannelStatus(channel.Id, "key-2", common.ChannelStatusAutoDisabled, "quota 2"))
+			assert.False(t, UpdateChannelStatus(channel.Id, "key-2", common.ChannelStatusAutoDisabled, "duplicate quota 2"))
+
+			stored, err := GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, stored.Status)
+			assert.Len(t, stored.ChannelInfo.MultiKeyStatusList, 3)
+
+			// 4. Re-enabling key-0 restores channel to Enabled once; repeating returns false.
+			require.True(t, UpdateChannelStatus(channel.Id, "key-0", common.ChannelStatusEnabled, ""))
+			assert.False(t, UpdateChannelStatus(channel.Id, "key-0", common.ChannelStatusEnabled, ""))
+
+			stored, err = GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+			assert.NotContains(t, stored.ChannelInfo.MultiKeyStatusList, 0)
+			assert.NotContains(t, stored.ChannelInfo.MultiKeyDisabledReason, 0)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[1])
+			assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[2])
+		})
+	}
+
+	// 5. Concurrent multi-key disables across goroutines never lose updates.
+	common.MemoryCacheEnabled = true
+	concChannel := Channel{
+		Name:   "multi-key-concurrent",
+		Key:    "ck-0\nck-1\nck-2\nck-3",
+		Status: common.ChannelStatusEnabled,
+		Models: "gpt-4o",
+		Group:  "default",
+		ChannelInfo: ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 4,
+			MultiKeyMode: constant.MultiKeyModePolling,
+		},
+	}
+	require.NoError(t, concChannel.Insert())
+	InitChannelCache()
+
+	doneCh := make(chan bool, 4)
+	for idx := range 4 {
+		key := fmt.Sprintf("ck-%d", idx)
+		go func() {
+			doneCh <- UpdateChannelStatus(concChannel.Id, key, common.ChannelStatusAutoDisabled, "concurrent fail")
+		}()
+	}
+	changedCount := 0
+	for range 4 {
+		if <-doneCh {
+			changedCount++
+		}
+	}
+	assert.Equal(t, 4, changedCount)
+	storedConc, err := GetChannelById(concChannel.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, storedConc.Status)
+	assert.Len(t, storedConc.ChannelInfo.MultiKeyStatusList, 4)
+
+	// 6. MemoryCacheEnabled=false bypasses volcAssetCredChannelIDs cache so out-of-band DB writes are immediately visible.
+	common.MemoryCacheEnabled = true
+	InvalidateVolcAssetCredentialCache()
+	hasBefore, err := HasVolcAssetCredentialForChannel(concChannel.Id)
+	require.NoError(t, err)
+	assert.False(t, hasBefore)
+
+	// Simulate an out-of-band credential row inserted by another replica without invalidating local cache.
+	require.NoError(t, DB.Create(&VolcAssetCredential{
+		ChannelId:   concChannel.Id,
+		BaseURL:     "https://ark.cn-beijing.volcengineapi.com",
+		AccessKeyID: "AK-direct",
+		SecretKey:   "SK-direct",
+	}).Error)
+	common.MemoryCacheEnabled = false
+	hasDirect, err := HasVolcAssetCredentialForChannel(concChannel.Id)
+	require.NoError(t, err)
+	assert.True(t, hasDirect)
+
+	// 7. DeleteDisabledChannel and DeleteChannelByStatus cascade-clean VolcAssetCredential & VolcAssetBinding.
+	enabledKeep := Channel{Name: "keep-enabled", Key: "k", Status: common.ChannelStatusEnabled, Models: "m", Group: "default"}
+	disabledAuto := Channel{Name: "del-auto", Key: "k", Status: common.ChannelStatusAutoDisabled, Models: "m", Group: "default"}
+	disabledByStatus := Channel{Name: "del-status-99", Key: "k", Status: 99, Models: "m", Group: "default"}
+	require.NoError(t, enabledKeep.Insert())
+	require.NoError(t, disabledAuto.Insert())
+	require.NoError(t, disabledByStatus.Insert())
+
+	for _, chID := range []int{enabledKeep.Id, disabledAuto.Id, disabledByStatus.Id} {
+		_, err := UpsertVolcAssetCredential(&VolcAssetCredential{
+			ChannelId:   chID,
+			BaseURL:     "https://ark.cn-beijing.volcengineapi.com",
+			AccessKeyID: fmt.Sprintf("AK-%d", chID),
+			SecretKey:   fmt.Sprintf("SK-%d", chID),
+		})
+		require.NoError(t, err)
+		_, err = CreateVolcAssetBinding(&VolcAssetBinding{
+			ResourceType: VolcAssetResourceTypeAsset,
+			ResourceId:   fmt.Sprintf("asset-cascade-%d", chID),
+			ChannelId:    chID,
+			UserId:       1,
+			Status:       "Active",
+		})
+		require.NoError(t, err)
+	}
+
+	delDisabledCount, err := DeleteDisabledChannel()
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, delDisabledCount, int64(2)) // concChannel + disabledAuto
+	hasAutoCred, err := HasVolcAssetCredentialForChannel(disabledAuto.Id)
+	require.NoError(t, err)
+	assert.False(t, hasAutoCred)
+	_, err = GetVolcAssetBinding(VolcAssetResourceTypeAsset, fmt.Sprintf("asset-cascade-%d", disabledAuto.Id))
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	delStatusCount, err := DeleteChannelByStatus(99)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), delStatusCount)
+	has99Cred, err := HasVolcAssetCredentialForChannel(disabledByStatus.Id)
+	require.NoError(t, err)
+	assert.False(t, has99Cred)
+	_, err = GetVolcAssetBinding(VolcAssetResourceTypeAsset, fmt.Sprintf("asset-cascade-%d", disabledByStatus.Id))
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	// Surviving enabled channel keeps its credential & binding.
+	hasKeepCred, err := HasVolcAssetCredentialForChannel(enabledKeep.Id)
+	require.NoError(t, err)
+	assert.True(t, hasKeepCred)
+	keepBind, err := GetVolcAssetBinding(VolcAssetResourceTypeAsset, fmt.Sprintf("asset-cascade-%d", enabledKeep.Id))
+	require.NoError(t, err)
+	assert.Equal(t, enabledKeep.Id, keepBind.ChannelId)
+}

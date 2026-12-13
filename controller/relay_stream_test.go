@@ -358,7 +358,7 @@ func TestRelayMidStreamErrorDoesNotPolluteRouteHealth(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.Channel{}, &model.Token{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.UserSubscription{}, &model.Channel{}, &model.Token{}, &model.Log{}, &model.VolcAssetCredential{}))
 	model.DB, model.LOG_DB = database, database
 	common.RedisEnabled = false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)

@@ -355,6 +355,21 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
 const MAX_INLINE_BALANCE_CHARS = 8
 const SENSITIVE_MASK = '••••'
 
+export const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
+
+export function syncChannelStatusFilterStorage(status?: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (status === 'enabled' || status === 'disabled') {
+      window.localStorage.setItem(CHANNELS_STATUS_FILTER_STORAGE_KEY, status)
+    } else {
+      window.localStorage.removeItem(CHANNELS_STATUS_FILTER_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
 /**
  * Balance cell component with click to update
  */
@@ -683,11 +698,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    onModelClick?: (modelName: string) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const onModelClick = options.onModelClick
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -1167,6 +1184,7 @@ export function useChannelsColumns(
               models={modelArray}
               modelMapping={row.original.model_mapping}
               maxVisible={3}
+              onModelClick={onModelClick}
             />
           )
         },
@@ -1364,6 +1382,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [enableSelection, onModelClick, t, locale, sensitiveVisible]
   )
 }

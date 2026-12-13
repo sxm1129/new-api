@@ -197,11 +197,42 @@ func ValidateOutboundVolcAssetsReader(c *gin.Context, r io.Reader) error {
 		}
 	} else {
 		boundary, stream := detectOutboundMultipartStream(c, br)
-		if boundary == "" {
-			return nil
-		}
-		if err := scanOutboundMultipart(stream, boundary, &collector); err != nil {
-			return fmt.Errorf("failed to scan outbound multipart body for asset references: %w", err)
+		var fallback volcAssetStreamTextScanner
+		fallback.collector.maxCount = maxVolcAssetIDsPerRequest
+		if boundary != "" {
+			normStream := newMultipartBoundaryLWSPReader(stream, boundary)
+			teedStream := io.TeeReader(normStream, &fallback)
+			partsRead, mpErr := scanOutboundMultipart(teedStream, boundary, &collector)
+			if mpErr != nil || partsRead == 0 {
+				if mpErr != nil && isVolcAssetHardLimitError(mpErr) {
+					return fmt.Errorf("failed to scan outbound multipart body for asset references: %w", mpErr)
+				}
+				if _, drainErr := io.Copy(io.Discard, teedStream); drainErr != nil {
+					return fmt.Errorf("failed to inspect outbound body for asset references: %w", drainErr)
+				}
+				if fbErr := fallback.finish(); fbErr != nil {
+					return fmt.Errorf("failed to scan outbound body for asset references: %w", fbErr)
+				}
+				for _, id := range fallback.collector.ids {
+					collector.add(id)
+					if collector.overflow {
+						return errVolcAssetTooManyIDs
+					}
+				}
+			}
+		} else {
+			if _, copyErr := io.Copy(&fallback, stream); copyErr != nil {
+				return fmt.Errorf("failed to inspect outbound body for asset references: %w", copyErr)
+			}
+			if fbErr := fallback.finish(); fbErr != nil {
+				return fmt.Errorf("failed to scan outbound body for asset references: %w", fbErr)
+			}
+			for _, id := range fallback.collector.ids {
+				collector.add(id)
+				if collector.overflow {
+					return errVolcAssetTooManyIDs
+				}
+			}
 		}
 		if collector.overflow {
 			return errVolcAssetTooManyIDs
@@ -258,23 +289,86 @@ func fallbackMultipartBoundary(c *gin.Context) string {
 	return boundary
 }
 
+func readFirstMultipartCandidateLine(br *bufio.Reader) (rawToken string, hasNewline bool, replayed []byte, ok bool) {
+	const maxTokenLineBytes = 256
+	var tokenBuf [maxTokenLineBytes]byte
+	tokenLen := 0
+	sawLWSP := false
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if tokenLen == 0 {
+					return "", false, nil, false
+				}
+				replayed = append(replayed, tokenBuf[:tokenLen]...)
+				if sawLWSP {
+					replayed = append(replayed, ' ')
+				}
+				tok, hasDash := strings.CutPrefix(string(tokenBuf[:tokenLen]), "--")
+				return tok, false, replayed, hasDash
+			}
+			replayed = append(replayed, tokenBuf[:tokenLen]...)
+			return "", false, replayed, false
+		}
+		if b == '\n' {
+			hasCR := false
+			if tokenLen > 0 && tokenBuf[tokenLen-1] == '\r' {
+				tokenLen--
+				hasCR = true
+			}
+			replayed = append(replayed, tokenBuf[:tokenLen]...)
+			if sawLWSP {
+				replayed = append(replayed, ' ')
+			}
+			if hasCR {
+				replayed = append(replayed, '\r')
+			}
+			replayed = append(replayed, '\n')
+			tok, hasDash := strings.CutPrefix(string(tokenBuf[:tokenLen]), "--")
+			return tok, true, replayed, hasDash
+		}
+		if b == '\r' {
+			peek, pErr := br.Peek(1)
+			if pErr == nil && len(peek) == 1 && peek[0] == '\n' {
+				_, _ = br.ReadByte()
+				replayed = append(replayed, tokenBuf[:tokenLen]...)
+				if sawLWSP {
+					replayed = append(replayed, ' ')
+				}
+				replayed = append(replayed, '\r', '\n')
+				tok, hasDash := strings.CutPrefix(string(tokenBuf[:tokenLen]), "--")
+				return tok, true, replayed, hasDash
+			}
+		}
+		if b == ' ' || b == '\t' {
+			sawLWSP = true
+			continue
+		}
+		if sawLWSP || tokenLen >= maxTokenLineBytes {
+			// Non-LWSP byte after LWSP or overly long token: not a valid boundary line.
+			replayed = append(replayed, tokenBuf[:tokenLen]...)
+			if sawLWSP {
+				replayed = append(replayed, ' ')
+			}
+			replayed = append(replayed, b)
+			return "", false, replayed, false
+		}
+		tokenBuf[tokenLen] = b
+		tokenLen++
+	}
+}
+
 func detectOutboundMultipartStream(c *gin.Context, br *bufio.Reader) (string, io.Reader) {
+	hdrBoundary := fallbackMultipartBoundary(c)
 	peek2, err := br.Peek(2)
 	if err != nil || len(peek2) < 2 || peek2[0] != '-' || peek2[1] != '-' {
-		return "", br
+		return hdrBoundary, br
 	}
-	line, readErr := br.ReadSlice('\n')
-	lineCopy := append([]byte(nil), line...)
-	stream := io.MultiReader(bytes.NewReader(lineCopy), br)
-	if (readErr != nil && !errors.Is(readErr, io.EOF)) || len(lineCopy) > 256 {
-		return "", stream
-	}
-
-	hasNewline := readErr == nil
-	trimmed := strings.TrimRight(strings.TrimRight(string(lineCopy), "\r\n"), " \t")
-	rawToken, ok := strings.CutPrefix(trimmed, "--")
+	rawToken, hasNewline, replayed, ok := readFirstMultipartCandidateLine(br)
+	stream := io.MultiReader(bytes.NewReader(replayed), br)
 	if !ok {
-		return "", stream
+		return hdrBoundary, stream
 	}
 
 	var peekNext []byte
@@ -287,7 +381,7 @@ func detectOutboundMultipartStream(c *gin.Context, br *bufio.Reader) (string, io
 
 	// 1. Prefer the request's declared multipart boundary when the outbound
 	// stream begins with "--<hdrBoundary>" followed by CRLF/LF or closing "--".
-	if hdrBoundary := fallbackMultipartBoundary(c); hdrBoundary != "" {
+	if hdrBoundary != "" {
 		if (rawToken == hdrBoundary && hasNewline) || (rawToken == hdrBoundary+"--" && !hasMoreNonWS) {
 			return hdrBoundary, stream
 		}
@@ -300,24 +394,32 @@ func detectOutboundMultipartStream(c *gin.Context, br *bufio.Reader) (string, io
 		if boundary, closed := strings.CutSuffix(rawToken, "--"); closed && isValidMultipartBoundaryToken(boundary) {
 			return boundary, stream
 		}
-		return "", stream
+		return hdrBoundary, stream
 	}
 
 	if !isValidMultipartBoundaryToken(rawToken) {
-		return "", stream
+		return hdrBoundary, stream
 	}
 	if looksLikeMultipartPartStart(peekNext, rawToken) {
 		return rawToken, stream
 	}
-	return "", stream
+	return hdrBoundary, stream
 }
 
 func looksLikeMultipartPartStart(peekNext []byte, boundary string) bool {
 	if len(peekNext) == 0 {
 		return false
 	}
+	// RFC 2046 allows a multipart part with an empty header section
+	// ("--<boundary>\r\n\r\n<body>" or "--<boundary>\n\n<body>").
+	if peekNext[0] == '\n' || (len(peekNext) >= 2 && peekNext[0] == '\r' && peekNext[1] == '\n') {
+		return true
+	}
 	if bytes.HasPrefix(peekNext, []byte("--"+boundary)) {
 		rest := peekNext[len(boundary)+2:]
+		for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+			rest = rest[1:]
+		}
 		if len(rest) == 0 || rest[0] == '\r' || rest[0] == '\n' ||
 			(len(rest) >= 2 && rest[0] == '-' && rest[1] == '-') {
 			return true
@@ -343,6 +445,138 @@ func looksLikeMultipartPartStart(peekNext []byte, boundary string) bool {
 		}
 	}
 	return true
+}
+
+// multipartBoundaryLWSPReader strips arbitrary RFC-2046 linear whitespace
+// (' ' / '\t') trailing "--<boundary>" or "--<boundary>--" lines before CRLF/LF/EOF
+// so Go's mime/multipart reader (4096-byte internal line buffer) never fails on
+// long whitespace-padded boundary lines, while passing part headers and binary
+// payloads through untouched.
+type multipartBoundaryLWSPReader struct {
+	br          *bufio.Reader
+	prefix      []byte
+	out         bytes.Buffer
+	atLineStart bool
+	eof         bool
+}
+
+func newMultipartBoundaryLWSPReader(r io.Reader, boundary string) io.Reader {
+	return &multipartBoundaryLWSPReader{
+		br:          bufio.NewReaderSize(r, 8192),
+		prefix:      []byte("--" + boundary),
+		atLineStart: true,
+	}
+}
+
+func (m *multipartBoundaryLWSPReader) Read(p []byte) (int, error) {
+	for m.out.Len() == 0 {
+		if m.eof {
+			return 0, io.EOF
+		}
+		if err := m.fillNext(); err != nil {
+			if errors.Is(err, io.EOF) {
+				m.eof = true
+				if m.out.Len() > 0 {
+					break
+				}
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+	}
+	return m.out.Read(p)
+}
+
+func (m *multipartBoundaryLWSPReader) fillNext() error {
+	if m.atLineStart {
+		peek, err := m.br.Peek(len(m.prefix))
+		if len(peek) == len(m.prefix) && bytes.Equal(peek, m.prefix) {
+			_, _ = m.br.Discard(len(m.prefix))
+			hasClosing := false
+			if closePeek, cErr := m.br.Peek(2); len(closePeek) == 2 && closePeek[0] == '-' && closePeek[1] == '-' {
+				_ = cErr
+				_, _ = m.br.Discard(2)
+				hasClosing = true
+			}
+			const maxPreservedLWSP = 256
+			var lwspSample [maxPreservedLWSP]byte
+			lwspLen := 0
+			for {
+				b, bErr := m.br.ReadByte()
+				if bErr != nil {
+					if errors.Is(bErr, io.EOF) {
+						m.out.Write(m.prefix)
+						if hasClosing {
+							m.out.WriteString("--")
+						}
+						m.eof = true
+						return nil
+					}
+					return bErr
+				}
+				if b == ' ' || b == '\t' {
+					if lwspLen < maxPreservedLWSP {
+						lwspSample[lwspLen] = b
+						lwspLen++
+					}
+					continue
+				}
+				if b == '\n' {
+					m.out.Write(m.prefix)
+					if hasClosing {
+						m.out.WriteString("--")
+					}
+					m.out.WriteByte('\n')
+					m.atLineStart = true
+					return nil
+				}
+				if b == '\r' {
+					nextPeek, nErr := m.br.Peek(1)
+					if nErr == nil && len(nextPeek) == 1 && nextPeek[0] == '\n' {
+						_, _ = m.br.ReadByte()
+						m.out.Write(m.prefix)
+						if hasClosing {
+							m.out.WriteString("--")
+						}
+						m.out.WriteString("\r\n")
+						m.atLineStart = true
+						return nil
+					}
+				}
+				// Not actually a boundary line; emit prefix + sampled LWSP + byte.
+				m.out.Write(m.prefix)
+				if hasClosing {
+					m.out.WriteString("--")
+				}
+				m.out.Write(lwspSample[:lwspLen])
+				m.out.WriteByte(b)
+				m.atLineStart = b == '\n'
+				return nil
+			}
+		} else if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
+			return err
+		}
+	}
+
+	slice, err := m.br.ReadSlice('\n')
+	if len(slice) > 0 {
+		m.out.Write(slice)
+	}
+	if err == nil {
+		m.atLineStart = true
+		return nil
+	}
+	if errors.Is(err, bufio.ErrBufferFull) {
+		m.atLineStart = false
+		return nil
+	}
+	if errors.Is(err, io.EOF) {
+		m.eof = true
+		if len(slice) > 0 {
+			return nil
+		}
+	}
+	return err
 }
 
 func isVolcAssetHardLimitError(err error) bool {
@@ -374,6 +608,14 @@ func parseHex4Bytes(s string) (rune, bool) {
 	return val, true
 }
 
+func isUTF16HighSurrogate(r rune) bool {
+	return 0xD800 <= r && r <= 0xDBFF
+}
+
+func isUTF16LowSurrogate(r rune) bool {
+	return 0xDC00 <= r && r <= 0xDFFF
+}
+
 func unescapeJSONTextOnce(raw string) string {
 	if !strings.ContainsRune(raw, '\\') {
 		return raw
@@ -395,11 +637,16 @@ func unescapeJSONTextOnce(raw string) string {
 				if r1, ok := parseHex4Bytes(raw[i+2:]); ok {
 					decoded := r1
 					step := 6
-					if utf16.IsSurrogate(r1) && i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
-						if r2, ok2 := parseHex4Bytes(raw[i+8:]); ok2 {
-							decoded = utf16.DecodeRune(r1, r2)
-							step = 12
+					if isUTF16HighSurrogate(r1) {
+						decoded = utf8.RuneError
+						if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+							if r2, ok2 := parseHex4Bytes(raw[i+8:]); ok2 && isUTF16LowSurrogate(r2) {
+								decoded = utf16.DecodeRune(r1, r2)
+								step = 12
+							}
 						}
+					} else if isUTF16LowSurrogate(r1) {
+						decoded = utf8.RuneError
 					}
 					b.WriteRune(decoded)
 					i += step
@@ -479,16 +726,207 @@ func scanTextFallbackForVolcAssets(raw string, collector *assetIDCollector) erro
 	return nil
 }
 
-func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDCollector) error {
+// volcAssetStreamTextScanner scans an arbitrarily large byte stream in O(1)
+// memory using a rolling overlap window so asset:// references (including
+// JSON-escaped \uXXXX / \/ variants) split across chunk boundaries are caught.
+type volcAssetStreamTextScanner struct {
+	buf       []byte
+	collector assetIDCollector
+	err       error
+}
+
+func (w *volcAssetStreamTextScanner) Write(p []byte) (int, error) {
+	if w.err != nil || len(p) == 0 {
+		return len(p), nil
+	}
+	if w.collector.maxCount == 0 {
+		w.collector.maxCount = maxVolcAssetIDsPerRequest
+	}
+	w.buf = append(w.buf, p...)
+	const flushThreshold = 32 << 10
+	for len(w.buf) >= flushThreshold {
+		// Avoid cutting right inside a trailing \uXXXX\uXXXX escape sequence.
+		safeCut := len(w.buf)
+		limit := max(0, len(w.buf)-16)
+		for idx := len(w.buf) - 1; idx >= limit; idx-- {
+			if w.buf[idx] == '\\' {
+				safeCut = idx
+				break
+			}
+		}
+		if safeCut == 0 {
+			safeCut = len(w.buf)
+		}
+		keepFrom, scanErr := scanTextWindowForVolcAssets(string(w.buf[:safeCut]), false, &w.collector)
+		if scanErr != nil {
+			w.err = scanErr
+			w.buf = w.buf[:0]
+			return len(p), nil
+		}
+		if keepFrom <= 0 {
+			break
+		}
+		copy(w.buf, w.buf[keepFrom:])
+		w.buf = w.buf[:len(w.buf)-keepFrom]
+	}
+	return len(p), nil
+}
+
+func (w *volcAssetStreamTextScanner) finish() error {
+	if w.err != nil {
+		return w.err
+	}
+	if len(w.buf) > 0 {
+		if _, err := scanTextWindowForVolcAssets(string(w.buf), true, &w.collector); err != nil {
+			w.err = err
+		}
+		w.buf = nil
+	}
+	if w.err == nil && w.collector.overflow {
+		w.err = errVolcAssetTooManyIDs
+	}
+	return w.err
+}
+
+func scanTextWindowForVolcAssets(raw string, final bool, collector *assetIDCollector) (int, error) {
+	decoded := unescapeJSONTextOnce(raw)
+	if decoded != raw {
+		decoded = unescapeJSONTextOnce(decoded)
+	}
+	offset := 0
+	for offset < len(decoded) {
+		rel := indexASCIIFold(decoded[offset:], volcAssetPrefix)
+		if rel < 0 {
+			break
+		}
+		start := offset + rel + len(volcAssetPrefix)
+		for start < len(decoded) && (decoded[start] == ' ' || decoded[start] == '\t') {
+			start++
+		}
+		end := start
+		for end < len(decoded) {
+			ch := decoded[end]
+			if ch <= 0x20 || ch == '"' || ch == '\'' || ch == ',' || ch == '}' || ch == ']' || ch == '\\' || ch == ')' || ch == '>' {
+				break
+			}
+			end++
+		}
+		if !final && end == len(decoded) {
+			if end-start > volcAssetMaxStringCaptureBytes {
+				return 0, errVolcAssetURITooLong
+			}
+			// An asset:// token extends to the window boundary; retain the tail
+			// wide enough to cover even escaped representations in the next window.
+			const maxInFlightTailBytes = 28 << 10
+			return max(0, len(raw)-maxInFlightTailBytes), nil
+		}
+		id := strings.TrimSpace(decoded[start:end])
+		if id == "" {
+			return 0, errors.New("malformed asset:// reference in text field")
+		}
+		if len(id) > volcAssetMaxStringCaptureBytes {
+			return 0, errVolcAssetURITooLong
+		}
+		collector.add(id)
+		if collector.overflow {
+			return 0, errVolcAssetTooManyIDs
+		}
+		offset = max(end, offset+rel+len(volcAssetPrefix))
+	}
+	if final {
+		return len(raw), nil
+	}
+	const prefixOverlapBytes = 128
+	return max(0, len(raw)-prefixOverlapBytes), nil
+}
+
+func scanOversizedMultipartField(initialData []byte, restPart io.Reader, collector *assetIDCollector) error {
+	var scanner volcAssetStreamTextScanner
+	scanner.collector.maxCount = maxVolcAssetIDsPerRequest
+
+	trimmedInitial := bytes.TrimLeft(initialData, " \t\r\n")
+	var nonWSPrefix []byte
+	if len(trimmedInitial) > 0 {
+		take := min(len(trimmedInitial), volcAssetMaxStringCaptureBytes+16)
+		nonWSPrefix = append(nonWSPrefix, trimmedInitial[:take]...)
+	}
+	_, _ = scanner.Write(initialData)
+	if scanner.err != nil {
+		return scanner.err
+	}
+
+	var chunk [8192]byte
+	for {
+		n, err := restPart.Read(chunk[:])
+		if n > 0 {
+			slice := chunk[:n]
+			if len(nonWSPrefix) == 0 {
+				trimmedChunk := bytes.TrimLeft(slice, " \t\r\n")
+				if len(trimmedChunk) > 0 {
+					take := min(len(trimmedChunk), volcAssetMaxStringCaptureBytes+16)
+					nonWSPrefix = append(nonWSPrefix, trimmedChunk[:take]...)
+				}
+			} else if len(nonWSPrefix) < volcAssetMaxStringCaptureBytes+16 {
+				need := (volcAssetMaxStringCaptureBytes + 16) - len(nonWSPrefix)
+				take := min(len(slice), need)
+				nonWSPrefix = append(nonWSPrefix, slice[:take]...)
+			}
+			if len(nonWSPrefix) >= len(volcAssetPrefix) {
+				prefixStr := string(nonWSPrefix)
+				if hasVolcAssetPrefix(prefixStr) {
+					return errVolcAssetURITooLong
+				}
+				if strings.HasPrefix(prefixStr, "{") || strings.HasPrefix(prefixStr, "[") {
+					return errVolcAssetMetadataTooLarge
+				}
+			}
+			_, _ = scanner.Write(slice)
+			if scanner.err != nil {
+				return scanner.err
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+	}
+
+	if len(nonWSPrefix) > 0 {
+		prefixStr := string(nonWSPrefix)
+		if hasVolcAssetPrefix(prefixStr) {
+			return errVolcAssetURITooLong
+		}
+		if strings.HasPrefix(prefixStr, "{") || strings.HasPrefix(prefixStr, "[") {
+			return errVolcAssetMetadataTooLarge
+		}
+	}
+
+	if err := scanner.finish(); err != nil {
+		return err
+	}
+	for _, id := range scanner.collector.ids {
+		collector.add(id)
+		if collector.overflow {
+			return errVolcAssetTooManyIDs
+		}
+	}
+	return nil
+}
+
+func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDCollector) (int, error) {
 	mr := multipart.NewReader(r, boundary)
+	partsRead := 0
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
-			return nil
+			return partsRead, nil
 		}
 		if err != nil {
-			return err
+			return partsRead, err
 		}
+		partsRead++
 		// Skip binary file uploads without buffering them into memory.
 		if part.FileName() != "" {
 			_ = part.Close()
@@ -500,21 +938,19 @@ func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDColle
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(part, volcAssetMaxMultipartFieldBytes+1))
-		_ = part.Close()
 		if readErr != nil {
-			return readErr
+			_ = part.Close()
+			return partsRead, readErr
 		}
 		if len(data) > volcAssetMaxMultipartFieldBytes {
-			prefix := string(data[:min(len(data), volcAssetMaxStringCaptureBytes)])
-			if hasVolcAssetPrefix(prefix) {
-				return errVolcAssetURITooLong
-			}
-			trimmedPrefix := strings.TrimSpace(prefix)
-			if strings.HasPrefix(trimmedPrefix, "{") || strings.HasPrefix(trimmedPrefix, "[") {
-				return errVolcAssetMetadataTooLarge
+			overErr := scanOversizedMultipartField(data, part, collector)
+			_ = part.Close()
+			if overErr != nil {
+				return partsRead, overErr
 			}
 			continue
 		}
+		_ = part.Close()
 		trimmed := strings.TrimSpace(string(data))
 		if trimmed == "" {
 			continue
@@ -523,33 +959,33 @@ func scanOutboundMultipart(r io.Reader, boundary string, collector *assetIDColle
 			nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(trimmed), 0)
 			if parseErr != nil {
 				if isVolcAssetHardLimitError(parseErr) {
-					return parseErr
+					return partsRead, parseErr
 				}
 				for _, id := range nested {
 					collector.add(id)
 					if collector.overflow {
-						return errVolcAssetTooManyIDs
+						return partsRead, errVolcAssetTooManyIDs
 					}
 				}
 				if fallbackErr := scanTextFallbackForVolcAssets(trimmed, collector); fallbackErr != nil {
-					return fallbackErr
+					return partsRead, fallbackErr
 				}
 				continue
 			}
 			for _, id := range nested {
 				collector.add(id)
 				if collector.overflow {
-					return errVolcAssetTooManyIDs
+					return partsRead, errVolcAssetTooManyIDs
 				}
 			}
 			continue
 		}
 		if len(trimmed) > volcAssetMaxStringCaptureBytes && hasVolcAssetPrefix(trimmed) {
-			return errVolcAssetURITooLong
+			return partsRead, errVolcAssetURITooLong
 		}
 		collector.addURI(trimmed)
 		if collector.overflow {
-			return errVolcAssetTooManyIDs
+			return partsRead, errVolcAssetTooManyIDs
 		}
 	}
 }
@@ -602,82 +1038,147 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			_ = part.Close()
 			continue
 		}
-		if fieldName == "metadata" {
-			nested, parseErr := extractVolcAssetIDsFromJSON(part)
-			_ = part.Close()
-			if parseErr != nil {
-				return collector.ids, parseErr
+		if fieldName == "content" || fieldName == "input" {
+			var fallback volcAssetStreamTextScanner
+			fallback.collector.maxCount = maxVolcAssetIDsPerRequest
+			s := newJSONStreamScanner(io.TeeReader(part, &fallback))
+			var scanErr error
+			if fieldName == "content" {
+				scanErr = scanContentValue(s, &collector)
+			} else {
+				scanErr = scanInputValue(s, &collector)
 			}
-			for _, id := range nested {
-				collector.add(id)
-				if collector.overflow {
-					return collector.ids, errVolcAssetTooManyIDs
+			if scanErr != nil {
+				if isVolcAssetHardLimitError(scanErr) {
+					_ = part.Close()
+					return collector.ids, scanErr
 				}
+				_, drainErr := io.Copy(&fallback, part)
+				_ = part.Close()
+				if drainErr != nil {
+					return collector.ids, drainErr
+				}
+				if fbErr := fallback.finish(); fbErr != nil {
+					return collector.ids, fbErr
+				}
+				for _, id := range fallback.collector.ids {
+					collector.add(id)
+					if collector.overflow {
+						return collector.ids, errVolcAssetTooManyIDs
+					}
+				}
+				continue
 			}
-			continue
-		}
-		if fieldName == "content" {
-			s := newJSONStreamScanner(part)
-			scanErr := scanContentValue(s, &collector)
 			_ = part.Close()
-			if scanErr != nil {
-				return collector.ids, scanErr
-			}
-			if collector.overflow {
-				return collector.ids, errVolcAssetTooManyIDs
-			}
-			continue
-		}
-		if fieldName == "input" {
-			s := newJSONStreamScanner(part)
-			scanErr := scanInputValue(s, &collector)
-			_ = part.Close()
-			if scanErr != nil {
-				return collector.ids, scanErr
-			}
 			if collector.overflow {
 				return collector.ids, errVolcAssetTooManyIDs
 			}
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(part, volcAssetMaxMultipartFieldBytes+1))
-		_ = part.Close()
 		if readErr != nil {
+			_ = part.Close()
 			return collector.ids, readErr
 		}
 		if len(data) > volcAssetMaxMultipartFieldBytes {
-			prefix := string(data[:min(len(data), volcAssetMaxStringCaptureBytes)])
-			if hasVolcAssetPrefix(prefix) {
-				return collector.ids, errVolcAssetURITooLong
+			if fieldName == "metadata" {
+				var fallback volcAssetStreamTextScanner
+				fallback.collector.maxCount = maxVolcAssetIDsPerRequest
+				nested, parseErr := extractVolcAssetIDsFromJSON(io.TeeReader(io.MultiReader(bytes.NewReader(data), part), &fallback))
+				if parseErr != nil {
+					if isVolcAssetHardLimitError(parseErr) {
+						_ = part.Close()
+						return collector.ids, parseErr
+					}
+					_, drainErr := io.Copy(&fallback, part)
+					_ = part.Close()
+					if drainErr != nil {
+						return collector.ids, drainErr
+					}
+					for _, id := range nested {
+						collector.add(id)
+						if collector.overflow {
+							return collector.ids, errVolcAssetTooManyIDs
+						}
+					}
+					if fbErr := fallback.finish(); fbErr != nil {
+						return collector.ids, fbErr
+					}
+					for _, id := range fallback.collector.ids {
+						collector.add(id)
+						if collector.overflow {
+							return collector.ids, errVolcAssetTooManyIDs
+						}
+					}
+					continue
+				}
+				_ = part.Close()
+				for _, id := range nested {
+					collector.add(id)
+					if collector.overflow {
+						return collector.ids, errVolcAssetTooManyIDs
+					}
+				}
+				continue
 			}
-			trimmedPrefix := strings.TrimSpace(prefix)
-			if strings.HasPrefix(trimmedPrefix, "{") || strings.HasPrefix(trimmedPrefix, "[") {
-				return collector.ids, errVolcAssetMetadataTooLarge
+			overErr := scanOversizedMultipartField(data, part, &collector)
+			_ = part.Close()
+			if overErr != nil {
+				return collector.ids, overErr
 			}
 			continue
 		}
+		_ = part.Close()
 		trimmed := strings.TrimSpace(string(data))
 		if trimmed == "" {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "{") {
 			nested, parseErr := extractVolcAssetIDsFromJSON(strings.NewReader(trimmed))
-			if parseErr != nil {
-				return collector.ids, parseErr
-			}
 			for _, id := range nested {
 				collector.add(id)
 				if collector.overflow {
 					return collector.ids, errVolcAssetTooManyIDs
 				}
 			}
-		} else if strings.HasPrefix(trimmed, "[") {
-			s := newJSONStreamScanner(strings.NewReader(trimmed))
-			if scanErr := scanMediaFieldValue(s, &collector); scanErr != nil {
-				return collector.ids, scanErr
+			if parseErr != nil {
+				if isVolcAssetHardLimitError(parseErr) {
+					return collector.ids, parseErr
+				}
+				if fbErr := scanTextFallbackForVolcAssets(trimmed, &collector); fbErr != nil {
+					return collector.ids, fbErr
+				}
 			}
-			if collector.overflow {
-				return collector.ids, errVolcAssetTooManyIDs
+		} else if strings.HasPrefix(trimmed, "[") {
+			if fieldName == "metadata" || fieldName == "extra_body" {
+				nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(trimmed), 0)
+				for _, id := range nested {
+					collector.add(id)
+					if collector.overflow {
+						return collector.ids, errVolcAssetTooManyIDs
+					}
+				}
+				if parseErr != nil {
+					if isVolcAssetHardLimitError(parseErr) {
+						return collector.ids, parseErr
+					}
+					if fbErr := scanTextFallbackForVolcAssets(trimmed, &collector); fbErr != nil {
+						return collector.ids, fbErr
+					}
+				}
+			} else {
+				s := newJSONStreamScanner(strings.NewReader(trimmed))
+				if scanErr := scanMediaFieldValue(s, &collector); scanErr != nil {
+					if isVolcAssetHardLimitError(scanErr) {
+						return collector.ids, scanErr
+					}
+					if fbErr := scanTextFallbackForVolcAssets(trimmed, &collector); fbErr != nil {
+						return collector.ids, fbErr
+					}
+				}
+				if collector.overflow {
+					return collector.ids, errVolcAssetTooManyIDs
+				}
 			}
 		} else {
 			if len(trimmed) > volcAssetMaxStringCaptureBytes && hasVolcAssetPrefix(trimmed) {
@@ -686,6 +1187,11 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			collector.addURI(trimmed)
 			if collector.overflow {
 				return collector.ids, errVolcAssetTooManyIDs
+			}
+			if fieldName == "metadata" || fieldName == "extra_body" {
+				if fbErr := scanTextFallbackForVolcAssets(trimmed, &collector); fbErr != nil {
+					return collector.ids, fbErr
+				}
 			}
 		}
 	}
@@ -879,15 +1385,16 @@ func (s *jsonStreamScanner) readString(maxCapture int, skipLeadingWS bool) (stri
 					return "", truncated, err
 				}
 				decoded = r1
-				if utf16.IsSurrogate(r1) {
-					if peek, pErr := s.r.Peek(2); pErr == nil && len(peek) == 2 && peek[0] == '\\' && peek[1] == 'u' {
-						_, _ = s.r.Discard(2)
-						r2, err2 := s.readHex4()
-						if err2 != nil {
-							return "", truncated, err2
+				if isUTF16HighSurrogate(r1) {
+					decoded = utf8.RuneError
+					if peek, pErr := s.r.Peek(6); (pErr == nil || len(peek) == 6) && len(peek) == 6 && peek[0] == '\\' && peek[1] == 'u' {
+						if r2, ok2 := parseHex4Bytes(string(peek[2:6])); ok2 && isUTF16LowSurrogate(r2) {
+							_, _ = s.r.Discard(6)
+							decoded = utf16.DecodeRune(r1, r2)
 						}
-						decoded = utf16.DecodeRune(r1, r2)
 					}
+				} else if isUTF16LowSurrogate(r1) {
+					decoded = utf8.RuneError
 				}
 			default:
 				return "", truncated, fmt.Errorf("invalid JSON escape \\%c", esc)
@@ -1113,16 +1620,46 @@ func scanMetadataValue(s *jsonStreamScanner, collector *assetIDCollector) error 
 		if truncated {
 			return errVolcAssetMetadataTooLarge
 		}
+		if hasVolcAssetPrefix(raw) {
+			if len(raw) > volcAssetMaxStringCaptureBytes {
+				return errVolcAssetURITooLong
+			}
+			collector.addURI(raw)
+			return nil
+		}
 		if strings.HasPrefix(raw, "{") {
 			nested, parseErr := extractVolcAssetIDsFromJSONWithDepth(strings.NewReader(raw), s.depth)
-			if parseErr != nil {
-				return parseErr
-			}
 			for _, id := range nested {
 				collector.add(id)
+				if collector.overflow {
+					return errVolcAssetTooManyIDs
+				}
 			}
+			if parseErr != nil {
+				if isVolcAssetHardLimitError(parseErr) {
+					return parseErr
+				}
+				return scanTextFallbackForVolcAssets(raw, collector)
+			}
+			return nil
 		}
-		return nil
+		if strings.HasPrefix(raw, "[") {
+			nested, parseErr := extractOutboundVolcAssetIDsFromJSONWithDepth(strings.NewReader(raw), s.depth)
+			for _, id := range nested {
+				collector.add(id)
+				if collector.overflow {
+					return errVolcAssetTooManyIDs
+				}
+			}
+			if parseErr != nil {
+				if isVolcAssetHardLimitError(parseErr) {
+					return parseErr
+				}
+				return scanTextFallbackForVolcAssets(raw, collector)
+			}
+			return nil
+		}
+		return scanTextFallbackForVolcAssets(raw, collector)
 	default:
 		return s.skipValue()
 	}

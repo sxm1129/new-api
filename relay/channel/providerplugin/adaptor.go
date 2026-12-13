@@ -379,14 +379,18 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 
 // addTools adds the tool calls of one hook result.
 func (a *Adaptor) addTools(tools map[string]int) {
+	addToolCounts(&a.tools, tools)
+}
+
+func addToolCounts(dst *map[string]int, tools map[string]int) {
 	if len(tools) == 0 {
 		return
 	}
-	if a.tools == nil {
-		a.tools = make(map[string]int, len(tools))
+	if *dst == nil {
+		*dst = make(map[string]int, len(tools))
 	}
 	for name, count := range tools {
-		a.tools[name] = min(a.tools[name]+count, relaycommon.MaxBillableToolCallCount)
+		(*dst)[name] = min((*dst)[name]+count, relaycommon.MaxBillableToolCallCount)
 	}
 }
 
@@ -788,6 +792,9 @@ func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, b
 		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
 			return nil, err
 		}
+		if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
 	} else {
 		if c != nil && c.Request != nil {
 			channel.SetupApiRequestHeader(info, c, &headers)
@@ -804,8 +811,13 @@ func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, b
 			headers.Set("Content-Type", a.contentType)
 		}
 	}
-	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
-		return nil, fmt.Errorf("sign request failed: %w", err)
+	if err := service.ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
+		return nil, types.NewErrorWithStatusCode(
+			fmt.Errorf("plugin cross-origin request blocked: %w", err),
+			types.ErrorCodeDoRequestFailed,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 	if info.IsStream && c != nil {
 		helper.SetEventStreamHeaders(c)

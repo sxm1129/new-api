@@ -931,6 +931,122 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 		"requestBody": wanInputPromptDecoded["requestBody"],
 	})
 	assert.Equal(t, "input-only dragon", wanInputPromptDesc["body"].(map[string]any)["extra_body"].(map[string]any)["input"].(map[string]any)["prompt"])
+
+	// 18. [P1-9] Real moejs@v0.1.0 prototype-pollution guard: "__proto__", "__PROTO__", "_proto_",
+	// "constructor", and "prototype" never mutate [[Prototype]] or leak into outbound extra_body,
+	// while legitimate keys like "protocol" and "prototype_id" are preserved.
+	protoSubmitDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "doubao-seedream-5.5", "upstreamModel": "bytedance/doubao-seedream-5.5",
+		"requestBody": map[string]any{
+			"prompt":    "fortress",
+			"__proto__": map[string]any{"polluted": "top"},
+			"extra_body": map[string]any{
+				"__proto__":    map[string]any{"polluted": "lower"},
+				"__PROTO__":    map[string]any{"polluted": "upper"},
+				"_proto_":      map[string]any{"polluted": "wrapped"},
+				"constructor":  map[string]any{"prototype": map[string]any{"polluted": "ctor"}},
+				"prototype":    map[string]any{"polluted": "proto"},
+				"protocol":     "v2",
+				"prototype_id": "pid_123",
+			},
+		},
+	})
+	protoExtra := protoSubmitDesc["body"].(map[string]any)["extra_body"].(map[string]any)
+	assert.Equal(t, "v2", protoExtra["protocol"])
+	assert.Equal(t, "pid_123", protoExtra["prototype_id"])
+	for _, blockedKey := range []string{"__proto__", "__PROTO__", "_proto_", "constructor", "prototype", "polluted"} {
+		_, leaked := protoExtra[blockedKey]
+		assert.False(t, leaked, "blocked proto key %q must not leak into extra_body", blockedKey)
+	}
+	cleanFollowupDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "gpt-image-2", "upstreamModel": "openai/gpt-image-2",
+		"requestBody": map[string]any{"prompt": "clean check"},
+	})
+	_, hasPollutedOnClean := cleanFollowupDesc["body"].(map[string]any)["polluted"]
+	assert.False(t, hasPollutedOnClean, "Object.prototype in pooled moejs runtime must remain unpolluted")
+
+	// 19. [P1-10] Reference-video 30s reservation & forbidden-scheme rejection across req.input, extra_body, and extra_body.input.
+	for _, tc := range []struct {
+		name string
+		req  map[string]any
+	}{
+		{"input.video_url", map[string]any{"prompt": "edit", "duration": 5, "input": map[string]any{"video_url": "https://cdn.example/ref.mp4"}}},
+		{"input.reference_videos", map[string]any{"prompt": "edit", "duration": 5, "input": map[string]any{"reference_videos": []any{"https://cdn.example/ref.mp4"}}}},
+		{"input.content video_url", map[string]any{"prompt": "edit", "duration": 5, "input": map[string]any{"content": []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}}}}}},
+		{"extra_body.video_url", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"video_url": "https://cdn.example/ref.mp4"}}},
+		{"extra_body.Video_Url", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"Video_Url": "https://cdn.example/ref.mp4"}}},
+		{"extra_body.refVideos", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"refVideos": []any{"https://cdn.example/ref.mp4"}}}},
+		{"extra_body.content video_url", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"content": []any{map[string]any{"type": "video_url", "url": "https://cdn.example/ref.mp4"}}}}},
+		{"extra_body.input.video_url", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"input": map[string]any{"video_url": "https://cdn.example/ref.mp4"}}}},
+		{"extra_body.input.input_video", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"input": map[string]any{"input_video": "https://cdn.example/ref.mp4"}}}},
+		{"extra_body.input.ref_videos", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"input": map[string]any{"ref_videos": []any{"https://cdn.example/ref.mp4"}}}}},
+		{"extra_body.input.media video_url", map[string]any{"prompt": "edit", "duration": 5, "extra_body": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "reference_video", "video_url": "https://cdn.example/ref.mp4"}}}}}},
+	} {
+		refU := callPluginMap(t, plugin, "extractUsage", map[string]any{
+			"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+			"requestBody": tc.req,
+		})
+		assert.Equal(t, float64(30), refU["seconds"], "reference video via %s must reserve 30s", tc.name)
+	}
+
+	for _, badSchemeReq := range []map[string]any{
+		{"prompt": "bad", "video_url": "file:///etc/passwd"},
+		{"prompt": "bad", "input": map[string]any{"video_url": "file:///etc/passwd"}},
+		{"prompt": "bad", "input": map[string]any{"media": []any{map[string]any{"type": "reference_video", "video_url": "asset://secret"}}}},
+		{"prompt": "bad", "extra_body": map[string]any{"video_url": "asset://secret"}},
+		{"prompt": "bad", "extra_body": map[string]any{"Video_Url": "file:///etc/passwd"}},
+		{"prompt": "bad", "extra_body": map[string]any{"input": map[string]any{"video_url": "file:///etc/passwd"}}},
+		{"prompt": "bad", "extra_body": map[string]any{"content": []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "javascript:alert(1)"}}}}},
+	} {
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": badSchemeReq},
+		})
+		require.Error(t, err, "decodeRequest must reject forbidden media scheme: %v", badSchemeReq)
+
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl": server.URL, "apiKey": "k360-test",
+			"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+			"requestBody": badSchemeReq,
+		})
+		require.Error(t, err, "buildSubmitRequest must reject forbidden media scheme: %v", badSchemeReq)
+	}
+	// Prompt text mentioning file:// must not trigger false positive media scheme rejection.
+	promptWithScheme := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "terminal screen displaying file:///tmp/demo.txt", "duration": 5},
+	})
+	assert.Equal(t, float64(5), promptWithScheme["seconds"])
+
+	// 20. [P2-15] gpt-image-2 allows quality:"high" + extra_body:{size:"1024x1024"} without false conflict,
+	// and wan3 extractUsageOnComplete falls through explicit JSON null to data.*/usage.* fields.
+	gptHighWithPxSizeCtx := map[string]any{
+		"baseUrl": server.URL, "apiKey": "k360-test",
+		"model": "gpt-image-2", "upstreamModel": "openai/gpt-image-2",
+		"requestBody": map[string]any{"prompt": "lamp", "quality": "high", "extra_body": map[string]any{"size": "1024x1024"}},
+	}
+	gptHighDesc := callPluginMap(t, plugin, "buildSubmitRequest", gptHighWithPxSizeCtx)
+	assert.Equal(t, "high", gptHighDesc["body"].(map[string]any)["quality"])
+	assert.Equal(t, "1024x1024", gptHighDesc["body"].(map[string]any)["size"])
+	gptHighUsage := callPluginMap(t, plugin, "extractUsage", gptHighWithPxSizeCtx)
+	assert.Equal(t, "2K", gptHighUsage["quality"])
+
+	wanNullFallbackSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"},
+		map[string]any{},
+		map[string]any{
+			"data": map[string]any{
+				"extra_data":           map[string]any{"input_video_duration": nil, "output_video_duration": nil, "SR": nil},
+				"input_video_duration": 12,
+				"duration":             8,
+			},
+			"usage": map[string]any{"SR": 720},
+		},
+	)
+	assert.Equal(t, float64(20), wanNullFallbackSettled["seconds"])
+	assert.Equal(t, "720P", wanNullFallbackSettled["resolution"])
 }
 
 func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
@@ -1298,6 +1414,28 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 		})
 		require.Error(t, err, badFields)
 	}
+
+	// 9. [P2-15] h100-cluster: explicit JSON null in duration falls through to duration_seconds/seconds,
+	// and params.duration > 3600 clamps to 3600 instead of dropping to 0.
+	ltxNullToDurSec := callPluginMap(t, plugin, "extractUsage", map[string]any{
+		"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
+		"requestBody": map[string]any{"prompt": "city", "duration": nil, "duration_seconds": 12},
+	})
+	assert.Equal(t, float64(12), ltxNullToDurSec["seconds"])
+
+	ltxNullToSecDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "h100-secret",
+		"model": "ltx-2.3", "upstreamModel": "ltx-2.3",
+		"requestBody": map[string]any{"prompt": "city", "duration": nil, "duration_seconds": nil, "seconds": 9},
+	})
+	assert.Equal(t, float64(9), ltxNullToSecDesc["body"].(map[string]any)["params"].(map[string]any)["duration"])
+
+	oversizedParamDurSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "ltx-2.3", "upstreamModel": "ltx-2.3"},
+		map[string]any{},
+		map[string]any{"service": "ltx", "params": map[string]any{"duration": 5000}},
+	)
+	assert.Equal(t, float64(3600), oversizedParamDurSettled["seconds"], "params.duration > 3600 must clamp to 3600 instead of dropping to 0")
 }
 
 func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
@@ -1807,4 +1945,111 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 		map[string]any{"duration": true},
 	)
 	assert.Empty(t, boolShanhai)
+
+	// [P1-11] Reference-video task persists state.hasReferenceVideo=true in parseSubmitResponse and retains 30s
+	// reservation (returns {}) when upstream omits input_video_duration (absent, null, or "").
+	refSubmitCtx := map[string]any{
+		"baseUrl":       server.URL,
+		"apiKey":        "sh-secret",
+		"model":         "wan3.0-video",
+		"upstreamModel": "wan-3.0",
+		"requestBody": map[string]any{
+			"prompt":    "restyle clip",
+			"duration":  5,
+			"refVideos": []any{"https://cdn.example/ref.mp4"},
+		},
+	}
+	refParsed := callPluginMap(t, plugin, "parseSubmitResponse", refSubmitCtx, map[string]any{
+		"status": http.StatusOK,
+		"body":   map[string]any{"id": "sh_ref_99"},
+	})
+	refState, ok := refParsed["state"].(map[string]any)
+	require.True(t, ok, "parseSubmitResponse must persist state for reference-video tasks")
+	assert.Equal(t, true, refState["hasReferenceVideo"])
+
+	for _, incompleteBody := range []map[string]any{
+		{"id": "sh_ref_99", "status": "succeeded", "duration": 8, "resolution": "720P"},
+		{"id": "sh_ref_99", "status": "succeeded", "duration": 8, "input_video_duration": nil, "resolution": "720P"},
+		{"id": "sh_ref_99", "status": "succeeded", "duration": 8, "usage": map[string]any{"input_video_duration": "", "output_video_duration": 8}},
+	} {
+		retained := callPluginMap(t, plugin, "extractUsageOnComplete",
+			map[string]any{"model": "wan3.0-video", "state": refState},
+			map[string]any{"status": "SUCCESS"},
+			incompleteBody,
+		)
+		assert.Empty(t, retained, "reference-video task without input_video_duration must return {} to retain 30s reservation: %v", incompleteBody)
+	}
+	refComplete := callPluginMap(t, plugin, "extractUsageOnComplete",
+		map[string]any{"model": "wan3.0-video", "state": refState},
+		map[string]any{"status": "SUCCESS"},
+		map[string]any{"duration": 8, "input_video_duration": 14, "resolution": "720P"},
+	)
+	assert.Equal(t, float64(22), refComplete["seconds"])
+	assert.Equal(t, "720P", refComplete["resolution"])
+
+	// [P1-2 plugin leg] shanhai-wan rejects non-empty or non-object extra_body with 400 in decodeRequest and buildSubmitRequest.
+	for _, spoofExtra := range []any{
+		map[string]any{"duration": 30},
+		map[string]any{"size": "2K"},
+		map[string]any{"input": map[string]any{"prompt": "spoof"}},
+		map[string]any{"unsupported_key": true},
+		"not-an-object",
+		[]any{"bad"},
+	} {
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "sunset", "extra_body": spoofExtra}},
+		})
+		require.Error(t, err, "decodeRequest must reject extra_body=%v", spoofExtra)
+
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl": server.URL, "apiKey": "sh-secret", "model": "wan3.0-video",
+			"requestBody": map[string]any{"prompt": "sunset", "extra_body": spoofExtra},
+		})
+		require.Error(t, err, "buildSubmitRequest must reject extra_body=%v", spoofExtra)
+	}
+
+	// [P2-14] decodeRequest requires non-empty prompt (matching buildSubmitRequest) and strictly validates generate_audio / generateAudio.
+	for _, missingPromptBody := range []map[string]any{
+		{},
+		{"prompt": "   "},
+	} {
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": missingPromptBody},
+		})
+		require.Error(t, err, "decodeRequest must reject missing/empty prompt: %v", missingPromptBody)
+	}
+
+	for _, badAudioBody := range []map[string]any{
+		{"prompt": "sunset", "generate_audio": "false"},
+		{"prompt": "sunset", "generateAudio": "true"},
+		{"prompt": "sunset", "generate_audio": 1},
+		{"prompt": "sunset", "generate_audio": 0},
+		{"prompt": "sunset", "parameters": map[string]any{"generate_audio": "false"}},
+		{"prompt": "sunset", "generate_audio": true, "generateAudio": false},
+	} {
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video",
+			"body":  map[string]any{"kind": "json", "value": badAudioBody},
+		})
+		require.Error(t, err, "JSON decodeRequest must reject invalid/conflicting generate_audio: %v", badAudioBody)
+	}
+
+	// JSON null on generate_audio / generateAudio is treated as omitted rather than coerced to false.
+	nullAudioVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "wan3.0-video",
+		"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "sunset", "generate_audio": nil, "generateAudio": nil}},
+	})
+	require.NoError(t, err)
+	nullAudioBytes, err := common.Marshal(nullAudioVal)
+	require.NoError(t, err)
+	var nullAudioDecoded map[string]any
+	require.NoError(t, common.Unmarshal(nullAudioBytes, &nullAudioDecoded))
+	nullAudioDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
+		"baseUrl": server.URL, "apiKey": "sh-secret", "model": "wan3.0-video",
+		"requestBody": nullAudioDecoded["requestBody"],
+	})
+	_, hasGenerateAudio := nullAudioDesc["body"].(map[string]any)["generateAudio"]
+	assert.False(t, hasGenerateAudio, "null generate_audio must be treated as omitted")
 }

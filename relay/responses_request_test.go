@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,9 +14,11 @@ import (
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/ext/maas"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -203,7 +206,7 @@ func TestResponsesHelperHandlesNilUsageWithoutPanic(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Token{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Token{}, &model.Log{}, &model.VolcAssetCredential{}))
 	model.DB, model.LOG_DB = database, database
 	common.RedisEnabled = false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
@@ -495,5 +498,292 @@ func TestResolveOriginTaskVolcAssetPinConflictAndProbeRelease(t *testing.T) {
 		probeVal, exists := c.Get("smart_route_probe_id")
 		require.True(t, exists)
 		assert.Equal(t, uint64(0), probeVal, "initial channel half-open probe must be released before overwriting ChannelId")
+	})
+}
+
+func TestRemixWithOwnedVolcAssetEndToEndAndDeferredChecks(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(
+		&model.User{},
+		&model.Channel{},
+		&model.Ability{},
+		&model.Task{},
+		&model.VolcAssetCredential{},
+		&model.VolcAssetBinding{},
+	))
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	model.InvalidateVolcAssetCredentialCache()
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		model.InvalidateVolcAssetCredentialCache()
+		_ = sqlDB.Close()
+	})
+
+	base501 := "https://ch501.example"
+	base502 := "https://ch502.example"
+	weight := uint(100)
+	priority := int64(10)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 501, Name: "ch-501", Key: "sk-501", Status: common.ChannelStatusEnabled,
+		Type: constant.ChannelTypeOpenAI, Group: "default", Models: "sora-2",
+		BaseURL: &base501, Weight: &weight, Priority: &priority,
+	}).Error)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 502, Name: "ch-502", Key: "sk-502", Status: common.ChannelStatusEnabled,
+		Type: constant.ChannelTypeOpenAI, Group: "default", Models: "sora-2",
+		BaseURL: &base502, Weight: &weight, Priority: &priority,
+	}).Error)
+	require.NoError(t, database.Create(&model.Ability{
+		Group: "default", Model: "sora-2", ChannelId: 501, Enabled: true, Priority: &priority, Weight: weight,
+	}).Error)
+	require.NoError(t, database.Create(&model.Ability{
+		Group: "default", Model: "sora-2", ChannelId: 502, Enabled: true, Priority: &priority, Weight: weight,
+	}).Error)
+	for _, cid := range []int{501, 502} {
+		require.NoError(t, database.Create(&model.VolcAssetCredential{
+			ChannelId: cid, BaseURL: "https://ark.cn-beijing.volces.com", AccessKeyID: "ak", SecretKey: "sk",
+		}).Error)
+	}
+	require.NoError(t, database.Create(&model.VolcAssetBinding{
+		ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-501", ChannelId: 501, UserId: 7, Status: "Active",
+	}).Error)
+	require.NoError(t, database.Create(&model.VolcAssetBinding{
+		ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-502", ChannelId: 502, UserId: 7, Status: "Active",
+	}).Error)
+	require.NoError(t, database.Create(&model.Task{
+		TaskID: "vid_origin_502", UserId: 7, ChannelId: 502,
+		Properties: model.Properties{OriginModelName: "sora-2"},
+	}).Error)
+	require.NoError(t, database.Create(&model.Task{
+		TaskID: "vid_origin_502_unlisted_model", UserId: 7, ChannelId: 502,
+		Properties: model.Properties{OriginModelName: "sora-2-unlisted"},
+	}).Error)
+
+	runMiddleware := func(t *testing.T, videoID, rawBody string, modelLimit map[string]bool) (*gin.Context, *httptest.ResponseRecorder) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/"+videoID+"/remix", strings.NewReader(rawBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "video_id", Value: videoID}}
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		c.Set("id", 7)
+		common.SetContextKey(c, constant.ContextKeyUserId, 7)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		if modelLimit != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, modelLimit)
+		}
+		middleware.ResolveVolcAssetAffinity()(c)
+		require.False(t, c.IsAborted(), "ResolveVolcAssetAffinity should pass: %s", rec.Body.String())
+		middleware.Distribute()(c)
+		require.False(t, c.IsAborted(), "Distribute must defer empty-model remix checks: %s", rec.Body.String())
+		return c, rec
+	}
+
+	t.Run("same-channel remix with owned asset and allowed token model limit succeeds", func(t *testing.T) {
+		c, _ := runMiddleware(t, "vid_origin_502", `{"image":"asset://asset-502","prompt":"remix"}`, map[string]bool{"sora-2": true})
+		info := &relaycommon.RelayInfo{
+			UserId:        7,
+			UsingGroup:    "default",
+			ChannelMeta:   &relaycommon.ChannelMeta{},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.Nil(t, taskErr)
+		assert.Equal(t, "sora-2", info.OriginModelName)
+		assert.Equal(t, 502, info.ChannelId)
+		assert.Equal(t, 502, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+		assert.Equal(t, base502, info.ChannelBaseUrl)
+		assert.Equal(t, "sk-502", info.ApiKey)
+		require.NotNil(t, info.LockedChannel)
+	})
+
+	t.Run("cross-channel remix with owned asset returns 400 volc_asset_channel_conflict", func(t *testing.T) {
+		c, _ := runMiddleware(t, "vid_origin_502", `{"image":"asset://asset-501","prompt":"remix"}`, nil)
+		info := &relaycommon.RelayInfo{
+			UserId:        7,
+			UsingGroup:    "default",
+			ChannelMeta:   &relaycommon.ChannelMeta{},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+		assert.Equal(t, "volc_asset_channel_conflict", taskErr.Code)
+	})
+
+	t.Run("same-channel remix where origin model is not permitted on channel returns 403 volc_asset_channel_forbidden", func(t *testing.T) {
+		c, _ := runMiddleware(t, "vid_origin_502_unlisted_model", `{"image":"asset://asset-502","prompt":"remix"}`, nil)
+		info := &relaycommon.RelayInfo{
+			UserId:        7,
+			UsingGroup:    "default",
+			ChannelMeta:   &relaycommon.ChannelMeta{},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusForbidden, taskErr.StatusCode)
+		assert.Equal(t, "volc_asset_channel_forbidden", taskErr.Code)
+	})
+
+	t.Run("deferred TokenModelLimitEnabled rejects forbidden origin model on remix", func(t *testing.T) {
+		c, _ := runMiddleware(t, "vid_origin_502", `{"image":"asset://asset-502","prompt":"remix"}`, map[string]bool{"other-model": true})
+		info := &relaycommon.RelayInfo{
+			UserId:        7,
+			UsingGroup:    "default",
+			ChannelMeta:   &relaycommon.ChannelMeta{},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix},
+		}
+		taskErr := ResolveOriginTask(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusForbidden, taskErr.StatusCode)
+		assert.Equal(t, "token_model_forbidden", taskErr.Code)
+	})
+}
+
+func TestGeminiAudioEmbeddingRerankValidateOutboundVolcAssets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.InitHttpClient()
+
+	settings := model_setting.GetGlobalSettings()
+	prevPassthrough := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = prevPassthrough })
+
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.VolcAssetCredential{}))
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		model.InvalidateVolcAssetCredentialCache()
+		_ = sqlDB.Close()
+	})
+
+	require.NoError(t, database.Create(&model.VolcAssetCredential{
+		ChannelId:   601,
+		BaseURL:     "https://ark.cn-beijing.volces.com",
+		AccessKeyID: "ak-601",
+		SecretKey:   "sk-601",
+	}).Error)
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	newCtx := func(t *testing.T, path, rawBody string, channelType int, modelName string) *gin.Context {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(rawBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		common.SetContextKey(c, constant.ContextKeyChannelId, 601)
+		common.SetContextKey(c, constant.ContextKeyChannelType, channelType)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-test")
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, modelName)
+		return c
+	}
+
+	t.Run("GeminiHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
+		raw := `{"contents":[{"parts":[{"fileData":{"mimeType":"video/mp4","fileUri":"asset://unverified-gemini"}}]}]}`
+		c := newCtx(t, "/v1beta/models/gemini-2.5-flash:generateContent", raw, constant.ChannelTypeGemini, "gemini-2.5-flash")
+		var req dto.GeminiChatRequest
+		require.NoError(t, common.Unmarshal([]byte(raw), &req))
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeGemini,
+			OriginModelName: "gemini-2.5-flash",
+			Request:         &req,
+		}
+		apiErr := GeminiHelper(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		assert.Zero(t, upstreamHits.Load())
+	})
+
+	t.Run("GeminiEmbeddingHandler blocks unverified asset:// before DoRequest", func(t *testing.T) {
+		raw := `{"content":{"parts":[{"fileData":{"mimeType":"image/png","fileUri":"asset://unverified-gem-emb"}}]}}`
+		c := newCtx(t, "/v1beta/models/gemini-embedding-001:embedContent", raw, constant.ChannelTypeGemini, "gemini-embedding-001")
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeGemini,
+			OriginModelName: "gemini-embedding-001",
+		}
+		apiErr := GeminiEmbeddingHandler(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		assert.Zero(t, upstreamHits.Load())
+	})
+
+	t.Run("AudioHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
+		raw := `{"model":"tts-1","input":"asset://unverified-audio","voice":"alloy"}`
+		c := newCtx(t, "/v1/audio/speech", raw, constant.ChannelTypeOpenAI, "tts-1")
+		req := &dto.AudioRequest{Model: "tts-1", Input: "asset://unverified-audio", Voice: "alloy"}
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeAudioSpeech,
+			OriginModelName: "tts-1",
+			Request:         req,
+		}
+		apiErr := AudioHelper(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		assert.Zero(t, upstreamHits.Load())
+	})
+
+	t.Run("EmbeddingHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
+		raw := `{"model":"text-embedding-3-small","input":"asset://unverified-embedding"}`
+		c := newCtx(t, "/v1/embeddings", raw, constant.ChannelTypeOpenAI, "text-embedding-3-small")
+		req := &dto.EmbeddingRequest{Model: "text-embedding-3-small", Input: "asset://unverified-embedding"}
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeEmbeddings,
+			OriginModelName: "text-embedding-3-small",
+			Request:         req,
+		}
+		apiErr := EmbeddingHelper(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		assert.Zero(t, upstreamHits.Load())
+	})
+
+	t.Run("RerankHelper blocks unverified asset:// before DoRequest", func(t *testing.T) {
+		raw := `{"model":"jina-reranker-v2","query":"asset://unverified-rerank","documents":["doc1"]}`
+		c := newCtx(t, "/v1/rerank", raw, constant.ChannelTypeJina, "jina-reranker-v2")
+		req := &dto.RerankRequest{Model: "jina-reranker-v2", Query: "asset://unverified-rerank", Documents: []any{"doc1"}}
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeRerank,
+			OriginModelName: "jina-reranker-v2",
+			Request:         req,
+		}
+		apiErr := RerankHelper(c, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCode("volc_asset_unverified"), apiErr.GetErrorCode())
+		assert.Zero(t, upstreamHits.Load())
 	})
 }

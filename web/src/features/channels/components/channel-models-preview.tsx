@@ -43,6 +43,8 @@ export interface ChannelModelsPreviewProps {
   className?: string
   /** Optional compact summary-only trigger (e.g. supplier header). */
   summaryOnly?: boolean
+  /** Optional cross-view drill-down callback when clicking a model chip. */
+  onModelClick?: (modelName: string) => void
 }
 
 function ModelVendorMiniIcon(props: { modelName: string }) {
@@ -98,6 +100,27 @@ export function ChannelModelsPreview(props: ChannelModelsPreviewProps) {
     >
       {visibleModels.map((modelName) => {
         const mapped = mapping[modelName]
+        const onModelClick = props.onModelClick
+        if (onModelClick) {
+          return (
+            <Badge
+              key={modelName}
+              variant='outline'
+              render={
+                <button type='button' onClick={() => onModelClick(modelName)} />
+              }
+              className='bg-muted/40 hover:border-primary/50 hover:text-primary h-5 max-w-[180px] cursor-pointer gap-1 px-1.5 font-mono text-[11px] font-normal transition-colors'
+              title={
+                mapped
+                  ? `${modelName} → ${mapped}`
+                  : t('View routing for {{model}}', { model: modelName })
+              }
+            >
+              <ModelVendorMiniIcon modelName={modelName} />
+              <span className='truncate'>{modelName}</span>
+            </Badge>
+          )
+        }
         return (
           <Badge
             key={modelName}
@@ -169,28 +192,51 @@ export function ChannelModelsPreview(props: ChannelModelsPreviewProps) {
                       const upstream = mapping[modelName]
                       const hasRedirect =
                         Boolean(upstream) && upstream !== modelName
+                      const onModelClick = props.onModelClick
+                      const modelLabelContent = (
+                        <>
+                          <div className='flex min-w-0 items-center gap-1.5'>
+                            <ModelVendorMiniIcon modelName={modelName} />
+                            <span className='truncate font-mono text-xs'>
+                              {modelName}
+                            </span>
+                          </div>
+                          {hasRedirect && (
+                            <div className='text-muted-foreground flex min-w-0 items-center gap-1 pl-4 font-mono text-[11px]'>
+                              <ArrowRight
+                                className='size-3 shrink-0'
+                                aria-hidden='true'
+                              />
+                              <span className='truncate'>{upstream}</span>
+                            </div>
+                          )}
+                        </>
+                      )
                       return (
                         <li
                           key={modelName}
                           className='hover:bg-muted/60 flex items-center justify-between gap-2 rounded-md px-2 py-1'
                         >
-                          <div className='flex min-w-0 flex-1 flex-col gap-0.5'>
-                            <div className='flex min-w-0 items-center gap-1.5'>
-                              <ModelVendorMiniIcon modelName={modelName} />
-                              <span className='truncate font-mono text-xs'>
-                                {modelName}
-                              </span>
+                          {onModelClick ? (
+                            <button
+                              type='button'
+                              onClick={() => {
+                                setOpen(false)
+                                setQuery('')
+                                onModelClick(modelName)
+                              }}
+                              title={t('View routing for {{model}}', {
+                                model: modelName,
+                              })}
+                              className='hover:text-primary flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left transition-colors'
+                            >
+                              {modelLabelContent}
+                            </button>
+                          ) : (
+                            <div className='flex min-w-0 flex-1 flex-col gap-0.5'>
+                              {modelLabelContent}
                             </div>
-                            {hasRedirect && (
-                              <div className='text-muted-foreground flex min-w-0 items-center gap-1 pl-4 font-mono text-[11px]'>
-                                <ArrowRight
-                                  className='size-3 shrink-0'
-                                  aria-hidden='true'
-                                />
-                                <span className='truncate'>{upstream}</span>
-                              </div>
-                            )}
-                          </div>
+                          )}
                           <CopyButton
                             value={modelName}
                             size='icon'

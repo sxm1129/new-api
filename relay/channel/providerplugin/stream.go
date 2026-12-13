@@ -55,6 +55,11 @@ type streamConverter struct {
 	body        []byte
 	contentType string
 
+	// priming stages tool counts during prime() so runChain only commits them
+	// to adaptor.tools after pre-output 401 retry decisions.
+	priming bool
+	tools   map[string]int
+
 	// idle closes the upstream when no data comes within idleTimeout. It runs
 	// while the stream is primed, and for a non-streaming client until the
 	// conversion ends; a streaming client's handler bounds the rest.
@@ -104,6 +109,7 @@ func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Res
 	upstreamErr, err := s.prime(time.Duration(constant.StreamingTimeout) * time.Second)
 	stopPinger()
 	if upstreamErr != nil || err != nil {
+		s.tools = nil
 		_ = s.Close()
 		if err != nil {
 			return nil, err
@@ -126,6 +132,7 @@ func (s *streamConverter) respond(c *gin.Context, header http.Header) (*http.Res
 	case s.chunked:
 		header.Set("Content-Type", s.contentType)
 	default:
+		s.tools = nil
 		_ = s.Close()
 		return nil, fmt.Errorf("plugin %s convertStreamEvent ended without a body for a non-streaming request", s.adaptor.plugin.Meta.Key)
 	}
@@ -143,9 +150,11 @@ func (s *streamConverter) prime(timeout time.Duration) (*jsplugin.UpstreamError,
 	s.mutex.Unlock()
 	var upstreamErr *jsplugin.UpstreamError
 	var err error
+	s.priming = true
 	for s.pending.Len() == 0 && !s.hasBody && !s.done && upstreamErr == nil && err == nil {
 		upstreamErr, err = s.convertNext()
 	}
+	s.priming = false
 	s.mutex.Lock()
 	closed := s.idleClosed
 	if s.clientStream || s.done || upstreamErr != nil || err != nil {
@@ -160,9 +169,14 @@ func (s *streamConverter) prime(timeout time.Duration) (*jsplugin.UpstreamError,
 	// timeout still ends them.
 	switch {
 	case closed && s.ctx.Err() != nil:
+		s.tools = nil
 		return nil, fmt.Errorf("client left before the first stream event: %w", s.ctx.Err())
 	case closed:
+		s.tools = nil
 		return nil, fmt.Errorf("upstream stream sent no data within %s", timeout)
+	}
+	if upstreamErr != nil || err != nil {
+		s.tools = nil
 	}
 	return upstreamErr, err
 }
@@ -247,7 +261,11 @@ func (s *streamConverter) convertNext() (*jsplugin.UpstreamError, error) {
 	if upstreamErr != nil || err != nil {
 		return upstreamErr, err
 	}
-	s.adaptor.addTools(result.Tools)
+	if s.priming {
+		addToolCounts(&s.tools, result.Tools)
+	} else {
+		s.adaptor.addTools(result.Tools)
+	}
 	if err = s.queue(result); err != nil {
 		return nil, fmt.Errorf("plugin %s convertStreamEvent result: %w", plugin.Meta.Key, err)
 	}

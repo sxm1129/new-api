@@ -220,6 +220,7 @@ class ChannelPlan:
     api_key: str
     status: int = 1
     is_primary_balance_channel: bool = True
+    raw_is_primary_balance_channel: bool | None = None
     volc_asset_payload: dict[str, Any] | None = None
 
     def to_channel_dict(self, *, include_status: bool = True, channel_id: int | None = None) -> dict[str, Any]:
@@ -809,7 +810,12 @@ def build_and_validate_channel_plans(
                 "provider_flavor": str(va_cfg.get("provider_flavor") or ""),
             }
 
-        is_primary = bool(ch.get("is_primary_balance_channel", True))
+        raw_is_primary = ch.get("is_primary_balance_channel")
+        if raw_is_primary is not None and not isinstance(raw_is_primary, bool):
+            raise ValidationError(
+                f"channel {name}: is_primary_balance_channel must be a boolean, got {raw_is_primary!r}"
+            )
+        is_primary = True if raw_is_primary is None else raw_is_primary
         plan = ChannelPlan(
             name=name,
             provider_code=provider_code,
@@ -830,6 +836,7 @@ def build_and_validate_channel_plans(
             api_key=api_key,
             status=desired_status,
             is_primary_balance_channel=is_primary,
+            raw_is_primary_balance_channel=raw_is_primary,
             volc_asset_payload=volc_asset_payload,
         )
         plans.append(plan)
@@ -865,19 +872,39 @@ def build_and_validate_channel_plans(
     def _enforce_single_balance_primary(group_label: str, group_key: str, group_plans: list[ChannelPlan]) -> None:
         if len(group_plans) <= 1:
             if len(group_plans) == 1:
-                group_plans[0].settings["skip_balance_sync"] = not group_plans[0].is_primary_balance_channel
+                p = group_plans[0]
+                if p.raw_is_primary_balance_channel is False:
+                    p.is_primary_balance_channel = False
+                elif p.raw_is_primary_balance_channel is True:
+                    p.is_primary_balance_channel = True
+                p.settings["skip_balance_sync"] = not p.is_primary_balance_channel
             return
-        primaries = [p for p in group_plans if p.is_primary_balance_channel]
-        if len(primaries) > 1:
+        explicit_primaries = [p for p in group_plans if p.raw_is_primary_balance_channel is True]
+        if len(explicit_primaries) > 1:
             raise ValidationError(
-                f"{group_label} {group_key!r} has multiple primary balance channels: {[p.name for p in primaries]}"
+                f"{group_label} {group_key!r} has multiple primary balance channels: "
+                f"{[p.name for p in explicit_primaries]}"
             )
-        if not primaries:
-            group_plans[0].is_primary_balance_channel = True
+        chosen_primary: ChannelPlan | None = None
+        if explicit_primaries:
+            chosen_primary = explicit_primaries[0]
+        else:
+            # Only default to a primary channel when is_primary_balance_channel was omitted (None)
+            # and not already demoted; NEVER override explicit False!
+            chosen_primary = next(
+                (
+                    p
+                    for p in group_plans
+                    if p.raw_is_primary_balance_channel is None and p.is_primary_balance_channel
+                ),
+                None,
+            )
         for plan in group_plans:
-            if plan.is_primary_balance_channel:
+            if chosen_primary is not None and plan is chosen_primary:
+                plan.is_primary_balance_channel = True
                 plan.settings["skip_balance_sync"] = False
             else:
+                plan.is_primary_balance_channel = False
                 plan.settings["skip_balance_sync"] = True
 
     for prov, group_plans in subchannels_by_provider.items():

@@ -327,6 +327,24 @@ test('quota saturation remains first and only billing adds to the counter', () =
   expect(preview.textContent).toBe('Quota clamped+1')
 })
 
+test('quota saturation displays non-finite string original value in details dialog', async () => {
+  const preview = renderPreview({
+    model_price: 0.25,
+    admin_info: {
+      quota_saturation: {
+        op: 'mul',
+        kind: 'nan',
+        original: 'NaN',
+        clamped: 0,
+      },
+    },
+  })
+  expect(preview.textContent).toBe('Quota clamped+1')
+  fireEvent.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.getByText('NaN')).toBeVisible()
+})
+
 test.each([true, false])(
   'plugin information in the opened dialog respects admin=%s',
   async (isAdmin) => {

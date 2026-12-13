@@ -86,7 +86,11 @@ import {
 } from './channel-priority-controls'
 import { ChannelPriorityDropHint } from './channel-priority-drop-hint'
 import { ChannelTypeLogo } from './channel-type-badge'
-import { useChannelsColumns } from './channels-columns'
+import {
+  CHANNELS_STATUS_FILTER_STORAGE_KEY,
+  syncChannelStatusFilterStorage,
+  useChannelsColumns,
+} from './channels-columns'
 import { useChannels, type ProviderLayoutMode } from './channels-provider'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { ProviderGroupTree } from './provider-group-tree'
@@ -94,7 +98,6 @@ import { ProviderGroupTree } from './provider-group-tree'
 const route = getRouteApi('/_authenticated/channels/')
 const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility:v2'
 const CHANNELS_COLUMN_SIZING_STORAGE_KEY = 'channels:column-sizing'
-const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
 
 const CHANNEL_SORTABLE_COLUMNS = new Set<ChannelSortBy>([
   'id',
@@ -125,9 +128,28 @@ export function ChannelsTable() {
     priorityActionContainer,
   } = useChannels()
   const isMobile = useMediaQuery('(max-width: 640px)')
+  const routeNavigate = route.useNavigate()
 
   const idSort = sorting[0]?.id === 'id'
   const isTreeLayout = providerLayout === 'tree'
+
+  const handleModelDrillDown = useCallback(
+    (modelName: string) => {
+      const trimmed = modelName.trim()
+      if (!trimmed) return
+      void routeNavigate({
+        search: (prev) => ({
+          ...prev,
+          view: 'model-routing',
+          filter: trimmed,
+          model: undefined,
+          vendor: '',
+          page: undefined,
+        }),
+      })
+    },
+    [routeNavigate]
+  )
 
   // URL state management
   const {
@@ -140,7 +162,7 @@ export function ChannelsTable() {
     ensurePageInRange,
   } = useTableUrlState({
     search: route.useSearch(),
-    navigate: route.useNavigate(),
+    navigate: routeNavigate,
     pagination: {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
@@ -173,10 +195,7 @@ export function ChannelsTable() {
       const status = next.find((f) => f.id === 'status')?.value as
         | string[]
         | undefined
-      localStorage.setItem(
-        CHANNELS_STATUS_FILTER_STORAGE_KEY,
-        status?.[0] ?? 'all'
-      )
+      syncChannelStatusFilterStorage(status?.[0])
       return next
     })
   }
@@ -378,7 +397,10 @@ export function ChannelsTable() {
   )
 
   // Reuse the same handle cell in the table and channel cards.
-  const baseColumns = useChannelsColumns({ enableSelection: batchMode })
+  const baseColumns = useChannelsColumns({
+    enableSelection: batchMode,
+    onModelClick: handleModelDrillDown,
+  })
   const columns = useMemo<ColumnDef<Channel>[]>(
     () =>
       reorderActive
@@ -487,12 +509,19 @@ export function ChannelsTable() {
     [table]
   )
 
+  const hasActiveTreeFilters = Boolean(
+    shouldSearch ||
+    groupFilter.some((v) => v && v !== 'all') ||
+    statusFilter.some((v) => v && v !== 'all') ||
+    typeFilter.some((v) => v && v !== 'all')
+  )
   const treeAutoExpandKey = JSON.stringify([
     globalFilter ?? '',
     modelFilter,
     groupFilter,
     statusFilter,
     typeFilter,
+    hasActiveTreeFilters ? pagination.pageIndex : 0,
   ])
 
   // Prepare filter options from existing channel types only.
@@ -606,6 +635,7 @@ export function ChannelsTable() {
     <DataTableToolbar
       table={table}
       collapsibleOnMobile
+      hideViewOptions={isTreeLayout}
       searchPlaceholder={t('Filter by supplier, name, ID, or key...')}
       searchDebounceMs={500}
       onReset={() => {
@@ -725,6 +755,7 @@ export function ChannelsTable() {
                   selectedIds={selectedIds}
                   onToggleSelect={handleToggleTreeSelect}
                   onToggleSelectMany={handleToggleTreeSelectMany}
+                  onModelClick={handleModelDrillDown}
                   batchMode={batchMode}
                 />
               </div>
@@ -753,6 +784,7 @@ export function ChannelsTable() {
                 row={row}
                 isSelected={isSelected}
                 reorderEnabled={reorderActive}
+                onModelClick={handleModelDrillDown}
               />
             )}
             cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'

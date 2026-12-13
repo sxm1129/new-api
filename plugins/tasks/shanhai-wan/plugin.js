@@ -109,33 +109,72 @@ function parseRequestedDuration(req) {
   return { provided: true, value: num, reserveSeconds: num };
 }
 
+function assertNoUnsupportedExtraBody(req) {
+  const obj = plainObject(req);
+  if (!obj) return;
+  for (const key of ["extra_body", "extraBody"]) {
+    const raw = obj[key];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === "string" && raw.trim() === "") continue;
+    const extraObj = plainObject(raw);
+    if (!extraObj || Object.getOwnPropertyNames(extraObj).length > 0) {
+      throw new Error("extra_body is not supported by Shanhai Wan");
+    }
+  }
+}
+
+function parseStrictOptionalBoolean(val, fieldName, allowStringBoolean) {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === "boolean") return val;
+  if (allowStringBoolean && typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "") return undefined;
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+  }
+  throw new Error(fieldName + " must be a boolean");
+}
+
+function resolveGenerateAudio(req, allowStringBoolean) {
+  const paramsObj = plainObject(req.parameters) || {};
+  const candidates = [
+    ["generateAudio", req.generateAudio],
+    ["generate_audio", req.generate_audio],
+    ["parameters.generateAudio", paramsObj.generateAudio],
+    ["parameters.generate_audio", paramsObj.generate_audio],
+  ];
+  const parsedValues = [];
+  for (const pair of candidates) {
+    const parsed = parseStrictOptionalBoolean(pair[1], pair[0], allowStringBoolean);
+    if (parsed !== undefined) parsedValues.push(parsed);
+  }
+  for (const audioPair of [
+    ["audio", req.audio],
+    ["parameters.audio", paramsObj.audio],
+  ]) {
+    const rawAudio = audioPair[1];
+    if (rawAudio === undefined || rawAudio === null) continue;
+    if (typeof rawAudio === "boolean") {
+      parsedValues.push(rawAudio);
+    } else if (allowStringBoolean && typeof rawAudio === "string") {
+      const lower = rawAudio.trim().toLowerCase();
+      if (lower === "true") parsedValues.push(true);
+      else if (lower === "false") parsedValues.push(false);
+    } else if (typeof rawAudio !== "string") {
+      throw new Error(audioPair[0] + " must be a boolean or URL string");
+    }
+  }
+  if (parsedValues.length === 0) return undefined;
+  for (let i = 1; i < parsedValues.length; i++) {
+    if (parsedValues[i] !== parsedValues[0]) {
+      throw new Error("Conflicting generate_audio parameters");
+    }
+  }
+  return parsedValues[0];
+}
+
 function hasReferenceVideos(req) {
-  const inputObj = plainObject(req.input) || {};
-  const directVideos = [req.video, req.video_url, req.input_video]
-    .concat(Array.isArray(req.refVideos) ? req.refVideos : [])
-    .concat(Array.isArray(req.reference_videos) ? req.reference_videos : [])
-    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : []);
-  for (const item of directVideos) {
-    if (toMediaRef(item)) return true;
-  }
-  if (Array.isArray(req.content)) {
-    for (const item of req.content) {
-      const part = plainObject(item);
-      if (part && part.type === "video_url" && toMediaRef(part.video_url !== undefined ? part.video_url : part.url)) {
-        return true;
-      }
-    }
-  }
-  const rawInputMedia = inputObj.media || req.media;
-  if (Array.isArray(rawInputMedia)) {
-    for (const item of rawInputMedia) {
-      const part = plainObject(item);
-      if (!part || !toMediaRef(part.url)) continue;
-      const t = trimmed(part.type).toLowerCase();
-      if (t === "reference_video" || t === "video") return true;
-    }
-  }
-  return false;
+  return extractMediaInputs(req).refVideos.length > 0;
 }
 
 function parseResolutionToken(raw) {
@@ -219,10 +258,13 @@ function extractMediaInputs(req) {
     for (const item of rawRefImages) pushUniqueRef(refImages, toMediaRef(item));
   }
 
-  const rawRefVideos = [req.video, req.video_url, req.input_video]
+  const rawRefVideos = [req.video, req.video_url, req.input_video, inputObj.video, inputObj.video_url, inputObj.input_video]
     .concat(Array.isArray(req.refVideos) ? req.refVideos : [])
     .concat(Array.isArray(req.reference_videos) ? req.reference_videos : [])
-    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : []);
+    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : [])
+    .concat(Array.isArray(inputObj.refVideos) ? inputObj.refVideos : [])
+    .concat(Array.isArray(inputObj.reference_videos) ? inputObj.reference_videos : [])
+    .concat(Array.isArray(inputObj.ref_videos) ? inputObj.ref_videos : []);
   for (const item of rawRefVideos) pushUniqueRef(refVideos, toMediaRef(item));
 
   const rawRefAudios = [req.audio_url, typeof req.audio === "string" ? req.audio : "", req.reference_audio]
@@ -246,7 +288,7 @@ function extractMediaInputs(req) {
         } else {
           pushUniqueRef(refImages, u);
         }
-      } else if (part.type === "video_url") {
+      } else if (part.type === "video_url" || part.role === "reference_video") {
         pushUniqueRef(refVideos, toMediaRef(part.video_url !== undefined ? part.video_url : part.url));
       } else if (part.type === "audio_url") {
         pushUniqueRef(refAudios, toMediaRef(part.audio_url !== undefined ? part.audio_url : part.url));
@@ -254,12 +296,12 @@ function extractMediaInputs(req) {
     }
   }
 
-  const rawInputMedia = inputObj.media || req.media;
-  if (Array.isArray(rawInputMedia)) {
+  for (const rawInputMedia of [inputObj.media, req.media]) {
+    if (!Array.isArray(rawInputMedia)) continue;
     for (const item of rawInputMedia) {
       const part = plainObject(item);
       if (!part) continue;
-      const u = toMediaRef(part.url);
+      const u = toMediaRef(part.url !== undefined ? part.url : part.video_url);
       if (!u) continue;
       const t = trimmed(part.type).toLowerCase();
       if (t === "first_frame" && !firstFrame) firstFrame = u;
@@ -300,11 +342,16 @@ function extractPrompt(req) {
 
 export function buildSubmitRequest(ctx) {
   const req = plainObject(ctx.requestBody) || {};
+  assertNoUnsupportedExtraBody(req);
+  if (req.prompt !== undefined && req.prompt !== null && typeof req.prompt !== "string") {
+    throw new Error("prompt must be a string");
+  }
   const paramsObj = plainObject(req.parameters) || {};
   const prompt = extractPrompt(req);
 
   const durationInfo = parseRequestedDuration(req);
   const resInfo = parseRequestedResolution(req);
+  const generateAudio = resolveGenerateAudio(req, false);
   const media = extractMediaInputs(req);
 
   if (!prompt && !media.hasMedia) {
@@ -327,12 +374,8 @@ export function buildSubmitRequest(ctx) {
   if (media.refVideos.length > 0) body.refVideos = media.refVideos;
   if (media.refAudios.length > 0) body.refAudios = media.refAudios;
 
-  if (req.generateAudio !== undefined) {
-    body.generateAudio = Boolean(req.generateAudio);
-  } else if (req.generate_audio !== undefined || paramsObj.generate_audio !== undefined) {
-    body.generateAudio = Boolean(req.generate_audio !== undefined ? req.generate_audio : paramsObj.generate_audio);
-  } else if (typeof req.audio === "boolean" || typeof paramsObj.audio === "boolean") {
-    body.generateAudio = Boolean(typeof req.audio === "boolean" ? req.audio : paramsObj.audio);
+  if (generateAudio !== undefined) {
+    body.generateAudio = generateAudio;
   }
 
   const headers = {
@@ -350,7 +393,7 @@ export function buildSubmitRequest(ctx) {
   };
 }
 
-export function parseSubmitResponse(_ctx, resp) {
+export function parseSubmitResponse(ctx, resp) {
   const body = plainObject(resp && resp.body) || {};
   const data = plainObject(body.data) || {};
   const taskId = trimmed(body.id || body.task_id || data.id || data.task_id);
@@ -359,10 +402,15 @@ export function parseSubmitResponse(_ctx, resp) {
     const msg = trimmed((errObj && errObj.message) || body.message || data.message) || "Shanhai Wan response missing task id";
     throw new Error(msg);
   }
-  return {
+  const req = plainObject(ctx && ctx.requestBody) || {};
+  const result = {
     taskId: taskId,
     taskData: body,
   };
+  if (hasReferenceVideos(req)) {
+    result.state = { hasReferenceVideo: true };
+  }
+  return result;
 }
 
 export function buildQueryRequest(ctx) {
@@ -429,6 +477,7 @@ export function parseTaskResult(_ctx, body) {
 
 export function extractUsage(ctx) {
   const req = plainObject(ctx.requestBody) || {};
+  assertNoUnsupportedExtraBody(req);
   const durationInfo = parseRequestedDuration(req);
   const resInfo = parseRequestedResolution(req);
   // Reference videos can expand billable duration; reserve max length and settle on completion.
@@ -457,11 +506,16 @@ function parseNonNegativeNumber(value) {
   return null;
 }
 
-export function extractUsageOnComplete(_task, _taskResult, body) {
+export function extractUsageOnComplete(task, _taskResult, body) {
   const obj = plainObject(body) || {};
   const data = plainObject(obj.data) || {};
   const usage = plainObject(obj.usage) || plainObject(data.usage) || {};
   const metaObj = plainObject(obj.metadata) || plainObject(data.metadata) || {};
+  const taskState = plainObject(task && task.state) || {};
+  const taskReqBody = plainObject(task && task.requestBody);
+  const hasRefVideo =
+    taskState.hasReferenceVideo === true ||
+    Boolean(taskReqBody && hasReferenceVideos(taskReqBody));
   const facts = {};
 
   const rawInput = pickFirstDefined([
@@ -485,7 +539,24 @@ export function extractUsageOnComplete(_task, _taskResult, body) {
     metaObj.duration_seconds,
   ]);
 
-  if (rawInput !== undefined) {
+  if (hasRefVideo) {
+    // Reference-video tasks reserve MAX_VIDEO_SECONDS (30s) upfront because upstream bills
+    // input + output video duration. When upstream omits input_video_duration (or output
+    // duration is missing/invalid), retain the full reservation rather than underbilling.
+    if (rawInput === undefined) {
+      return {};
+    }
+    const inputSec = parseNonNegativeNumber(rawInput);
+    const outputSec = parseNonNegativeNumber(rawOutput);
+    if (inputSec === null || outputSec === null) {
+      return {};
+    }
+    const total = inputSec + outputSec;
+    if (total <= 0 || total > MAX_SETTLE_VIDEO_SECONDS) {
+      return {};
+    }
+    facts.seconds = total;
+  } else if (rawInput !== undefined) {
     const inputSec = parseNonNegativeNumber(rawInput);
     const outputSec = parseNonNegativeNumber(rawOutput);
     if (inputSec !== null && outputSec !== null) {
@@ -549,7 +620,7 @@ export function listArtifacts(task) {
 
 export function buildContentRequest(ctx) {
   if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
-  const url = extractVideoUrl(ctx.data !== undefined ? ctx.data : ctx.task && ctx.task.data);
+  const url = extractVideoUrl(ctx.data != null ? ctx.data : ctx.task && ctx.task.data);
   if (!url) throw new Error("video artifact is unavailable");
   return {
     url: url,
@@ -564,22 +635,38 @@ export const protocols = {
       const model = trimmed(ctx.model);
       if (!model) throw new Error("model is required");
       let req = {};
+      const isMultipart = Boolean(ctx.body && (ctx.body.kind === "multipart" || ctx.body.kind === "form"));
       if (ctx.body && ctx.body.kind === "json") {
-        req = plainObject(ctx.body.value);
-        if (!req) throw new Error("request body must be an object");
-      } else if (ctx.body && ctx.body.kind === "multipart") {
+        const src = plainObject(ctx.body.value);
+        if (!src) throw new Error("request body must be an object");
+        for (const key of Object.keys(src)) {
+          const lower = key.toLowerCase();
+          if (lower === "__proto__" || lower === "constructor" || lower === "prototype") continue;
+          Object.defineProperty(req, key, {
+            value: src[key],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+      } else if (isMultipart) {
         const fields = ctx.body.fields || {};
         for (const name of Object.keys(fields)) {
+          const lowerName = name.toLowerCase();
+          if (lowerName === "__proto__" || lowerName === "constructor" || lowerName === "prototype") continue;
           if (fields[name].length > 1) throw new Error(name + " must be provided once");
-          req[name] = fields[name][0];
+          Object.defineProperty(req, name, {
+            value: fields[name][0],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         for (const boolKey of ["generate_audio", "generateAudio"]) {
           if (req[boolKey] === undefined) continue;
-          const lower = trimmed(String(req[boolKey])).toLowerCase();
-          if (lower === "") delete req[boolKey];
-          else if (lower === "true") req[boolKey] = true;
-          else if (lower === "false") req[boolKey] = false;
-          else throw new Error(boolKey + " must be a boolean");
+          const parsedBool = parseStrictOptionalBoolean(req[boolKey], boolKey, true);
+          if (parsedBool === undefined) delete req[boolKey];
+          else req[boolKey] = parsedBool;
         }
         if (typeof req.audio === "string") {
           const lowerAudio = req.audio.trim().toLowerCase();
@@ -604,10 +691,25 @@ export const protocols = {
         throw new Error("JSON or multipart body required");
       }
 
+      assertNoUnsupportedExtraBody(req);
+      if (req.prompt !== undefined && req.prompt !== null && typeof req.prompt !== "string") {
+        throw new Error("prompt must be a string");
+      }
+      const resolvedAudio = resolveGenerateAudio(req, isMultipart);
+      delete req.generate_audio;
+      delete req.generateAudio;
+      if (resolvedAudio !== undefined) {
+        req.generate_audio = resolvedAudio;
+      }
+
       const requestBody = Object.assign({}, req, { model: model });
       parseRequestedDuration(requestBody);
       parseRequestedResolution(requestBody);
       const media = extractMediaInputs(requestBody);
+      const prompt = extractPrompt(requestBody);
+      if (!prompt && !media.hasMedia) {
+        throw new Error("prompt is required");
+      }
       return {
         kind: "submit",
         model: model,

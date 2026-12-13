@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -25,14 +27,20 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
+
+var volcAssetTestDBSeq atomic.Int64
 
 func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	require.NoError(t, i18n.Init())
 
 	originalDB := model.DB
+	originalDBType := common.MainDatabaseType()
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
 	originalAutoGroups := setting.AutoGroups2JsonString()
 	originalUsableGroups := setting.UserUsableGroups2JSONString()
@@ -41,9 +49,34 @@ func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 	originalTestClient := volcAssetTestHTTPClient
 	originalSkipSSRF := volcAssetSkipBaseURLSSRFForTest
 
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	dialect := common.DatabaseType(strings.TrimSpace(os.Getenv("TEST_TASK_DB_DIALECT")))
+	var driver gorm.Dialector
+	gormCfg := &gorm.Config{}
+	dropTablesOnCleanup := false
+	switch dialect {
+	case "", common.DatabaseTypeSQLite:
+		dialect = common.DatabaseTypeSQLite
+		dsn := fmt.Sprintf("file:%s_%d?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"), volcAssetTestDBSeq.Add(1))
+		driver = sqlite.Open(dsn)
+	case common.DatabaseTypeMySQL:
+		dsn := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+		require.NotEmpty(t, dsn, "TEST_MYSQL_DSN is required when TEST_TASK_DB_DIALECT=mysql")
+		driver = mysql.Open(dsn)
+		gormCfg.NamingStrategy = schema.NamingStrategy{TablePrefix: fmt.Sprintf("va_%d_", volcAssetTestDBSeq.Add(1))}
+		dropTablesOnCleanup = true
+	case common.DatabaseTypePostgreSQL:
+		dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+		require.NotEmpty(t, dsn, "TEST_POSTGRES_DSN is required when TEST_TASK_DB_DIALECT=postgres")
+		driver = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+		gormCfg.NamingStrategy = schema.NamingStrategy{TablePrefix: fmt.Sprintf("va_%d_", volcAssetTestDBSeq.Add(1))}
+		dropTablesOnCleanup = true
+	default:
+		t.Fatalf("unsupported TEST_TASK_DB_DIALECT %q", dialect)
+	}
+
+	db, err := gorm.Open(driver, gormCfg)
 	require.NoError(t, err)
+	common.SetMainDatabaseType(dialect)
 	require.NoError(t, db.AutoMigrate(
 		&model.User{},
 		&model.Channel{},
@@ -69,7 +102,17 @@ func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
 
 	t.Cleanup(func() {
+		if dropTablesOnCleanup {
+			_ = db.Migrator().DropTable(
+				&model.VolcAssetBinding{},
+				&model.VolcAssetCredential{},
+				&model.Ability{},
+				&model.Channel{},
+				&model.User{},
+			)
+		}
 		model.DB = originalDB
+		common.SetMainDatabaseType(originalDBType)
 		common.MemoryCacheEnabled = originalMemoryCacheEnabled
 		volcAssetTestHTTPClient = originalTestClient
 		volcAssetSkipBaseURLSSRFForTest = originalSkipSSRF
@@ -1815,7 +1858,7 @@ func TestVolcAssetCredentialCacheMultiKeyReenableListAuthAndUXErgonomics(t *test
 	})
 	require.Nil(t, ownDelErr)
 
-	// Different token (88) with limitEnabled can delete orphan when req.Model is permitted by TokenModelLimitAllows.
+	// Different token (88) with limitEnabled MUST NOT bypass orphan deletion restrictions via caller-supplied req.Model.
 	ctxOtherTok := newVolcAssetGinContext(1, 88, "default", "default")
 	common.SetContextKey(ctxOtherTok, constant.ContextKeyTokenModelLimitEnabled, true)
 	common.SetContextKey(ctxOtherTok, constant.ContextKeyTokenModelLimit, map[string]bool{"doubao-seedance-2.5": true})
@@ -1825,7 +1868,9 @@ func TestVolcAssetCredentialCacheMultiKeyReenableListAuthAndUXErgonomics(t *test
 		Model:   "doubao-seedance-2.5",
 		Body:    map[string]any{"Id": "asset-orphan-by-model"},
 	})
-	require.Nil(t, modelDelErr)
+	require.NotNil(t, modelDelErr)
+	assert.Equal(t, http.StatusForbidden, modelDelErr.StatusCode)
+	assert.Equal(t, "token_model_forbidden", modelDelErr.Code)
 
 	// 8. UX-P2: TestVolcAssetCredential applies override ProjectName/DefaultGroup/ProviderFlavor even when reusing stored AK/SK/BaseURL.
 	beforeTestCalls := len(recordedCalls)
@@ -1853,4 +1898,135 @@ func TestVolcAssetCredentialCacheMultiKeyReenableListAuthAndUXErgonomics(t *test
 	hasAfterDrop, dropErr := model.HasVolcAssetCredentialForChannel(801)
 	assert.False(t, hasAfterDrop)
 	assert.Error(t, dropErr)
+}
+
+func TestVolcAssetListDefaultGroupFilterPaginationOverflowEscapeAndUpdateStrip(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+
+	var lastAction string
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAction = r.URL.Query().Get("Action")
+		raw, _ := io.ReadAll(r.Body)
+		lastBody = map[string]any{}
+		_ = common.Unmarshal(raw, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ResponseMetadata":{"RequestId":"req-ok","Action":"` + lastAction + `","Version":"2024-01-01","Service":"ark","Region":"cn-beijing"},"Result":{"Id":"ok"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	origClient := volcAssetTestHTTPClient
+	origSkip := volcAssetSkipBaseURLSSRFForTest
+	volcAssetTestHTTPClient = srv.Client()
+	volcAssetSkipBaseURLSSRFForTest = true
+	t.Cleanup(func() {
+		volcAssetTestHTTPClient = origClient
+		volcAssetSkipBaseURLSSRFForTest = origSkip
+	})
+
+	seedVolcAssetChannel(t, db, 910, "default", "doubao-seedance-2.0", 100, &model.VolcAssetCredential{
+		BaseURL:      srv.URL,
+		AccessKeyID:  "AK910",
+		SecretKey:    "SK910",
+		DefaultGroup: "grp-shared-910",
+	})
+	// Channel 911 has empty DefaultGroup -> falls back to "default".
+	seedVolcAssetChannel(t, db, 911, "default", "doubao-seedance-2.0", 90, &model.VolcAssetCredential{
+		BaseURL:     srv.URL,
+		AccessKeyID: "AK911",
+		SecretKey:   "SK911",
+	})
+
+	for _, b := range []*model.VolcAssetBinding{
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-def-910", ChannelId: 910, UserId: 1, ParentGroupId: "grp-shared-910", Name: "hero_100%!a\\b", Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-custom-910", ChannelId: 910, UserId: 1, ParentGroupId: "grp-custom-910", Name: "heroX1000X!aXb", Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-def-911", ChannelId: 911, UserId: 1, ParentGroupId: "default", Name: "plain", Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeGroup, ResourceId: "grp-shared-910", ChannelId: 910, UserId: 1, Name: "SharedGroup", Status: "Active"},
+		{ResourceType: model.VolcAssetResourceTypeGroup, ResourceId: "grp-custom-910", ChannelId: 910, UserId: 1, Name: "CustomGroup", Status: "Active"},
+	} {
+		_, err := model.CreateVolcAssetBinding(b)
+		require.NoError(t, err)
+	}
+
+	ctx := newVolcAssetGinContext(1, 50, "default", "default")
+
+	// 1. GroupId: "default", Filter.GroupId: "default", and Filter.GroupIds: ["default"] filter to each channel's resolved default group.
+	for _, body := range []map[string]any{
+		{"GroupId": "default"},
+		{"Filter": map[string]any{"GroupId": "default"}},
+		{"Filter": map[string]any{"GroupIds": []any{"default"}}},
+	} {
+		respBytes, listErr := ProxyVolcAssetArkAction(ctx, VolcAssetProxyRequest{
+			Action:  "ListAssets",
+			Version: VolcAssetAPIVersion,
+			Body:    body,
+		})
+		require.Nil(t, listErr)
+		s := string(respBytes)
+		assert.Contains(t, s, "asset-def-910")
+		assert.Contains(t, s, "asset-def-911")
+		assert.NotContains(t, s, "asset-custom-910")
+	}
+
+	grpBytes, grpErr := ProxyVolcAssetArkAction(ctx, VolcAssetProxyRequest{
+		Action:  "ListAssetGroups",
+		Version: VolcAssetAPIVersion,
+		Body:    map[string]any{"Filter": map[string]any{"GroupIds": []any{"default"}}},
+	})
+	require.Nil(t, grpErr)
+	assert.Contains(t, string(grpBytes), "grp-shared-910")
+	assert.NotContains(t, string(grpBytes), "grp-custom-910")
+
+	// 2. Filter.NameContains escapes !, \, %, and _ literally (no wildcard match on "heroX1000X!aXb").
+	for _, needle := range []string{`100%`, `hero_100`, `a\b`, `%!a`} {
+		likeBytes, likeErr := ProxyVolcAssetArkAction(ctx, VolcAssetProxyRequest{
+			Action:  "ListAssets",
+			Version: VolcAssetAPIVersion,
+			Body:    map[string]any{"Filter": map[string]any{"NameContains": needle}},
+		})
+		require.Nil(t, likeErr, needle)
+		assert.Contains(t, string(likeBytes), "asset-def-910", needle)
+		assert.NotContains(t, string(likeBytes), "asset-custom-910", needle)
+	}
+
+	// 3. Strict integer validation & pagination overflow rejection (400 instead of negative SQL OFFSET 500).
+	for _, badBody := range []map[string]any{
+		{"PageNumber": "2"},
+		{"PageNumber": float64(1.5)},
+		{"PageNumber": float64(0)},
+		{"PageNumber": float64(-3)},
+		{"PageNumber": float64(1_000_001)},
+		{"PageSize": "10"},
+		{"PageSize": float64(0)},
+		{"MaxResults": float64(2.25)},
+		{"NextToken": "not-an-int"},
+		{"NextToken": "0"},
+		{"NextToken": "-5"},
+		{"NextToken": "1000001"},
+		{"NextToken": "9223372036854775807"},
+	} {
+		_, badErr := ProxyVolcAssetArkAction(ctx, VolcAssetProxyRequest{
+			Action:  "ListAssets",
+			Version: VolcAssetAPIVersion,
+			Body:    badBody,
+		})
+		require.NotNil(t, badErr, "%v", badBody)
+		assert.Equal(t, http.StatusBadRequest, badErr.StatusCode, "%v", badBody)
+		assert.Equal(t, "invalid_parameter", badErr.Code, "%v", badBody)
+	}
+
+	// 4. UpdateAsset strips whitespace-only GroupId instead of forwarding blank GroupId upstream.
+	_, updErr := ProxyVolcAssetArkAction(ctx, VolcAssetProxyRequest{
+		Action:  "UpdateAsset",
+		Version: VolcAssetAPIVersion,
+		Body: map[string]any{
+			"Id":      "asset-def-910",
+			"Name":    "RenamedHero",
+			"GroupId": "   \t  ",
+		},
+	})
+	require.Nil(t, updErr)
+	assert.Equal(t, "UpdateAsset", lastAction)
+	_, sentGroupID := lastBody["GroupId"]
+	assert.False(t, sentGroupID, "whitespace-only GroupId must be stripped before upstream call")
 }

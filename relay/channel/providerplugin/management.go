@@ -98,21 +98,13 @@ func FetchModelList(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *re
 		a.useTarget(step.Path, step.URL)
 		requestURL, header, err := a.Adaptor.BuildModelListRequest(info)
 		if err != nil {
+			return nil, sanitizeManagementError(err)
+		}
+		crossOrigin, allowCredentials, err := a.validateManagementTarget("model list", requestURL, info.ChannelBaseUrl)
+		if err != nil {
 			return nil, err
 		}
-		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
-			return nil, err
-		}
-		crossOrigin := step.URL != "" && !sameOrigin(requestURL, info.ChannelBaseUrl)
-		if crossOrigin {
-			if !a.isCredentialTargetAllowed(requestURL, info.ChannelBaseUrl) {
-				return nil, fmt.Errorf("plugin model list request URL %q is not same-origin or in allowedHosts", requestURL)
-			}
-			if err = service.ValidateSSRFProtectedFetchURL(requestURL); err != nil {
-				return nil, fmt.Errorf("plugin model list cross-origin request blocked: %w", err)
-			}
-		}
-		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client, crossOrigin)
+		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client, crossOrigin, allowCredentials)
 		if err != nil {
 			return nil, err
 		}
@@ -184,12 +176,13 @@ func QueryBalance(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *rela
 	for followUps := 0; ; {
 		requestURL, err := balanceURL(info.ChannelBaseUrl, step)
 		if err != nil {
+			return jsplugin.BalanceResult{}, sanitizeManagementError(err)
+		}
+		crossOrigin, allowCredentials, err := a.validateManagementTarget("balance", requestURL, info.ChannelBaseUrl)
+		if err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
-		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
-			return jsplugin.BalanceResult{}, err
-		}
-		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client, false)
+		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client, crossOrigin, allowCredentials)
 		if err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
@@ -244,10 +237,67 @@ func balanceURL(baseURL string, step jsplugin.ConvertedRequest) (string, error) 
 	return base.String(), nil
 }
 
+func redactURLOrigin(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "[invalid-url]"
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + parsed.Host
+}
+
+func sanitizeManagementError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		sanitized := *urlErr
+		sanitized.URL = redactURLOrigin(urlErr.URL)
+		return &sanitized
+	}
+	return err
+}
+
+func (a *Adaptor) validateManagementTarget(kind, requestURL, baseURL string) (crossOrigin bool, allowCredentials bool, err error) {
+	if err := jsplugin.ValidateRequestURL(requestURL, baseURL, a.plugin.Meta.AllowedHosts); err != nil {
+		return false, false, err
+	}
+	reqParsed, err := url.Parse(strings.TrimSpace(requestURL))
+	if err != nil || reqParsed.Scheme == "" || reqParsed.Host == "" {
+		return false, false, errors.New("plugin request URL must be absolute")
+	}
+	if !strings.EqualFold(reqParsed.Scheme, "http") && !strings.EqualFold(reqParsed.Scheme, "https") {
+		return false, false, fmt.Errorf("plugin %s request scheme %q is not allowed", kind, reqParsed.Scheme)
+	}
+	if reqParsed.User != nil {
+		return false, false, fmt.Errorf("plugin %s request URL must not contain userinfo", kind)
+	}
+	baseParsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || baseParsed.Scheme == "" || baseParsed.Host == "" {
+		return false, false, errors.New("channel base URL is invalid")
+	}
+	if strings.EqualFold(baseParsed.Scheme, "https") &&
+		strings.EqualFold(reqParsed.Scheme, "http") &&
+		strings.EqualFold(reqParsed.Hostname(), baseParsed.Hostname()) {
+		return false, false, fmt.Errorf("plugin %s request scheme downgrade from https to http for host %q is not allowed", kind, reqParsed.Host)
+	}
+	crossOrigin = !sameOrigin(requestURL, baseURL)
+	allowCredentials = !crossOrigin || a.isCredentialTargetAllowed(requestURL, baseURL)
+	if crossOrigin {
+		if !allowCredentials {
+			return false, false, fmt.Errorf("plugin %s request origin %q is not same-origin or in allowedHosts", kind, redactURLOrigin(requestURL))
+		}
+		if err := service.ValidateSSRFProtectedFetchURL(redactURLOrigin(requestURL)); err != nil {
+			return false, false, fmt.Errorf("plugin %s cross-origin request blocked: %w", kind, err)
+		}
+	}
+	return crossOrigin, allowCredentials, nil
+}
+
 // sendManagement sends one management request built on header: the step's
 // method, headers and body, the credential's headers and query, the channel's
 // header overrides and signRequest.
-func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient, crossOrigin bool) (*http.Response, error) {
+func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient, crossOrigin bool, allowCredentials bool) (*http.Response, error) {
 	body, contentType, err := nextRequestBody(step, nil)
 	if err != nil {
 		return nil, err
@@ -259,36 +309,46 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 			method = http.MethodPost
 		}
 	}
+	if !allowCredentials {
+		header = http.Header{}
+		if step.URL != "" {
+			requestURL = step.URL
+		}
+	}
 	if body != nil {
 		header.Set("Content-Type", cmp.Or(contentType, "application/json"))
 	}
 	if err = a.applyStepHeaders(header, step.Headers); err != nil {
 		return nil, err
 	}
-	apiKey := info.ApiKey
-	if a.credential != nil {
-		apiKey = ""
-		for name, value := range a.credential.Headers {
-			header.Set(name, value)
-		}
-	}
-	if err = client.Override(header, apiKey); err != nil {
-		return nil, err
-	}
 	target, err := url.Parse(requestURL)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("plugin management request URL is invalid")
 	}
-	if a.credential != nil && len(a.credential.Query) > 0 {
-		query := target.Query()
-		for name, value := range a.credential.Query {
-			query.Set(name, value)
+	if allowCredentials {
+		apiKey := info.ApiKey
+		if a.credential != nil {
+			apiKey = ""
+			for name, value := range a.credential.Headers {
+				header.Set(name, value)
+			}
 		}
-		target.RawQuery = query.Encode()
-	}
-	a.bodySHA256 = bodyHash(body)
-	if err = a.sign(ctx, info, method, target, header); err != nil {
-		return nil, err
+		if client.Override != nil {
+			if err = client.Override(header, apiKey); err != nil {
+				return nil, err
+			}
+		}
+		if a.credential != nil && len(a.credential.Query) > 0 {
+			query := target.Query()
+			for name, value := range a.credential.Query {
+				query.Set(name, value)
+			}
+			target.RawQuery = query.Encode()
+		}
+		a.bodySHA256 = bodyHash(body)
+		if err = a.sign(ctx, info, method, target, header); err != nil {
+			return nil, err
+		}
 	}
 	var reader io.Reader
 	if body != nil {
@@ -296,7 +356,7 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target.String(), reader)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("build plugin management request failed")
 	}
 	for name, values := range header {
 		for _, value := range values {
@@ -307,9 +367,23 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 		}
 	}
 	if crossOrigin {
-		return a.doCrossOriginStepRequest(nil, request, info)
+		resp, doErr := a.doCrossOriginStepRequest(nil, request, info)
+		return resp, sanitizeManagementError(doErr)
 	}
-	return client.Send(request)
+	var setting dto.ChannelSettings
+	if info != nil && info.ChannelMeta != nil {
+		setting = info.ChannelSetting
+	}
+	httpClient, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	if err != nil {
+		return nil, err
+	}
+	noRedirectClient := *httpClient
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, doErr := noRedirectClient.Do(request)
+	return resp, sanitizeManagementError(doErr)
 }
 
 func readLimited(resp *http.Response, limit int64) ([]byte, error) {

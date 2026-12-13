@@ -105,11 +105,30 @@ const IMAGE_MODEL_PROTOCOLS = {
 
 const IMAGE_REF_FIELDS = ["image", "images", "image_url", "image_urls"];
 
-const PROTO_KEYS = {
-  __proto__: true,
+const PROTO_KEYS = Object.assign(Object.create(null), {
+  ["__proto__"]: true,
   constructor: true,
   prototype: true,
-};
+});
+
+function foldExtraKey(key) {
+  return String(key).trim().toLowerCase().replace(/[_-]/g, "");
+}
+
+function isProtoPollutionKey(key) {
+  const raw = String(key).trim();
+  const lower = raw.toLowerCase();
+  if (lower === "__proto__" || lower === "constructor" || lower === "prototype" || PROTO_KEYS[lower] === true) {
+    return true;
+  }
+  if (/^[_-]+/.test(raw) || /[_-]+$/.test(raw)) {
+    const folded = foldExtraKey(raw);
+    if (folded === "proto" || folded === "constructor" || folded === "prototype") {
+      return true;
+    }
+  }
+  return false;
+}
 
 const PROTECTED_EXTRA_COMPACT_FIELDS = {
   model: true,
@@ -161,6 +180,40 @@ const CANONICAL_EXTRA_AXIS_KEYS = {
   images: "images",
   imageurl: "image_url",
   imageurls: "image_urls",
+  imgurl: "img_url",
+  firstframe: "first_frame",
+  firstframeimage: "first_frame_image",
+  firstframeurl: "first_frame_url",
+  lastframe: "last_frame",
+  lastframeimage: "last_frame_image",
+  lastframeurl: "last_frame_url",
+  lastframeimageurl: "last_frame_image_url",
+  endframe: "end_frame",
+  endframeimage: "end_frame_image",
+  inputimage: "input_image",
+  inputreference: "input_reference",
+  referenceimages: "reference_images",
+  refimages: "ref_images",
+  video: "video",
+  videourl: "video_url",
+  videourls: "video_urls",
+  inputvideo: "input_video",
+  referencevideo: "reference_video",
+  referencevideos: "reference_videos",
+  refvideo: "ref_video",
+  refvideos: "ref_videos",
+  audiourl: "audio_url",
+  referenceaudio: "reference_audio",
+  referenceaudios: "reference_audios",
+  file: "file",
+  files: "files",
+  fileurl: "file_url",
+  fileurls: "file_urls",
+  link: "link",
+  links: "links",
+  linkurl: "link_url",
+  linkurls: "link_urls",
+  content: "content",
   media: "media",
   type: "type",
   url: "url",
@@ -260,21 +313,21 @@ function sanitizeExtraValue(value, label, depth) {
   if (!obj) return value;
 
   const out = {};
-  const seenFolded = {};
-  const seenTarget = {};
+  const seenFolded = Object.create(null);
+  const seenTarget = Object.create(null);
   for (const key of Object.keys(obj)) {
     const lower = key.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(PROTO_KEYS, lower)) {
+    if (isProtoPollutionKey(key)) {
       continue;
     }
-    const compact = lower.replace(/[_-]/g, "");
+    const compact = foldExtraKey(key);
     if (Object.prototype.hasOwnProperty.call(REJECTED_EXTRA_COMPACT_FIELDS, compact)) {
       throw new Error(label + " extra_body must not contain '" + key + "'");
     }
     if (depth === 0 && Object.prototype.hasOwnProperty.call(PROTECTED_EXTRA_COMPACT_FIELDS, compact)) {
       continue;
     }
-    if (Object.prototype.hasOwnProperty.call(seenFolded, lower)) {
+    if (seenFolded[lower] === true) {
       throw new Error(label + " extra_body contains duplicate key '" + key + "'");
     }
     seenFolded[lower] = true;
@@ -282,12 +335,47 @@ function sanitizeExtraValue(value, label, depth) {
     const targetKey = Object.prototype.hasOwnProperty.call(CANONICAL_EXTRA_AXIS_KEYS, compact)
       ? CANONICAL_EXTRA_AXIS_KEYS[compact]
       : key;
-    if (Object.prototype.hasOwnProperty.call(seenTarget, targetKey)) {
+    if (isProtoPollutionKey(targetKey)) {
+      continue;
+    }
+    if (seenTarget[targetKey] === true) {
       throw new Error(label + " extra_body contains duplicate key '" + key + "'");
     }
     seenTarget[targetKey] = true;
 
-    out[targetKey] = sanitizeExtraValue(obj[key], label, depth + 1);
+    Object.defineProperty(out, targetKey, {
+      value: sanitizeExtraValue(obj[key], label, depth + 1),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function cloneSafePlainObject(src, overrides) {
+  const out = {};
+  if (src && typeof src === "object") {
+    for (const k of Object.keys(src)) {
+      if (isProtoPollutionKey(k)) continue;
+      Object.defineProperty(out, k, {
+        value: src[k],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  if (overrides && typeof overrides === "object") {
+    for (const k of Object.keys(overrides)) {
+      if (isProtoPollutionKey(k)) continue;
+      Object.defineProperty(out, k, {
+        value: overrides[k],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
   }
   return out;
 }
@@ -314,14 +402,14 @@ function extractImageReferenceList(value) {
     }
     const str = typeof item === "string" ? item.trim() : plainObject(item) ? trimmed(item.url || item.image_url) : "";
     if (!str) throw new Error("Invalid 360 input image");
-    if (/^(?:javascript|asset):/i.test(str)) throw new Error("Unsupported image reference scheme");
+    assertNoForbiddenMediaScheme(str);
     out.push(str);
   }
   return out;
 }
 
 function dedupeReferences(list) {
-  const seen = {};
+  const seen = Object.create(null);
   const out = [];
   for (const item of list) {
     if (typeof item === "string") {
@@ -494,6 +582,72 @@ function countDeliveredImages(payload) {
   return 0;
 }
 
+const FOLDED_URL_VALUE_KEYS = Object.assign(Object.create(null), {
+  url: true,
+  imageurl: true,
+  imgurl: true,
+  videourl: true,
+  audiourl: true,
+  inputvideo: true,
+  file: true,
+  fileurl: true,
+  link: true,
+  linkurl: true,
+});
+
+const FOLDED_VIDEO_KEYS = Object.assign(Object.create(null), {
+  video: true,
+  videourl: true,
+  videourls: true,
+  inputvideo: true,
+  referencevideo: true,
+  referencevideos: true,
+  refvideo: true,
+  refvideos: true,
+});
+
+const FOLDED_ALL_MEDIA_KEYS = Object.assign(Object.create(null), FOLDED_VIDEO_KEYS, {
+  image: true,
+  images: true,
+  imageurl: true,
+  imageurls: true,
+  imgurl: true,
+  imgurls: true,
+  imagebase64: true,
+  inputimage: true,
+  inputreference: true,
+  firstframe: true,
+  firstframeimage: true,
+  firstframeurl: true,
+  lastframe: true,
+  lastframeimage: true,
+  lastframeurl: true,
+  lastframeimageurl: true,
+  endframe: true,
+  endframeimage: true,
+  referenceimage: true,
+  referenceimages: true,
+  refimage: true,
+  refimages: true,
+  mask: true,
+  audiourl: true,
+  audiourls: true,
+  inputaudio: true,
+  referenceaudio: true,
+  referenceaudios: true,
+  refaudio: true,
+  refaudios: true,
+  url: true,
+  file: true,
+  files: true,
+  fileurl: true,
+  fileurls: true,
+  link: true,
+  links: true,
+  linkurl: true,
+  linkurls: true,
+});
+
 function mediaUrl(value) {
   if (isFileRefObject(value)) return value;
   if (typeof value === "string") {
@@ -502,7 +656,15 @@ function mediaUrl(value) {
   }
   const obj = plainObject(value);
   if (!obj) return "";
-  return mediaUrl(obj.url || obj.image_url || obj.video_url || obj.audio_url || obj.file || obj.link);
+  const direct = obj.url || obj.image_url || obj.video_url || obj.audio_url || obj.file || obj.link;
+  if (direct) return mediaUrl(direct);
+  for (const k of Object.keys(obj)) {
+    if (FOLDED_URL_VALUE_KEYS[foldExtraKey(k)] === true) {
+      const found = mediaUrl(obj[k]);
+      if (found) return found;
+    }
+  }
+  return "";
 }
 
 function listedUrls(value) {
@@ -517,7 +679,7 @@ function listedUrls(value) {
 }
 
 function uniqueStrings(items) {
-  const seen = {};
+  const seen = Object.create(null);
   const out = [];
   for (const item of items) {
     if (!item) continue;
@@ -531,8 +693,64 @@ function uniqueStrings(items) {
 
 function assertNoForbiddenMediaScheme(url) {
   if (typeof url !== "string") return;
-  if (/^(?:asset|javascript):/i.test(url)) {
-    throw new Error("Unsupported media URL scheme: asset:// and javascript: are rejected by Qihoo 360");
+  const s = url.trim();
+  if (!s) return;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:)/i.test(s)) {
+    throw new Error("Unsupported media URL scheme: asset://, file://, javascript:, and non-HTTP(S)/data schemes are rejected by Qihoo 360");
+  }
+}
+
+function assertMediaValueScheme(val, depth) {
+  if (depth > MAX_EXTRA_DEPTH || val === undefined || val === null) return;
+  if (typeof val === "string") {
+    assertNoForbiddenMediaScheme(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) assertMediaValueScheme(item, depth + 1);
+    return;
+  }
+  const obj = plainObject(val);
+  if (!obj || isFileRefObject(obj)) return;
+  const extracted = mediaUrl(obj);
+  if (typeof extracted === "string") assertNoForbiddenMediaScheme(extracted);
+  assertContainerMediaSchemes(obj, depth + 1);
+}
+
+function assertContainerMediaSchemes(container, depth) {
+  if (depth > MAX_EXTRA_DEPTH || container === undefined || container === null) return;
+  if (Array.isArray(container)) {
+    for (const item of container) assertContainerMediaSchemes(item, depth + 1);
+    return;
+  }
+  const obj = plainObject(container);
+  if (!obj || isFileRefObject(obj)) return;
+  for (const key of Object.keys(obj)) {
+    if (isProtoPollutionKey(key)) continue;
+    const fk = foldExtraKey(key);
+    const val = obj[key];
+    if (FOLDED_ALL_MEDIA_KEYS[fk] === true || (fk === "audio" && typeof val !== "boolean")) {
+      assertMediaValueScheme(val, depth + 1);
+    } else if (fk === "media" || fk === "content") {
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (typeof item === "string") {
+            assertNoForbiddenMediaScheme(item);
+          } else {
+            const part = plainObject(item);
+            if (part && foldExtraKey(part.type || "") !== "text") {
+              assertMediaValueScheme(part, depth + 1);
+            } else if (part) {
+              assertContainerMediaSchemes(part, depth + 1);
+            }
+          }
+        }
+      } else if (plainObject(val)) {
+        assertMediaValueScheme(val, depth + 1);
+      }
+    } else if (plainObject(val) || Array.isArray(val)) {
+      assertContainerMediaSchemes(val, depth + 1);
+    }
   }
 }
 
@@ -540,13 +758,14 @@ function isAllowedMediaUrl(url, kind) {
   if (!url) return false;
   if (isFileRefObject(url)) return kind === "image";
   if (typeof url !== "string") return false;
-  if (/^(?:asset|javascript):/i.test(url)) return false;
-  if (/^https?:\/\//i.test(url)) return true;
+  const s = url.trim();
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:)/i.test(s)) return false;
+  if (/^https?:\/\//i.test(s)) return true;
   if (kind === "image") {
-    return /^data:image\//i.test(url) || /^[A-Za-z0-9+/=\r\n]+$/.test(url);
+    return /^data:image\//i.test(s) || /^[A-Za-z0-9+/=\r\n]+$/.test(s);
   }
-  if (kind === "video") return /^data:video\//i.test(url);
-  if (kind === "audio") return /^data:audio\//i.test(url);
+  if (kind === "video") return /^data:video\//i.test(s);
+  if (kind === "audio") return /^data:audio\//i.test(s);
   return false;
 }
 
@@ -849,7 +1068,7 @@ function resolveMinimaxReferenceRatio(req, extra) {
   return values.length > 0 ? values[0] : "adaptive";
 }
 
-function extractWan3MediaFromRequest(req) {
+function extractWan3MediaFromSources(sources) {
   const media = [];
   const pushMedia = function (url, type) {
     if (!url) return;
@@ -866,49 +1085,58 @@ function extractWan3MediaFromRequest(req) {
     if (norm === "reference_image") return "reference_image";
     return fallback;
   };
+  const listMappings = [
+    ["reference_images", "reference_image"],
+    ["ref_images", "reference_image"],
+    ["reference_videos", "reference_video"],
+    ["ref_videos", "reference_video"],
+    ["refVideos", "reference_video"],
+    ["video_urls", "reference_video"],
+    ["reference_audios", "reference_audio"],
+    ["files", "file"],
+    ["file_urls", "file"],
+    ["links", "link"],
+    ["link_urls", "link"],
+  ];
 
-  if (Array.isArray(req.content)) {
-    for (const item of req.content) {
-      const part = plainObject(item);
-      if (!part) continue;
-      const type = String(part.type || "");
-      if (type === "image_url") {
-        pushMedia(mediaUrl(part.image_url || part.url), normalizeImageRole(part.role, "reference_image"));
-      } else if (type === "video_url") {
-        pushMedia(mediaUrl(part.video_url || part.url), "reference_video");
-      } else if (type === "audio_url") {
-        pushMedia(mediaUrl(part.audio_url || part.url), "reference_audio");
-      } else if (type === "file") {
-        pushMedia(mediaUrl(part.file || part.url), "file");
-      } else if (type === "link") {
-        pushMedia(mediaUrl(part.link || part.url), "link");
+  for (const src of sources) {
+    const obj = plainObject(src);
+    if (!obj) continue;
+    if (Array.isArray(obj.content)) {
+      for (const item of obj.content) {
+        const part = plainObject(item);
+        if (!part) continue;
+        const type = String(part.type || "");
+        if (type === "image_url") {
+          pushMedia(mediaUrl(part.image_url || part.url), normalizeImageRole(part.role, "reference_image"));
+        } else if (type === "video_url" || foldExtraKey(part.role || "") === "referencevideo") {
+          pushMedia(mediaUrl(part.video_url || part.url), "reference_video");
+        } else if (type === "audio_url") {
+          pushMedia(mediaUrl(part.audio_url || part.url), "reference_audio");
+        } else if (type === "file") {
+          pushMedia(mediaUrl(part.file || part.url), "file");
+        } else if (type === "link") {
+          pushMedia(mediaUrl(part.link || part.url), "link");
+        }
       }
     }
-  } else {
-    pushMedia(mediaUrl(req.first_frame || req.first_frame_image || req.image_url || req.image || req.input_reference), "first_frame");
-    pushMedia(mediaUrl(req.last_frame || req.end_frame || req.last_frame_image), "last_frame");
-    const listMappings = [
-      ["reference_images", "reference_image"],
-      ["ref_images", "reference_image"],
-      ["reference_videos", "reference_video"],
-      ["ref_videos", "reference_video"],
-      ["refVideos", "reference_video"],
-      ["reference_audios", "reference_audio"],
-      ["files", "file"],
-      ["file_urls", "file"],
-      ["links", "link"],
-      ["link_urls", "link"],
-    ];
+    pushMedia(
+      mediaUrl(obj.first_frame || obj.first_frame_image || obj.first_frame_url || obj.img_url || obj.image_url || obj.image || obj.input_image || obj.input_reference),
+      "first_frame"
+    );
+    pushMedia(mediaUrl(obj.last_frame || obj.end_frame || obj.last_frame_image || obj.last_frame_url || obj.last_frame_image_url || obj.end_frame_image), "last_frame");
     for (const pair of listMappings) {
-      const values = req[pair[0]];
+      const values = obj[pair[0]];
       if (Array.isArray(values)) {
         for (const val of values) pushMedia(mediaUrl(val), pair[1]);
+      } else if (values !== undefined && values !== null && pair[1] === "reference_video") {
+        pushMedia(mediaUrl(values), pair[1]);
       }
     }
-    pushMedia(mediaUrl(req.video_url || req.video || req.input_video), "reference_video");
-    pushMedia(mediaUrl(req.audio_url || (typeof req.audio === "string" ? req.audio : "") || req.reference_audio), "reference_audio");
-    pushMedia(mediaUrl(req.file_url || req.file), "file");
-    pushMedia(mediaUrl(req.link || req.link_url), "link");
+    pushMedia(mediaUrl(obj.video_url || obj.video || obj.input_video || obj.reference_video || obj.ref_video), "reference_video");
+    pushMedia(mediaUrl(obj.audio_url || (typeof obj.audio === "string" ? obj.audio : "") || obj.reference_audio), "reference_audio");
+    pushMedia(mediaUrl(obj.file_url || obj.file), "file");
+    pushMedia(mediaUrl(obj.link || obj.link_url), "link");
   }
   return media;
 }
@@ -916,10 +1144,10 @@ function extractWan3MediaFromRequest(req) {
 function buildWan3DashScopeInput(req, extra) {
   const reqInput = copySafeExtraBody(req.input, "360 video input");
   const extraInput = plainObject(extra.input) || {};
-  const wanInput = Object.assign({}, reqInput, extraInput);
+  const wanInput = cloneSafePlainObject(reqInput, extraInput);
 
   if (typeof wanInput.prompt !== "string" || !wanInput.prompt.trim()) {
-    let prompt = trimmed(req.prompt);
+    let prompt = trimmed(req.prompt) || trimmed(extra.prompt);
     if (!prompt && Array.isArray(req.content)) {
       const texts = [];
       for (const item of req.content) {
@@ -942,26 +1170,69 @@ function buildWan3DashScopeInput(req, extra) {
   if (wanInput.media !== undefined && !Array.isArray(wanInput.media)) {
     throw new Error("360 Wan3 input.media must be an array");
   }
-  if (Array.isArray(wanInput.media) && wanInput.media.length > 0) {
-    for (const item of wanInput.media) {
-      const rec = plainObject(item);
-      if (rec && typeof rec.url === "string") assertNoForbiddenMediaScheme(rec.url.trim());
+  if (extra.media !== undefined && !Array.isArray(extra.media)) {
+    throw new Error("360 Wan3 extra_body.media must be an array");
+  }
+  const extractedMedia = extractWan3MediaFromSources([req, reqInput, extra, extraInput]);
+  const combinedMedia = [];
+  const pushCombined = function (item) {
+    const rec = plainObject(item);
+    if (!rec) return;
+    assertContainerMediaSchemes(rec, 0);
+    const url = mediaUrl(rec);
+    if (typeof url === "string") assertNoForbiddenMediaScheme(url);
+    const type = trimmed(rec.type) || "reference_image";
+    for (const existing of combinedMedia) {
+      if (existing.type === type && existing.url === (url || rec.url)) return;
     }
-  } else {
-    const media = extractWan3MediaFromRequest(req);
-    if (media.length > 0) {
-      wanInput.media = media;
-    } else if (Array.isArray(wanInput.media)) {
-      delete wanInput.media;
-    }
+    combinedMedia.push(url && rec.url === undefined ? Object.assign({}, rec, { type: type, url: url }) : rec);
+  };
+  if (Array.isArray(wanInput.media)) {
+    for (const item of wanInput.media) pushCombined(item);
+  }
+  if (Array.isArray(extra.media)) {
+    for (const item of extra.media) pushCombined(item);
+    delete extra.media;
+  }
+  for (const item of extractedMedia) pushCombined(item);
+
+  if (combinedMedia.length > 0) {
+    wanInput.media = combinedMedia;
+  } else if (Array.isArray(wanInput.media)) {
+    delete wanInput.media;
+  }
+
+  // Strip canonicalized direct video/media aliases from extra so outbound DashScope input.media is authoritative.
+  for (const aliasKey of [
+    "video",
+    "video_url",
+    "video_urls",
+    "input_video",
+    "reference_video",
+    "reference_videos",
+    "ref_video",
+    "ref_videos",
+    "content",
+  ]) {
+    delete extra[aliasKey];
+    delete wanInput[aliasKey];
   }
 
   delete extra.input;
   return wanInput;
 }
 
+function gptExplicitSizeTier(value) {
+  const s = trimmed(value).toLowerCase();
+  if (s === "4k" || s === "3k") return "4K";
+  if (s === "2k") return "2K";
+  if (s === "1k" || s === "1.5k") return "1K";
+  return "";
+}
+
 function prepareImageOutbound(ctx, imageProto) {
   const req = plainObject(ctx.requestBody) || {};
+  assertContainerMediaSchemes(req, 0);
   const prompt = trimmed(req.prompt);
   if (!prompt) throw new Error("prompt is required");
   const count = resolveImageCount(req);
@@ -1024,9 +1295,14 @@ function prepareImageOutbound(ctx, imageProto) {
     const topRawSize = req.size !== undefined && req.size !== null && req.size !== "" ? req.size : undefined;
     const extraRawSize = extraSize !== undefined && extraSize !== null && extraSize !== "" ? extraSize : undefined;
 
+    const topSizeTier = gptExplicitSizeTier(topRawSize);
+    const extraSizeTier = gptExplicitSizeTier(extraRawSize);
+    if (topSizeTier && extraSizeTier && topSizeTier !== extraSizeTier) {
+      throw new Error("Conflicting 360 image size between request and extra_body");
+    }
     const gptQ = normalizeGptQuality(
       topRawQuality !== undefined ? topRawQuality : extraRawQuality,
-      topRawSize !== undefined ? topRawSize : extraRawSize
+      topSizeTier || extraSizeTier || (topRawSize !== undefined ? topRawSize : extraRawSize)
     );
     if (extraRawQuality !== undefined && topRawQuality !== undefined) {
       const extraQ = normalizeGptQuality(extraRawQuality, undefined);
@@ -1035,13 +1311,13 @@ function prepareImageOutbound(ctx, imageProto) {
       }
     }
     if (extraRawSize !== undefined) {
-      const extraSizeTier = classifySizeTier(extraRawSize);
       if (extraSizeTier && topRawQuality !== undefined && extraSizeTier !== gptQ.billing) {
         throw new Error("Conflicting 360 image size/quality between request and extra_body");
       }
-      if (extraSizeTier && topRawSize !== undefined) {
-        const topSizeTier = classifySizeTier(topRawSize);
-        if (topSizeTier && topSizeTier !== extraSizeTier) {
+      if (topRawSize !== undefined && !topSizeTier && !extraSizeTier) {
+        const topNorm = normalizeGptSize({ size: topRawSize });
+        const extraNorm = normalizeGptSize({ size: extraRawSize });
+        if (topNorm && extraNorm && topNorm !== extraNorm) {
           throw new Error("Conflicting 360 image size between request and extra_body");
         }
       }
@@ -1190,46 +1466,87 @@ function mediaListHasVideo(list) {
   return list.some(function (item) {
     const rec = plainObject(item);
     if (!rec) return false;
-    const t = trimmed(rec.type).toLowerCase();
-    return t === "reference_video" || t === "video" || Boolean(mediaUrl(rec.video_url));
-  });
-}
-
-function hasWan3ReferenceVideo(req) {
-  const extra = copySafeExtraBody(req.extra_body, "360 video");
-  const reqInput = copySafeExtraBody(req.input, "360 video input");
-  const extraInput = plainObject(extra.input) || {};
-  if (
-    mediaListHasVideo(reqInput.media) ||
-    mediaListHasVideo(extraInput.media) ||
-    mediaListHasVideo(req.media) ||
-    mediaListHasVideo(extra.media)
-  ) {
-    return true;
-  }
-  if (Array.isArray(req.content)) {
-    for (const item of req.content) {
-      const part = plainObject(item);
-      if (!part) continue;
-      const t = trimmed(part.type).toLowerCase();
-      const role = trimmed(part.role).toLowerCase();
-      if (t === "video_url" || role === "reference_video" || Boolean(mediaUrl(part.video_url))) {
+    const t = foldExtraKey(rec.type || "");
+    const role = foldExtraKey(rec.role || "");
+    if (
+      t === "referencevideo" ||
+      t === "video" ||
+      t === "videourl" ||
+      t === "inputvideo" ||
+      role === "referencevideo" ||
+      role === "video"
+    ) {
+      return true;
+    }
+    for (const k of Object.keys(rec)) {
+      if (FOLDED_VIDEO_KEYS[foldExtraKey(k)] === true && mediaUrl(rec[k])) {
         return true;
       }
     }
+    return false;
+  });
+}
+
+function contentListHasVideo(list) {
+  if (!Array.isArray(list)) return false;
+  return list.some(function (item) {
+    const part = plainObject(item);
+    if (!part) return false;
+    const t = foldExtraKey(part.type || "");
+    const role = foldExtraKey(part.role || "");
+    if (
+      t === "videourl" ||
+      t === "video" ||
+      t === "referencevideo" ||
+      t === "inputvideo" ||
+      role === "referencevideo" ||
+      role === "video"
+    ) {
+      return true;
+    }
+    for (const k of Object.keys(part)) {
+      if (FOLDED_VIDEO_KEYS[foldExtraKey(k)] === true && mediaUrl(part[k])) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+function containerHasReferenceVideo(container) {
+  const obj = plainObject(container);
+  if (!obj) return false;
+  for (const key of Object.keys(obj)) {
+    const fk = foldExtraKey(key);
+    const val = obj[key];
+    if (FOLDED_VIDEO_KEYS[fk] === true) {
+      if (listedUrls(val).length > 0) return true;
+    } else if (fk === "media") {
+      if (mediaListHasVideo(val)) return true;
+    } else if (fk === "content") {
+      if (contentListHasVideo(val)) return true;
+    }
   }
-  const directVideos = [req.video_url, req.video, req.input_video]
-    .concat(Array.isArray(req.reference_videos) ? req.reference_videos : [])
-    .concat(Array.isArray(req.ref_videos) ? req.ref_videos : [])
-    .concat(Array.isArray(req.refVideos) ? req.refVideos : []);
-  for (const val of directVideos) {
-    if (mediaUrl(val)) return true;
+  return false;
+}
+
+function hasWan3ReferenceVideo(req) {
+  assertContainerMediaSchemes(req, 0);
+  const extra = copySafeExtraBody(req.extra_body, "360 video");
+  const reqInput = copySafeExtraBody(req.input, "360 video input");
+  const reqParams = copySafeExtraBody(req.parameters, "360 video parameters");
+  const extraInput = plainObject(extra.input) || {};
+  const extraParams = plainObject(extra.parameters) || {};
+  const containers = [req, reqInput, extra, extraInput, reqParams, extraParams];
+  for (const c of containers) {
+    if (containerHasReferenceVideo(c)) return true;
   }
   return false;
 }
 
 function buildVideoSubmitRequest(ctx) {
   const req = plainObject(ctx.requestBody) || {};
+  assertContainerMediaSchemes(req, 0);
   const upstreamModel = trimmed(ctx.upstreamModel || ctx.model);
   const wan3 = isWan3Model(ctx.model, upstreamModel);
   const minimaxContract = resolveMinimaxContract(ctx.model, upstreamModel);
@@ -1256,7 +1573,7 @@ function buildVideoSubmitRequest(ctx) {
         const candidateUrl = mediaUrl(part.image_url || part.video_url || part.audio_url || part.file || part.link || part.url);
         if (candidateUrl) assertNoForbiddenMediaScheme(candidateUrl);
       }
-      const next = Object.assign({}, part);
+      const next = cloneSafePlainObject(part, null);
       if (!minimaxContract) delete next.role;
       content.push(next);
     }
@@ -1350,7 +1667,7 @@ function buildVideoSubmitRequest(ctx) {
     const wanInput = buildWan3DashScopeInput(req, extra);
     if (Object.keys(wanInput).length > 0) extra.input = wanInput;
 
-    const wanParameters = Object.assign({}, requestParams, plainObject(extra.parameters) || {});
+    const wanParameters = cloneSafePlainObject(requestParams, plainObject(extra.parameters) || {});
     const wanParamKeys = [
       "duration",
       "duration_seconds",
@@ -1589,6 +1906,7 @@ export function extractUsage(ctx) {
   }
 
   const wan3 = isWan3Model(ctx.model, ctx.upstreamModel);
+  assertContainerMediaSchemes(req, 0);
   const axes = normalizeVideoBillingAxes(req, wan3);
   validateVideoModelAxes(axes, ctx.model, ctx.upstreamModel);
   const minimaxContract = resolveMinimaxContract(ctx.model, ctx.upstreamModel);
@@ -1618,33 +1936,37 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   }
 
   const data = plainObject(payload.data) || payload;
-  const extraData = parseExtraData(data.extra_data !== undefined ? data.extra_data : payload.extra_data) || {};
+  const extraData = parseExtraData(data.extra_data != null ? data.extra_data : payload.extra_data) || {};
   const usage = plainObject(payload.usage) || plainObject(data.usage) || {};
   const facts = {};
   const wan3 = isWan3Model(task && task.model, modelName);
 
   if (wan3) {
     const rawInput =
-      extraData.input_video_duration !== undefined
+      extraData.input_video_duration != null
         ? extraData.input_video_duration
-        : data.input_video_duration !== undefined
+        : data.input_video_duration != null
           ? data.input_video_duration
-          : usage.input_video_duration;
+          : usage.input_video_duration != null
+            ? usage.input_video_duration
+            : payload.input_video_duration;
     const rawOutput =
-      extraData.output_video_duration !== undefined
+      extraData.output_video_duration != null
         ? extraData.output_video_duration
-        : data.output_video_duration !== undefined
+        : data.output_video_duration != null
           ? data.output_video_duration
-          : usage.output_video_duration !== undefined
+          : usage.output_video_duration != null
             ? usage.output_video_duration
-            : data.duration !== undefined
+            : data.duration != null
               ? data.duration
-              : extraData.duration !== undefined
+              : extraData.duration != null
                 ? extraData.duration
-                : usage.duration;
+                : usage.duration != null
+                  ? usage.duration
+                  : payload.duration;
     // Match alibaba/plugin.js wan3.0-video: both input and output video durations are
     // required to establish total billable seconds; partial statistics keep the reservation.
-    if (rawInput !== undefined && rawInput !== null && rawOutput !== undefined && rawOutput !== null) {
+    if (rawInput != null && rawOutput != null) {
       const inputSec = parseNonNegativeNumber(rawInput);
       const outputSec = parseNonNegativeNumber(rawOutput);
       if (inputSec !== null && outputSec !== null) {
@@ -1667,7 +1989,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   if (VIDEO_RESOLUTIONS.includes(rawRes)) {
     facts.resolution = rawRes;
   } else {
-    const sr = parsePositiveNumber(extraData.SR !== undefined ? extraData.SR : extraData.sr);
+    const sr = parsePositiveNumber(extraData.SR != null ? extraData.SR : extraData.sr != null ? extraData.sr : usage.SR != null ? usage.SR : usage.sr);
     if (sr !== null && Number.isInteger(sr)) {
       const srLabel = String(sr) + "P";
       if (VIDEO_RESOLUTIONS.includes(srLabel)) facts.resolution = srLabel;
@@ -1685,7 +2007,7 @@ export function listArtifacts(task) {
 
 export function buildContentRequest(ctx) {
   if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
-  const url = extractVideoUrl(ctx.data !== undefined ? ctx.data : ctx.task && ctx.task.data);
+  const url = extractVideoUrl(ctx.data != null ? ctx.data : ctx.task && ctx.task.data);
   if (!url) throw new Error("video artifact is unavailable");
   return {
     url: url,
@@ -1707,8 +2029,14 @@ export const protocols = {
       } else if (ctx.body && ctx.body.kind === "multipart") {
         const fields = ctx.body.fields || {};
         for (const name of Object.keys(fields)) {
+          if (isProtoPollutionKey(name)) continue;
           if (fields[name].length > 1) throw new Error(name + " must be provided once");
-          req[name] = fields[name][0];
+          Object.defineProperty(req, name, {
+            value: fields[name][0],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         if (req.n !== undefined) {
           if (typeof req.n === "string" && req.n.trim() === "") delete req.n;
@@ -1755,7 +2083,7 @@ export const protocols = {
         throw new Error("image is required");
       }
 
-      const requestBody = Object.assign({}, req, {
+      const requestBody = cloneSafePlainObject(req, {
         model: model,
         prompt: prompt,
         n: count,
@@ -1796,8 +2124,14 @@ export const protocols = {
       } else if (ctx.body && ctx.body.kind === "multipart") {
         const fields = ctx.body.fields || {};
         for (const name of Object.keys(fields)) {
+          if (isProtoPollutionKey(name)) continue;
           if (fields[name].length > 1) throw new Error(name + " must be provided once");
-          req[name] = fields[name][0];
+          Object.defineProperty(req, name, {
+            value: fields[name][0],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         for (const boolKey of ["generate_audio", "prompt_extend", "enable_prompt_expansion", "watermark"]) {
           if (req[boolKey] === undefined) continue;
@@ -1839,7 +2173,8 @@ export const protocols = {
       }
 
       const wan3 = isWan3Model(model, ctx.upstreamModel);
-      const requestBody = Object.assign({}, req, { model: model });
+      const requestBody = cloneSafePlainObject(req, { model: model });
+      assertContainerMediaSchemes(requestBody, 0);
       const axes = normalizeVideoBillingAxes(requestBody, wan3);
       validateVideoModelAxes(axes, model, ctx.upstreamModel);
       const reqInput = wan3 ? copySafeExtraBody(requestBody.input, "360 video input") : null;

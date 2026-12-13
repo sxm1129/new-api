@@ -814,4 +814,35 @@ func TestSmartRouterProbeReleaseOnSuccessReselectionAndFilterRejection(t *testin
 	assert.Equal(t, 601, ch4.Id)
 	assert.Equal(t, smartRouteTagHalfOpenProbe, c4.GetString(ginKeySmartRouteDecision))
 	assert.True(t, ReleasePendingHalfOpenProbeForContext(c4))
+
+	// 4. RecordRouteSuccessForContext and RecordRouteFailureForContext release any pending half-open probe
+	// lease on c whose metric key differs from the recorded (channelID, modelName).
+	for _, mode := range []string{"success", "penalizable_failure", "client_failure"} {
+		t.Run("mismatched_lease_"+mode, func(t *testing.T) {
+			cLease := newCtx()
+			chClaimed, _, claimErr := SelectChannelForRequest(cLease, modelName, &RetryParam{Ctx: cLease, TokenGroup: "default", ModelName: modelName})
+			require.Nil(t, claimErr)
+			require.NotNil(t, chClaimed)
+			assert.Equal(t, 601, chClaimed.Id)
+			assert.Equal(t, smartRouteTagHalfOpenProbe, cLease.GetString(ginKeySmartRouteDecision))
+
+			switch mode {
+			case "success":
+				RecordRouteSuccessForContext(cLease, 602, "other-model", 50, 20)
+			case "penalizable_failure":
+				RecordRouteFailureForContext(cLease, 602, "other-model", &types.NewAPIError{StatusCode: http.StatusBadGateway})
+			case "client_failure":
+				RecordRouteFailureForContext(cLease, 602, "other-model", &types.NewAPIError{StatusCode: http.StatusBadRequest})
+			}
+
+			// The mismatched pending probe on (601, modelName) was released, so a new request immediately claims half_open_probe on 601.
+			cVerify := newCtx()
+			chVerify, _, verifyErr := SelectChannelForRequest(cVerify, modelName, &RetryParam{Ctx: cVerify, TokenGroup: "default", ModelName: modelName})
+			require.Nil(t, verifyErr)
+			require.NotNil(t, chVerify)
+			assert.Equal(t, 601, chVerify.Id)
+			assert.Equal(t, smartRouteTagHalfOpenProbe, cVerify.GetString(ginKeySmartRouteDecision))
+			assert.True(t, ReleasePendingHalfOpenProbeForContext(cVerify))
+		})
+	}
 }

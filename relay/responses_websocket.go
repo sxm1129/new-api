@@ -388,7 +388,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				activeProbeChannelID = 0
 				return writeErr
 			}
-			service.RecordRouteSuccess(channel.Id, modelName, float64(time.Since(dialStart).Milliseconds()), 0)
+			service.RecordRouteSuccessForContext(c, channel.Id, modelName, float64(time.Since(dialStart).Milliseconds()), 0)
 			activeProbeChannelID = 0
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
