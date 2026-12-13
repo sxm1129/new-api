@@ -835,7 +835,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		stream := false
 		if body, bodyOK := requestContext.Body.(map[string]any); bodyOK && body["kind"] == string(pluginruntime.BodyJSON) {
 			requestBody, _ := body["value"].(map[string]any)
-			if streamValue, present := requestBody["stream"]; present {
+			if streamValue, present := requestBody["stream"]; present && streamValue != nil {
 				stream, ok = streamValue.(bool)
 				if !ok {
 					logger.LogWarn(

@@ -1863,6 +1863,14 @@ func TestPinTaskPluginEndpointMalformedStreamStillFailsInPrepare(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "stream must be a boolean")
 	assert.False(t, reachedNext)
+
+	// OpenAI SDKs may serialize unset stream as JSON null; treat null as absent (false).
+	nullReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"form-gate-bool-model","stream":null}`))
+	nullReq.Header.Set("Content-Type", "application/json")
+	nullRec := httptest.NewRecorder()
+	router.ServeHTTP(nullRec, nullReq)
+	assert.Equal(t, http.StatusNoContent, nullRec.Code)
+	assert.True(t, reachedNext)
 }
 
 func TestPinTaskPluginEndpointMovesParserToSurvivingSharedCandidate(t *testing.T) {
