@@ -36,7 +36,7 @@ func setupTaskPluginControllerTest(t *testing.T) {
 	originalDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.TaskPlugin{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Option{}))
+	require.NoError(t, database.AutoMigrate(&model.TaskPlugin{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Option{}, &model.SystemTask{}))
 	model.DB = database
 	t.Cleanup(func() { model.DB = originalDB })
 }
@@ -340,7 +340,7 @@ export function parseTaskResult() { return {}; }
 // truncated. Set TEST_TASK_DB_DIALECT plus TEST_MYSQL_DSN or TEST_POSTGRES_DSN
 // to run the same contract against a real MySQL or PostgreSQL server.
 func TestTaskPluginSourceAboveMySQLTextLimitRoundTrips(t *testing.T) {
-	database, _ := openTaskDialectDatabase(t, &model.TaskPlugin{})
+	database, _ := openTaskDialectDatabase(t, &model.TaskPlugin{}, &model.SystemTask{})
 	originalDB := model.DB
 	model.DB = database
 	t.Cleanup(func() { model.DB = originalDB })

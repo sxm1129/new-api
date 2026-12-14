@@ -140,7 +140,7 @@ func useCredentialTestDB(t *testing.T, models ...any) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(models...))
+	require.NoError(t, database.AutoMigrate(append(models, &model.SystemTask{})...))
 	model.DB, common.MemoryCacheEnabled = database, false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	t.Cleanup(func() {
