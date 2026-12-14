@@ -1,4 +1,6 @@
 {
+  "Task id=%d has incomplete frozen ratios, using legacy token pricing": "任务 id=%d 的冻结倍率不完整，使用旧版令牌计价方式",
+  "Plugin cross-origin requests have incomplete network protection. Check SSRF and domain IP filtering settings.": "插件跨源请求的网络防护不完整，请检查 SSRF 防护与域名 IP 过滤设置。",
   "%d quota points": "%d 点额度",
   "%s after refresh: %s": "%s（刷新凭证后重试）: %s",
   "%s failed: %s": "%s 构建失败，%s",

@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} tokens",
     "{{currency}} price per 1M input tokens.": "{{currency}} price per 1M input tokens.",
     "{{currency}} price per 1M tokens.": "{{currency}} price per 1M tokens.",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "{{enabled}} enabled in total, showing {{visible}} disabled",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} active",
     "{{field}} updated to {{value}}": "{{field}} updated to {{value}}",
     "{{field}} updated to {{value}} for tag: {{tag}}": "{{field}} updated to {{value}} for tag: {{tag}}",

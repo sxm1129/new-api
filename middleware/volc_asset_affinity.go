@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -58,103 +59,103 @@ func ResolveVolcAssetAffinity() gin.HandlerFunc {
 			return
 		}
 
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			abortWithOpenAiMessage(c, invalidRequestStatus(err), err.Error())
+		if failure := CheckVolcAssetAffinity(c); failure != nil {
+			abortWithOpenAiMessage(c, failure.StatusCode, failure.Message, types.ErrorCode(failure.Code))
 			return
 		}
-		if storage == nil || storage.Size() == 0 {
-			c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
-			c.Next()
-			return
-		}
-
-		assetIDs, scanErr := extractVolcAssetIDsFromBodyStorage(c, storage)
-		// Always reset storage cursor so downstream middleware/handlers see the full body.
-		if _, seekErr := storage.Seek(0, io.SeekStart); seekErr == nil {
-			c.Request.Body = io.NopCloser(storage)
-		}
-		if scanErr != nil {
-			if errors.Is(scanErr, errVolcAssetJSONDepthExceeded) ||
-				errors.Is(scanErr, errVolcAssetMetadataTooLarge) ||
-				errors.Is(scanErr, errVolcAssetURITooLong) ||
-				errors.Is(scanErr, errVolcAssetTooManyIDs) ||
-				len(assetIDs) > 0 {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, scanErr.Error(), "invalid_volc_asset_request")
-				return
-			}
-			// Let downstream request validators produce their standard malformed-body
-			// response, while keeping an empty verified whitelist so outbound guard fails closed.
-			c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
-			c.Next()
-			return
-		}
-
-		if len(assetIDs) == 0 {
-			c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
-			c.Next()
-			return
-		}
-		if len(assetIDs) > maxVolcAssetIDsPerRequest {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, errVolcAssetTooManyIDs.Error(), "invalid_volc_asset_request")
-			return
-		}
-
-		userId := c.GetInt("id")
-		if userId <= 0 {
-			abortWithOpenAiMessage(c, http.StatusForbidden, "referenced asset requires an authenticated user", "asset_access_denied")
-			return
-		}
-
-		bindings, dbErr := model.GetVolcAssetBindingsByResourceIds(model.VolcAssetResourceTypeAsset, assetIDs)
-		if dbErr != nil {
-			abortWithOpenAiMessage(c, http.StatusInternalServerError, "failed to verify referenced assets", "volc_asset_lookup_failed")
-			return
-		}
-
-		byID := make(map[string]*model.VolcAssetBinding, len(bindings))
-		for _, b := range bindings {
-			if b != nil {
-				byID[b.ResourceId] = b
-			}
-		}
-
-		lockedChannelID := 0
-		whitelist := make(map[string]struct{}, len(assetIDs))
-		for _, assetID := range assetIDs {
-			binding, ok := byID[assetID]
-			if !ok || binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
-				abortWithOpenAiMessage(c, http.StatusForbidden, "referenced asset is not found or not owned by current user", "asset_access_denied")
-				return
-			}
-			if lockedChannelID == 0 {
-				lockedChannelID = binding.ChannelId
-			} else if binding.ChannelId != lockedChannelID {
-				abortWithOpenAiMessage(c, http.StatusBadRequest, "assets from different channels cannot be mixed in one request", "asset_cross_channel_conflict")
-				return
-			}
-			whitelist[assetID] = struct{}{}
-		}
-
-		ch, chErr := model.CacheGetChannel(lockedChannelID)
-		if chErr != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, "referenced asset channel is unavailable", "asset_channel_unavailable")
-			return
-		}
-
-		retryMode := taskdto.PinRetrySingleAttempt
-		if ch.ChannelInfo.IsMultiKey {
-			retryMode = taskdto.PinRetrySameChannel
-		}
-		service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
-			ChannelId: lockedChannelID,
-			Source:    taskdto.PinSourceVolcAsset,
-			Rank:      taskdto.PinRankVolcAsset,
-			RetryMode: retryMode,
-		})
-		c.Set(contextKeyVolcAssetWhitelist, whitelist)
 		c.Next()
 	}
+}
+
+// CheckVolcAssetAffinity validates the effective request body before selection.
+// WebSocket calls use this after ingress, without invoking the HTTP handler chain.
+func CheckVolcAssetAffinity(c *gin.Context) *taskdto.TaskError {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return &taskdto.TaskError{StatusCode: invalidRequestStatus(err), Message: err.Error(), Code: ""}
+	}
+	if storage == nil || storage.Size() == 0 {
+		c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
+		return nil
+	}
+
+	assetIDs, scanErr := extractVolcAssetIDsFromBodyStorage(c, storage)
+	// Always reset storage cursor so downstream middleware/handlers see the full body.
+	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
+		return &taskdto.TaskError{StatusCode: http.StatusBadRequest, Message: "invalid request body", Code: "invalid_volc_asset_request"}
+	}
+	c.Request.Body = io.NopCloser(storage)
+	if scanErr != nil {
+		if errors.Is(scanErr, errVolcAssetJSONDepthExceeded) ||
+			errors.Is(scanErr, errVolcAssetMetadataTooLarge) ||
+			errors.Is(scanErr, errVolcAssetURITooLong) ||
+			errors.Is(scanErr, errVolcAssetTooManyIDs) ||
+			len(assetIDs) > 0 {
+			return &taskdto.TaskError{StatusCode: http.StatusBadRequest, Message: scanErr.Error(), Code: "invalid_volc_asset_request"}
+		}
+		// Let downstream request validators produce their standard malformed-body
+		// response, while keeping an empty verified whitelist so outbound guard fails closed.
+		c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
+		return nil
+	}
+
+	if len(assetIDs) == 0 {
+		c.Set(contextKeyVolcAssetWhitelist, map[string]struct{}{})
+		return nil
+	}
+	if len(assetIDs) > maxVolcAssetIDsPerRequest {
+		return &taskdto.TaskError{StatusCode: http.StatusBadRequest, Message: errVolcAssetTooManyIDs.Error(), Code: "invalid_volc_asset_request"}
+	}
+
+	userId := c.GetInt("id")
+	if userId <= 0 {
+		return &taskdto.TaskError{StatusCode: http.StatusForbidden, Message: "referenced asset requires an authenticated user", Code: "asset_access_denied"}
+	}
+
+	bindings, dbErr := model.GetVolcAssetBindingsByResourceIds(model.VolcAssetResourceTypeAsset, assetIDs)
+	if dbErr != nil {
+		return &taskdto.TaskError{StatusCode: http.StatusInternalServerError, Message: "failed to verify referenced assets", Code: "volc_asset_lookup_failed"}
+	}
+
+	byID := make(map[string]*model.VolcAssetBinding, len(bindings))
+	for _, b := range bindings {
+		if b != nil {
+			byID[b.ResourceId] = b
+		}
+	}
+
+	lockedChannelID := 0
+	whitelist := make(map[string]struct{}, len(assetIDs))
+	for _, assetID := range assetIDs {
+		binding, ok := byID[assetID]
+		if !ok || binding.UserId != userId || binding.Status == model.VolcAssetBindingStatusDeleted {
+			return &taskdto.TaskError{StatusCode: http.StatusForbidden, Message: "referenced asset is not found or not owned by current user", Code: "asset_access_denied"}
+		}
+		if lockedChannelID == 0 {
+			lockedChannelID = binding.ChannelId
+		} else if binding.ChannelId != lockedChannelID {
+			return &taskdto.TaskError{StatusCode: http.StatusBadRequest, Message: "assets from different channels cannot be mixed in one request", Code: "asset_cross_channel_conflict"}
+		}
+		whitelist[assetID] = struct{}{}
+	}
+
+	ch, chErr := model.CacheGetChannel(lockedChannelID)
+	if chErr != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+		return &taskdto.TaskError{StatusCode: http.StatusBadRequest, Message: "referenced asset channel is unavailable", Code: "asset_channel_unavailable"}
+	}
+
+	retryMode := taskdto.PinRetrySingleAttempt
+	if ch.ChannelInfo.IsMultiKey {
+		retryMode = taskdto.PinRetrySameChannel
+	}
+	service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{
+		ChannelId: lockedChannelID,
+		Source:    taskdto.PinSourceVolcAsset,
+		Rank:      taskdto.PinRankVolcAsset,
+		RetryMode: retryMode,
+	})
+	c.Set(contextKeyVolcAssetWhitelist, whitelist)
+	return nil
 }
 
 // ValidateOutboundVolcAssets performs a final outbound assertion before sending
@@ -1167,7 +1168,16 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 			continue
 		}
 		if strings.HasPrefix(trimmed, "{") {
-			nested, parseErr := extractVolcAssetIDsFromJSON(strings.NewReader(trimmed))
+			var nested []string
+			var parseErr error
+			if fieldName == "metadata" || fieldName == "extra_body" {
+				nested, parseErr = extractVolcAssetIDsFromJSON(strings.NewReader(trimmed))
+			} else {
+				parseErr = scanMediaFieldValue(newJSONStreamScanner(strings.NewReader(trimmed)), &collector)
+				if collector.overflow {
+					return collector.ids, errVolcAssetTooManyIDs
+				}
+			}
 			for _, id := range nested {
 				collector.add(id)
 				if collector.overflow {
@@ -1233,17 +1243,25 @@ func extractVolcAssetIDsFromMultipart(reader io.Reader, contentType string) ([]s
 
 func isMultipartAssetTextField(name string) bool {
 	switch name {
-	case "image", "image[]", "images", "images[]", "mask", "mask[]",
-		"video", "video[]", "audio", "audio[]",
-		"input_reference", "reference_images", "reference_images[]",
-		"reference_videos", "reference_videos[]", "reference_audios", "reference_audios[]",
-		"first_frame_image", "last_frame_image",
-		"image_url", "image_urls", "image_urls[]", "video_url", "audio_url",
-		"metadata", "extra_body", "content", "input":
+	case "metadata", "extra_body", "content", "input":
 		return true
-	default:
-		return false
 	}
+	return isAssetMediaField(strings.TrimSuffix(name, "[]"))
+}
+
+// Keep the JSON, input object and multipart spellings in sync. This only
+// authorizes references. Each plugin still enforces its own supported schemes.
+func isAssetMediaField(name string) bool {
+	switch name {
+	case "image", "images", "mask", "video", "audio", "media", "img_url", "input_reference", "input_image", "input_video",
+		"reference_images", "reference_videos", "reference_audios", "reference_audio", "reference_video",
+		"refImages", "refVideos", "refAudios", "ref_images", "ref_videos", "ref_audios", "ref_video",
+		"firstFrame", "first_frame", "first_frame_url", "first_frame_image",
+		"lastFrame", "last_frame", "last_frame_url", "last_frame_image", "last_frame_image_url", "end_frame", "end_frame_image",
+		"image_url", "image_urls", "video_url", "video_urls", "audio_url":
+		return true
+	}
+	return false
 }
 
 type assetIDCollector struct {
@@ -1622,16 +1640,14 @@ func scanTopLevelObject(s *jsonStreamScanner, collector *assetIDCollector) error
 		switch key {
 		case "content", "parts":
 			return scanContentValue(s, collector)
-		case "image", "images", "mask", "video", "audio",
-			"input_reference", "reference_images", "reference_videos", "reference_audios",
-			"first_frame_image", "last_frame_image",
-			"image_url", "image_urls", "video_url", "audio_url":
-			return scanMediaFieldValue(s, collector)
 		case "input", "messages", "contents":
 			return scanInputValue(s, collector)
 		case "metadata", "extra_body":
 			return scanMetadataValue(s, collector)
 		default:
+			if isAssetMediaField(key) {
+				return scanMediaFieldValue(s, collector)
+			}
 			return s.skipValue()
 		}
 	})
@@ -1660,6 +1676,7 @@ func scanMetadataValue(s *jsonStreamScanner, collector *assetIDCollector) error 
 			collector.addURI(raw)
 			return nil
 		}
+		raw = strings.TrimSpace(raw)
 		if strings.HasPrefix(raw, "{") {
 			nested, parseErr := extractVolcAssetIDsFromJSONWithDepth(strings.NewReader(raw), s.depth)
 			for _, id := range nested {
@@ -1762,9 +1779,12 @@ func scanContentItem(s *jsonStreamScanner, collector *assetIDCollector) error {
 	}
 	return s.walkObject(func(key string) error {
 		switch key {
-		case "image_url", "video_url", "audio_url", "image", "video", "audio", "url", "source", "file_data", "fileData":
+		case "source", "file_data", "fileData":
 			return scanMediaFieldValue(s, collector)
 		default:
+			if key == "url" || isAssetMediaField(key) {
+				return scanMediaFieldValue(s, collector)
+			}
 			return s.skipValue()
 		}
 	})
@@ -1799,9 +1819,12 @@ func scanInputItem(s *jsonStreamScanner, collector *assetIDCollector) error {
 		switch key {
 		case "content", "parts":
 			return scanContentValue(s, collector)
-		case "image_url", "video_url", "audio_url", "image", "images", "url":
-			return scanMediaFieldValue(s, collector)
+		case "metadata", "extra_body":
+			return scanMetadataValue(s, collector)
 		default:
+			if key == "url" || isAssetMediaField(key) {
+				return scanMediaFieldValue(s, collector)
+			}
 			return s.skipValue()
 		}
 	})

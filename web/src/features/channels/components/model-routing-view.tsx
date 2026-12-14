@@ -985,7 +985,12 @@ export function ModelRoutingView() {
       }
     }
     return {
-      label: t('{{count}} routes', { count: item.enabled_count }),
+      label:
+        statusFilter === 'disabled'
+          ? t('Healthy')
+          : t('{{count}} routes', {
+              count: formatNumber(item.enabled_count, locale),
+            }),
       variant: 'success',
     }
   }
@@ -1217,6 +1222,26 @@ export function ModelRoutingView() {
                       size='sm'
                       copyable={false}
                     />
+                  )}
+                  {statusFilter === 'disabled' && (
+                    <span className='text-muted-foreground text-xs'>
+                      {t(
+                        '{{enabled}} enabled in total, showing {{visible}} disabled',
+                        {
+                          enabled: formatNumber(item.enabled_count, locale),
+                          visible: formatNumber(
+                            new Set(
+                              item.channels
+                                .filter(
+                                  (ch) => ch.status !== CHANNEL_STATUS.ENABLED
+                                )
+                                .map((ch) => ch.id)
+                            ).size,
+                            locale
+                          ),
+                        }
+                      )}
+                    </span>
                   )}
                   {item.min_cost_multiplier > 0 && (
                     <ChannelCostBadge multiplier={item.min_cost_multiplier} />

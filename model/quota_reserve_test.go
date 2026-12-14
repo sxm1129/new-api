@@ -220,6 +220,33 @@ func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
 	assert.Zero(t, cachedToken.UsedQuota)
 }
 
+func TestTokenQuotaChangesVisibleToNextRequest(t *testing.T) {
+	for name, batch := range map[string]bool{"direct": false, "batch": true} {
+		t.Run(name, func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			useUserCacheMiniRedis(t)
+			common.BatchUpdateEnabled = batch
+			token := createReserveTestToken(t, 20)
+			_, err := ValidateUserToken(token.Key)
+			require.NoError(t, err)
+			require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 20))
+			_, err = ValidateUserToken(token.Key)
+			require.ErrorIs(t, err, ErrTokenInvalid)
+			require.NoError(t, IncreaseTokenQuota(token.Id, token.Key, 5))
+			current, err := ValidateUserToken(token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, 5, current.RemainQuota)
+			assert.Equal(t, 15, current.UsedQuota)
+			if batch {
+				assert.Equal(t, 20, getTokenFromDB(t, token.Id).RemainQuota)
+			} else {
+				assert.Equal(t, 5, getTokenFromDB(t, token.Id).RemainQuota)
+			}
+		})
+	}
+}
+
 func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)

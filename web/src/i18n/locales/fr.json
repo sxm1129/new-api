@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} jetons",
     "{{currency}} price per 1M input tokens.": "Prix en {{currency}} par million de tokens en entrée.",
     "{{currency}} price per 1M tokens.": "Prix en {{currency}} par million de tokens.",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "{{enabled}} canaux activés au total, seuls les {{visible}} canaux désactivés sont affichés",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} actifs",
     "{{field}} updated to {{value}}": "{{field}} mis à jour en {{value}}",
     "{{field}} updated to {{value}} for tag: {{tag}}": "{{field}} mis à jour en {{value}} pour le tag : {{tag}}",

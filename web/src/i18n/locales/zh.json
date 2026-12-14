@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} Token",
     "{{currency}} price per 1M input tokens.": "每百万输入 Token 的价格，单位为 {{currency}}。",
     "{{currency}} price per 1M tokens.": "每百万 Token 的价格，单位为 {{currency}}。",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "共 {{enabled}} 条启用，当前仅显示 {{visible}} 条禁用",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} 启用",
     "{{field}} updated to {{value}}": "{{field}} 已更新为 {{value}}",
     "{{field}} updated to {{value}} for tag: {{tag}}": "标签「{{tag}}」的 {{field}} 已更新为 {{value}}",

@@ -187,6 +187,7 @@ func TestResponsesWSRequestRunnerRefreshesBillingContextAndCleansBody(t *testing
 }
 
 func TestResponsesWSRequestRunnerRejectsRevokedCredentials(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -525,6 +526,46 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 	assert.Equal(t, charged, fixture.token.UsedQuota)
 	assert.Equal(t, 100000-charged, fixture.user.Quota)
 	assert.Equal(t, charged, fixture.user.UsedQuota)
+}
+
+func TestResponsesWebSocketRechecksAssets(t *testing.T) {
+	var sent atomic.Int32
+	fixture := newResponsesWSBillingTest(t, `tier("request",fixed(0.001))`, func(ws *websocket.Conn, _ *http.Request) {
+		for {
+			_, _, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			sent.Add(1)
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[],"usage":{"input_tokens":20,"output_tokens":10}}}`))) {
+				return
+			}
+		}
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.VolcAssetBinding{}))
+	binding, err := model.CreateVolcAssetBinding(&model.VolcAssetBinding{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-ws", UserId: fixture.user.Id, ChannelId: fixture.channel.Id, Status: "Active"})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, model.DB.Delete(binding).Error) })
+	payload := []byte(`{"type":"response.create","model":"ws-billing","input":[{"role":"user","content":[{"type":"input_image","image_url":"asset://asset-ws"}]}]}`)
+	for _, want := range []string{"response.completed", "error"} {
+		if want == "error" {
+			require.NoError(t, model.DB.Model(binding).Update("user_id", fixture.user.Id+1).Error)
+		}
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, payload))
+		require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, raw, err := fixture.client.ReadMessage()
+		require.NoError(t, err)
+		var event struct {
+			Type   string
+			Status int
+		}
+		require.NoError(t, common.Unmarshal(raw, &event))
+		require.Equal(t, want, event.Type, string(raw))
+		if want == "error" {
+			assert.Equal(t, http.StatusForbidden, event.Status)
+		}
+	}
+	assert.EqualValues(t, 1, sent.Load())
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {

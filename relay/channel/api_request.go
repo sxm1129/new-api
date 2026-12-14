@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -474,7 +473,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	fullRequestURL = toWebSocketURL(fullRequestURL)
 	checkURL := wsOriginCheckURL(fullRequestURL)
-	crossOrigin := strings.TrimSpace(info.ChannelBaseUrl) != "" && !sameHTTPOrigin(checkURL, info.ChannelBaseUrl)
+	crossOrigin := strings.TrimSpace(info.ChannelBaseUrl) != "" && !jsplugin.SameHTTPOrigin(checkURL, info.ChannelBaseUrl)
 	checker, hasPluginOriginPolicy := a.(CrossOriginCredentialChecker)
 	enforcePluginCrossOriginSSRF := hasPluginOriginPolicy && crossOrigin
 	if enforcePluginCrossOriginSSRF {
@@ -486,7 +485,10 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 				types.ErrOptionWithSkipRetry(),
 			)
 		}
-		if err := service.ValidateSSRFProtectedFetchURL(checkURL); err != nil {
+		if !strings.HasPrefix(checkURL, "https://") || info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify {
+			return nil, types.NewErrorWithStatusCode(errors.New("cross-origin WebSocket target blocked: verified TLS required"), types.ErrorCodeDoRequestFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+		if err := service.ValidatePluginCrossOriginURL(checkURL, info.ChannelSetting.Proxy); err != nil {
 			return nil, types.NewErrorWithStatusCode(
 				fmt.Errorf("cross-origin WebSocket request blocked: %w", err),
 				types.ErrorCodeDoRequestFailed,
@@ -541,14 +543,8 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
 	} else if enforcePluginCrossOriginSSRF {
-		probeReq, _ := http.NewRequest(http.MethodGet, wsOriginCheckURL(fullRequestURL), nil)
-		envProxy, proxyErr := http.ProxyFromEnvironment(probeReq)
-		if proxyErr != nil || envProxy == nil {
-			dialer.NetDialContext = service.NewSSRFProtectedDialContext(&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			})
-		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = service.NewSSRFProtectedDialContext(nil)
 	}
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
@@ -579,26 +575,6 @@ func wsOriginCheckURL(raw string) string {
 	}
 }
 
-func sameHTTPOrigin(targetURL, baseURL string) bool {
-	target, err := url.Parse(strings.TrimSpace(targetURL))
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		return false
-	}
-	base, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || base.Scheme == "" || base.Host == "" {
-		return false
-	}
-	canonical := func(u *url.URL) string {
-		host := strings.ToLower(u.Hostname())
-		port := u.Port()
-		if port == "" || (port == "80" && strings.EqualFold(u.Scheme, "http")) || (port == "443" && strings.EqualFold(u.Scheme, "https")) {
-			return host
-		}
-		return net.JoinHostPort(host, port)
-	}
-	return strings.EqualFold(target.Scheme, base.Scheme) && canonical(target) == canonical(base)
-}
-
 // toWebSocketURL maps an http(s) endpoint to ws(s). Realtime adaptors already
 // return ws(s) URLs, which pass through unchanged.
 func toWebSocketURL(raw string) string {
@@ -627,6 +603,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
+	return doRequestWithClient(c, req, info, client)
+}
+
+func doRequestWithClient(c *gin.Context, req *http.Request, info *common.RelayInfo, client *http.Client) (*http.Response, error) {
 	// Clients are cached and shared across channels, so override redirect
 	// behavior on a shallow copy instead of mutating the cached client. This
 	// still reuses its transport and connection pools, including HTTP/2's
@@ -718,6 +698,13 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	}
 	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
 		return nil, err
+	}
+	if policy, ok := a.(interface{ RequiresProtectedTaskTransport(string, string) bool }); ok && policy.RequiresProtectedTaskTransport(fullRequestURL, info.ChannelBaseUrl) {
+		client := service.GetSSRFProtectedHTTPClient()
+		if client == nil {
+			return nil, errors.New("protected HTTP client unavailable")
+		}
+		return doRequestWithClient(c, req, info, client)
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {

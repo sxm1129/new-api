@@ -273,6 +273,18 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 		lockedContext: map[constant.ContextKey]any{constant.ContextKeyChannelBaseUrl: channel.GetBaseURL(), constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride()}}
 	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
 
+	constraints := service.GetChannelConstraints(c)
+	constraints.AddPin(appdto.ChannelPin{ChannelId: channel.Id + 1, Source: appdto.PinSourceVolcAsset, Rank: appdto.PinRankVolcAsset})
+	require.ErrorContains(t, session.restoreConnectionContext(c, "ws-model"), "reconnect")
+	constraints.Pins = constraints.Pins[:1]
+	constraints.AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceVolcAsset, Rank: appdto.PinRankVolcAsset})
+	require.NoError(t, database.AutoMigrate(&model.Ability{}))
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	require.ErrorContains(t, session.restoreConnectionContext(c, "ws-model"), "group")
+	require.NoError(t, database.Create(&model.Ability{ChannelId: channel.Id, Model: "ws-model", Group: "default", Enabled: true}).Error)
+	session.lockedGroup = "default"
+	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
+
 	// Request-level edits (model list, explicit none converter) keep the connection.
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none", Models: []string{"ws-model", "other-model"}}}}})
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sqlite3
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -1165,7 +1166,7 @@ def test_reconcile_cost_sql_covers_required_reconciliation_contracts() -> None:
     assert "stream_status" in sql
     assert "use_channel" in sql
     assert "quota_saturation" in sql
-    assert "task_zero_delta_facts_drift" in sql
+    assert "task_facts_drift" in sql
     assert "failed_task_unrefunded" in sql
 
     # Approximate channel-K proxy disclaimer + exact finance-close provider_model_unit_cost CTE template
@@ -1885,7 +1886,7 @@ def test_reconcile_cost_sql_json_guards_and_bucket6_dedup() -> None:
     assert "JSON_TYPE(JSON_EXTRACT(pl.other, '$.admin_info.quota_saturation')) <> 'NULL'" in mysql_section
     assert "JSON_TYPE(JSON_EXTRACT(t.private_data, '$.billing_context.tiered_snapshot.usage_facts')) = 'OBJECT'" in mysql_section
     assert "jsonb_typeof(pl.other_json #> '{admin_info,quota_saturation}') <> 'null'" in pg_section
-    assert "jsonb_typeof(tl.other_json->'usage_facts') = 'object'" in pg_section
+    assert "jsonb_typeof(meta #> '{usage_facts}') = 'object'" in pg_section
 
 
 def test_import_channels_clears_stale_skip_balance_sync_on_primary_promotion() -> None:
@@ -2245,9 +2246,66 @@ def test_p1_12_p2_13_p2_16_reconcile_sql_and_migration_regressions() -> None:
     assert omitted_plans[1].settings.get("skip_balance_sync") is True
 
 
-def test_p0_1_reconcile_sql_settled_usage_facts_precedence_and_cross_midnight_gating() -> None:
-    """[P0-1] Regression tests for settled latest_log_usage_facts precedence over tasks.private_data
-    and consume_log_rows > 0 cross-UTC-midnight double-count gating in PG Section 2 & MySQL Section 4."""
+@pytest.mark.parametrize("dialect", ["PostgreSQL", "MySQL"])
+def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None:
+    """Run both reports' classification and projection on normalized event rows."""
+    sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
+    marker = "SECTION 2 (PostgreSQL)" if dialect == "PostgreSQL" else "MySQL 8.0+ Task Deduplicated"
+    report = sql.split(marker, 1)[1]
+    selection = report[report.index("classified AS ("):report.index("\nSELECT\n  tr.channel_id,")]
+    # SQLite JSON1 uses JSON text for these already normalized objects.
+    selection = selection.replace("'{}'::jsonb", "'{}'").replace("JSON_LENGTH(task_facts) = 0", "task_facts = '{}'")
+    selection = selection.replace("JSON_LENGTH(log_facts) = 0", "log_facts = '{}'")
+    selection = selection.replace("CAST(task_facts AS JSON) = CAST(log_facts AS JSON)", "task_facts = log_facts")
+    selection = re.sub(r"c.name AS channel_name,.*? AS channel_cost_multiplier,", "", selection, flags=re.S)
+    selection = selection.replace(" LEFT JOIN channels c ON c.id = v.channel_id", "")
+    submitted = '{"seconds":20}'
+    completed = '{"seconds":10}'
+    task = dict(
+        channel_id=1, platform="test", task_pk=42, task_status="SUCCESS", models=1, upstream_ids=0,
+        upstream_models=0, origin_model="video", log_model_name="video", upstream_model=None,
+        log_upstream_model=None, upstream_id=None, log_upstream_id=None, sources=0, log_source=None,
+        task_source=None, submit_time=10, finish_time=19, first_ts=10, submits=1, submitted=100,
+        submit_state="settled", confirmed=100, final_state="settled", final_pre=100, final_target=100,
+        final_ts=20, task_quota=100, net_quota=100, last_type=2, reason=None, pre_quota=None,
+        actual_quota=None, last_quota=100, consume_log_rows=1, refund_log_rows=0, submit_id=1, last_id=1,
+        task_facts=completed, task_tier="high", log_facts=submitted, log_tier="low",
+    )
+    params = ", ".join(f":{key} AS {key}" for key in task)
+    query = f"""WITH params AS (SELECT 1 AS start_ts, 30 AS end_ts), evidence AS (SELECT {params}),
+        {selection} SELECT facts_source, terminal_usage_facts, matched_tier, billing_source FROM task_resolved"""
+    plus = dict(pre_quota=100, actual_quota=140, last_id=2, last_quota=40, net_quota=140, consume_log_rows=2,
+                final_target=140, task_quota=140, log_tier="high", log_facts=completed)
+    minus = dict(plus, last_type=6, actual_quota=60, net_quota=60, consume_log_rows=1, refund_log_rows=1,
+                 final_target=60, task_quota=60)
+    db = sqlite3.connect(":memory:")
+    try:
+        for changes, source, facts, tier in [
+            ({}, "zero_delta", completed, "high"),
+            ({"confirmed": 0, "submitted": 0, "task_quota": 0, "final_pre": 0, "final_target": 0,
+              "net_quota": 0, "last_quota": 0}, "zero_delta", completed, "high"),
+            ({"final_state": None}, "unverified_submit", None, None),
+            ({"task_facts": "{}"}, "unverified_submit", None, None),
+            ({"task_pk": None}, "identity_unknown", None, None),
+            ({"submit_state": "queued"}, "missing_evidence", None, None),
+            ({"final_ts": 30}, "outside_window", None, None),
+            (plus, "supplement", completed, "high"),
+            (minus, "reduction", completed, "high"),
+            (dict(minus, task_status="FAILURE", task_quota=0, net_quota=0, last_quota=100,
+                  pre_quota=None, actual_quota=None, reason="failed", final_state=None), "failed_refunded", "{}", None),
+            (dict(plus, actual_quota=None), "missing_evidence", None, None),
+            (dict(plus, task_tier="low"), "write_conflict", None, None),
+            (dict(plus, final_state=None, task_quota=100, task_facts=submitted, task_tier="low"),
+             "historical_conflict", completed, "high"),
+        ]:
+            assert db.execute(query, {**task, **changes}).fetchone() == (source, facts, tier, "unknown")
+        assert db.execute(query, dict(task, task_source="subscription", log_source="wallet")).fetchone()[3] == "conflict"
+    finally:
+        db.close()
+
+
+def test_reconcile_sql_cross_midnight_gating() -> None:
+    """Refund-only days change the visible net without adding another task."""
     sql = RECONCILE_SQL_PATH.read_text(encoding="utf-8")
     pg_section, mysql_and_rest = sql.split("SECTION 4 (MySQL", 1)
     pg_sec2 = pg_section.split("SECTION 2 (PostgreSQL)", 1)[1].split("SECTION 3 (PostgreSQL)", 1)[0]
@@ -2255,11 +2313,6 @@ def test_p0_1_reconcile_sql_settled_usage_facts_precedence_and_cross_midnight_ga
         mysql_and_rest.split("MySQL 8.0+ Task Deduplicated Reconciliation", 1)[1]
         .split("MySQL 8.0+ Section 3: Anomaly & Variance Buckets", 1)[0]
     )
-
-    # 1. PG Section 2: latest_log_usage_facts precedes tasks.private_data in terminal_usage_facts COALESCE
-    pg_facts_idx = pg_sec2.index("d.latest_log_usage_facts")
-    pg_private_idx = pg_sec2.index("t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}'")
-    assert pg_facts_idx < pg_private_idx, "PG Section 2 must prefer d.latest_log_usage_facts over t.private_data"
 
     # 2. PG Section 2: task volume, usage facts, and exact_cost_usd gated on consume_log_rows > 0
     assert "COUNT(*) FILTER (WHERE tr.consume_log_rows > 0)" in pg_sec2
@@ -2270,13 +2323,6 @@ def test_p0_1_reconcile_sql_settled_usage_facts_precedence_and_cross_midnight_ga
     assert "WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0" not in pg_sec2
     # Net revenue still sums all rows (including Day-2 refund-only Type=6 rows)
     assert "SUM(tr.net_quota)                                                             AS net_revenue_quota" in pg_sec2
-
-    # 3. MySQL Section 4: latest_log_usage_facts precedes tasks.private_data in terminal_usage_facts COALESCE
-    mysql_facts_idx = mysql_task_sec.index("ltf.latest_log_usage_facts")
-    mysql_private_idx = mysql_task_sec.index("$.billing_context.tiered_snapshot.usage_facts")
-    assert mysql_facts_idx < mysql_private_idx, (
-        "MySQL Section 4 must prefer ltf.latest_log_usage_facts over t.private_data"
-    )
 
     # 4. MySQL Section 4: tracks consume_log_rows and gates task volume/usage on consume_log_rows > 0
     assert "SUM(CASE WHEN tl.type = 2 THEN 1 ELSE 0 END) AS consume_log_rows" in mysql_task_sec

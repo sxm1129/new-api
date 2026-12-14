@@ -375,6 +375,34 @@ func makeTestChannelWithCost(id int, weight uint, costMultiplier float64) *model
 	return ch
 }
 
+func TestSmartRouterCostFirstSelectionBoundaries(t *testing.T) {
+	setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{Strategy: operation_setting.SmartRoutingStrategyCostFirst})
+	for _, weight := range []uint{0, 100} {
+		candidates := []*model.Channel{makeTestChannelWithCost(24, weight, 0.47), makeTestChannelWithCost(2, 100, 0.48)}
+		for _, tc := range []struct {
+			point float64
+			want  int
+		}{{0.5052, 24}, {0.5053, 2}} {
+			smartRouterRandFloat64 = func() float64 { return tc.point }
+			selected, tag := SelectSmartChannel(candidates, "fixed")
+			require.NotNil(t, selected)
+			assert.Equal(t, operation_setting.SmartRoutingStrategyCostFirst, tag)
+			assert.Equal(t, tc.want, selected.Id)
+		}
+	}
+	operation_setting.GetSmartRoutingSetting().Strategy = ""
+	for _, tc := range []struct {
+		weight      uint
+		point, want int
+	}{{1, 0, 2}, {0, 99, 24}, {0, 100, 2}} {
+		smartRouterRandIntN = func(int) int { return tc.point }
+		selected, tag := SelectSmartChannel([]*model.Channel{makeTestChannel(24, 0), makeTestChannel(2, tc.weight)}, "fixed")
+		require.NotNil(t, selected)
+		assert.Equal(t, operation_setting.SmartRoutingStrategyWeightedRandom, tag)
+		assert.Equal(t, tc.want, selected.Id)
+	}
+}
+
 func TestSmartRouterCostFirst(t *testing.T) {
 	setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
 		Strategy:              operation_setting.SmartRoutingStrategyCostFirst,

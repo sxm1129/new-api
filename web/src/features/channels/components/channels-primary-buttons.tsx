@@ -31,7 +31,7 @@ import {
   Building2,
   GitBranch,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -69,6 +69,10 @@ import {
 } from '../lib'
 import type { ChannelSortBy } from '../types'
 import { ChannelSortControl } from './channel-priority-controls'
+import {
+  readStoredChannelStatusFilter,
+  syncChannelStatusFilterStorage,
+} from './channels-columns'
 import { useChannels } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
@@ -78,6 +82,19 @@ export function ChannelsPrimaryButtons() {
   const search = route.useSearch()
   const navigate = route.useNavigate()
   const activeView = search.view ?? 'provider'
+  const providerFilters = useRef<
+    Pick<typeof search, 'model' | 'group' | 'type' | 'status'> | undefined
+  >(undefined)
+  useEffect(() => {
+    if (activeView !== 'provider') return
+    const stored = readStoredChannelStatusFilter()
+    providerFilters.current = {
+      model: search.model,
+      group: search.group,
+      type: search.type,
+      status: search.status ?? (stored ? [stored] : undefined),
+    }
+  }, [activeView, search.model, search.group, search.type, search.status])
   const {
     setOpen,
     setCurrentRow,
@@ -105,17 +122,23 @@ export function ChannelsPrimaryButtons() {
 
   const handleViewChange = (values: string[]) => {
     const nextView = values[0]
-    if (nextView !== 'provider' && nextView !== 'model-routing') {
+    if (
+      nextView === activeView ||
+      (nextView !== 'provider' && nextView !== 'model-routing')
+    ) {
       return
     }
+    const restore =
+      nextView === 'provider' ? providerFilters.current : undefined
+    if (restore) syncChannelStatusFilterStorage(restore.status?.[0])
     void navigate({
       search: (previous) => ({
         ...previous,
         view: nextView,
         model: undefined,
+        ...restore,
         page: undefined,
       }),
-      replace: true,
     })
   }
 

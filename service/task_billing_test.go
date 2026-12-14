@@ -1750,6 +1750,67 @@ func TestSettle_TieredSnapshotWriteBackUsesSettledFactsAndMatchedTier(t *testing
 	assert.NotContains(t, other, "seconds")
 }
 
+func TestSettle_FrozenTokenRatios(t *testing.T) {
+	oldRatios, oldGroups := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(oldGroups))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":9}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"default":3}}`))
+	for _, tc := range []struct {
+		name, context, source string
+		want                  int
+	}{
+		{"new special group", `{"ratio_snapshot_version":1,"model_ratio":2,"group_ratio":0.25,"other_ratios":{"duration":1.5}}`, "snapshot", 60},
+		{"zero group", `{"ratio_snapshot_version":1,"model_ratio":2}`, "snapshot", 0},
+		{"zero model", `{"ratio_snapshot_version":1,"group_ratio":3}`, "snapshot", 0},
+		{"complete historical snapshot", `{"model_ratio":1.5,"group_ratio":0.5}`, "legacy_snapshot", 60},
+		{"ambiguous old record", `{"group_ratio":0.5}`, "legacy_live", 2160},
+		{"saturation", `{"ratio_snapshot_version":1,"model_ratio":9999999999,"group_ratio":2}`, "snapshot", math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTaskPollingDatabase(t)
+			seedUser(t, 44, math.MaxInt32-100)
+			seedChannel(t, 44)
+			task := makeTask(44, 44, 100, 0, BillingSourceWallet, 0)
+			seedChargedAccounting(t, 44, 44, 0, 100, 1)
+			var bc model.TaskBillingContext
+			require.NoError(t, common.UnmarshalJsonStr(tc.context, &bc))
+			task.PrivateData.BillingContext = &bc
+			task.Status = model.TaskStatusSuccess
+			require.NoError(t, model.DB.Create(task).Error)
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			require.True(t, settleTaskBillingOnComplete(t.Context(), &mockAdaptor{}, &stored, &relaycommon.TaskInfo{TotalTokens: 80}))
+			var settled model.Task
+			require.NoError(t, model.DB.First(&settled, task.ID).Error)
+			assert.Equal(t, tc.want, settled.Quota)
+			var user model.User
+			require.NoError(t, model.DB.First(&user, 44).Error)
+			assert.Equal(t, math.MaxInt32-tc.want, user.Quota)
+			assert.Equal(t, tc.want, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			var other struct {
+				Admin      map[string]any `json:"admin_info"`
+				ModelRatio float64        `json:"model_ratio"`
+				GroupRatio float64        `json:"group_ratio"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			if tc.source == "legacy_live" {
+				assert.Equal(t, 9.0, other.ModelRatio)
+				assert.Equal(t, 3.0, other.GroupRatio)
+			}
+			assert.Equal(t, tc.source, other.Admin["ratio_source"])
+			if tc.want == math.MaxInt32 {
+				assert.NotNil(t, other.Admin["quota_saturation"])
+			}
+		})
+	}
+}
+
 func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 	previousRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
@@ -1810,6 +1871,25 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
 	}
+}
+
+func TestSettle_UnconfirmedSubmissionIsNotZeroDeltaEvidence(t *testing.T) {
+	useTaskPollingDatabase(t)
+	task := makeTask(41, 41, 100, 0, BillingSourceWallet, 0)
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.SubmitBilling = &model.TaskSubmitBilling{State: model.TaskSubmitQueued}
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{EstimatedTier: "submitted"}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	assert.False(t, applyTaskSettlement(t.Context(), task, taskQuotaAdjustment{
+		target: 100, completion: &billingexpr.BillingSnapshot{EstimatedTier: "completed"},
+	}))
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	require.NotNil(t, stored.PrivateData.FinalBilling)
+	assert.Equal(t, "unconfirmed_submit_error", stored.PrivateData.FinalBilling.State)
+	assert.Equal(t, "submitted", stored.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+	assert.Nil(t, getLastLog(t))
 }
 
 func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
@@ -1910,6 +1990,11 @@ func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
 			require.NotNil(t, reloaded.PrivateData.BillingContext.TieredSnapshot)
 			assert.Equal(t, tc.wantTier, reloaded.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
 			assert.Equal(t, tc.wantFacts, reloaded.PrivateData.BillingContext.TieredSnapshot.UsageFacts)
+			require.NotNil(t, reloaded.PrivateData.FinalBilling)
+			assert.Equal(t, "settled", reloaded.PrivateData.FinalBilling.State)
+			assert.Equal(t, tc.preConsumed, reloaded.PrivateData.FinalBilling.PreConsumedQuota)
+			require.NotNil(t, reloaded.PrivateData.FinalBilling.TargetQuota)
+			assert.Equal(t, tc.wantQuota, *reloaded.PrivateData.FinalBilling.TargetQuota)
 
 			var user model.User
 			require.NoError(t, model.DB.First(&user, userID).Error)

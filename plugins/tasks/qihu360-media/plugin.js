@@ -233,6 +233,7 @@ const VIDEO_FIELDS = ["video", "video_url", "input_video", "reference_videos", "
 const AUDIO_FIELDS = ["audio_url", "reference_audio", "reference_audios"];
 
 const REFERENCE_RATIOS = ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"];
+const WAN3_RESOLUTIONS = ["480P", "720P", "1080P"];
 const VIDEO_RESOLUTIONS = ["480P", "720P", "768P", "1080P", "2K"];
 
 const MINIMAX_H3_CONTRACTS = {
@@ -1510,7 +1511,7 @@ function validateVideoModelAxes(axes, model, upstreamModel) {
   if (wan3 && axes.duration !== undefined && axes.duration !== -1 && (axes.duration < 2 || axes.duration > 30)) {
     throw new Error("360 Wan3 video duration must be -1 or between 2 and 30");
   }
-  if (wan3 && axes.resolution !== undefined && !["480P", "720P", "1080P"].includes(axes.resolution)) {
+  if (wan3 && axes.resolution !== undefined && !WAN3_RESOLUTIONS.includes(axes.resolution)) {
     throw new Error("Unsupported 360 Wan3 video resolution: " + axes.resolution);
   }
 }
@@ -1987,8 +1988,8 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   const hasImageData = Array.isArray(payload.data) || Boolean(dataObj && (trimmed(dataObj.url) || trimmed(dataObj.b64_json)));
   if (isImageModel(task && task.model, modelName) || hasImageData) {
     const delivered = countDeliveredImages(payload);
-    if (delivered === 0) return {};
-    return { image_count: Math.min(delivered, MAX_IMAGES) };
+    if (delivered <= 0 || delivered > MAX_IMAGES) return {};
+    return { image_count: delivered };
   }
 
   const data = plainObject(payload.data) || payload;
@@ -2041,16 +2042,29 @@ export function extractUsageOnComplete(task, _taskResult, body) {
       facts.seconds = duration;
     }
   }
-  const rawRes = trimmed(data.resolution || payload.resolution || extraData.resolution).toUpperCase();
-  if (VIDEO_RESOLUTIONS.includes(rawRes)) {
-    facts.resolution = rawRes;
-  } else {
-    const sr = parsePositiveNumber(extraData.SR != null ? extraData.SR : extraData.sr != null ? extraData.sr : usage.SR != null ? usage.SR : usage.sr);
-    if (sr !== null && Number.isInteger(sr)) {
-      const srLabel = String(sr) + "P";
-      if (VIDEO_RESOLUTIONS.includes(srLabel)) facts.resolution = srLabel;
+  // A reservation is an estimate, not an instruction to change a vendor's
+  // output. Override it only with consistent, model-supported measurements.
+  const minimax = resolveMinimaxContract(task && task.model, modelName);
+  const supported = wan3 ? WAN3_RESOLUTIONS : minimax ? minimax.resolutions : VIDEO_RESOLUTIONS;
+  let measured;
+  for (const source of [data, payload, extraData, usage]) {
+    for (const key of ["resolution", "SR", "sr"]) {
+      const value = source[key];
+      if (value == null || value === "") continue;
+      let label;
+      if (key === "resolution") {
+        if (typeof value !== "string") return facts;
+        label = value.trim().toUpperCase();
+      } else {
+        const sr = parsePositiveNumber(value);
+        if (sr === null || !Number.isInteger(sr)) return facts;
+        label = String(sr) + "P";
+      }
+      if (!supported.includes(label) || (measured && measured !== label)) return facts;
+      measured = label;
     }
   }
+  if (measured) facts.resolution = measured;
   return facts;
 }
 

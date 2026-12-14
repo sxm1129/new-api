@@ -57,6 +57,7 @@ import {
   TaskPluginChannelBadge,
 } from '../channel-type-badge'
 import { BalanceCell } from '../channels-columns'
+import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
 import { DataTableRowActions } from '../data-table-row-actions'
@@ -1962,11 +1963,12 @@ describe('ModelRoutingView', () => {
     const listCalls: Array<{ url: string; params?: Record<string, unknown> }> =
       []
 
-    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
       if (url === '/api/group/') {
         return { data: { success: true, data: ['default'] } }
       }
       if (url === '/api/channel/model-routing') {
+        const disabled = config?.params?.status === 'disabled'
         return {
           data: {
             success: true,
@@ -1974,36 +1976,34 @@ describe('ModelRoutingView', () => {
               summary: {
                 total_models: 1,
                 active_models: 1,
-                single_point_models: 1,
+                single_point_models: 0,
                 disabled_only_models: 0,
               },
               items: [
                 {
                   model: 'claude-opus-4.8',
-                  enabled_count: 1,
-                  total_count: 1,
-                  single_point: true,
+                  enabled_count: 2,
+                  total_count: 3,
+                  single_point: false,
                   min_cost_multiplier: 0.5,
                   groups: ['default'],
-                  channels: [
-                    {
-                      id: 10,
-                      name: 'Acme-Claude',
-                      tag: 'AcmeCloud',
-                      type: 60,
-                      status: 1,
-                      priority: 700,
-                      weight: 100,
-                      cost_multiplier: 0.5,
-                      group: 'default',
-                      response_time: 250,
-                      test_time: 1700000000,
-                      pool_id: 1,
-                      tier_rank: 1,
-                      tier_role: 'primary',
-                      estimated_share: 1,
-                    },
-                  ],
+                  channels: (disabled ? [1, 2] : [1]).map((pool) => ({
+                    id: 10,
+                    name: 'Acme-Claude',
+                    tag: 'AcmeCloud',
+                    type: 60,
+                    status: disabled ? 2 : 1,
+                    priority: 700,
+                    weight: 100,
+                    cost_multiplier: 0.5,
+                    group: 'default',
+                    response_time: 250,
+                    test_time: 1700000000,
+                    pool_id: pool,
+                    tier_rank: disabled ? 0 : 1,
+                    tier_role: 'primary',
+                    estimated_share: 1,
+                  })),
                 },
               ],
             },
@@ -2071,6 +2071,7 @@ describe('ModelRoutingView', () => {
         return (
           <TooltipProvider>
             <ChannelsProvider>
+              <ChannelsPrimaryButtons />
               {search.view === 'model-routing' ? (
                 <ModelRoutingView />
               ) : (
@@ -2096,6 +2097,10 @@ describe('ModelRoutingView', () => {
     )
 
     expect(await screen.findByText('claude-opus-4.8')).toBeVisible()
+    expect(
+      screen.getByText('2 enabled in total, showing 1 disabled')
+    ).toBeVisible()
+    expect(screen.queryByText('2 routes')).not.toBeInTheDocument()
     const user = userEvent.setup()
 
     // Clicking Total Models resets status + type AND clears stale localStorage['channel-status-filter']
@@ -2144,6 +2149,42 @@ describe('ModelRoutingView', () => {
         (router.state.location.search as Record<string, unknown>).filter
       ).toBeUndefined()
     })
+    await act(async () => {
+      history.back()
+      await router.load()
+    })
+    expect(await screen.findByText('Page2-Channel')).toBeVisible()
+    for (const model of ['gpt', 'GpT-5.2', ' gpt ', 'a%_!']) {
+      await act(async () => {
+        history.push(
+          `/channels/?view=provider&page=2&type=%5B%2260%22%5D&status=%5B%22disabled%22%5D&model=${encodeURIComponent(model)}`
+        )
+        await router.load()
+      })
+      await user.click(screen.getByText('By Model Routing'))
+      await waitFor(() => {
+        expect(router.state.location.search).toMatchObject({
+          view: 'model-routing',
+        })
+        expect(router.state.location.search).not.toHaveProperty('model')
+        expect(router.state.location.search).not.toHaveProperty('page')
+      })
+      await user.click(screen.getByRole('button', { name: /Total Models/ }))
+      await waitFor(() => {
+        expect(router.state.location.search).not.toHaveProperty('type')
+        expect(router.state.location.search).not.toHaveProperty('status')
+      })
+      await user.click(screen.getByText('By Supplier'))
+      await waitFor(() => {
+        expect(router.state.location.search).toMatchObject({
+          view: 'provider',
+          type: ['60'],
+          status: ['disabled'],
+          model,
+        })
+        expect(router.state.location.search).not.toHaveProperty('page')
+      })
+    }
   })
 })
 

@@ -170,6 +170,29 @@ func TestResolveVolcAssetAffinityEscapeBypassCrossTenantCrossChannelAndBase64(t 
 		})
 	}
 
+	for _, field := range []string{"first_frame", "firstFrame", "first_frame_url", "lastFrame", "last_frame_url", "end_frame", "ref_videos", "refVideos", "ref_images", "refImages", "refAudios", "reference_audio", "input_video", "media"} {
+		t.Run(field, func(t *testing.T) {
+			nested := fmt.Sprintf(`{"%s":[{"url":"asset://asset-u2-victim"}]}`, field)
+			for _, body := range []string{nested, `{"input":` + nested + `}`, `{"metadata":{"extra_body":{"input":` + nested + `}}}`} {
+				c, rec := newAffinityRequestContext(http.MethodPost, "/v1/videos", "application/json", body, 1)
+				ResolveVolcAssetAffinity()(c)
+				require.Equal(t, http.StatusForbidden, rec.Code, body)
+			}
+			var buf bytes.Buffer
+			writer := multipart.NewWriter(&buf)
+			require.NoError(t, writer.WriteField(field, `{"url":"asset://asset-u2-victim"}`))
+			require.NoError(t, writer.Close())
+			c, rec := newAffinityRequestContext(http.MethodPost, "/v1/videos", writer.FormDataContentType(), buf.String(), 1)
+			ResolveVolcAssetAffinity()(c)
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+		})
+	}
+	cPG, recPG := newAffinityRequestContext(http.MethodPost, "/pg/chat/completions", "application/json", `{"messages":[{"content":[{"type":"image_url","image_url":{"url":"asset://asset-u1-ch10"}}]}]}`, 1)
+	ResolveVolcAssetAffinity()(cPG)
+	require.False(t, cPG.IsAborted(), recPG.Body.String())
+	require.NoError(t, ValidateOutboundVolcAssets(cPG, []byte(`{"firstFrame":"asset://asset-u1-ch10"}`)))
+	require.Error(t, ValidateOutboundVolcAssets(cPG, []byte(`{"firstFrame":"asset://asset-u2-victim"}`)))
+
 	// 2. Cross-channel asset mixing returns 400.
 	cMix, recMix := newAffinityRequestContext(
 		http.MethodPost,

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -284,7 +285,7 @@ func (a *Adaptor) validateManagementTarget(kind, requestURL, baseURL string) (cr
 		strings.EqualFold(reqParsed.Hostname(), baseParsed.Hostname()) {
 		return false, false, fmt.Errorf("plugin %s request scheme downgrade from https to http for host %q is not allowed", kind, reqParsed.Host)
 	}
-	crossOrigin = !sameOrigin(requestURL, baseURL)
+	crossOrigin = !jsplugin.SameHTTPOrigin(requestURL, baseURL)
 	allowCredentials = !crossOrigin || a.isCredentialTargetAllowed(requestURL, baseURL)
 	if crossOrigin {
 		if !allowCredentials {
@@ -301,6 +302,16 @@ func (a *Adaptor) validateManagementTarget(kind, requestURL, baseURL string) (cr
 // method, headers and body, the credential's headers and query, the channel's
 // header overrides and signRequest.
 func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient, crossOrigin bool, allowCredentials bool) (*http.Response, error) {
+	if crossOrigin || step.URL != "" {
+		if !strings.HasPrefix(strings.ToLower(requestURL), "https://") || info.ChannelSetting.TLSInsecureSkipVerify || common.TLSInsecureSkipVerify {
+			return nil, errors.New("plugin management target blocked: verified TLS required")
+		}
+		if crossOrigin {
+			if err := service.ValidatePluginCrossOriginURL(requestURL, info.ChannelSetting.Proxy); err != nil {
+				return nil, err
+			}
+		}
+	}
 	body, contentType, err := nextRequestBody(step, nil)
 	if err != nil {
 		return nil, err
@@ -394,7 +405,7 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 			strings.EqualFold(next.URL.Scheme, "http") {
 			return http.ErrUseLastResponse
 		}
-		if !sameOrigin(next.URL.String(), info.ChannelBaseUrl) {
+		if !jsplugin.SameHTTPOrigin(next.URL.String(), info.ChannelBaseUrl) {
 			return http.ErrUseLastResponse
 		}
 		if len(via) > 0 {

@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} トークン",
     "{{currency}} price per 1M input tokens.": "入力100万トークンあたりの価格（{{currency}}）。",
     "{{currency}} price per 1M tokens.": "100万トークンあたりの価格（{{currency}}）。",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "有効なチャネルは計 {{enabled}} 件、現在は無効な {{visible}} 件のみ表示",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} 有効",
     "{{field}} updated to {{value}}": "{{field}} を {{value}} に更新しました",
     "{{field}} updated to {{value}} for tag: {{tag}}": "タグ「{{tag}}」の {{field}} を {{value}} に更新しました",

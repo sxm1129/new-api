@@ -371,6 +371,26 @@ func TestChannelCacheReloadRacesWithDisableAndRotation(t *testing.T) {
 	assert.Equal(t, "new", cached.Key)
 }
 
+func TestUpdateChannelStatusRollsBackAbilityFailure(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	channel := Channel{Name: "single", Models: "chat", Group: "default", Key: "first", Status: common.ChannelStatusEnabled}
+	require.NoError(t, channel.Insert())
+	require.NoError(t, ReloadChannelCache())
+	before := channelsRevision(t)
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:reject_ability", func(tx *gorm.DB) {
+		if strings.HasSuffix(tx.Statement.Table, "abilities") {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove("test:reject_ability")) })
+	assert.False(t, UpdateChannelStatus(channel.Id, channel.Key, common.ChannelStatusAutoDisabled, "failure"))
+	assert.Equal(t, before, channelsRevision(t))
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+	assert.True(t, IsChannelEnabledForGroupModel("default", "chat", channel.Id))
+}
+
 func TestChannelCacheRejectsFailedStatusCommit(t *testing.T) {
 	useScheduledChannelDatabase(t)
 	ch := Channel{Name: "multi", Models: "chat", Group: "default", Key: "a\nb", Status: common.ChannelStatusEnabled,
@@ -630,10 +650,10 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 // A status set by hand reaches every node at once through the channels topic.
 // An automatic change, made for the key a request or a channel test used, is
 // left to the periodic channel sync and bumps nothing.
-func TestUpdateChannelStatusBumpsChannelsOnlyForChangesByHand(t *testing.T) {
+func TestUpdateChannelStatusNotifiesWholeChannelChanges(t *testing.T) {
 	for _, cacheEnabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache=%t", cacheEnabled), func(t *testing.T) {
-			setupChannelStatusTest(t)
+			useScheduledChannelDatabase(t)
 			common.MemoryCacheEnabled = cacheEnabled
 			revision := func() int64 { return channelsRevision(t) }
 			single := Channel{Name: "status-single", Key: "key-a", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default"}
@@ -651,7 +671,8 @@ func TestUpdateChannelStatusBumpsChannelsOnlyForChangesByHand(t *testing.T) {
 				bump     bool
 			}{
 				{name: "a request disables a key", id: multi.Id, usingKey: "key-a", status: common.ChannelStatusAutoDisabled},
-				{name: "a request disables a single-key channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusAutoDisabled},
+				{name: "last key disables the channel", id: multi.Id, usingKey: "key-b", status: common.ChannelStatusAutoDisabled, bump: true},
+				{name: "a request disables a single-key channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusAutoDisabled, bump: true},
 				{name: "a test re-enables the channel", id: single.Id, usingKey: "key-a", status: common.ChannelStatusEnabled, bump: true},
 				{name: "an admin disables a channel", id: single.Id, status: common.ChannelStatusManuallyDisabled, bump: true},
 				{name: "an admin disables it again", id: single.Id, status: common.ChannelStatusManuallyDisabled},
@@ -696,7 +717,8 @@ func TestAutoDisableOfAScheduledPluginKeyBumpsChannelsOnFollowers(t *testing.T) 
 	} {
 		t.Run(fmt.Sprintf("%s/master=%t", tc.plugin, tc.master), func(t *testing.T) {
 			common.IsMasterNode = tc.master
-			channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: t.Name(), Key: "key-a", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default"}
+			channel := Channel{Type: constant.ChannelTypeTaskPlugin, Name: t.Name(), Key: "key-a\nkey-b", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default",
+				ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2}}
 			channel.SetSetting(dto.ChannelSettings{TaskPluginKey: tc.plugin})
 			require.NoError(t, channel.Insert())
 
@@ -869,14 +891,13 @@ func TestMultiKeyUpdateChannelStatusIdempotencyConcurrencyAndCascadeDelete(t *te
 }
 
 func TestUpdateChannelStatusAutoRecoveryRefreshesGroupModelCacheAndSearchEscapesWildcards(t *testing.T) {
-	setupChannelStatusTest(t)
-	common.MemoryCacheEnabled = true
+	useScheduledChannelDatabase(t)
 
 	ch := Channel{
 		Name:   "recover_100%!ch",
 		Key:    "sk-recover",
 		Status: common.ChannelStatusEnabled,
-		Models: "recover_model_100%,other-model",
+		Models: "recover_model_100%,other-model,gpt-4o,a%_!",
 		Group:  "default",
 	}
 	require.NoError(t, ch.Insert())
@@ -884,7 +905,7 @@ func TestUpdateChannelStatusAutoRecoveryRefreshesGroupModelCacheAndSearchEscapes
 		Name:   "recoverX1000Xch",
 		Key:    "sk-other",
 		Status: common.ChannelStatusEnabled,
-		Models: "recoverXmodelX1000",
+		Models: "recoverXmodelX1000,aXYZ!",
 		Group:  "default",
 	}
 	require.NoError(t, other.Insert())
@@ -911,4 +932,10 @@ func TestUpdateChannelStatusAutoRecoveryRefreshesGroupModelCacheAndSearchEscapes
 	require.NoError(t, err)
 	require.Len(t, found, 1)
 	assert.Equal(t, ch.Id, found[0].Id)
+	for _, term := range []string{"gpt", "gpt-4o", "a%_!", "other-model"} {
+		found, err := SearchChannels("", "default", term, true)
+		require.NoError(t, err)
+		require.Len(t, found, 1, term)
+		assert.Equal(t, ch.Id, found[0].Id)
+	}
 }

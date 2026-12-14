@@ -653,10 +653,18 @@ export function buildContentRequest(ctx) { return {url:"https://cdn.example/vide
 
 func TestTaskAdaptorHookFetchReachesRequestHostsOnly(t *testing.T) {
 	service.InitHttpClient()
-	extra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	extra := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"from":"extra"}`))
 	}))
 	defer extra.Close()
+	setting := system_setting.GetFetchSetting()
+	original := *setting
+	*setting = system_setting.FetchSetting{EnableSSRFProtection: true, AllowPrivateIp: true, AllowedPorts: []string{"1-65535"}}
+	t.Cleanup(func() { *setting = original })
+	client := service.GetSSRFProtectedHTTPClient()
+	transport := client.Transport
+	client.Transport = extra.Client().Transport
+	t.Cleanup(func() { client.Transport = transport })
 	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/info":
@@ -669,12 +677,12 @@ func TestTaskAdaptorHookFetchReachesRequestHostsOnly(t *testing.T) {
 		}
 	}))
 	defer base.Close()
-	source := strings.Replace(mockPlugin, `fetchMode: "per_task",`, `fetchMode: "per_task", allowedHosts: ["`+strings.TrimPrefix(extra.URL, "http://")+`"],`, 1)
+	source := strings.Replace(mockPlugin, `fetchMode: "per_task",`, `fetchMode: "per_task", allowedHosts: ["`+strings.TrimPrefix(extra.URL, "https://")+`"],`, 1)
 	source = strings.Replace(source, `export function listArtifacts() { return []; }
 export function buildContentRequest() { throw new Error("artifact_not_found"); }`, `export function listArtifacts() { return [{key: "video", type: "video"}]; }
 export function buildContentRequest(ctx) {
   const base = utils.fetch({url: ctx.baseUrl + "/info", headers: {Authorization: "Bearer " + ctx.apiKey}});
-  const extra = utils.fetch({url: "http://" + meta.allowedHosts[0] + "/info"});
+  const extra = utils.fetch({url: "https://" + meta.allowedHosts[0] + "/info"});
   const moved = utils.fetch({url: ctx.baseUrl + "/moved"});
   let denied = "";
   try { utils.fetch({url: "https://other.example/info"}); } catch (e) { denied = e.message; }
@@ -686,6 +694,14 @@ export function buildContentRequest(ctx) {
 		`render: function(ctx, task) { return utils.fetch({url: "https://provider.example/info"}).body; }`, 1)
 	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
 	require.NoError(t, err)
+	for _, tc := range []struct{ target, proxy, reason string }{
+		{strings.Replace(extra.URL, "https:", "http:", 1), "", "verified TLS"},
+		{extra.URL, "http://proxy.invalid", "proxy policy"},
+	} {
+		fetch := service.PluginFetcher(plugin, base.URL, tc.proxy, dto.ChannelSettings{})
+		_, err := fetch(t.Context(), pluginruntime.FetchRequest{URL: tc.target, Method: http.MethodGet})
+		require.ErrorContains(t, err, tc.reason)
+	}
 	adaptor := New(plugin)
 	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base.URL, ApiKey: "key"}})
 
@@ -755,6 +771,7 @@ export function parseBatchResult() {return [];}
 		{name: "port change is cross origin", locations: []string{"https://api.example:8443/final"}, wantRequests: 2, credentialHops: 1},
 		{name: "subdomain is cross origin", locations: []string{"https://sub.api.example/final"}, wantRequests: 2, credentialHops: 1},
 		{name: "HTTPS upgrade keeps the configured host", start: "http://api.example/query", locations: []string{"https://api.example/final"}, wantRequests: 2, credentialHops: 2},
+		{name: "HTTP cannot carry credentials to a second host", start: "http://api.example/query", locations: []string{"http://cdn.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 1, credentialHops: 1, wantError: "verified TLS"},
 		{name: "authorized cross origin", locations: []string{"https://cdn.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 2, credentialHops: 2},
 		{name: "allowedHosts does not authorize unlisted hosts", locations: []string{"https://other.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 2, credentialHops: 1},
 		{name: "explicit allowed port", locations: []string{"https://api.example:8443/final"}, allowedHosts: []string{"api.example:8443"}, wantRequests: 2, credentialHops: 2},
@@ -828,6 +845,10 @@ export function parseBatchResult() {return [];}
 				}
 				return resp, nil
 			})
+			protected := service.GetSSRFProtectedHTTPClient()
+			originalTransport := protected.Transport
+			protected.Transport = client.Transport
+			t.Cleanup(func() { protected.Transport = originalTransport })
 			pluginSource := source
 			if len(tc.allowedHosts) > 0 {
 				hosts, marshalErr := common.Marshal(tc.allowedHosts)

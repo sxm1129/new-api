@@ -144,15 +144,58 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 	assert.Equal(t, int32(MaxFollowUps+1), requests.Load())
 }
 
+// Trust only the local TLS fixture while exercising the real client.
+func pluginTLSFixture(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	client := service.GetSSRFProtectedHTTPClient()
+	if client == nil {
+		service.InitHttpClient()
+		client = service.GetSSRFProtectedHTTPClient()
+	}
+	transport := client.Transport
+	client.Transport = server.Client().Transport
+	t.Cleanup(func() { client.Transport = transport })
+	return server
+}
+
+func TestPluginDynamicCredentialTransport(t *testing.T) {
+	p, err := jsplugin.NewRegistry().Register(`export const meta = {apiVersion:1,key:"secure-target",name:"Test",version:"1.0.0",author:{name:"Test"},allowedHosts:["files.example"],relay:[{incoming_path:"/v1/chat/completions",upstream_path:"/chat"}]};`, jsplugin.Options{})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		target   string
+		insecure bool
+	}{
+		{"http://files.example/media", false}, {"ws://files.example/media", false},
+		{"http://api.example:8080/path", false}, {"ws://api.example/path", false},
+		{"https://api.example/path", true}, {"wss://files.example/path", true},
+		{"https://user:private@files.example/path", false},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			a := &Adaptor{plugin: p}
+			a.useTarget("", tc.target+"?signature=private")
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://api.example", ChannelSetting: dto.ChannelSettings{TLSInsecureSkipVerify: tc.insecure}}}
+			_, _, _, err := a.resolveTargetURL(info)
+			if strings.Contains(tc.target, "@") {
+				require.ErrorContains(t, err, "invalid dynamic plugin target")
+			} else {
+				require.ErrorContains(t, err, "verified TLS required")
+			}
+			assert.NotContains(t, err.Error(), "private")
+		})
+	}
+}
+
 // A balance request's url must be on the channel base URL host or a host of
 // meta.allowedHosts, as the credential goes with it.
 func TestQueryBalanceURLNeedsAnAllowedHost(t *testing.T) {
 	var vendorRequests atomic.Int32
-	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	vendor := pluginTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		vendorRequests.Add(1)
 		_, _ = w.Write([]byte(`{"usd":7}`))
 	}))
-	t.Cleanup(vendor.Close)
+
 	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -198,7 +241,7 @@ export function parseBalance(ctx, res) { return {amount: JSON.parse(res.body).us
 		fetchSettings.AllowedPorts = []string{"80", "443"}
 		t.Cleanup(func() { *fetchSettings = previousFetch })
 
-		_, err := query(t, "mgmt-balance-ssrf-blocked", fmt.Sprintf("[%q]", strings.TrimPrefix(vendor.URL, "http://")))
+		_, err := query(t, "mgmt-balance-ssrf-blocked", fmt.Sprintf("[%q]", strings.TrimPrefix(vendor.URL, "https://")))
 
 		require.ErrorContains(t, err, "plugin balance cross-origin request blocked")
 		assert.Zero(t, vendorRequests.Load())
@@ -212,7 +255,7 @@ export function parseBalance(ctx, res) { return {amount: JSON.parse(res.body).us
 		fetchSettings.AllowedPorts = []string{"1-65535"}
 		t.Cleanup(func() { *fetchSettings = previousFetch })
 
-		balance, err := query(t, "mgmt-balance-allowed", fmt.Sprintf("[%q]", strings.TrimPrefix(vendor.URL, "http://")))
+		balance, err := query(t, "mgmt-balance-allowed", fmt.Sprintf("[%q]", strings.TrimPrefix(vendor.URL, "https://")))
 
 		require.NoError(t, err)
 		require.NotNil(t, balance.Amount)
@@ -577,7 +620,7 @@ export function convertStreamEvent() { return {}; }
 		assert.Zero(t, info2.PluginTTSBillableChars)
 	})
 
-	t.Run("cross-origin next.url blocks private loopback while same-origin next.url succeeds", func(t *testing.T) {
+	t.Run("dynamic targets reject private loopback and plain HTTP credentials", func(t *testing.T) {
 		service.InitHttpClient()
 		fetchSettings := system_setting.GetFetchSetting()
 		previousFetch := *fetchSettings
@@ -649,11 +692,12 @@ export function convertStreamEvent() { return {}; }
 			return respAny.(*http.Response), nil
 		}
 
-		// Same-origin next.url succeeds even on loopback httptest.Server
+		// Static self-hosted paths remain available. An absolute dynamic
+		// target cannot carry the channel credential over plaintext.
 		sameResp, err := runChainTest(t, "chain-ssrf-same", baseServer.URL+"/step2")
-		require.NoError(t, err)
-		defer sameResp.Body.Close()
-		assert.Equal(t, int32(1), sameOriginFollowUpHits.Load())
+		require.ErrorContains(t, err, "TLS")
+		assert.Nil(t, sameResp)
+		assert.Zero(t, sameOriginFollowUpHits.Load())
 
 		// Cross-origin next.url to different loopback port is blocked before dialing
 		_, err = runChainTest(t, "chain-ssrf-cross", secretServer.URL+"/internal")
@@ -690,11 +734,10 @@ func TestProviderPluginSecurityHardeningAndHygiene(t *testing.T) {
 		t.Cleanup(redirectTarget.Close)
 
 		var allowedCrossHits atomic.Int32
-		allowedCross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedCross := pluginTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			allowedCrossHits.Add(1)
 			http.Redirect(w, r, redirectTarget.URL+"/secret", http.StatusFound)
 		}))
-		t.Cleanup(allowedCross.Close)
 
 		baseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -743,20 +786,20 @@ export function convertResponse(ctx, res) {
 		assert.Zero(t, evilHits.Load())
 
 		// 2. Allowed host still blocked by SSRF protection when pointing to loopback/disallowed port.
-		_, err = runModelList(t, "mgmt-models-ssrf-blocked", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "http://")), allowedCross.URL+"/page2")
+		_, err = runModelList(t, "mgmt-models-ssrf-blocked", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "https://")), allowedCross.URL+"/page2")
 		require.ErrorContains(t, err, "blocked")
 		assert.Zero(t, allowedCrossHits.Load())
 
 		// 3. Allowed cross-origin host permitted by fetch settings still refuses HTTP redirects.
 		fetchSettings.AllowPrivateIp = true
 		fetchSettings.AllowedPorts = []string{"1-65535"}
-		_, err = runModelList(t, "mgmt-models-no-redirect", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "http://")), allowedCross.URL+"/page2")
+		_, err = runModelList(t, "mgmt-models-no-redirect", fmt.Sprintf("[%q]", strings.TrimPrefix(allowedCross.URL, "https://")), allowedCross.URL+"/page2")
 		require.ErrorContains(t, err, "status code: 302")
 		assert.Equal(t, int32(1), allowedCrossHits.Load())
 		assert.Zero(t, redirectTargetHits.Load(), "cross-origin FetchModelList must never follow redirects")
 	})
 
-	t.Run("sendStep strips credentials for cross-origin hosts outside allowedHosts and refuses redirects through channel proxy", func(t *testing.T) {
+	t.Run("sendStep strips credentials for cross-origin hosts outside allowedHosts and rejects unverifiable proxy targets", func(t *testing.T) {
 		fetchSettings := system_setting.GetFetchSetting()
 		previousFetch := *fetchSettings
 		fetchSettings.EnableSSRFProtection = true
@@ -764,9 +807,11 @@ export function convertResponse(ctx, res) {
 		fetchSettings.AllowedPorts = []string{"1-65535"}
 		t.Cleanup(func() { *fetchSettings = previousFetch })
 
-		var thirdPartyAuth, thirdPartyOverride, thirdPartyQuery string
+		var thirdPartyAuth, thirdPartyOverride, thirdPartyQuery, thirdPartyKey, thirdPartyRange string
 		thirdParty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			thirdPartyAuth = r.Header.Get("Authorization")
+			thirdPartyKey = r.Header.Get("X-Api-Key")
+			thirdPartyRange = r.Header.Get("Range")
 			thirdPartyOverride = r.Header.Get("X-Chan-Override")
 			thirdPartyQuery = r.URL.RawQuery
 			w.Header().Set("Content-Type", "application/json")
@@ -824,7 +869,7 @@ export const meta = {
 };
 export function convertRequest(ctx, req) { return {body: req.body, state: "s1"}; }
 export function convertResponse(ctx, res) {
-  if (ctx.state === "s1") return {next: {method: "GET", url: %q}, state: "s2"};
+  if (ctx.state === "s1") return {next: {method: "GET", url: %q, headers: {"X-Api-Key":"private",Range:"bytes=0-99"}}, state: "s2"};
   return {body: JSON.parse(res.body)};
 }
 export function convertStreamEvent() { return {}; }
@@ -855,11 +900,13 @@ export function convertStreamEvent() { return {}; }
 		require.NoError(t, doErr)
 		resp := respAny.(*http.Response)
 		_ = resp.Body.Close()
+		assert.Empty(t, thirdPartyKey)
+		assert.Equal(t, "bytes=0-99", thirdPartyRange)
 		assert.Empty(t, thirdPartyAuth, "route Authorization must not leak to cross-origin URL outside allowedHosts")
 		assert.Empty(t, thirdPartyOverride, "channel header overrides must not leak to cross-origin URL outside allowedHosts")
 		assert.Equal(t, "Signature=presigned", thirdPartyQuery)
 
-		// 2. Proxied cross-origin request still refuses 302 redirects (does not follow Location).
+		// An explicit proxy may resolve the host differently. Do not fall back to direct.
 		pProxy, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
 export const meta = {
   apiVersion: 1, key: "chain-proxy-noredir", name: "Proxy NoRedir", version: "1.0.0", author: {name: "Test"},
@@ -895,11 +942,9 @@ export function convertStreamEvent() { return {}; }
 		adaptor2 := &Adaptor{}
 		adaptor2.Init(info2)
 		respAny2, doErr2 := adaptor2.DoRequest(c2, info2, strings.NewReader(`{"model":"m"}`))
-		require.NoError(t, doErr2)
-		resp2 := respAny2.(*http.Response)
-		defer resp2.Body.Close()
-		assert.Equal(t, http.StatusFound, resp2.StatusCode, "302 from cross-origin proxy must not be followed")
-		assert.Equal(t, int32(1), proxiedCrossHits.Load())
+		require.ErrorContains(t, doErr2, "proxy")
+		assert.Nil(t, respAny2)
+		assert.Zero(t, proxiedCrossHits.Load())
 		assert.Zero(t, redirectTargetHits.Load())
 	})
 
@@ -1096,13 +1141,12 @@ export function convertStreamEvent() { return {}; }
 		t.Cleanup(unlistedServer.Close)
 
 		var allowedHeaderSig, allowedQuerySig string
-		allowedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowedServer := pluginTLSFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			allowedHeaderSig = r.Header.Get("X-Sig")
 			allowedQuerySig = r.URL.Query().Get("sig")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		}))
-		t.Cleanup(allowedServer.Close)
 
 		var baseSignedURLs []string
 		var baseMu sync.Mutex
@@ -1115,7 +1159,7 @@ export function convertStreamEvent() { return {}; }
 		}))
 		t.Cleanup(baseServer.Close)
 
-		allowedHost := strings.TrimPrefix(allowedServer.URL, "http://")
+		allowedHost := strings.TrimPrefix(allowedServer.URL, "https://")
 
 		// 1. sendStep: unlisted cross-origin URL skips signRequest; allowedHosts cross-origin URL runs signRequest.
 		pChainSign, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`

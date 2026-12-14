@@ -401,19 +401,35 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
 			return false, err
 		}
-		read := channel.OtherInfo
+		read, previousStatus := channel.OtherInfo, channel.Status
 		updates, err := update(&channel)
 		if err != nil || updates == nil {
 			return false, err
 		}
 		updates["other_info"] = channel.OtherInfo
-		query := DB.Model(&Channel{}).Where("id = ?", channelID)
+		query := DB.Where("id = ?", channelID)
 		if read == "" {
 			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
 		} else {
 			query = query.Where("other_info = ?", read)
 		}
-		result := query.Updates(updates)
+		if status, ok := updates["status"].(int); ok {
+			// Keep the optimistic read outside the transaction. A stale writer
+			// must retry both the status change and its routing permissions.
+			err := DB.Transaction(func(tx *gorm.DB) error {
+				result := tx.Model(&Channel{}).Where(query).Where("status = ?", previousStatus).Updates(updates)
+				if result.Error != nil || result.RowsAffected == 0 {
+					return result.Error
+				}
+				written = true
+				return tx.Model(&Ability{}).Where("channel_id = ?", channelID).Update("enabled", status == common.ChannelStatusEnabled).Error
+			})
+			if err != nil || written {
+				return err == nil && written, err
+			}
+			continue
+		}
+		result := query.Model(&Channel{}).Updates(updates)
 		if result.Error != nil {
 			return false, result.Error
 		}
@@ -956,23 +972,13 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 }
 
 func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
-	// A status set by hand names no key and is never an automatic disable; it
-	// reaches every node within seconds. A channel-level Disabled -> Enabled
-	// transition (including automatic recovery) also refreshes the cache and
-	// bumps the channels topic so every node re-admits the channel immediately.
-	// Per-key changes that leave the channel status unchanged are left to the
-	// periodic channel sync.
+	// Notify other nodes only after a whole-channel change commits.
+	// A partial key disable only needs immediate sync for scheduled hooks.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
-	shouldUpdateAbilities := false
 	shouldRefreshCache := false
 	finalStatus := status
 	// Runs LAST, outside channelStatusLock and pollingLock.
 	defer func() {
-		if shouldUpdateAbilities && changed {
-			if err := UpdateAbilityStatus(channelId, finalStatus == common.ChannelStatusEnabled); err != nil {
-				common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
-			}
-		}
 		if shouldRefreshCache && common.MemoryCacheEnabled {
 			InitChannelCache()
 		}
@@ -1019,7 +1025,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		// touching channel_info. If the fresh row turns out to be multi-key,
 		// switch immediately to the row-locked transaction below.
 		written, err = UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
-			shouldUpdateAbilities = false
+			bump = usingKey == "" && status != common.ChannelStatusAutoDisabled
 			if channel.ChannelInfo.IsMultiKey {
 				return nil, errMultiKeyRowLockRequired
 			}
@@ -1039,7 +1045,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			channel.SetOtherInfo(info)
 			channel.Status = status
 			finalStatus = channel.Status
-			shouldUpdateAbilities = true
+			bump = bump || (beforeStatus == common.ChannelStatusEnabled && status == common.ChannelStatusAutoDisabled)
 			if beforeStatus != common.ChannelStatusEnabled && channel.Status == common.ChannelStatusEnabled {
 				bump = true
 				shouldRefreshCache = true
@@ -1049,6 +1055,8 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if errors.Is(err, errMultiKeyRowLockRequired) {
 			isKnownMultiKey = true
 			err = nil
+		} else if err != nil {
+			shouldRefreshCache = true
 		} else if written && common.MemoryCacheEnabled {
 			if cacheUpdateChannelStatusInMemory(channelId, finalStatus, nil) {
 				shouldRefreshCache = true
@@ -1108,6 +1116,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 				}
 			}
 			written = true
+			bump = bump || (beforeStatus == common.ChannelStatusEnabled && stored.Status == common.ChannelStatusAutoDisabled)
 			finalStatus = stored.Status
 			if beforeStatus != common.ChannelStatusEnabled && stored.Status == common.ChannelStatusEnabled {
 				bump = true
@@ -1128,7 +1137,6 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 	}
 
-	shouldUpdateAbilities = shouldUpdateAbilities && written
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
 	}

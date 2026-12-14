@@ -71,14 +71,35 @@ func NewSSRFProtectedDialContext(dialer *net.Dialer) func(ctx context.Context, n
 	return protected.DialContext
 }
 
-// PluginFetcher returns the utils.fetch of a plugin's hooks on a channel: the
-// base URL host and the plugin's allowedHosts only, through the channel proxy,
-// with a redirect returned to the plugin as it is. setting decides TLS
-// verification; credential hooks pass none, so they always verify TLS.
+// ValidatePluginRequestURL permits the operator's configured transport for
+// the base origin. Extra credential recipients require verified HTTPS and
+// a protected connection, including task redirects and hook fetches.
+func ValidatePluginRequestURL(raw, base, proxy string, setting dto.ChannelSettings, hosts []string) error {
+	if err := jsplugin.ValidateRequestURL(raw, base, hosts); err != nil {
+		return err
+	}
+	if jsplugin.SameHTTPOrigin(raw, base) {
+		return nil
+	}
+	if !strings.HasPrefix(strings.ToLower(raw), "https://") || common.TLSInsecureSkipVerify || setting.TLSInsecureSkipVerify {
+		return errors.New("cross-origin plugin request blocked: verified TLS required")
+	}
+	return ValidatePluginCrossOriginURL(raw, proxy)
+}
+
+// PluginFetcher applies the task transport policy to channel hooks.
+// Each redirect is returned to the plugin as a response.
 func PluginFetcher(plugin *jsplugin.LoadedPlugin, baseURL, proxy string, setting dto.ChannelSettings) jsplugin.Fetcher {
 	return func(ctx context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
-		if err := jsplugin.ValidateRequestURL(request.URL, baseURL, plugin.Meta.AllowedHosts); err != nil {
+		if err := ValidatePluginRequestURL(request.URL, baseURL, proxy, setting, plugin.Meta.AllowedHosts); err != nil {
 			return jsplugin.FetchResponse{}, err
+		}
+		if !jsplugin.SameHTTPOrigin(request.URL, baseURL) {
+			client := GetSSRFProtectedHTTPClient()
+			if client == nil {
+				return jsplugin.FetchResponse{}, errors.New("protected HTTP client unavailable")
+			}
+			return sendPluginFetch(ctx, plugin, client, request)
 		}
 		client, err := GetHttpClientWithProxySettings(proxy, setting)
 		if err != nil {

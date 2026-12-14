@@ -283,6 +283,9 @@ type taskQuotaAdjustment struct {
 	reason       *common.Message
 	refundReason string
 	clamps       []*common.QuotaClamp
+	ratioSource  string
+	modelRatio   float64
+	groupRatio   float64
 	completion   *billingexpr.BillingSnapshot
 }
 
@@ -294,12 +297,22 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 		return false
 	}
 	delta := target - task.Quota
+	submit := task.PrivateData.SubmitBilling
+	if submit != nil && submit.State == model.TaskSubmitQueued && submit.ConfirmedQuota == nil {
+		task.PrivateData.FinalBilling = &model.TaskFinalBilling{
+			State: "unconfirmed_submit_error", PreConsumedQuota: task.Quota, TargetQuota: &target, UpdatedAt: common.GetTimestamp(),
+		}
+		finishTaskBilling(ctx, task, false)
+		return false
+	}
 	if delta == 0 {
 		if adjustment.completion != nil {
 			*task.PrivateData.BillingContext.TieredSnapshot = *adjustment.completion
-			if task.PrivateData.FinalBilling == nil && task.ID != 0 {
-				if err := task.UpdatePrivateData(); err != nil {
-					logger.LogError(ctx, common.LogText("failed to write billing facts for task id=%d: %v", task.ID, err))
+			// Write the completion evidence with the new snapshot. A submit
+			// log alone cannot distinguish a zero delta from a missing event.
+			if task.ID != 0 {
+				task.PrivateData.FinalBilling = &model.TaskFinalBilling{
+					State: "settled", PreConsumedQuota: task.Quota, TargetQuota: &target, UpdatedAt: common.GetTimestamp(),
 				}
 			}
 		}
@@ -310,12 +323,6 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 		PreConsumedQuota: task.Quota, TargetQuota: &target, UpdatedAt: common.GetTimestamp(),
 	}
 	task.PrivateData.FinalBilling = outcome
-	submit := task.PrivateData.SubmitBilling
-	if submit != nil && submit.State == model.TaskSubmitQueued && submit.ConfirmedQuota == nil {
-		outcome.State = "unconfirmed_submit_error"
-		finishTaskBilling(ctx, task, false)
-		return false
-	}
 	if err := taskAdjustFunding(task, delta); err != nil {
 		outcome.State = "funding_error"
 		finishTaskBilling(ctx, task, false)
@@ -340,6 +347,11 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 		failed = append(failed, "channel_usage")
 	}
 	other := taskBillingOther(task)
+	if adjustment.ratioSource != "" {
+		other.SetPublic("model_ratio", adjustment.modelRatio)
+		other.SetPublic("group_ratio", adjustment.groupRatio)
+		other.SetAdmin("ratio_source", adjustment.ratioSource)
+	}
 	other.SetPublic("task_id", task.TaskID)
 	log := model.RecordTaskBillingLogParams{
 		UserId: task.UserId, ChannelId: task.ChannelId, TokenId: task.PrivateData.TokenId,
@@ -368,6 +380,8 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 		outcome.State = strings.Join(failed, "+") + "_error"
 	case common.BatchUpdateEnabled:
 		outcome.State = "queued"
+	case adjustment.completion != nil && task.ID != 0:
+		outcome.State = "settled"
 	}
 	finishTaskBilling(ctx, task, true)
 	return true
@@ -405,35 +419,41 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		return false
 	}
 
-	modelName := taskModelName(task)
-
-	// 获取模型价格和倍率
-	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
-	// 只有配置了倍率(非固定价格)时才按 token 重新计费
-	if !hasRatioSetting || modelRatio <= 0 {
+	bc := task.PrivateData.BillingContext
+	var modelRatio, finalGroupRatio float64
+	var source string
+	switch {
+	case bc != nil && bc.RatioSnapshotVersion == 1:
+		modelRatio, finalGroupRatio, source = bc.ModelRatio, bc.GroupRatio, "snapshot"
+	case bc != nil && bc.RatioSnapshotVersion != 0:
 		return false
-	}
-
-	// 获取用户和组的倍率信息
-	group := task.Group
-	if group == "" {
-		user, err := model.GetUserById(task.UserId, false)
-		if err == nil {
+	case bc != nil && bc.ModelRatio > 0 && bc.GroupRatio > 0:
+		modelRatio, finalGroupRatio, source = bc.ModelRatio, bc.GroupRatio, "legacy_snapshot"
+	default:
+		// Old omitempty rows cannot distinguish a free ratio from a missing
+		// one. Keep their original fallback and flag it for reconciliation.
+		source = "legacy_live"
+		logger.LogWarn(ctx, common.LogText("Task id=%d has incomplete frozen ratios, using legacy token pricing", task.ID))
+		var configured bool
+		modelRatio, configured, _ = ratio_setting.GetModelRatio(taskModelName(task))
+		if !configured || modelRatio <= 0 {
+			return false
+		}
+		group := task.Group
+		if group == "" {
+			user, err := model.GetUserById(task.UserId, false)
+			if err != nil || user == nil || user.Group == "" {
+				return false
+			}
 			group = user.Group
 		}
+		finalGroupRatio = ratio_setting.GetGroupRatio(group)
+		if special, ok := ratio_setting.GetGroupGroupRatio(group, group); ok {
+			finalGroupRatio = special
+		}
 	}
-	if group == "" {
+	if modelRatio < 0 || finalGroupRatio < 0 || math.IsNaN(modelRatio) || math.IsNaN(finalGroupRatio) || math.IsInf(modelRatio, 0) || math.IsInf(finalGroupRatio, 0) {
 		return false
-	}
-
-	groupRatio := ratio_setting.GetGroupRatio(group)
-	userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-
-	var finalGroupRatio float64
-	if hasUserGroupRatio {
-		finalGroupRatio = userGroupRatio
-	} else {
-		finalGroupRatio = groupRatio
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）
@@ -451,7 +471,10 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	applyTaskSettlement(ctx, task, taskQuotaAdjustment{
+		target: actualQuota, reason: reason, clamps: []*common.QuotaClamp{clamp},
+		ratioSource: source, modelRatio: modelRatio, groupRatio: finalGroupRatio,
+	})
 	return true
 }
 

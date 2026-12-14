@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} token",
     "{{currency}} price per 1M input tokens.": "Giá bằng {{currency}} cho mỗi 1 triệu token đầu vào.",
     "{{currency}} price per 1M tokens.": "Giá bằng {{currency}} cho mỗi 1 triệu token.",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "Tổng cộng {{enabled}} kênh đang bật, chỉ hiển thị {{visible}} kênh đã tắt",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} bật",
     "{{field}} updated to {{value}}": "{{field}} đã cập nhật thành {{value}}",
     "{{field}} updated to {{value}} for tag: {{tag}}": "{{field}} đã cập nhật thành {{value}} cho nhãn: {{tag}}",

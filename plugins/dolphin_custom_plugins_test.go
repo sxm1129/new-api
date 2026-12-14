@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -154,6 +156,96 @@ func TestDolphinCustomPluginsRegisterWithoutConflicts(t *testing.T) {
 	aliTaskQuery, ok := generation.LookupDeclaredRoute(http.MethodGet, "/api/v1/tasks/:task_id")
 	require.True(t, ok)
 	assert.Equal(t, "alibaba", aliTaskQuery.Plugin.Meta.Key)
+}
+
+func TestDolphinImageSizeAndBillingQuality(t *testing.T) {
+	for _, tc := range []struct{ key, model, size, quality, wantSize, wantQuality, tier string }{
+		{"linkmodel", "gpt-image-2", "3840x2160", "", "3840x2160", "medium", "1K"},
+		{"linkmodel", "gpt-image-2", "2160x3840", "", "2160x3840", "medium", "1K"},
+		{"linkmodel", "gpt-image-2", "9:16", "", "720x1280", "medium", "1K"},
+		{"linkmodel", "gpt-image-2.5-flare", "3840x2160", "max", "1792x1008", "max", "4K"},
+		{"linkmodel", "gpt-image-2.6-sunburst", "3839x2159", "high", "3840x2160", "high", "2K"},
+		{"linkmodel", "gpt-image-2", "4K", "low", "1024x1024", "low", "1K"},
+		{"visionular", "gpt-image-2", "9:16", "", "720x1280", "auto", "1K"},
+		{"visionular", "gpt-image-2", "2161x3839", "", "2160x3840", "auto", "1K"},
+		{"visionular", "gpt-image-2", "3840x2160", "4K", "3840x2160", "high", "4K"},
+		{"visionular", "gpt-image-2", "4K", "low", "1024x1024", "low", "1K"},
+	} {
+		t.Run(tc.key+"/"+tc.model+"/"+tc.size, func(t *testing.T) {
+			plugin, found := jsplugin.DefaultRegistry.Generation().Get(tc.key)
+			require.True(t, found)
+			request := map[string]any{"prompt": "test", "size": tc.size}
+			if tc.quality != "" {
+				request["quality"] = tc.quality
+			}
+			ctx := map[string]any{"baseUrl": "https://example.test", "model": "alias", "upstreamModel": tc.model, "requestBody": request}
+			facts := callPluginMap(t, plugin, "extractUsage", ctx)
+			desc := callPluginMap(t, plugin, "buildSubmitRequest", ctx)
+			body := desc["body"].(map[string]any)
+			assert.Equal(t, tc.wantSize, body["size"])
+			assert.Equal(t, tc.wantQuality, body["quality"])
+			assert.Equal(t, tc.tier, facts["quality"])
+			final := callPluginMap(t, plugin, "extractUsageOnComplete", ctx, map[string]any{}, map[string]any{"data": map[string]any{"output_images": []any{map[string]any{"url": "https://example.test/image"}}}})
+			assert.Equal(t, map[string]any{"image_count": float64(1)}, final)
+		})
+	}
+}
+
+func TestDolphinVideoResolutionContracts(t *testing.T) {
+	for _, tc := range []struct{ key, model, estimate string }{
+		{"shanhai-wan", "wan3.0-video", "1080P"}, {"qihu360-media", "wan3.0-video", "1080P"},
+		{"qihu360-media", "MiniMax-H3", "768P"}, {"qihu360-media", "MiniMax-H3-Max", "768P"},
+	} {
+		t.Run(tc.key+"/"+tc.model, func(t *testing.T) {
+			plugin, found := jsplugin.DefaultRegistry.Generation().Get(tc.key)
+			require.True(t, found)
+			request := map[string]any{"prompt": "test"}
+			ctx := map[string]any{"baseUrl": "https://example.test", "model": tc.model, "upstreamModel": tc.model, "requestBody": request}
+			for _, explicit := range []bool{false, true} {
+				want := tc.estimate
+				if explicit {
+					if tc.model == "wan3.0-video" {
+						want = "720P"
+					}
+					request["resolution"] = want
+				}
+				usage := callPluginMap(t, plugin, "extractUsage", ctx)
+				require.Equal(t, want, usage["resolution"])
+				body := callPluginMap(t, plugin, "buildSubmitRequest", ctx)["body"].(map[string]any)
+				if tc.key == "qihu360-media" {
+					body, _ = body["extra_body"].(map[string]any)
+					if tc.model == "wan3.0-video" {
+						body, _ = body["parameters"].(map[string]any)
+					}
+				}
+				if explicit {
+					assert.Equal(t, want, body["resolution"])
+				} else {
+					assert.NotContains(t, body, "resolution")
+				}
+			}
+			task := map[string]any{"model": tc.model}
+			measured := callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, map[string]any{"data": map[string]any{"duration": 5, "usage": map[string]any{"SR": 480}}})
+			if tc.model == "MiniMax-H3" {
+				assert.NotContains(t, measured, "resolution")
+			} else {
+				assert.Equal(t, "480P", measured["resolution"])
+			}
+			conflicting := callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, map[string]any{"duration": 5, "resolution": tc.estimate, "usage": map[string]any{"SR": 480}})
+			assert.NotContains(t, conflicting, "resolution")
+			for _, invalid := range []map[string]any{{"SR": "720P"}, {"resolution": 720}, {"SR": 480.1}} {
+				facts := callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, invalid)
+				assert.NotContains(t, facts, "resolution")
+			}
+			if tc.model == "wan3.0-video" {
+				request["parameters"] = map[string]any{"resolution": "1080P"}
+				for _, hook := range []string{"buildSubmitRequest", "extractUsage"} {
+					_, err := plugin.Engine.Call(t.Context(), hook, ctx)
+					require.Error(t, err)
+				}
+			}
+		})
+	}
 }
 
 func TestLinkmodelPluginSubmitPollAndSettlement(t *testing.T) {
@@ -603,6 +695,35 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 		map[string]any{"data": map[string]any{"url": "https://cdn.360.cn/solo.png"}},
 	)
 	assert.Equal(t, float64(1), objUsage["image_count"])
+
+	// Out-of-range observations leave the reservation intact instead of
+	// turning an invalid count into a billable maximum.
+	imageCtx := map[string]any{"baseUrl": "https://example.test", "model": "doubao-seedream-5.5", "upstreamModel": "bytedance/doubao-seedream-5.5", "requestBody": map[string]any{"n": 1, "prompt": "test"}}
+	reserved := callPluginMap(t, plugin, "extractUsage", imageCtx)
+	require.Equal(t, float64(1), reserved["image_count"])
+	for _, tc := range []struct{ n, want int }{{0, 1}, {128, 128}, {129, 1}} {
+		data := []any{map[string]any{"revised_prompt": "no payload"}}
+		for range tc.n {
+			data = append(data, map[string]any{"url": "https://example.test/image"})
+		}
+		measured := callPluginMap(t, plugin, "extractUsageOnComplete", imageCtx, map[string]any{}, map[string]any{"data": data})
+		usage := map[string]any{"image_count": reserved["image_count"]}
+		if tc.n == 128 {
+			require.Equal(t, float64(128), measured["image_count"])
+		} else {
+			assert.Empty(t, measured)
+		}
+		maps.Copy(usage, measured)
+		expr := `tier("image",u("image_count")*0.1)`
+		result, err := billingexpr.ComputeTieredQuotaWithRequest(&billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1, QuotaPerUnit: 100, GroupRatio: 1, TaskUsageBilling: true}, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usage})
+		require.NoError(t, err)
+		assert.Equal(t, tc.want*10, result.ActualQuotaAfterGroup)
+	}
+	imageCtx["requestBody"] = map[string]any{"prompt": "test", "n": 129}
+	for _, hook := range []string{"extractUsage", "buildSubmitRequest"} {
+		_, err := plugin.Engine.Call(t.Context(), hook, imageCtx)
+		require.Error(t, err)
+	}
 
 	// 8. Missing output URL on terminal succeeded returns UNKNOWN (never IN_PROGRESS).
 	missingVideoURL := callPluginMap(t, plugin, "parseTaskResult", queryCtx, map[string]any{
@@ -1792,6 +1913,19 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	assert.Equal(t, "10", receivedSubmit["duration"])
 	assert.Equal(t, "1080P", receivedSubmit["resolution"])
 	assert.Equal(t, "https://cdn.example/frame.png", receivedSubmit["firstFrame"])
+	for _, tc := range []struct {
+		input, output string
+		ref           any
+	}{
+		{"first_frame", "firstFrame", "asset://first"},
+		{"ref_videos", "refVideos", []any{"asset://clip"}},
+		{"ref_images", "refImages", []any{"asset://reference"}},
+	} {
+		ctx := maps.Clone(submitCtx)
+		ctx["requestBody"] = map[string]any{"prompt": "animate", tc.input: tc.ref}
+		submit := callPluginMap(t, plugin, "buildSubmitRequest", ctx)
+		assert.Equal(t, tc.ref, submit["body"].(map[string]any)[tc.output])
+	}
 	assert.Equal(t, true, receivedSubmit["generateAudio"])
 
 	parsed := callPluginMap(t, plugin, "parseSubmitResponse", submitCtx, map[string]any{"status": status, "body": submitResp})

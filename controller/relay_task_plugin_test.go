@@ -668,6 +668,8 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			var stored model.Task
 			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
 			assert.Equal(t, want, stored.Quota)
+			require.NotNil(t, stored.PrivateData.BillingContext)
+			assert.Equal(t, 1, stored.PrivateData.BillingContext.RatioSnapshotVersion)
 			submit := stored.PrivateData.SubmitBilling
 			require.NotNil(t, submit)
 			assert.Equal(t, model.TaskSubmitSettled, submit.State)

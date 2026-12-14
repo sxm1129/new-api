@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -80,28 +79,6 @@ func consumePluginBillingHeader(c *gin.Context, info *relaycommon.RelayInfo, nam
 	}
 }
 
-func sameOrigin(targetURL, baseURL string) bool {
-	target, err := url.Parse(strings.TrimSpace(targetURL))
-	if err != nil || target.Scheme == "" || target.Host == "" {
-		return false
-	}
-	base, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || base.Scheme == "" || base.Host == "" {
-		return false
-	}
-	return strings.EqualFold(target.Scheme, base.Scheme) &&
-		canonicalOriginHost(target) == canonicalOriginHost(base)
-}
-
-func canonicalOriginHost(u *url.URL) string {
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if port == "" || (port == "80" && strings.EqualFold(u.Scheme, "http")) || (port == "443" && strings.EqualFold(u.Scheme, "https")) {
-		return host
-	}
-	return net.JoinHostPort(host, port)
-}
-
 func httpOriginCheckURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	switch {
@@ -115,7 +92,7 @@ func httpOriginCheckURL(raw string) string {
 }
 
 func (a *Adaptor) isCredentialTargetAllowed(targetURL, baseURL string) bool {
-	if sameOrigin(targetURL, baseURL) {
+	if jsplugin.SameHTTPOrigin(targetURL, baseURL) {
 		return true
 	}
 	if a.plugin == nil || len(a.plugin.Meta.AllowedHosts) == 0 {
@@ -140,8 +117,23 @@ func (a *Adaptor) resolveTargetURL(info *relaycommon.RelayInfo) (string, bool, b
 		return fullURL, false, true, nil
 	}
 	checkURL := httpOriginCheckURL(a.overrideURL)
-	crossOrigin := !sameOrigin(checkURL, info.ChannelBaseUrl)
-	allowCredentials := !crossOrigin || a.isCredentialTargetAllowed(checkURL, info.ChannelBaseUrl)
+	baseURL := httpOriginCheckURL(info.ChannelBaseUrl)
+	target, err := url.Parse(checkURL)
+	base, baseErr := url.Parse(baseURL)
+	if err != nil || baseErr != nil || target.Hostname() == "" || base.Hostname() == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return "", false, false, errors.New("invalid dynamic plugin target")
+	}
+	crossOrigin := !jsplugin.SameHTTPOrigin(checkURL, baseURL)
+	allowCredentials := a.isCredentialTargetAllowed(checkURL, baseURL)
+	if (base.Scheme == "https" && target.Scheme == "http" && strings.EqualFold(base.Hostname(), target.Hostname())) ||
+		(allowCredentials && (target.Scheme != "https" || info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify)) {
+		return "", false, false, errors.New("dynamic plugin target blocked: verified TLS required")
+	}
+	if crossOrigin {
+		if err := service.ValidatePluginCrossOriginURL(checkURL, info.ChannelSetting.Proxy); err != nil {
+			return "", false, false, types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+	}
 	if allowCredentials {
 		fullURL, err := a.GetRequestURL(info)
 		if err != nil {
@@ -150,36 +142,6 @@ func (a *Adaptor) resolveTargetURL(info *relaycommon.RelayInfo) (string, bool, b
 		return fullURL, crossOrigin, true, nil
 	}
 	return a.overrideURL, crossOrigin, false, nil
-}
-
-func newCrossOriginSSRFClient(req *http.Request, tlsInsecureSkipVerify bool) *http.Client {
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	var proxyFunc func(*http.Request) (*url.URL, error)
-	dialContext := dialer.DialContext
-	if envProxy, err := http.ProxyFromEnvironment(req); err == nil && envProxy != nil {
-		proxyFunc = http.ProxyURL(envProxy)
-	} else {
-		dialContext = service.NewSSRFProtectedDialContext(dialer)
-	}
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		ForceAttemptHTTP2: true,
-		Proxy:             proxyFunc,
-		DialContext:       dialContext,
-	}
-	if tlsInsecureSkipVerify || common2.TLSInsecureSkipVerify {
-		transport.TLSClientConfig = common2.InsecureTLSConfig.Clone()
-	}
-	client := &http.Client{
-		Transport: transport,
-	}
-	if common2.RelayTimeout != 0 {
-		client.Timeout = time.Duration(common2.RelayTimeout) * time.Second
-	}
-	return client
 }
 
 // stepOutcome is what the response to one request of a chain led to: the
@@ -321,7 +283,9 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 	if err = a.applyStepHeaders(req.Header, step.Headers); err != nil {
 		return nil, err
 	}
-	if allowCredentials {
+	if !allowCredentials {
+		stripAnonymousCredentials(req.Header)
+	} else {
 		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
 			return nil, err
 		}
@@ -346,29 +310,14 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 }
 
 func (a *Adaptor) doCrossOriginStepRequest(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) (*http.Response, error) {
-	if err := service.ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
-		return nil, types.NewErrorWithStatusCode(
-			fmt.Errorf("plugin cross-origin request blocked: %w", err),
-			types.ErrorCodeDoRequestFailed,
-			http.StatusForbidden,
-			types.ErrOptionWithSkipRetry(),
-		)
+	if err := service.ValidatePluginCrossOriginURL(req.URL.String(), info.ChannelSetting.Proxy); err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
-	var relayClient http.Client
-	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
-		proxiedClient, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
-		if err != nil {
-			return nil, types.NewError(fmt.Errorf("new proxy http client failed: %w", err), types.ErrorCodeDoRequestFailed)
-		}
-		relayClient = *proxiedClient
-	} else {
-		client := service.GetSSRFProtectedHTTPClient()
-		if client != nil && !info.ChannelSetting.TLSInsecureSkipVerify {
-			relayClient = *client
-		} else {
-			relayClient = *newCrossOriginSSRFClient(req, info.ChannelSetting.TLSInsecureSkipVerify)
-		}
+	client := service.GetSSRFProtectedHTTPClient()
+	if client == nil {
+		return nil, errors.New("protected HTTP client unavailable")
 	}
+	relayClient := *client
 	relayClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -408,6 +357,18 @@ func (a *Adaptor) useTarget(path, target string) {
 		return
 	}
 	a.Adaptor.UseUpstreamPath(path)
+}
+
+// Anonymous media requests may retain representation and range headers,
+// but neither channel overrides nor hook-provided credentials.
+func stripAnonymousCredentials(header http.Header) {
+	for key := range header {
+		switch http.CanonicalHeaderKey(key) {
+		case "Accept", "Accept-Language", "Content-Type", "Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since":
+		default:
+			delete(header, key)
+		}
+	}
 }
 
 // applyStepHeaders sets the headers a hook gave a request. They cannot touch
@@ -553,16 +514,6 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
-	if crossOrigin {
-		if err := service.ValidateSSRFProtectedFetchURL(httpOriginCheckURL(requestURL)); err != nil {
-			return nil, types.NewErrorWithStatusCode(
-				fmt.Errorf("plugin cross-origin WebSocket request blocked: %w", err),
-				types.ErrorCodeDoRequestFailed,
-				http.StatusForbidden,
-				types.ErrOptionWithSkipRetry(),
-			)
-		}
-	}
 	target, err := url.Parse(requestURL)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
@@ -577,7 +528,9 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	if err = a.applyStepHeaders(header, request.Headers); err != nil {
 		return nil, err
 	}
-	if allowCredentials {
+	if !allowCredentials {
+		stripAnonymousCredentials(header)
+	} else {
 		overrides, err := channel.ResolveHeaderOverride(info, c)
 		if err != nil {
 			return nil, err
@@ -590,7 +543,7 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		}
 	}
 	if crossOrigin {
-		if err := service.ValidateSSRFProtectedFetchURL(httpOriginCheckURL(target.String())); err != nil {
+		if err := service.ValidatePluginCrossOriginURL(httpOriginCheckURL(target.String()), info.ChannelSetting.Proxy); err != nil {
 			return nil, types.NewErrorWithStatusCode(
 				fmt.Errorf("plugin cross-origin WebSocket request blocked: %w", err),
 				types.ErrorCodeDoRequestFailed,
@@ -619,16 +572,10 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
 	} else if crossOrigin {
-		probeReq, _ := http.NewRequest(http.MethodGet, httpOriginCheckURL(target.String()), nil)
-		envProxy, proxyErr := http.ProxyFromEnvironment(probeReq)
-		if proxyErr != nil || envProxy == nil {
-			dialer.NetDialContext = service.NewSSRFProtectedDialContext(&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			})
-		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = service.NewSSRFProtectedDialContext(nil)
 	}
-	if info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify {
+	if a.overrideURL == "" && (info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify) {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig.Clone()
 	}
 	session, resp, err := dialer.DialContext(c.Request.Context(), target.String(), header)

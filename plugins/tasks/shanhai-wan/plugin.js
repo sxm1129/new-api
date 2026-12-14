@@ -356,19 +356,22 @@ function parseResolutionToken(raw) {
 
 function parseRequestedResolution(req) {
   const paramsObj = plainObject(req.parameters) || {};
-  const rawRes = pickFirstDefined([req.resolution, paramsObj.resolution]);
-  const rawSize = pickFirstDefined([req.size, paramsObj.size]);
-  const parsedRes = rawRes !== undefined ? parseResolutionToken(rawRes) : null;
-  const parsedSize = rawSize !== undefined ? parseResolutionToken(rawSize) : null;
-  if (parsedRes && parsedSize && parsedRes.resolution !== parsedSize.resolution) {
-    throw new Error("Conflicting resolution and size parameters");
+  let chosen;
+  let inferredRatio;
+  for (const raw of [req.size, paramsObj.size, req.resolution, paramsObj.resolution]) {
+    if (raw == null || raw === "") continue;
+    const parsed = parseResolutionToken(raw);
+    if (!parsed) continue;
+    if (chosen && chosen.resolution !== parsed.resolution) throw new Error("Conflicting resolution and size parameters");
+    chosen = parsed;
+    if (!inferredRatio) inferredRatio = parsed.ratio;
   }
-  const chosen = parsedRes || parsedSize;
+  // Reserve the estimate without forcing a resolution on an unspecified request.
   if (!chosen) return { provided: false, value: DEFAULT_VIDEO_RESOLUTION, inferredRatio: undefined };
   return {
     provided: true,
     value: chosen.resolution,
-    inferredRatio: (parsedSize && parsedSize.ratio) || chosen.ratio,
+    inferredRatio: inferredRatio,
   };
 }
 
@@ -730,25 +733,25 @@ export function extractUsageOnComplete(task, _taskResult, body) {
     }
   }
 
-  const resCandidates = [usage.resolution, obj.resolution, data.resolution, metaObj.resolution];
-  for (const cand of resCandidates) {
-    if (typeof cand !== "string") continue;
-    const upper = cand.trim().toUpperCase();
-    if (ALLOWED_RESOLUTIONS.includes(upper)) {
-      facts.resolution = upper;
-      break;
-    }
-  }
-  if (!facts.resolution) {
-    const rawSr = pickFirstDefined([usage.SR, usage.sr, obj.SR, obj.sr, data.SR, data.sr, metaObj.SR, metaObj.sr]);
-    const sr = parsePositiveNumber(rawSr);
-    if (sr !== null && Number.isInteger(sr)) {
-      const srLabel = String(sr) + "P";
-      if (ALLOWED_RESOLUTIONS.includes(srLabel)) {
-        facts.resolution = srLabel;
+  let measured;
+  for (const source of [usage, obj, data, metaObj]) {
+    for (const key of ["resolution", "SR", "sr"]) {
+      const value = source[key];
+      if (value == null || value === "") continue;
+      let label;
+      if (key === "resolution") {
+        if (typeof value !== "string") return facts;
+        label = value.trim().toUpperCase();
+      } else {
+        const sr = parsePositiveNumber(value);
+        if (sr === null || !Number.isInteger(sr)) return facts;
+        label = String(sr) + "P";
       }
+      if (!ALLOWED_RESOLUTIONS.includes(label) || (measured && measured !== label)) return facts;
+      measured = label;
     }
   }
+  if (measured) facts.resolution = measured;
   return facts;
 }
 

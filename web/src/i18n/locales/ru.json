@@ -91,6 +91,7 @@
     "{{currency}} / {{unit}} tokens": "{{currency}} / {{unit}} токенов",
     "{{currency}} price per 1M input tokens.": "Цена в {{currency}} за 1 млн входных токенов.",
     "{{currency}} price per 1M tokens.": "Цена в {{currency}} за 1 млн токенов.",
+    "{{enabled}} enabled in total, showing {{visible}} disabled": "Всего включено {{enabled}}, показаны только отключённые ({{visible}})",
     "{{enabled}}/{{total}} active": "{{enabled}}/{{total}} актив.",
     "{{field}} updated to {{value}}": "{{field}} обновлено на {{value}}",
     "{{field}} updated to {{value}} for tag: {{tag}}": "{{field}} обновлено на {{value}} для тега: {{tag}}",

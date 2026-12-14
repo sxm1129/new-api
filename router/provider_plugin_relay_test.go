@@ -71,8 +71,23 @@ type fakeUpstream struct {
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
 	t.Helper()
+	return startFakeUpstream(t, httptest.NewServer)
+}
+
+func newTLSUpstream(t *testing.T) *fakeUpstream {
+	t.Helper()
+	server := startFakeUpstream(t, httptest.NewTLSServer)
+	client := service.GetSSRFProtectedHTTPClient()
+	previous := client.Transport
+	client.Transport = server.Client().Transport
+	t.Cleanup(func() { client.Transport = previous })
+	return server
+}
+
+func startFakeUpstream(t *testing.T, start func(http.Handler) *httptest.Server) *fakeUpstream {
+	t.Helper()
 	upstream := &fakeUpstream{respond: func(w http.ResponseWriter, _ int, request capturedRequest) { writeChat(w, request) }}
-	upstream.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream.Server = start(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		request := capturedRequest{Method: r.Method, URL: r.URL.String(), Header: r.Header.Clone(), Body: string(body)}
 		upstream.mu.Lock()

@@ -231,6 +231,9 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		if parseErr != nil {
 			return newResponsesWSInvalidRequestError(parseErr)
 		}
+		// Discard any envelope cached by the per-event rate limiter.
+		common.CleanupBodyStorage(c)
+		c.Set(common.KeyRequestBody, nil)
 		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
 		c.Request.ContentLength = int64(len(create.Body))
 		callErr := s.runCall(c, state, create)
@@ -293,6 +296,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = reloadResponsesWSCreate(c, &create); apiErr != nil {
 			return apiErr
 		}
+	}
+	// Authorize only the final media after SocketIngress. Each create has
+	// its own authenticated context, whitelist and pin.
+	if failure := middleware.CheckVolcAssetAffinity(c); failure != nil {
+		return types.NewErrorWithStatusCode(errors.New(failure.Message), types.ErrorCode(failure.Code), failure.StatusCode, types.ErrOptionWithSkipRetry())
 	}
 	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
 		return apiErr
@@ -665,8 +673,6 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 }
 
 func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model string) *types.NewAPIError {
-	// The channel type is not rechecked: a locked channel keeps its type, and
-	// the FilterResponsesWebSocket rules were applied when it was selected.
 	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !channel.GetSetting().ResponsesWebSocketEnabled {
 		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
@@ -703,11 +709,15 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 		!reflect.DeepEqual(route.Auth, s.lockedRoute.Auth) {
 		return types.NewErrorWithStatusCode(errors.New("upstream route changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
-	if pin, found, _ := service.GetChannelConstraints(c).ResolvedPin(); found {
-		if pin.ChannelId != s.lockedChannelID {
-			return types.NewErrorWithStatusCode(errors.New("channel pin changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
-		}
-	} else {
+	constraints := service.GetChannelConstraints(c)
+	pin, found, conflicts := constraints.ResolvedPin()
+	if len(conflicts) > 0 || (found && pin.ChannelId != s.lockedChannelID) {
+		return types.NewErrorWithStatusCode(errors.New("channel pin changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	if ok, _ := appmodel.ChannelSatisfiesFilters(channel, model, []appdto.ChannelFilter{{Kind: appdto.FilterResponsesWebSocket}}); !ok {
+		return types.NewErrorWithStatusCode(errors.New("upstream WebSocket support changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	if !found || constraints.HasPinSource(appdto.PinSourceVolcAsset) {
 		group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
 		if group == "auto" {
 			if !slices.Contains(service.GetRequestAutoGroups(c, common.GetContextKeyString(c, appconstant.ContextKeyUserGroup)), s.lockedGroup) {
@@ -716,8 +726,8 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 			group = s.lockedGroup
 			common.SetContextKey(c, appconstant.ContextKeyAutoGroup, group)
 		}
-		if !appmodel.IsChannelEnabledForGroupModel(group, model, s.lockedChannelID) {
-			return types.NewErrorWithStatusCode(errors.New("the connection channel is no longer allowed for this group and model"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		if _, ok := service.MatchPinnedChannelGroupModel(c, group, model, s.lockedChannelID); !ok || group != s.lockedGroup {
+			return types.NewErrorWithStatusCode(errors.New("the connection channel is no longer allowed for this group and model; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
 	}
 	for key, value := range s.lockedContext {

@@ -807,14 +807,7 @@ func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, b
 		if a.contentType != "" {
 			headers.Set("Content-Type", a.contentType)
 		}
-	}
-	if err := service.ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
-		return nil, types.NewErrorWithStatusCode(
-			fmt.Errorf("plugin cross-origin request blocked: %w", err),
-			types.ErrorCodeDoRequestFailed,
-			http.StatusForbidden,
-			types.ErrOptionWithSkipRetry(),
-		)
+		stripAnonymousCredentials(headers)
 	}
 	if info.IsStream && c != nil {
 		helper.SetEventStreamHeaders(c)

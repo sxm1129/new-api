@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
 )
 
@@ -400,11 +399,12 @@ func applyTokenQuotaDelta(id int, key string, delta int) error {
 		return err
 	}
 	if common.RedisEnabled {
-		gopool.Go(func() {
-			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(delta)); err != nil {
-				common.SysLog(common.LogText("failed to apply token quota delta: %s", err.Error()))
-			}
-		})
+		// A WebSocket client can send the next create as soon as settlement
+		// returns. Finish the cache delta before that request authenticates.
+		// A cache failure must not trigger a second persistent adjustment.
+		if _, err := cacheApplyTokenQuotaDelta(id, key, int64(delta)); err != nil {
+			common.SysLog(common.LogText("failed to apply token quota delta: %s", err.Error()))
+		}
 	}
 	return nil
 }

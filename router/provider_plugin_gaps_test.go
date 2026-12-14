@@ -361,8 +361,8 @@ export const meta = {apiVersion: 1, key: "gaps-config", name: "Config", version:
 		t.Cleanup(func() { *system_setting.GetFetchSetting() = prevFetch })
 
 		harness := newRelayHarness(t)
-		other := newFakeUpstream(t)
-		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "http://")).Replace(`
+		other := newTLSUpstream(t)
+		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "https://")).Replace(`
 export const meta = {apiVersion: 1, key: "gaps-url", name: "URL", version: "1.0.0", author: {name: "Test"}, allowedHosts: ["%OTHER_HOST%"], relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "/chat", converter: "plugin", auth: {type: "header", name: "X-Vendor-Key", value: "key {api_key}"}}
 ]};
@@ -389,8 +389,8 @@ export function signRequest(ctx, req) { return {headers: {"X-Signed-Url": req.ur
 		t.Cleanup(func() { *system_setting.GetFetchSetting() = prevFetch })
 
 		harness := newRelayHarness(t)
-		other := newFakeUpstream(t)
-		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "http://")).Replace(`
+		other := newTLSUpstream(t)
+		registerRelayPlugin(t, strings.NewReplacer("%OTHER%", other.URL, "%OTHER_HOST%", strings.TrimPrefix(other.URL, "https://")).Replace(`
 export const meta = {apiVersion: 1, key: "gaps-prepare-url", name: "URL", version: "1.0.0", author: {name: "Test"}, allowedHosts: ["%OTHER_HOST%"], relay: [
   {incoming_path: "/v1/chat/completions", upstream_path: "/chat", auth: {type: "query", name: "key", value: "{api_key}"}}
 ]};
