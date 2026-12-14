@@ -60,8 +60,7 @@ PROPERTIES (
     "dynamic_partition.start" = "-%d",
     "dynamic_partition.end" = "3",
     "dynamic_partition.prefix" = "p",
-    "dynamic_partition.buckets" = "%d",
-    "enable_single_replica_compaction" = "true"%s
+    "dynamic_partition.buckets" = "%d"%s
 );`, buckets, replicationNum, totalDays, buckets, policyProp)
 }
 

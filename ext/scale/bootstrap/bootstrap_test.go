@@ -93,6 +93,9 @@ func TestDorisDDLGenerators(t *testing.T) {
 	assert.Contains(t, logsDDL, `"dynamic_partition.start" = "-90"`)
 	assert.Contains(t, logsDDL, `USING NGRAM_BF`)
 	assert.Contains(t, logsDDL, `"storage_policy" = "newapi_cold_policy"`)
+	// Doris 4.1.2+ rejects this obsolete property even when set to false.
+	assert.NotContains(t, logsDDL, "enable_single_replica_compaction")
+	assert.NotContains(t, doris.LogsTableDDL(7, 1, 2, ""), "enable_single_replica_compaction")
 
 	policyDDL := doris.ColdStoragePolicyDDL("newapi_cold_policy", "newapi_s3_cold", 30)
 	assert.Contains(t, policyDDL, `"cooldown_ttl" = "2592000"`)
