@@ -16,12 +16,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useRef } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+
+import { ErrorState } from '@/components/error-state'
 
 declare global {
   interface Window {
     turnstile?: {
-      render: (element: HTMLElement, options: Record<string, unknown>) => void
+      render: (
+        element: HTMLElement,
+        options: Record<string, unknown>
+      ) => string | undefined
+      remove: (widgetId: string) => void
     }
   }
 }
@@ -29,48 +36,85 @@ declare global {
 interface TurnstileProps {
   siteKey: string
   onVerify: (token: string) => void
-  onExpire?: () => void
+  onExpire: () => void
   className?: string
 }
 
-export function Turnstile({
-  siteKey,
-  onVerify,
-  onExpire,
-  className,
-}: TurnstileProps) {
+export function Turnstile(props: TurnstileProps) {
+  const { t } = useTranslation()
+  const [failed, setFailed] = useState(false)
   const ref = useRef<HTMLDivElement | null>(null)
+  const verify = useEffectEvent(props.onVerify)
+  const expire = useEffectEvent(props.onExpire)
 
   useEffect(() => {
+    const element = ref.current
+    if (failed || !element) return
+
+    let active = true
+    let widgetId: string | undefined
+    const invalidate = () => {
+      if (active) expire()
+    }
+    const onLoadError = () => setFailed(true)
+    let script = document.querySelector<HTMLScriptElement>('#cf-turnstile')
     const render = () => {
-      if (!ref.current || !window.turnstile) return
+      if (!active) return
+      if (!window.turnstile) {
+        script?.remove()
+        setFailed(true)
+        return
+      }
       try {
-        window.turnstile.render(ref.current, {
-          sitekey: siteKey,
-          callback: (token: string) => onVerify(token),
-          'error-callback': () => onExpire?.(),
-          'expired-callback': () => onExpire?.(),
+        widgetId = window.turnstile.render(element, {
+          sitekey: props.siteKey,
+          callback: (token: string) => {
+            if (active) verify(token)
+          },
+          'error-callback': invalidate,
+          'expired-callback': invalidate,
         })
+        if (widgetId === undefined) setFailed(true)
       } catch {
-        /* empty */
+        setFailed(true)
       }
     }
 
+    // The SDK is shared, but each mount must subscribe to an in-flight load.
     if (window.turnstile) {
       render()
-      return
+    } else {
+      if (!script) {
+        script = document.createElement('script')
+        script.id = 'cf-turnstile'
+        script.src =
+          'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+        script.async = true
+        script.defer = true
+        script.addEventListener('error', () => script?.remove(), { once: true })
+      }
+      script.addEventListener('load', render, { once: true })
+      script.addEventListener('error', onLoadError, { once: true })
+      if (!script.isConnected) document.head.appendChild(script)
     }
-    const scriptId = 'cf-turnstile'
-    if (document.getElementById(scriptId)) return
-    const s = document.createElement('script')
-    s.id = scriptId
-    s.src =
-      'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-    s.async = true
-    s.defer = true
-    s.onload = () => render()
-    document.head.appendChild(s)
-  }, [siteKey, onVerify, onExpire])
 
-  return <div ref={ref} className={className} />
+    return () => {
+      active = false
+      script?.removeEventListener('load', render)
+      script?.removeEventListener('error', onLoadError)
+      if (widgetId !== undefined) window.turnstile?.remove(widgetId)
+    }
+  }, [props.siteKey, failed])
+
+  if (failed) {
+    return (
+      <ErrorState
+        className='min-h-0 p-2'
+        title={t('Verification failed. Please try again.')}
+        onRetry={() => setFailed(false)}
+      />
+    )
+  }
+
+  return <div ref={ref} className={props.className} />
 }

@@ -158,7 +158,9 @@ describe('MaaSCatalogWorkspace & MaaSModelDetail', () => {
       </QueryClientProvider>
     )
 
-    expect(await screen.findByTestId('maas-preview-not-ready')).toBeInTheDocument()
+    expect(
+      await screen.findByTestId('maas-preview-not-ready')
+    ).toBeInTheDocument()
     expect(screen.getByText('Not Callable')).toBeInTheDocument()
     expect(
       screen.getByTestId('maas-empty-effective-scenarios')
@@ -823,9 +825,7 @@ describe('MaaSCatalogWorkspace & MaaSModelDetail', () => {
     const charsInput = screen.getByLabelText('Input Characters')
     expect(charsInput).toHaveAttribute('max', '100000')
     fireEvent.change(charsInput, { target: { value: '100001' } })
-    expect(
-      screen.getByRole('button', { name: 'Estimate Cost' })
-    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Estimate Cost' })).toBeDisabled()
     fireEvent.change(charsInput, { target: { value: '80000' } })
     fireEvent.click(screen.getByRole('button', { name: 'Estimate Cost' }))
 

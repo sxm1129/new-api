@@ -259,9 +259,7 @@ export async function listProjectMembers(
   params?: MaaSPageParams,
   signal?: AbortSignal
 ): Promise<MaaSPageResult<MaaSProjectMember>> {
-  const res = await api.get<
-    MaaSApiEnvelope<MaaSPageResult<MaaSProjectMember>>
-  >(
+  const res = await api.get<MaaSApiEnvelope<MaaSPageResult<MaaSProjectMember>>>(
     `${MAAS_CONTROL_BASE}/projects/${encodeURIComponent(projectId)}/members`,
     { params, signal }
   )

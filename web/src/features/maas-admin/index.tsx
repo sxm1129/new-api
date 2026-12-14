@@ -53,10 +53,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { TitledCard } from '@/components/ui/titled-card'
@@ -1333,7 +1330,9 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     [canWrite, t]
   )
 
-  const modelColumns = React.useMemo<StaticDataTableColumn<AdminCatalogModel>[]>(
+  const modelColumns = React.useMemo<
+    StaticDataTableColumn<AdminCatalogModel>[]
+  >(
     () => [
       {
         id: 'public_model_id',
@@ -1489,55 +1488,55 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 <Code2 className='mr-1 size-3.5' aria-hidden='true' />
                 {schemaBtnLabel}
               </Button>
-            {row.lifecycle === 'draft' && (
-              <Button
-                type='button'
-                size='sm'
-                variant='secondary'
-                disabled={!canWrite || validateMutation.isPending}
-                onClick={() => validateMutation.mutate(row)}
-              >
-                <CheckCircle2 className='mr-1 size-3.5' aria-hidden='true' />
-                {t('Validate Draft')}
-              </Button>
-            )}
-            {selectedModel &&
-              selectedModel.preview_revision_id === row.id && (
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                  disabled={!canWrite || updatePreviewMutation.isPending}
-                  onClick={() =>
-                    updatePreviewMutation.mutate({
-                      model: selectedModel,
-                      previewRevisionId: 0,
-                    })
-                  }
-                >
-                  <EyeOff className='mr-1 size-3.5' aria-hidden='true' />
-                  {t('Clear Preview')}
-                </Button>
-              )}
-            {selectedModel &&
-              row.lifecycle === 'validated' &&
-              selectedModel.preview_revision_id !== row.id && (
+              {row.lifecycle === 'draft' && (
                 <Button
                   type='button'
                   size='sm'
                   variant='secondary'
-                  disabled={!canWrite || updatePreviewMutation.isPending}
-                  onClick={() =>
-                    updatePreviewMutation.mutate({
-                      model: selectedModel,
-                      previewRevisionId: row.id,
-                    })
-                  }
+                  disabled={!canWrite || validateMutation.isPending}
+                  onClick={() => validateMutation.mutate(row)}
                 >
-                  <Eye className='mr-1 size-3.5' aria-hidden='true' />
-                  {t('Set as Preview')}
+                  <CheckCircle2 className='mr-1 size-3.5' aria-hidden='true' />
+                  {t('Validate Draft')}
                 </Button>
               )}
+              {selectedModel &&
+                selectedModel.preview_revision_id === row.id && (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={!canWrite || updatePreviewMutation.isPending}
+                    onClick={() =>
+                      updatePreviewMutation.mutate({
+                        model: selectedModel,
+                        previewRevisionId: 0,
+                      })
+                    }
+                  >
+                    <EyeOff className='mr-1 size-3.5' aria-hidden='true' />
+                    {t('Clear Preview')}
+                  </Button>
+                )}
+              {selectedModel &&
+                row.lifecycle === 'validated' &&
+                selectedModel.preview_revision_id !== row.id && (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='secondary'
+                    disabled={!canWrite || updatePreviewMutation.isPending}
+                    onClick={() =>
+                      updatePreviewMutation.mutate({
+                        model: selectedModel,
+                        previewRevisionId: row.id,
+                      })
+                    }
+                  >
+                    <Eye className='mr-1 size-3.5' aria-hidden='true' />
+                    {t('Set as Preview')}
+                  </Button>
+                )}
               <Button
                 type='button'
                 size='sm'
@@ -1607,10 +1606,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         cell: (row) => (
           <div className='flex flex-wrap gap-1'>
             {parseOperationScenarios(row.operation_scenarios).map((sc) => (
-              <Badge
-                key={`${sc.operation}:${sc.scenario}`}
-                variant='secondary'
-              >
+              <Badge key={`${sc.operation}:${sc.scenario}`} variant='secondary'>
                 {sc.operation}:{sc.scenario}
               </Badge>
             ))}
@@ -1700,10 +1696,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     ]
   )
 
-  const readinessEntries: Array<[string, ReadinessCheckItem]> =
-    readinessQuery.data?.checks
-      ? Object.entries(readinessQuery.data.checks)
-      : []
+  const readinessEntries: Array<[string, ReadinessCheckItem]> = readinessQuery
+    .data?.checks
+    ? Object.entries(readinessQuery.data.checks)
+    : []
   const readinessScenarios = readinessQuery.data?.scenarios ?? []
   const notReadyReasons = readinessQuery.data?.not_ready_reasons ?? []
 
@@ -1967,7 +1963,9 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         {/* Catalog Models (A02) */}
         <TitledCard
           title={t('Catalog Models')}
-          description={t('Strict public model identities and preview pointers.')}
+          description={t(
+            'Strict public model identities and preview pointers.'
+          )}
           icon={<GitBranch className='size-5' aria-hidden='true' />}
           action={
             <Button
@@ -2573,7 +2571,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
             }
 
             const finalizeCreateBinding = (parsedCostPriceId: number) => {
-              if (!Number.isInteger(parsedCostPriceId) || parsedCostPriceId < 0) {
+              if (
+                !Number.isInteger(parsedCostPriceId) ||
+                parsedCostPriceId < 0
+              ) {
                 return
               }
               setBindingCostPriceError(null)

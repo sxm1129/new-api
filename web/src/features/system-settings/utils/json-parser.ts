@@ -41,73 +41,59 @@ interface JsonErrorPosition {
 }
 
 function extractErrorPosition(
-  error: unknown,
+  message: string,
   jsonString: string
 ): JsonErrorPosition {
-  if (!(error instanceof Error)) return {}
-
-  const message = error.message
-
-  // Try to extract position from error message
-  // Format 1: "Unexpected token } in JSON at position 15"
+  // V8 reports a zero-based character offset. CRLF is a single line break.
   const positionMatch = message.match(/at position (\d+)/i)
   if (positionMatch) {
-    const position = parseInt(positionMatch[1], 10)
-    const { line, column } = getLineAndColumn(jsonString, position)
-    return { line, column, position }
+    const position = Number.parseInt(positionMatch[1], 10)
+    const lines = jsonString.slice(0, position).split(/\r\n|[\r\n]/)
+    return {
+      line: lines.length,
+      column: (lines.at(-1)?.length ?? 0) + 1,
+      position,
+    }
   }
 
-  // Format 2: "JSON.parse: ... at line 2 column 3"
+  // Firefox reports one-based line and column numbers.
   const lineColMatch = message.match(/at line (\d+) column (\d+)/i)
   if (lineColMatch) {
     return {
-      line: parseInt(lineColMatch[1], 10),
-      column: parseInt(lineColMatch[2], 10),
+      line: Number.parseInt(lineColMatch[1], 10),
+      column: Number.parseInt(lineColMatch[2], 10),
     }
   }
 
   return {}
 }
 
-function getLineAndColumn(
-  text: string,
-  position: number
-): { line: number; column: number } {
-  const lines = text.substring(0, position).split('\n')
-  return {
-    line: lines.length,
-    column: lines[lines.length - 1].length + 1,
-  }
-}
-
-function formatErrorDescription(
+export function describeJsonSyntaxError(
   error: unknown,
   jsonString: string
-): string | undefined {
-  if (!(error instanceof Error)) return undefined
+): JsonErrorPosition & { message: string; missingCommaLine?: number } {
+  if (!(error instanceof Error)) return { message: 'Invalid JSON' }
 
-  const position = extractErrorPosition(error, jsonString)
   const message = error.message
+  const position = extractErrorPosition(message, jsonString)
+  const { line, column } = position
+  if (!line || !column) return { ...position, message }
 
-  // Check if it's a "missing comma" type error
   const isMissingCommaError =
     message.includes("Expected ','") ||
     message.includes('Expected property name') ||
     message.includes('Unexpected string')
+  const missingCommaLine =
+    isMissingCommaError && line > 1 ? line - 1 : undefined
+  const hint = missingCommaLine
+    ? ` (check line ${missingCommaLine} for missing comma)`
+    : ''
 
-  if (position.line && position.column) {
-    let hint = ''
-    if (isMissingCommaError && position.line > 1) {
-      hint = ` (check line ${position.line - 1} for missing comma)`
-    }
-    return `Error at line ${position.line}, column ${position.column}: ${message}${hint}`
+  return {
+    ...position,
+    missingCommaLine,
+    message: `Error at line ${line}, column ${column}: ${message}${hint}`,
   }
-
-  if (position.position !== undefined) {
-    return `Error at position ${position.position}: ${message}`
-  }
-
-  return message
 }
 
 export function safeJsonParse<T = unknown>(
@@ -130,7 +116,7 @@ export function safeJsonParse<T = unknown>(
       const message = context
         ? `Failed to parse ${context}`
         : 'Invalid JSON format'
-      const description = formatErrorDescription(error, trimmedValue)
+      const description = describeJsonSyntaxError(error, trimmedValue).message
       // eslint-disable-next-line no-console
       console.error(`[JSON Parse Error] ${message}:`, description)
     }

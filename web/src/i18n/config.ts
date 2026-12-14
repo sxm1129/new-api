@@ -38,7 +38,10 @@ import zhCNOverlay from './overlays/zh.json'
 
 type LocaleResource = { translation: Record<string, string> }
 
-function mergeLocale(base: LocaleResource, overlay: LocaleResource): LocaleResource {
+function mergeLocale(
+  base: LocaleResource,
+  overlay: LocaleResource
+): LocaleResource {
   return {
     translation: {
       ...base.translation,

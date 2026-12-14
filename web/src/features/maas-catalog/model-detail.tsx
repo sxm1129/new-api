@@ -36,10 +36,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { TitledCard } from '@/components/ui/titled-card'
 import {
   getPublicModelQoS,
@@ -270,7 +267,12 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
       QOS_WINDOW_MINUTES
     ),
     queryFn: ({ signal }) =>
-      getPublicModelQoS(resolvedModelId, QOS_WINDOW_MINUTES, props.scope, signal),
+      getPublicModelQoS(
+        resolvedModelId,
+        QOS_WINDOW_MINUTES,
+        props.scope,
+        signal
+      ),
     enabled: Boolean(capabilities && resolvedModelId),
   })
 
@@ -545,9 +547,7 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
         icon={<Boxes className='size-5' aria-hidden='true' />}
         action={
           <StatusBadge
-            label={
-              capabilities.callable ? t('Callable') : t('Not Callable')
-            }
+            label={capabilities.callable ? t('Callable') : t('Not Callable')}
             variant={capabilities.callable ? 'success' : 'warning'}
             copyable={false}
           />
@@ -920,9 +920,7 @@ export function MaaSModelDetail(props: MaaSModelDetailProps) {
                 </div>
               </div>
               <div>
-                <div className='text-muted-foreground text-xs'>
-                  {t('Tier')}
-                </div>
+                <div className='text-muted-foreground text-xs'>{t('Tier')}</div>
                 <div
                   className='mt-1 text-xs font-medium'
                   data-testid='maas-estimate-tier'

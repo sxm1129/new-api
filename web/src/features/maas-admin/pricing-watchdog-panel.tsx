@@ -53,10 +53,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea'
 import { TitledCard } from '@/components/ui/titled-card'
 import {
@@ -216,11 +213,13 @@ function splitCsvLine(line: string): string[] {
   return fields
 }
 
-function parseVendorReconciliationCsv(
-  text: string
-):
+function parseVendorReconciliationCsv(text: string):
   | { ok: true; items: AdminVendorBillLineInput[] }
-  | { ok: false; error: 'empty' | 'missing_headers' | 'no_rows' | 'invalid_quota'; row?: number } {
+  | {
+      ok: false
+      error: 'empty' | 'missing_headers' | 'no_rows' | 'invalid_quota'
+      row?: number
+    } {
   const cleaned = text.replace(/^\uFEFF/, '')
   const lines = cleaned
     .split(/\r?\n/)
@@ -256,13 +255,16 @@ function parseVendorReconciliationCsv(
   for (let i = 1; i < lines.length; i++) {
     const cols = splitCsvLine(lines[i])
     const externalId = cols[idxExternalId] ?? ''
-    const providerReqId = idxProviderReqId >= 0 ? (cols[idxProviderReqId] ?? '') : ''
-    const providerTaskId = idxProviderTaskId >= 0 ? (cols[idxProviderTaskId] ?? '') : ''
+    const providerReqId =
+      idxProviderReqId >= 0 ? (cols[idxProviderReqId] ?? '') : ''
+    const providerTaskId =
+      idxProviderTaskId >= 0 ? (cols[idxProviderTaskId] ?? '') : ''
     const billedQuotaRaw = cols[idxBilledCostQuota] ?? ''
     const vendorAmountRaw =
       idxVendorAmount >= 0 ? (cols[idxVendorAmount] ?? '').trim() : ''
     const currency = idxCurrency >= 0 ? (cols[idxCurrency] ?? '') : ''
-    const usageSummary = idxUsageSummary >= 0 ? (cols[idxUsageSummary] ?? '') : ''
+    const usageSummary =
+      idxUsageSummary >= 0 ? (cols[idxUsageSummary] ?? '') : ''
 
     if (!/^\d+$/.test(billedQuotaRaw)) {
       return { ok: false, error: 'invalid_quota', row: i + 1 }
@@ -341,7 +343,11 @@ function getVendorStatusVariant(
   ) {
     return 'success'
   }
-  if (status === 'pending' || status === 'imported' || status === 'pending_review') {
+  if (
+    status === 'pending' ||
+    status === 'imported' ||
+    status === 'pending_review'
+  ) {
     return 'warning'
   }
   if (
@@ -1017,7 +1023,10 @@ export function MaaSAdminPricingWatchdogPanel(
       })
     },
     onError: (error) => {
-      handleServerError(error, t('Failed to reconcile outcome-unknown operation'))
+      handleServerError(
+        error,
+        t('Failed to reconcile outcome-unknown operation')
+      )
     },
   })
 
@@ -1135,7 +1144,9 @@ export function MaaSAdminPricingWatchdogPanel(
         {
           decision: input.decision,
           expected_version: input.item.version,
-          ...(input.evidence_note ? { evidence_note: input.evidence_note } : {}),
+          ...(input.evidence_note
+            ? { evidence_note: input.evidence_note }
+            : {}),
         },
         proofToken
       )
@@ -1440,7 +1451,9 @@ export function MaaSAdminPricingWatchdogPanel(
         cell: (row) => (
           <div className='flex flex-col font-mono text-xs'>
             <span>{row.public_id}</span>
-            <span className='text-muted-foreground'>{row.import_batch_key}</span>
+            <span className='text-muted-foreground'>
+              {row.import_batch_key}
+            </span>
           </div>
         ),
       },
@@ -1454,7 +1467,9 @@ export function MaaSAdminPricingWatchdogPanel(
       {
         id: 'period_key',
         header: t('Period'),
-        cell: (row) => <span className='font-mono text-xs'>{row.period_key}</span>,
+        cell: (row) => (
+          <span className='font-mono text-xs'>{row.period_key}</span>
+        ),
       },
       {
         id: 'status',
@@ -1954,10 +1969,7 @@ export function MaaSAdminPricingWatchdogPanel(
         )}
 
         {negativeItems.length > 0 && (
-          <Alert
-            variant='destructive'
-            data-testid='maas-negative-margin-alert'
-          >
+          <Alert variant='destructive' data-testid='maas-negative-margin-alert'>
             <AlertTriangle className='size-4' aria-hidden='true' />
             <AlertTitle>{t('Negative Margin Detected')}</AlertTitle>
             <AlertDescription>
@@ -2313,7 +2325,9 @@ export function MaaSAdminPricingWatchdogPanel(
 
   const renderDeadLetterOutboxContent = () => {
     if (deadLetterOutboxQuery.isLoading) {
-      return <LoadingState message={t('Loading dead-letter outbox events...')} />
+      return (
+        <LoadingState message={t('Loading dead-letter outbox events...')} />
+      )
     }
     if (deadLetterOutboxQuery.isError) {
       return (
@@ -2417,9 +2431,12 @@ export function MaaSAdminPricingWatchdogPanel(
         } else if (parsed.error === 'no_rows') {
           errMessage = t('CSV file contains no data rows.')
         } else {
-          errMessage = t('Invalid billed_cost_quota value at CSV row {{row}}.', {
-            row: formatNumber(parsed.row ?? 0, locale),
-          })
+          errMessage = t(
+            'Invalid billed_cost_quota value at CSV row {{row}}.',
+            {
+              row: formatNumber(parsed.row ?? 0, locale),
+            }
+          )
         }
         setImportBatchError(errMessage)
         toast.error(errMessage)
@@ -2429,11 +2446,7 @@ export function MaaSAdminPricingWatchdogPanel(
       let baseObj: Record<string, unknown> = {}
       try {
         const current: unknown = JSON.parse(importBatchJson)
-        if (
-          current &&
-          typeof current === 'object' &&
-          !Array.isArray(current)
-        ) {
+        if (current && typeof current === 'object' && !Array.isArray(current)) {
           baseObj = { ...(current as Record<string, unknown>) }
         }
       } catch {
@@ -2507,10 +2520,7 @@ export function MaaSAdminPricingWatchdogPanel(
     let statusAlert: React.ReactNode
     if (!antiInversionReport.passed) {
       statusAlert = (
-        <Alert
-          variant='destructive'
-          data-testid='maas-anti-inversion-result'
-        >
+        <Alert variant='destructive' data-testid='maas-anti-inversion-result'>
           <AlertTriangle className='size-4' aria-hidden='true' />
           <AlertTitle>{t('Price Inversion Detected')}</AlertTitle>
           <AlertDescription>
@@ -2607,8 +2617,12 @@ export function MaaSAdminPricingWatchdogPanel(
                 }}
               >
                 <NativeSelectOption value='all'>{t('All')}</NativeSelectOption>
-                <NativeSelectOption value='sale'>{t('Sale')}</NativeSelectOption>
-                <NativeSelectOption value='cost'>{t('Cost')}</NativeSelectOption>
+                <NativeSelectOption value='sale'>
+                  {t('Sale')}
+                </NativeSelectOption>
+                <NativeSelectOption value='cost'>
+                  {t('Cost')}
+                </NativeSelectOption>
               </NativeSelect>
               <Button
                 type='button'
@@ -2656,279 +2670,283 @@ export function MaaSAdminPricingWatchdogPanel(
             </Button>
           }
         >
-        <div className='flex flex-col gap-6'>
-          {/* Daily Margin Summary (24h) */}
-          <div className='flex flex-col gap-2'>
-            <h4 className='text-sm font-medium'>
-              {t('Daily Margin Summary (24h)')}
-            </h4>
-            {renderMarginSummaryContent()}
-          </div>
-
-          {/* Ledger Reconciliation Watchdog */}
-          <div className='flex flex-col gap-3 rounded-md border p-4'>
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <div>
-                <h4 className='text-sm font-medium'>
-                  {t('Ledger Reconciliation Watchdog')}
-                </h4>
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Verify billing account balances against double-entry ledger totals and freeze drifted accounts.'
-                  )}
-                </p>
-              </div>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={!canWrite || reconcileMutation.isPending}
-                onClick={() => reconcileMutation.mutate()}
-              >
-                <RefreshCw className='mr-1.5 size-4' aria-hidden='true' />
-                {t('Run Ledger Reconciliation Watchdog')}
-              </Button>
+          <div className='flex flex-col gap-6'>
+            {/* Daily Margin Summary (24h) */}
+            <div className='flex flex-col gap-2'>
+              <h4 className='text-sm font-medium'>
+                {t('Daily Margin Summary (24h)')}
+              </h4>
+              {renderMarginSummaryContent()}
             </div>
 
-            {reconciliationResults !== null && (
-              <div
-                className='flex flex-col gap-2'
-                data-testid='maas-reconciliation-results'
-              >
-                <div className='text-xs'>
-                  {t('Checked {{count}} accounts', {
-                    count: formatNumber(reconciliationResults.length, locale),
-                  })}
+            {/* Ledger Reconciliation Watchdog */}
+            <div className='flex flex-col gap-3 rounded-md border p-4'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div>
+                  <h4 className='text-sm font-medium'>
+                    {t('Ledger Reconciliation Watchdog')}
+                  </h4>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Verify billing account balances against double-entry ledger totals and freeze drifted accounts.'
+                    )}
+                  </p>
                 </div>
-                {driftedAccounts.length > 0 ? (
-                  <Alert variant='destructive'>
-                    <AlertTriangle className='size-4' aria-hidden='true' />
-                    <AlertTitle>{t('Account Drift Detected')}</AlertTitle>
-                    <AlertDescription>
-                      <div className='mt-1 flex flex-col gap-1 font-mono text-xs'>
-                        {driftedAccounts.map((acct) => (
-                          <div
-                            key={acct.account_id}
-                            className='flex flex-wrap items-center gap-2'
-                          >
-                            <span>
-                              {t('Account #{{accountId}} (Org #{{orgId}})', {
-                                accountId: formatNumber(
-                                  acct.account_id,
-                                  locale
-                                ),
-                                orgId: formatNumber(
-                                  acct.organization_id,
-                                  locale
-                                ),
-                              })}
-                            </span>
-                            <span>
-                              {t('Available Drift: {{drift}}', {
-                                drift: formatNumber(
-                                  acct.available_drift,
-                                  locale
-                                ),
-                              })}
-                            </span>
-                            <span>
-                              {t('Reserved Drift: {{drift}}', {
-                                drift: formatNumber(
-                                  acct.reserved_drift,
-                                  locale
-                                ),
-                              })}
-                            </span>
-                            {acct.account_frozen && (
-                              <StatusBadge
-                                label={acct.freeze_reason || t('Frozen')}
-                                variant='danger'
-                                copyable={false}
-                              />
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </AlertDescription>
-                  </Alert>
-                ) : (
-                  <StatusBadge
-                    label={t('No Drift Detected')}
-                    variant='success'
-                    copyable={false}
-                  />
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Stuck Payments (>5m) */}
-          <div className='flex flex-col gap-2'>
-            <h4 className='text-sm font-medium'>{t('Stuck Payments (>5m)')}</h4>
-            {renderStuckPaymentsContent()}
-          </div>
-
-          {/* Dead-Letter Outbox Replay */}
-          <div
-            className='flex flex-col gap-3 rounded-md border p-4'
-            data-testid='maas-dead-letter-outbox-section'
-          >
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <div>
-                <h4 className='text-sm font-medium'>
-                  {t('Dead-Letter Outbox Replay')}
-                </h4>
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Inspect dead-letter outbox events and re-queue individual events or replay by ID.'
-                  )}
-                </p>
-              </div>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={!canRead || deadLetterOutboxQuery.isFetching}
-                onClick={() => void deadLetterOutboxQuery.refetch()}
-              >
-                <RefreshCw className='mr-1.5 size-3.5' aria-hidden='true' />
-                {t('Refresh')}
-              </Button>
-            </div>
-
-            {renderDeadLetterOutboxContent()}
-
-            <form
-              className='flex flex-wrap items-end gap-3 border-t pt-3'
-              onSubmit={(event) => {
-                event.preventDefault()
-                const parsedId = Number(outboxEventIdText.trim())
-                if (!Number.isInteger(parsedId) || parsedId <= 0) return
-                replayOutboxMutation.mutate(parsedId)
-              }}
-            >
-              <div className='flex min-w-[220px] flex-1 flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-outbox-event-id'>
-                  {t('Dead-Letter Outbox Event ID')}
-                </Label>
-                <Input
-                  id='maas-admin-outbox-event-id'
-                  type='number'
-                  min={1}
-                  step={1}
-                  value={outboxEventIdText}
-                  disabled={!canWrite}
-                  onChange={(event) => setOutboxEventIdText(event.target.value)}
-                  placeholder={t('e.g. 42')}
-                />
-              </div>
-              <Button
-                type='submit'
-                size='sm'
-                variant='outline'
-                disabled={
-                  !canWrite ||
-                  replayOutboxMutation.isPending ||
-                  !outboxEventIdText.trim()
-                }
-              >
-                <RotateCcw className='mr-1.5 size-4' aria-hidden='true' />
-                {t('Replay Outbox Event')}
-              </Button>
-            </form>
-          </div>
-
-          {/* Outcome-Unknown Operation Reconciliation */}
-          <div
-            className='flex flex-col gap-3 rounded-md border p-4'
-            data-testid='maas-outcome-unknown-section'
-          >
-            <div className='flex flex-wrap items-center justify-between gap-2'>
-              <div>
-                <h4 className='text-sm font-medium'>
-                  {t('Reconcile Outcome-Unknown Operation')}
-                </h4>
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
-                  )}
-                </p>
-              </div>
-              <div className='flex flex-wrap items-center gap-2'>
                 <Button
                   type='button'
                   size='sm'
                   variant='outline'
-                  disabled={!canRead || outcomeUnknownOpsQuery.isFetching}
-                  onClick={() => void outcomeUnknownOpsQuery.refetch()}
+                  disabled={!canWrite || reconcileMutation.isPending}
+                  onClick={() => reconcileMutation.mutate()}
+                >
+                  <RefreshCw className='mr-1.5 size-4' aria-hidden='true' />
+                  {t('Run Ledger Reconciliation Watchdog')}
+                </Button>
+              </div>
+
+              {reconciliationResults !== null && (
+                <div
+                  className='flex flex-col gap-2'
+                  data-testid='maas-reconciliation-results'
+                >
+                  <div className='text-xs'>
+                    {t('Checked {{count}} accounts', {
+                      count: formatNumber(reconciliationResults.length, locale),
+                    })}
+                  </div>
+                  {driftedAccounts.length > 0 ? (
+                    <Alert variant='destructive'>
+                      <AlertTriangle className='size-4' aria-hidden='true' />
+                      <AlertTitle>{t('Account Drift Detected')}</AlertTitle>
+                      <AlertDescription>
+                        <div className='mt-1 flex flex-col gap-1 font-mono text-xs'>
+                          {driftedAccounts.map((acct) => (
+                            <div
+                              key={acct.account_id}
+                              className='flex flex-wrap items-center gap-2'
+                            >
+                              <span>
+                                {t('Account #{{accountId}} (Org #{{orgId}})', {
+                                  accountId: formatNumber(
+                                    acct.account_id,
+                                    locale
+                                  ),
+                                  orgId: formatNumber(
+                                    acct.organization_id,
+                                    locale
+                                  ),
+                                })}
+                              </span>
+                              <span>
+                                {t('Available Drift: {{drift}}', {
+                                  drift: formatNumber(
+                                    acct.available_drift,
+                                    locale
+                                  ),
+                                })}
+                              </span>
+                              <span>
+                                {t('Reserved Drift: {{drift}}', {
+                                  drift: formatNumber(
+                                    acct.reserved_drift,
+                                    locale
+                                  ),
+                                })}
+                              </span>
+                              {acct.account_frozen && (
+                                <StatusBadge
+                                  label={acct.freeze_reason || t('Frozen')}
+                                  variant='danger'
+                                  copyable={false}
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </AlertDescription>
+                    </Alert>
+                  ) : (
+                    <StatusBadge
+                      label={t('No Drift Detected')}
+                      variant='success'
+                      copyable={false}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Stuck Payments (>5m) */}
+            <div className='flex flex-col gap-2'>
+              <h4 className='text-sm font-medium'>
+                {t('Stuck Payments (>5m)')}
+              </h4>
+              {renderStuckPaymentsContent()}
+            </div>
+
+            {/* Dead-Letter Outbox Replay */}
+            <div
+              className='flex flex-col gap-3 rounded-md border p-4'
+              data-testid='maas-dead-letter-outbox-section'
+            >
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div>
+                  <h4 className='text-sm font-medium'>
+                    {t('Dead-Letter Outbox Replay')}
+                  </h4>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Inspect dead-letter outbox events and re-queue individual events or replay by ID.'
+                    )}
+                  </p>
+                </div>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  disabled={!canRead || deadLetterOutboxQuery.isFetching}
+                  onClick={() => void deadLetterOutboxQuery.refetch()}
                 >
                   <RefreshCw className='mr-1.5 size-3.5' aria-hidden='true' />
                   {t('Refresh')}
                 </Button>
+              </div>
+
+              {renderDeadLetterOutboxContent()}
+
+              <form
+                className='flex flex-wrap items-end gap-3 border-t pt-3'
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  const parsedId = Number(outboxEventIdText.trim())
+                  if (!Number.isInteger(parsedId) || parsedId <= 0) return
+                  replayOutboxMutation.mutate(parsedId)
+                }}
+              >
+                <div className='flex min-w-[220px] flex-1 flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-outbox-event-id'>
+                    {t('Dead-Letter Outbox Event ID')}
+                  </Label>
+                  <Input
+                    id='maas-admin-outbox-event-id'
+                    type='number'
+                    min={1}
+                    step={1}
+                    value={outboxEventIdText}
+                    disabled={!canWrite}
+                    onChange={(event) =>
+                      setOutboxEventIdText(event.target.value)
+                    }
+                    placeholder={t('e.g. 42')}
+                  />
+                </div>
                 <Button
-                  type='button'
+                  type='submit'
                   size='sm'
                   variant='outline'
-                  disabled={!canWrite}
-                  onClick={() => handleOpenReconcileOpDialog()}
+                  disabled={
+                    !canWrite ||
+                    replayOutboxMutation.isPending ||
+                    !outboxEventIdText.trim()
+                  }
                 >
-                  <ShieldAlert className='mr-1.5 size-4' aria-hidden='true' />
-                  {t('Reconcile Operation')}
+                  <RotateCcw className='mr-1.5 size-4' aria-hidden='true' />
+                  {t('Replay Outbox Event')}
                 </Button>
+              </form>
+            </div>
+
+            {/* Outcome-Unknown Operation Reconciliation */}
+            <div
+              className='flex flex-col gap-3 rounded-md border p-4'
+              data-testid='maas-outcome-unknown-section'
+            >
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div>
+                  <h4 className='text-sm font-medium'>
+                    {t('Reconcile Outcome-Unknown Operation')}
+                  </h4>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
+                    )}
+                  </p>
+                </div>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={!canRead || outcomeUnknownOpsQuery.isFetching}
+                    onClick={() => void outcomeUnknownOpsQuery.refetch()}
+                  >
+                    <RefreshCw className='mr-1.5 size-3.5' aria-hidden='true' />
+                    {t('Refresh')}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={!canWrite}
+                    onClick={() => handleOpenReconcileOpDialog()}
+                  >
+                    <ShieldAlert className='mr-1.5 size-4' aria-hidden='true' />
+                    {t('Reconcile Operation')}
+                  </Button>
+                </div>
               </div>
+
+              {renderOutcomeUnknownOpsContent()}
             </div>
 
-            {renderOutcomeUnknownOpsContent()}
-          </div>
-
-          {/* Monthly Statement Sealing */}
-          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-4'>
-            <div>
-              <h4 className='text-sm font-medium'>
-                {t('Monthly Statement Sealing')}
-              </h4>
-              <p className='text-muted-foreground text-xs'>
-                {t(
-                  'Seal an immutable monthly billing statement snapshot for an organization and period.'
-                )}
-              </p>
+            {/* Monthly Statement Sealing */}
+            <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-4'>
+              <div>
+                <h4 className='text-sm font-medium'>
+                  {t('Monthly Statement Sealing')}
+                </h4>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Seal an immutable monthly billing statement snapshot for an organization and period.'
+                  )}
+                </p>
+              </div>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={!canWrite}
+                onClick={handleOpenSealStatementDialog}
+              >
+                <FileCheck2 className='mr-1.5 size-4' aria-hidden='true' />
+                {t('Seal Monthly Statement')}
+              </Button>
             </div>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={!canWrite}
-              onClick={handleOpenSealStatementDialog}
-            >
-              <FileCheck2 className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Seal Monthly Statement')}
-            </Button>
-          </div>
 
-          {/* Legacy Balance Migration */}
-          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-4'>
-            <div>
-              <h4 className='text-sm font-medium'>
-                {t('Legacy Balance Migration')}
-              </h4>
-              <p className='text-muted-foreground text-xs'>
-                {t(
-                  'Migrate a legacy user balance into a MaaS organization account with Step-Up MFA.'
-                )}
-              </p>
+            {/* Legacy Balance Migration */}
+            <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-4'>
+              <div>
+                <h4 className='text-sm font-medium'>
+                  {t('Legacy Balance Migration')}
+                </h4>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Migrate a legacy user balance into a MaaS organization account with Step-Up MFA.'
+                  )}
+                </p>
+              </div>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={!canWrite}
+                onClick={handleOpenMigrateBalanceDialog}
+              >
+                <ArrowRightLeft className='mr-1.5 size-4' aria-hidden='true' />
+                {t('Migrate Legacy Balance')}
+              </Button>
             </div>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={!canWrite}
-              onClick={handleOpenMigrateBalanceDialog}
-            >
-              <ArrowRightLeft className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Migrate Legacy Balance')}
-            </Button>
           </div>
-        </div>
         </TitledCard>
       )}
 
@@ -2960,210 +2978,218 @@ export function MaaSAdminPricingWatchdogPanel(
       {showPricing && (
         <Dialog
           open={createDialogOpen}
-        onOpenChange={(open) => {
-          setCreateDialogOpen(open)
-          if (!open) {
-            setNewKind('sale')
-            setNewTargetType('model_revision')
-            setNewTargetId('')
-            setNewRevision('')
-            setNewExpression('')
-            setNewMinChargeQuota('')
-            setNewMaxCostPerOp('')
-            setNewSource('manual')
-          }
-        }}
-        title={t('Create Price Revision')}
-        description={t(
-          'Define a draft sale or cost billing expression for a model revision or endpoint binding.'
-        )}
-      >
-        <form
-          className='flex flex-col gap-4'
-          onSubmit={(event) => {
-            event.preventDefault()
-            const parsedTargetId = Number(newTargetId.trim())
-            const trimmedRev = newRevision.trim()
-            const trimmedExpr = newExpression.trim()
-            if (
-              !Number.isInteger(parsedTargetId) ||
-              parsedTargetId <= 0 ||
-              !trimmedRev ||
-              !trimmedExpr
-            ) {
-              return
+          onOpenChange={(open) => {
+            setCreateDialogOpen(open)
+            if (!open) {
+              setNewKind('sale')
+              setNewTargetType('model_revision')
+              setNewTargetId('')
+              setNewRevision('')
+              setNewExpression('')
+              setNewMinChargeQuota('')
+              setNewMaxCostPerOp('')
+              setNewSource('manual')
             }
-            const payload: CreateAdminPriceRevisionPayload = {
-              kind: newKind,
-              target_type: newTargetType,
-              target_id: parsedTargetId,
-              revision: trimmedRev,
-              expression: trimmedExpr,
-            }
-            const trimmedMin = newMinChargeQuota.trim()
-            if (trimmedMin !== '') {
-              const parsedMin = Number(trimmedMin)
-              if (!Number.isInteger(parsedMin) || parsedMin < 0) return
-              payload.min_charge_quota = parsedMin
-            }
-            const trimmedMax = newMaxCostPerOp.trim()
-            if (trimmedMax !== '') {
-              const parsedMax = Number(trimmedMax)
-              if (!Number.isInteger(parsedMax) || parsedMax < 0) return
-              payload.max_cost_per_operation = parsedMax
-            }
-            const trimmedSource = newSource.trim()
-            if (trimmedSource) {
-              payload.source = trimmedSource
-            }
-            createPriceRevisionMutation.mutate(payload)
           }}
+          title={t('Create Price Revision')}
+          description={t(
+            'Define a draft sale or cost billing expression for a model revision or endpoint binding.'
+          )}
         >
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-kind'>{t('Kind')}</Label>
-              <NativeSelect
-                id='maas-price-kind'
-                aria-label={t('Kind')}
-                className='w-full'
-                value={newKind}
-                onChange={(event) => {
-                  const nextKind = event.target.value as PriceRevisionKind
-                  setNewKind(nextKind)
-                  setNewTargetType(
-                    nextKind === 'sale' ? 'model_revision' : 'endpoint_binding'
-                  )
-                }}
-              >
-                <NativeSelectOption value='sale'>{t('Sale')}</NativeSelectOption>
-                <NativeSelectOption value='cost'>{t('Cost')}</NativeSelectOption>
-              </NativeSelect>
+          <form
+            className='flex flex-col gap-4'
+            onSubmit={(event) => {
+              event.preventDefault()
+              const parsedTargetId = Number(newTargetId.trim())
+              const trimmedRev = newRevision.trim()
+              const trimmedExpr = newExpression.trim()
+              if (
+                !Number.isInteger(parsedTargetId) ||
+                parsedTargetId <= 0 ||
+                !trimmedRev ||
+                !trimmedExpr
+              ) {
+                return
+              }
+              const payload: CreateAdminPriceRevisionPayload = {
+                kind: newKind,
+                target_type: newTargetType,
+                target_id: parsedTargetId,
+                revision: trimmedRev,
+                expression: trimmedExpr,
+              }
+              const trimmedMin = newMinChargeQuota.trim()
+              if (trimmedMin !== '') {
+                const parsedMin = Number(trimmedMin)
+                if (!Number.isInteger(parsedMin) || parsedMin < 0) return
+                payload.min_charge_quota = parsedMin
+              }
+              const trimmedMax = newMaxCostPerOp.trim()
+              if (trimmedMax !== '') {
+                const parsedMax = Number(trimmedMax)
+                if (!Number.isInteger(parsedMax) || parsedMax < 0) return
+                payload.max_cost_per_operation = parsedMax
+              }
+              const trimmedSource = newSource.trim()
+              if (trimmedSource) {
+                payload.source = trimmedSource
+              }
+              createPriceRevisionMutation.mutate(payload)
+            }}
+          >
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-kind'>{t('Kind')}</Label>
+                <NativeSelect
+                  id='maas-price-kind'
+                  aria-label={t('Kind')}
+                  className='w-full'
+                  value={newKind}
+                  onChange={(event) => {
+                    const nextKind = event.target.value as PriceRevisionKind
+                    setNewKind(nextKind)
+                    setNewTargetType(
+                      nextKind === 'sale'
+                        ? 'model_revision'
+                        : 'endpoint_binding'
+                    )
+                  }}
+                >
+                  <NativeSelectOption value='sale'>
+                    {t('Sale')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='cost'>
+                    {t('Cost')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-target-type'>
+                  {t('Target Type')}
+                </Label>
+                <NativeSelect
+                  id='maas-price-target-type'
+                  aria-label={t('Target Type')}
+                  className='w-full'
+                  value={newTargetType}
+                  onChange={(event) =>
+                    setNewTargetType(
+                      event.target.value as PriceRevisionTargetType
+                    )
+                  }
+                >
+                  <NativeSelectOption value='model_revision'>
+                    model_revision
+                  </NativeSelectOption>
+                  <NativeSelectOption value='endpoint_binding'>
+                    endpoint_binding
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
             </div>
+
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-target-id'>{t('Target ID')}</Label>
+                <Input
+                  id='maas-price-target-id'
+                  type='number'
+                  min={1}
+                  step={1}
+                  value={newTargetId}
+                  onChange={(event) => setNewTargetId(event.target.value)}
+                  placeholder={t('e.g. 100')}
+                  required
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-revision'>{t('Revision')}</Label>
+                <Input
+                  id='maas-price-revision'
+                  value={newRevision}
+                  onChange={(event) => setNewRevision(event.target.value)}
+                  placeholder={t('e.g. v1')}
+                  required
+                />
+              </div>
+            </div>
+
             <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-target-type'>{t('Target Type')}</Label>
-              <NativeSelect
-                id='maas-price-target-type'
-                aria-label={t('Target Type')}
-                className='w-full'
-                value={newTargetType}
-                onChange={(event) =>
-                  setNewTargetType(
-                    event.target.value as PriceRevisionTargetType
-                  )
+              <Label htmlFor='maas-price-expression'>
+                {t('Billing Expression')}
+              </Label>
+              <Textarea
+                id='maas-price-expression'
+                className='min-h-[90px] font-mono text-xs'
+                value={newExpression}
+                onChange={(event) => setNewExpression(event.target.value)}
+                placeholder={t('e.g. P * 5 + C * 15')}
+                required
+              />
+            </div>
+
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-min-charge'>
+                  {t('Min Charge Quota')}
+                </Label>
+                <Input
+                  id='maas-price-min-charge'
+                  type='number'
+                  min={0}
+                  step={1}
+                  value={newMinChargeQuota}
+                  onChange={(event) => setNewMinChargeQuota(event.target.value)}
+                  placeholder='0'
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-max-cost'>
+                  {t('Max Cost Per Operation')}
+                </Label>
+                <Input
+                  id='maas-price-max-cost'
+                  type='number'
+                  min={0}
+                  step={1}
+                  value={newMaxCostPerOp}
+                  onChange={(event) => setNewMaxCostPerOp(event.target.value)}
+                  placeholder='0'
+                />
+              </div>
+            </div>
+
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-price-source'>{t('Source')}</Label>
+              <Input
+                id='maas-price-source'
+                value={newSource}
+                onChange={(event) => setNewSource(event.target.value)}
+                placeholder='manual'
+              />
+            </div>
+
+            <div className='flex justify-end gap-2 pt-2'>
+              <Button
+                type='button'
+                variant='outline'
+                onClick={() => setCreateDialogOpen(false)}
+              >
+                {t('Cancel')}
+              </Button>
+              <Button
+                type='submit'
+                disabled={
+                  createPriceRevisionMutation.isPending ||
+                  !newTargetId.trim() ||
+                  !newRevision.trim() ||
+                  !newExpression.trim()
                 }
               >
-                <NativeSelectOption value='model_revision'>
-                  model_revision
-                </NativeSelectOption>
-                <NativeSelectOption value='endpoint_binding'>
-                  endpoint_binding
-                </NativeSelectOption>
-              </NativeSelect>
+                {t('Create Price Revision')}
+              </Button>
             </div>
-          </div>
-
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-target-id'>{t('Target ID')}</Label>
-              <Input
-                id='maas-price-target-id'
-                type='number'
-                min={1}
-                step={1}
-                value={newTargetId}
-                onChange={(event) => setNewTargetId(event.target.value)}
-                placeholder={t('e.g. 100')}
-                required
-              />
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-revision'>{t('Revision')}</Label>
-              <Input
-                id='maas-price-revision'
-                value={newRevision}
-                onChange={(event) => setNewRevision(event.target.value)}
-                placeholder={t('e.g. v1')}
-                required
-              />
-            </div>
-          </div>
-
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-price-expression'>
-              {t('Billing Expression')}
-            </Label>
-            <Textarea
-              id='maas-price-expression'
-              className='min-h-[90px] font-mono text-xs'
-              value={newExpression}
-              onChange={(event) => setNewExpression(event.target.value)}
-              placeholder={t('e.g. P * 5 + C * 15')}
-              required
-            />
-          </div>
-
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-min-charge'>
-                {t('Min Charge Quota')}
-              </Label>
-              <Input
-                id='maas-price-min-charge'
-                type='number'
-                min={0}
-                step={1}
-                value={newMinChargeQuota}
-                onChange={(event) => setNewMinChargeQuota(event.target.value)}
-                placeholder='0'
-              />
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-price-max-cost'>
-                {t('Max Cost Per Operation')}
-              </Label>
-              <Input
-                id='maas-price-max-cost'
-                type='number'
-                min={0}
-                step={1}
-                value={newMaxCostPerOp}
-                onChange={(event) => setNewMaxCostPerOp(event.target.value)}
-                placeholder='0'
-              />
-            </div>
-          </div>
-
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-price-source'>{t('Source')}</Label>
-            <Input
-              id='maas-price-source'
-              value={newSource}
-              onChange={(event) => setNewSource(event.target.value)}
-              placeholder='manual'
-            />
-          </div>
-
-          <div className='flex justify-end gap-2 pt-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => setCreateDialogOpen(false)}
-            >
-              {t('Cancel')}
-            </Button>
-            <Button
-              type='submit'
-              disabled={
-                createPriceRevisionMutation.isPending ||
-                !newTargetId.trim() ||
-                !newRevision.trim() ||
-                !newExpression.trim()
-              }
-            >
-              {t('Create Price Revision')}
-            </Button>
-          </div>
-        </form>
+          </form>
         </Dialog>
       )}
 
@@ -3171,978 +3197,1004 @@ export function MaaSAdminPricingWatchdogPanel(
       {showPricing && (
         <Dialog
           open={antiInversionDialogOpen}
-        onOpenChange={(open) => {
-          if (open) {
-            setAntiInversionDialogOpen(true)
-          } else {
-            handleCloseAntiInversionDialog()
-          }
-        }}
-        title={t('Anti-Inversion Check')}
-        description={t(
-          'Compare a sale price revision against a cost price revision across the static probe matrix.'
-        )}
-      >
-        <form
-          className='flex flex-col gap-4'
-          onSubmit={(event) => {
-            event.preventDefault()
-            const trimmedSale = saleRevPublicId.trim()
-            const trimmedCost = costRevPublicId.trim()
-            if (!trimmedSale || !trimmedCost) return
-            antiInversionMutation.mutate({
-              sale_price_revision_id: trimmedSale,
-              cost_price_revision_id: trimmedCost,
-              ...(checkSubsidyApproved ? { subsidy_approved: true } : {}),
-            })
-          }}
-        >
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-anti-inversion-sale-select'>
-              {t('Published Sale Price Revision')}
-            </Label>
-            <NativeSelect
-              id='maas-anti-inversion-sale-select'
-              aria-label={t('Published Sale Price Revision')}
-              className='w-full'
-              value={
-                saleRevisionOptions.some((r) => r.public_id === saleRevPublicId)
-                  ? saleRevPublicId
-                  : ''
-              }
-              onChange={(event) => {
-                if (event.target.value) {
-                  setSaleRevPublicId(event.target.value)
-                }
-              }}
-            >
-              <NativeSelectOption value=''>
-                {t('Select a published sale price revision')}
-              </NativeSelectOption>
-              {saleRevisionOptions.map((rev) => (
-                <NativeSelectOption key={rev.public_id} value={rev.public_id}>
-                  {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-anti-inversion-sale-id'>
-              {t('Sale Price Revision Public ID')}
-            </Label>
-            <Input
-              id='maas-anti-inversion-sale-id'
-              value={saleRevPublicId}
-              onChange={(event) => setSaleRevPublicId(event.target.value)}
-              placeholder='prc_...'
-              required
-            />
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-anti-inversion-cost-select'>
-              {t('Published Cost Price Revision')}
-            </Label>
-            <NativeSelect
-              id='maas-anti-inversion-cost-select'
-              aria-label={t('Published Cost Price Revision')}
-              className='w-full'
-              value={
-                costRevisionOptions.some((r) => r.public_id === costRevPublicId)
-                  ? costRevPublicId
-                  : ''
-              }
-              onChange={(event) => {
-                if (event.target.value) {
-                  setCostRevPublicId(event.target.value)
-                }
-              }}
-            >
-              <NativeSelectOption value=''>
-                {t('Select a published cost price revision')}
-              </NativeSelectOption>
-              {costRevisionOptions.map((rev) => (
-                <NativeSelectOption key={rev.public_id} value={rev.public_id}>
-                  {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-anti-inversion-cost-id'>
-              {t('Cost Price Revision Public ID')}
-            </Label>
-            <Input
-              id='maas-anti-inversion-cost-id'
-              value={costRevPublicId}
-              onChange={(event) => setCostRevPublicId(event.target.value)}
-              placeholder='prc_...'
-              required
-            />
-          </div>
-          <label
-            htmlFor='maas-anti-inversion-subsidy'
-            className='inline-flex cursor-pointer items-center gap-2 text-sm'
-          >
-            <Checkbox
-              id='maas-anti-inversion-subsidy'
-              checked={checkSubsidyApproved}
-              onCheckedChange={(checked) =>
-                setCheckSubsidyApproved(Boolean(checked))
-              }
-            />
-            <span>{t('Simulate with Subsidy Approved')}</span>
-          </label>
-
-          {renderAntiInversionResult()}
-
-          <div className='flex justify-end gap-2 pt-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={handleCloseAntiInversionDialog}
-            >
-              {t('Close')}
-            </Button>
-            <Button
-              type='submit'
-              disabled={
-                antiInversionMutation.isPending ||
-                !saleRevPublicId.trim() ||
-                !costRevPublicId.trim()
-              }
-            >
-              {t('Run Check')}
-            </Button>
-          </div>
-        </form>
-        </Dialog>
-      )}
-
-      {/* Admin Record Org Deposit Dialog */}
-      {showOperations && (() => {
-        const selectedDepositOrg = organizationOptions.find(
-          (org) => org.public_id === depositOrgPublicId.trim()
-        )
-        const selectedDepositCurrency = selectedDepositOrg?.currency?.trim()
-        const trimmedProviderEventId = depositProviderEventId.trim()
-        const trimmedProvider = depositProvider.trim()
-        const trimmedProviderOrderId = depositProviderOrderId.trim()
-        const effectiveDepositProvider =
-          trimmedProvider || (trimmedProviderEventId ? 'stripe' : '')
-        const providerRecoveryValid =
-          (!trimmedProviderEventId &&
-            !trimmedProvider &&
-            !trimmedProviderOrderId) ||
-          Boolean(effectiveDepositProvider && trimmedProviderEventId)
-        return (
-          <Dialog
-            open={orgDepositDialogOpen}
-            onOpenChange={(open) => {
-              setOrgDepositDialogOpen(open)
-              if (!open) {
-                setDepositOrgPublicId('')
-                setDepositBusinessKey('')
-                setDepositAmountQuota('')
-                setDepositChargeRef('')
-                setDepositProvider('')
-                setDepositProviderEventId('')
-                setDepositProviderOrderId('')
-              }
-            }}
-            title={t('Record Org Deposit')}
-            description={t(
-              'Credit quota to an organization billing account using an idempotent business key.'
-            )}
-          >
-            <form
-              className='flex flex-col gap-4'
-              onSubmit={(event) => {
-                event.preventDefault()
-                if (!canWrite) return
-                const trimmedOrg = depositOrgPublicId.trim()
-                const trimmedKey = depositBusinessKey.trim()
-                const parsedAmount = Number.parseInt(
-                  depositAmountQuota.trim(),
-                  10
-                )
-                if (
-                  !trimmedOrg ||
-                  !trimmedKey ||
-                  !Number.isFinite(parsedAmount) ||
-                  parsedAmount <= 0 ||
-                  !providerRecoveryValid
-                ) {
-                  return
-                }
-                const trimmedRef = depositChargeRef.trim()
-                createOrgDepositMutation.mutate({
-                  orgPublicId: trimmedOrg,
-                  business_key: trimmedKey,
-                  amount_quota: parsedAmount,
-                  ...(selectedDepositCurrency
-                    ? { currency: selectedDepositCurrency }
-                    : {}),
-                  ...(trimmedRef ? { charge_ref: trimmedRef } : {}),
-                  ...(trimmedProviderEventId
-                    ? {
-                        provider: effectiveDepositProvider,
-                        provider_event_id: trimmedProviderEventId,
-                        ...(trimmedProviderOrderId
-                          ? { provider_order_id: trimmedProviderOrderId }
-                          : {}),
-                      }
-                    : {}),
-                })
-              }}
-            >
-              {canRead && (
-                <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='maas-admin-deposit-org-picker'>
-                    {t('Organization Picker')}
-                  </Label>
-                  <NativeSelect
-                    id='maas-admin-deposit-org-picker'
-                    aria-label={t('Organization Picker')}
-                    className='w-full'
-                    value={
-                      organizationOptions.some(
-                        (org) => org.public_id === depositOrgPublicId
-                      )
-                        ? depositOrgPublicId
-                        : ''
-                    }
-                    onChange={(event) => {
-                      if (event.target.value) {
-                        setDepositOrgPublicId(event.target.value)
-                      }
-                    }}
-                  >
-                    <NativeSelectOption value=''>
-                      {organizationsQuery.isLoading
-                        ? t('Loading organizations...')
-                        : t('Select an organization')}
-                    </NativeSelectOption>
-                    {organizationOptions.map((org) => (
-                      <NativeSelectOption
-                        key={org.public_id}
-                        value={org.public_id}
-                      >
-                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                </div>
-              )}
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-deposit-org-id'>
-                  {t('Organization Public ID')}
-                </Label>
-                <Input
-                  id='maas-admin-deposit-org-id'
-                  value={depositOrgPublicId}
-                  onChange={(event) =>
-                    setDepositOrgPublicId(event.target.value)
-                  }
-                  placeholder='org_...'
-                  required
-                />
-                {selectedDepositCurrency && (
-                  <div
-                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
-                    data-testid='maas-admin-deposit-org-currency'
-                  >
-                    <span>{t('Account Currency')}:</span>
-                    <Badge variant='outline' className='font-mono text-[11px]'>
-                      {selectedDepositCurrency}
-                    </Badge>
-                  </div>
-                )}
-              </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-admin-deposit-business-key'>
-              {t('Business Key')}
-            </Label>
-            <Input
-              id='maas-admin-deposit-business-key'
-              value={depositBusinessKey}
-              onChange={(event) => setDepositBusinessKey(event.target.value)}
-              required
-            />
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-admin-deposit-amount'>
-              {t('Amount (Quota)')}
-            </Label>
-            <Input
-              id='maas-admin-deposit-amount'
-              type='number'
-              min={1}
-              step={1}
-              value={depositAmountQuota}
-              onChange={(event) => setDepositAmountQuota(event.target.value)}
-              placeholder='500000'
-              required
-            />
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-admin-deposit-charge-ref'>
-              {t('Charge Reference (Optional)')}
-            </Label>
-            <Input
-              id='maas-admin-deposit-charge-ref'
-              value={depositChargeRef}
-              onChange={(event) => setDepositChargeRef(event.target.value)}
-              placeholder={t('e.g. inv_2026_001')}
-            />
-          </div>
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-deposit-provider'>
-                {t('Payment Provider (Optional)')}
-              </Label>
-              <Input
-                id='maas-admin-deposit-provider'
-                value={depositProvider}
-                onChange={(event) => setDepositProvider(event.target.value)}
-                placeholder='stripe'
-              />
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-deposit-provider-event-id'>
-                {t('Provider Event ID (Optional)')}
-              </Label>
-              <Input
-                id='maas-admin-deposit-provider-event-id'
-                value={depositProviderEventId}
-                onChange={(event) =>
-                  setDepositProviderEventId(event.target.value)
-                }
-                placeholder='evt_...'
-              />
-            </div>
-          </div>
-          <div className='flex flex-col gap-1.5'>
-            <Label htmlFor='maas-admin-deposit-provider-order-id'>
-              {t('Provider Order ID (Optional)')}
-            </Label>
-            <Input
-              id='maas-admin-deposit-provider-order-id'
-              value={depositProviderOrderId}
-              onChange={(event) =>
-                setDepositProviderOrderId(event.target.value)
-              }
-              placeholder='cs_... / pi_...'
-            />
-          </div>
-          {!providerRecoveryValid && (
-            <p className='text-destructive text-xs'>
-              {t(
-                'Provider Event ID is required when specifying payment provider recovery details.'
-              )}
-            </p>
-          )}
-          <div className='flex justify-end gap-2 pt-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => setOrgDepositDialogOpen(false)}
-            >
-              {t('Cancel')}
-            </Button>
-            <Button
-              type='submit'
-              disabled={
-                createOrgDepositMutation.isPending ||
-                !depositOrgPublicId.trim() ||
-                !depositBusinessKey.trim() ||
-                !providerRecoveryValid ||
-                !(
-                  Number.isFinite(
-                    Number.parseInt(depositAmountQuota.trim(), 10)
-                  ) && Number.parseInt(depositAmountQuota.trim(), 10) > 0
-                )
-              }
-            >
-              {t('Confirm Deposit')}
-            </Button>
-          </div>
-        </form>
-        </Dialog>
-        )
-      })()}
-
-      {/* Reconcile Outcome-Unknown Operation Dialog */}
-      {showOperations && (() => {
-        const effectiveReconcileOpType =
-          reconcileOpType || reconcileManualModality
-        const reconcileUsageMode = resolveReconcileUsageMode(
-          effectiveReconcileOpType
-        )
-        const reconcileDurationMax =
-          reconcileUsageMode === 'video'
-            ? MAX_RECONCILE_VIDEO_DURATION_SECONDS
-            : MAX_RECONCILE_DURATION_SECONDS
-
-        let reconcileActualValid = true
-        let parsedDuration: number | undefined
-        let parsedImageCount: number | undefined
-        let parsedCharacters: number | undefined
-        let parsedPromptTokens: number | undefined
-        let parsedCompletionTokens: number | undefined
-
-        if (reconcileDecision === 'confirm_succeeded_settle') {
-          if (reconcileUsageMode === 'language') {
-            const promptRes = parseOptionalBoundedInteger(
-              reconcileActualPromptTokens,
-              0,
-              MAX_RECONCILE_TOKENS
-            )
-            const completionRes = parseOptionalBoundedInteger(
-              reconcileActualCompletionTokens,
-              0,
-              MAX_RECONCILE_TOKENS
-            )
-            reconcileActualValid = promptRes.valid && completionRes.valid
-            parsedPromptTokens = promptRes.value
-            parsedCompletionTokens = completionRes.value
-          } else if (reconcileUsageMode === 'image') {
-            const res = parseOptionalBoundedInteger(
-              reconcileActualImageCount,
-              1,
-              MAX_RECONCILE_IMAGE_COUNT
-            )
-            reconcileActualValid = res.valid
-            parsedImageCount = res.value
-          } else if (reconcileUsageMode === 'audio_speech') {
-            const res = parseOptionalBoundedInteger(
-              reconcileActualCharacters,
-              1,
-              MAX_RECONCILE_CHARACTERS
-            )
-            reconcileActualValid = res.valid
-            parsedCharacters = res.value
-          } else {
-            const res = parseOptionalBoundedInteger(
-              reconcileActualDuration,
-              1,
-              reconcileDurationMax
-            )
-            reconcileActualValid = res.valid
-            parsedDuration = res.value
-          }
-        }
-
-        let reconcileOutputUrlsValid = true
-        let parsedOutputUrlsList: string[] = []
-        if (
-          reconcileDecision === 'confirm_succeeded_settle' &&
-          (reconcileUsageMode === 'image' || reconcileUsageMode === 'video')
-        ) {
-          parsedOutputUrlsList = reconcileOutputUrlsText
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0)
-          reconcileOutputUrlsValid = parsedOutputUrlsList.every((rawUrl) => {
-            try {
-              const parsed = new URL(rawUrl)
-              return (
-                (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-                parsed.hostname.length > 0
-              )
-            } catch {
-              return false
+          onOpenChange={(open) => {
+            if (open) {
+              setAntiInversionDialogOpen(true)
+            } else {
+              handleCloseAntiInversionDialog()
             }
-          })
-        }
-
-        return (
-          <Dialog
-            open={reconcileOpDialogOpen}
-            onOpenChange={(open) => {
-              setReconcileOpDialogOpen(open)
-              if (!open) {
-                setReconcileOpPublicId('')
-                setReconcileOpType('')
-                setReconcileManualModality('audio.transcribe')
-                setReconcileDecision('confirm_failed_release')
-                setReconcileEvidenceNote('')
-                setReconcileActualDuration('')
-                setReconcileActualImageCount('')
-                setReconcileActualCharacters('')
-                setReconcileActualPromptTokens('')
-                setReconcileActualCompletionTokens('')
-                setReconcileOutputUrlsText('')
-              }
+          }}
+          title={t('Anti-Inversion Check')}
+          description={t(
+            'Compare a sale price revision against a cost price revision across the static probe matrix.'
+          )}
+        >
+          <form
+            className='flex flex-col gap-4'
+            onSubmit={(event) => {
+              event.preventDefault()
+              const trimmedSale = saleRevPublicId.trim()
+              const trimmedCost = costRevPublicId.trim()
+              if (!trimmedSale || !trimmedCost) return
+              antiInversionMutation.mutate({
+                sale_price_revision_id: trimmedSale,
+                cost_price_revision_id: trimmedCost,
+                ...(checkSubsidyApproved ? { subsidy_approved: true } : {}),
+              })
             }}
-            title={t('Reconcile Outcome-Unknown Operation')}
-            description={t(
-              'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
-            )}
           >
-            <form
-              className='flex flex-col gap-4'
-              onSubmit={(event) => {
-                event.preventDefault()
-                if (!canWrite) return
-                const trimmedOpId = reconcileOpPublicId.trim()
-                const trimmedNote = reconcileEvidenceNote.trim()
-                if (
-                  !trimmedOpId ||
-                  !trimmedNote ||
-                  !reconcileActualValid ||
-                  !reconcileOutputUrlsValid
-                ) {
-                  return
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-anti-inversion-sale-select'>
+                {t('Published Sale Price Revision')}
+              </Label>
+              <NativeSelect
+                id='maas-anti-inversion-sale-select'
+                aria-label={t('Published Sale Price Revision')}
+                className='w-full'
+                value={
+                  saleRevisionOptions.some(
+                    (r) => r.public_id === saleRevPublicId
+                  )
+                    ? saleRevPublicId
+                    : ''
                 }
-                const parsedOutputUrls = parsedOutputUrlsList
-                reconcileOutcomeUnknownMutation.mutate({
-                  operationPublicId: trimmedOpId,
-                  decision: reconcileDecision,
-                  evidence_note: trimmedNote,
-                  ...(parsedDuration !== undefined
-                    ? { actual_duration_seconds: parsedDuration }
-                    : {}),
-                  ...(parsedImageCount !== undefined
-                    ? { actual_image_count: parsedImageCount }
-                    : {}),
-                  ...(parsedCharacters !== undefined
-                    ? { actual_characters: parsedCharacters }
-                    : {}),
-                  ...(parsedPromptTokens !== undefined
-                    ? { actual_prompt_tokens: parsedPromptTokens }
-                    : {}),
-                  ...(parsedCompletionTokens !== undefined
-                    ? { actual_completion_tokens: parsedCompletionTokens }
-                    : {}),
-                  ...(parsedOutputUrls.length > 0
-                    ? { output_urls: parsedOutputUrls }
-                    : {}),
-                })
-              }}
-            >
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-reconcile-op-id'>
-                  {t('Operation Public ID')}
-                </Label>
-                <Input
-                  id='maas-admin-reconcile-op-id'
-                  value={reconcileOpPublicId}
-                  onChange={(event) => {
-                    const nextId = event.target.value
-                    setReconcileOpPublicId(nextId)
-                    const matchedOp = (
-                      outcomeUnknownOpsQuery.data?.items ?? []
-                    ).find((item) => item.public_id === nextId.trim())
-                    setReconcileOpType(matchedOp?.operation ?? '')
-                  }}
-                  placeholder='op_...'
-                  required
-                />
-              </div>
-
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-reconcile-decision'>
-                  {t('Decision')}
-                </Label>
-                <NativeSelect
-                  id='maas-admin-reconcile-decision'
-                  aria-label={t('Decision')}
-                  className='w-full'
-                  value={reconcileDecision}
-                  onChange={(event) =>
-                    setReconcileDecision(
-                      event.target.value as OutcomeUnknownReconcileDecision
-                    )
+                onChange={(event) => {
+                  if (event.target.value) {
+                    setSaleRevPublicId(event.target.value)
                   }
-                >
-                  <NativeSelectOption value='confirm_failed_release'>
-                    {t('Confirm Failed (Release Funds)')}
+                }}
+              >
+                <NativeSelectOption value=''>
+                  {t('Select a published sale price revision')}
+                </NativeSelectOption>
+                {saleRevisionOptions.map((rev) => (
+                  <NativeSelectOption key={rev.public_id} value={rev.public_id}>
+                    {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
                   </NativeSelectOption>
-                  <NativeSelectOption value='confirm_succeeded_settle'>
-                    {t('Confirm Succeeded (Settle Funds)')}
-                  </NativeSelectOption>
-                </NativeSelect>
-              </div>
-
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-reconcile-evidence'>
-                  {t('Evidence Note')}
-                </Label>
-                <Textarea
-                  id='maas-admin-reconcile-evidence'
-                  className='min-h-[80px]'
-                  value={reconcileEvidenceNote}
-                  onChange={(event) =>
-                    setReconcileEvidenceNote(event.target.value)
-                  }
-                  placeholder={t('Describe upstream verification evidence...')}
-                  required
-                />
-              </div>
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                reconcileOpType === '' && (
-                  <div className='flex flex-col gap-1.5'>
-                    <Label htmlFor='maas-admin-reconcile-modality'>
-                      {t('Operation Modality')}
-                    </Label>
-                    <NativeSelect
-                      id='maas-admin-reconcile-modality'
-                      aria-label={t('Operation Modality')}
-                      className='w-full'
-                      value={reconcileManualModality}
-                      onChange={(event) => {
-                        setReconcileManualModality(
-                          event.target.value as ManualReconcileModality
-                        )
-                        setReconcileActualDuration('')
-                        setReconcileActualImageCount('')
-                        setReconcileActualCharacters('')
-                        setReconcileActualPromptTokens('')
-                        setReconcileActualCompletionTokens('')
-                        setReconcileOutputUrlsText('')
-                      }}
-                    >
-                      <NativeSelectOption value='chat'>
-                        {`${t('Chat')} (chat)`}
-                      </NativeSelectOption>
-                      <NativeSelectOption value='responses'>
-                        {`${t('Responses')} (responses)`}
-                      </NativeSelectOption>
-                      <NativeSelectOption value='audio.transcribe'>
-                        {`${t('Audio Transcription')} (audio.transcribe)`}
-                      </NativeSelectOption>
-                      <NativeSelectOption value='video.generate'>
-                        {`${t('Video Generation')} (video.generate)`}
-                      </NativeSelectOption>
-                      <NativeSelectOption value='image.generate'>
-                        {`${t('Image Generation')} (image.generate)`}
-                      </NativeSelectOption>
-                      <NativeSelectOption value='audio.synthesize'>
-                        {`${t('Audio Synthesis')} (audio.synthesize)`}
-                      </NativeSelectOption>
-                    </NativeSelect>
-                  </div>
-                )}
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                reconcileUsageMode === 'language' && (
-                  <div className='grid gap-3 sm:grid-cols-2'>
-                    <div className='flex flex-col gap-1.5'>
-                      <Label htmlFor='maas-admin-reconcile-prompt-tokens'>
-                        {t('Actual Prompt Tokens')}
-                      </Label>
-                      <Input
-                        id='maas-admin-reconcile-prompt-tokens'
-                        type='number'
-                        min={0}
-                        max={MAX_RECONCILE_TOKENS}
-                        step={1}
-                        value={reconcileActualPromptTokens}
-                        onChange={(event) =>
-                          setReconcileActualPromptTokens(event.target.value)
-                        }
-                        placeholder={t('Optional (0 or higher)')}
-                      />
-                    </div>
-                    <div className='flex flex-col gap-1.5'>
-                      <Label htmlFor='maas-admin-reconcile-completion-tokens'>
-                        {t('Actual Completion Tokens')}
-                      </Label>
-                      <Input
-                        id='maas-admin-reconcile-completion-tokens'
-                        type='number'
-                        min={0}
-                        max={MAX_RECONCILE_TOKENS}
-                        step={1}
-                        value={reconcileActualCompletionTokens}
-                        onChange={(event) =>
-                          setReconcileActualCompletionTokens(event.target.value)
-                        }
-                        placeholder={t('Optional (0 or higher)')}
-                      />
-                    </div>
-                  </div>
-                )}
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                reconcileUsageMode === 'image' && (
-                  <div className='flex flex-col gap-1.5'>
-                    <Label htmlFor='maas-admin-reconcile-image-count'>
-                      {t('Actual Image Count')}
-                    </Label>
-                    <Input
-                      id='maas-admin-reconcile-image-count'
-                      type='number'
-                      min={1}
-                      max={MAX_RECONCILE_IMAGE_COUNT}
-                      step={1}
-                      value={reconcileActualImageCount}
-                      onChange={(event) =>
-                        setReconcileActualImageCount(event.target.value)
-                      }
-                      placeholder={t('Optional (1-10)')}
-                    />
-                  </div>
-                )}
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                reconcileUsageMode === 'audio_speech' && (
-                  <div className='flex flex-col gap-1.5'>
-                    <Label htmlFor='maas-admin-reconcile-characters'>
-                      {t('Actual Characters')}
-                    </Label>
-                    <Input
-                      id='maas-admin-reconcile-characters'
-                      type='number'
-                      min={1}
-                      max={MAX_RECONCILE_CHARACTERS}
-                      step={1}
-                      value={reconcileActualCharacters}
-                      onChange={(event) =>
-                        setReconcileActualCharacters(event.target.value)
-                      }
-                      placeholder={t('Optional (1-100000)')}
-                    />
-                  </div>
-                )}
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                (reconcileUsageMode === 'video' ||
-                  reconcileUsageMode === 'audio_transcribe') && (
-                  <div className='flex flex-col gap-1.5'>
-                    <Label htmlFor='maas-admin-reconcile-duration'>
-                      {t('Actual Duration (Seconds)')}
-                    </Label>
-                    <Input
-                      id='maas-admin-reconcile-duration'
-                      type='number'
-                      min={1}
-                      max={reconcileDurationMax}
-                      step={1}
-                      value={reconcileActualDuration}
-                      onChange={(event) =>
-                        setReconcileActualDuration(event.target.value)
-                      }
-                      placeholder={
-                        reconcileUsageMode === 'video'
-                          ? t('Optional (1-300)')
-                          : t('Optional (1-7200)')
-                      }
-                    />
-                  </div>
-                )}
-
-              {reconcileDecision === 'confirm_succeeded_settle' &&
-                (reconcileUsageMode === 'image' ||
-                  reconcileUsageMode === 'video') && (
-                  <div className='flex flex-col gap-1.5'>
-                    <Label htmlFor='maas-admin-reconcile-output-urls'>
-                      {t('Output URLs (Optional, one per line)')}
-                    </Label>
-                    <Textarea
-                      id='maas-admin-reconcile-output-urls'
-                      className='min-h-[80px] font-mono text-xs'
-                      value={reconcileOutputUrlsText}
-                      onChange={(event) =>
-                        setReconcileOutputUrlsText(event.target.value)
-                      }
-                      placeholder={
-                        'https://example.com/output-1.png\nhttps://example.com/output-2.png'
-                      }
-                      aria-invalid={!reconcileOutputUrlsValid}
-                    />
-                    {!reconcileOutputUrlsValid && (
-                      <p className='text-destructive text-xs'>
-                        {t(
-                          'Each output URL must be a valid http:// or https:// URL.'
-                        )}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-              <div className='flex justify-end gap-2 pt-2'>
-                <Button
-                  type='button'
-                  variant='outline'
-                  onClick={() => setReconcileOpDialogOpen(false)}
-                >
-                  {t('Cancel')}
-                </Button>
-                <Button
-                  type='submit'
-                  disabled={
-                    !canWrite ||
-                    reconcileOutcomeUnknownMutation.isPending ||
-                    !reconcileOpPublicId.trim() ||
-                    !reconcileEvidenceNote.trim() ||
-                    !reconcileActualValid ||
-                    !reconcileOutputUrlsValid
-                  }
-                >
-                  {t('Confirm Reconciliation')}
-                </Button>
-              </div>
-            </form>
-          </Dialog>
-        )
-      })()}
-
-      {/* Seal Monthly Statement Dialog */}
-      {showOperations && (() => {
-        const selectedSealOrg = organizationOptions.find(
-          (org) => org.public_id === sealOrgPublicId.trim()
-        )
-        const selectedSealCurrency = selectedSealOrg?.currency?.trim()
-        return (
-          <Dialog
-            open={sealStatementDialogOpen}
-            onOpenChange={(open) => {
-              setSealStatementDialogOpen(open)
-              if (!open) {
-                setSealOrgPublicId('')
-                setSealPeriodKey('')
-                setSealTimezone('UTC')
-              }
-            }}
-            title={t('Seal Monthly Statement')}
-            description={t(
-              'Generate and seal an immutable monthly billing statement for an organization.'
-            )}
-          >
-            <form
-              className='flex flex-col gap-4'
-              onSubmit={(event) => {
-                event.preventDefault()
-                if (!canWrite) return
-                const trimmedOrg = sealOrgPublicId.trim()
-                const trimmedPeriod = sealPeriodKey.trim()
-                const trimmedTz = sealTimezone.trim() || 'UTC'
-                if (!trimmedOrg || !/^\d{4}-\d{2}$/.test(trimmedPeriod)) {
-                  return
-                }
-                sealStatementMutation.mutate({
-                  orgPublicId: trimmedOrg,
-                  period_key: trimmedPeriod,
-                  business_timezone: trimmedTz,
-                  ...(selectedSealCurrency
-                    ? { currency: selectedSealCurrency }
-                    : {}),
-                })
-              }}
-            >
-              {canRead && (
-                <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='maas-admin-seal-org-picker'>
-                    {t('Organization Picker')}
-                  </Label>
-                  <NativeSelect
-                    id='maas-admin-seal-org-picker'
-                    aria-label={t('Organization Picker')}
-                    className='w-full'
-                    value={
-                      organizationOptions.some(
-                        (org) => org.public_id === sealOrgPublicId
-                      )
-                        ? sealOrgPublicId
-                        : ''
-                    }
-                    onChange={(event) => {
-                      if (event.target.value) {
-                        setSealOrgPublicId(event.target.value)
-                      }
-                    }}
-                  >
-                    <NativeSelectOption value=''>
-                      {organizationsQuery.isLoading
-                        ? t('Loading organizations...')
-                        : t('Select an organization')}
-                    </NativeSelectOption>
-                    {organizationOptions.map((org) => (
-                      <NativeSelectOption
-                        key={org.public_id}
-                        value={org.public_id}
-                      >
-                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                </div>
-              )}
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-seal-org-id'>
-                  {t('Organization Public ID')}
-                </Label>
-                <Input
-                  id='maas-admin-seal-org-id'
-                  value={sealOrgPublicId}
-                  onChange={(event) => setSealOrgPublicId(event.target.value)}
-                  placeholder='org_...'
-                  required
-                />
-                {selectedSealCurrency && (
-                  <div
-                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
-                    data-testid='maas-admin-seal-org-currency'
-                  >
-                    <span>{t('Account Currency')}:</span>
-                    <Badge variant='outline' className='font-mono text-[11px]'>
-                      {selectedSealCurrency}
-                    </Badge>
-                  </div>
-                )}
-              </div>
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-seal-period'>
-                  {t('Period (YYYY-MM)')}
-                </Label>
-                <Input
-                  id='maas-admin-seal-period'
-                  value={sealPeriodKey}
-                  onChange={(event) => setSealPeriodKey(event.target.value)}
-                  placeholder='2026-04'
-                  required
-                />
-              </div>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-seal-timezone'>
-                  {t('Business Timezone')}
-                </Label>
-                <Input
-                  id='maas-admin-seal-timezone'
-                  value={sealTimezone}
-                  onChange={(event) => setSealTimezone(event.target.value)}
-                  placeholder='UTC'
-                  required
-                />
-              </div>
+                ))}
+              </NativeSelect>
             </div>
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-anti-inversion-sale-id'>
+                {t('Sale Price Revision Public ID')}
+              </Label>
+              <Input
+                id='maas-anti-inversion-sale-id'
+                value={saleRevPublicId}
+                onChange={(event) => setSaleRevPublicId(event.target.value)}
+                placeholder='prc_...'
+                required
+              />
+            </div>
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-anti-inversion-cost-select'>
+                {t('Published Cost Price Revision')}
+              </Label>
+              <NativeSelect
+                id='maas-anti-inversion-cost-select'
+                aria-label={t('Published Cost Price Revision')}
+                className='w-full'
+                value={
+                  costRevisionOptions.some(
+                    (r) => r.public_id === costRevPublicId
+                  )
+                    ? costRevPublicId
+                    : ''
+                }
+                onChange={(event) => {
+                  if (event.target.value) {
+                    setCostRevPublicId(event.target.value)
+                  }
+                }}
+              >
+                <NativeSelectOption value=''>
+                  {t('Select a published cost price revision')}
+                </NativeSelectOption>
+                {costRevisionOptions.map((rev) => (
+                  <NativeSelectOption key={rev.public_id} value={rev.public_id}>
+                    {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            </div>
+            <div className='flex flex-col gap-1.5'>
+              <Label htmlFor='maas-anti-inversion-cost-id'>
+                {t('Cost Price Revision Public ID')}
+              </Label>
+              <Input
+                id='maas-anti-inversion-cost-id'
+                value={costRevPublicId}
+                onChange={(event) => setCostRevPublicId(event.target.value)}
+                placeholder='prc_...'
+                required
+              />
+            </div>
+            <label
+              htmlFor='maas-anti-inversion-subsidy'
+              className='inline-flex cursor-pointer items-center gap-2 text-sm'
+            >
+              <Checkbox
+                id='maas-anti-inversion-subsidy'
+                checked={checkSubsidyApproved}
+                onCheckedChange={(checked) =>
+                  setCheckSubsidyApproved(Boolean(checked))
+                }
+              />
+              <span>{t('Simulate with Subsidy Approved')}</span>
+            </label>
+
+            {renderAntiInversionResult()}
+
             <div className='flex justify-end gap-2 pt-2'>
               <Button
                 type='button'
                 variant='outline'
-                onClick={() => setSealStatementDialogOpen(false)}
+                onClick={handleCloseAntiInversionDialog}
               >
-                {t('Cancel')}
+                {t('Close')}
               </Button>
               <Button
                 type='submit'
                 disabled={
-                  !canWrite ||
-                  sealStatementMutation.isPending ||
-                  !sealOrgPublicId.trim() ||
-                  !/^\d{4}-\d{2}$/.test(sealPeriodKey.trim())
+                  antiInversionMutation.isPending ||
+                  !saleRevPublicId.trim() ||
+                  !costRevPublicId.trim()
                 }
               >
-                {t('Confirm Seal')}
+                {t('Run Check')}
               </Button>
             </div>
           </form>
         </Dialog>
-        )
-      })()}
+      )}
+
+      {/* Admin Record Org Deposit Dialog */}
+      {showOperations &&
+        (() => {
+          const selectedDepositOrg = organizationOptions.find(
+            (org) => org.public_id === depositOrgPublicId.trim()
+          )
+          const selectedDepositCurrency = selectedDepositOrg?.currency?.trim()
+          const trimmedProviderEventId = depositProviderEventId.trim()
+          const trimmedProvider = depositProvider.trim()
+          const trimmedProviderOrderId = depositProviderOrderId.trim()
+          const effectiveDepositProvider =
+            trimmedProvider || (trimmedProviderEventId ? 'stripe' : '')
+          const providerRecoveryValid =
+            (!trimmedProviderEventId &&
+              !trimmedProvider &&
+              !trimmedProviderOrderId) ||
+            Boolean(effectiveDepositProvider && trimmedProviderEventId)
+          return (
+            <Dialog
+              open={orgDepositDialogOpen}
+              onOpenChange={(open) => {
+                setOrgDepositDialogOpen(open)
+                if (!open) {
+                  setDepositOrgPublicId('')
+                  setDepositBusinessKey('')
+                  setDepositAmountQuota('')
+                  setDepositChargeRef('')
+                  setDepositProvider('')
+                  setDepositProviderEventId('')
+                  setDepositProviderOrderId('')
+                }
+              }}
+              title={t('Record Org Deposit')}
+              description={t(
+                'Credit quota to an organization billing account using an idempotent business key.'
+              )}
+            >
+              <form
+                className='flex flex-col gap-4'
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (!canWrite) return
+                  const trimmedOrg = depositOrgPublicId.trim()
+                  const trimmedKey = depositBusinessKey.trim()
+                  const parsedAmount = Number.parseInt(
+                    depositAmountQuota.trim(),
+                    10
+                  )
+                  if (
+                    !trimmedOrg ||
+                    !trimmedKey ||
+                    !Number.isFinite(parsedAmount) ||
+                    parsedAmount <= 0 ||
+                    !providerRecoveryValid
+                  ) {
+                    return
+                  }
+                  const trimmedRef = depositChargeRef.trim()
+                  createOrgDepositMutation.mutate({
+                    orgPublicId: trimmedOrg,
+                    business_key: trimmedKey,
+                    amount_quota: parsedAmount,
+                    ...(selectedDepositCurrency
+                      ? { currency: selectedDepositCurrency }
+                      : {}),
+                    ...(trimmedRef ? { charge_ref: trimmedRef } : {}),
+                    ...(trimmedProviderEventId
+                      ? {
+                          provider: effectiveDepositProvider,
+                          provider_event_id: trimmedProviderEventId,
+                          ...(trimmedProviderOrderId
+                            ? { provider_order_id: trimmedProviderOrderId }
+                            : {}),
+                        }
+                      : {}),
+                  })
+                }}
+              >
+                {canRead && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-deposit-org-picker'>
+                      {t('Organization Picker')}
+                    </Label>
+                    <NativeSelect
+                      id='maas-admin-deposit-org-picker'
+                      aria-label={t('Organization Picker')}
+                      className='w-full'
+                      value={
+                        organizationOptions.some(
+                          (org) => org.public_id === depositOrgPublicId
+                        )
+                          ? depositOrgPublicId
+                          : ''
+                      }
+                      onChange={(event) => {
+                        if (event.target.value) {
+                          setDepositOrgPublicId(event.target.value)
+                        }
+                      }}
+                    >
+                      <NativeSelectOption value=''>
+                        {organizationsQuery.isLoading
+                          ? t('Loading organizations...')
+                          : t('Select an organization')}
+                      </NativeSelectOption>
+                      {organizationOptions.map((org) => (
+                        <NativeSelectOption
+                          key={org.public_id}
+                          value={org.public_id}
+                        >
+                          {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </div>
+                )}
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-org-id'>
+                    {t('Organization Public ID')}
+                  </Label>
+                  <Input
+                    id='maas-admin-deposit-org-id'
+                    value={depositOrgPublicId}
+                    onChange={(event) =>
+                      setDepositOrgPublicId(event.target.value)
+                    }
+                    placeholder='org_...'
+                    required
+                  />
+                  {selectedDepositCurrency && (
+                    <div
+                      className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                      data-testid='maas-admin-deposit-org-currency'
+                    >
+                      <span>{t('Account Currency')}:</span>
+                      <Badge
+                        variant='outline'
+                        className='font-mono text-[11px]'
+                      >
+                        {selectedDepositCurrency}
+                      </Badge>
+                    </div>
+                  )}
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-business-key'>
+                    {t('Business Key')}
+                  </Label>
+                  <Input
+                    id='maas-admin-deposit-business-key'
+                    value={depositBusinessKey}
+                    onChange={(event) =>
+                      setDepositBusinessKey(event.target.value)
+                    }
+                    required
+                  />
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-amount'>
+                    {t('Amount (Quota)')}
+                  </Label>
+                  <Input
+                    id='maas-admin-deposit-amount'
+                    type='number'
+                    min={1}
+                    step={1}
+                    value={depositAmountQuota}
+                    onChange={(event) =>
+                      setDepositAmountQuota(event.target.value)
+                    }
+                    placeholder='500000'
+                    required
+                  />
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-charge-ref'>
+                    {t('Charge Reference (Optional)')}
+                  </Label>
+                  <Input
+                    id='maas-admin-deposit-charge-ref'
+                    value={depositChargeRef}
+                    onChange={(event) =>
+                      setDepositChargeRef(event.target.value)
+                    }
+                    placeholder={t('e.g. inv_2026_001')}
+                  />
+                </div>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-deposit-provider'>
+                      {t('Payment Provider (Optional)')}
+                    </Label>
+                    <Input
+                      id='maas-admin-deposit-provider'
+                      value={depositProvider}
+                      onChange={(event) =>
+                        setDepositProvider(event.target.value)
+                      }
+                      placeholder='stripe'
+                    />
+                  </div>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-deposit-provider-event-id'>
+                      {t('Provider Event ID (Optional)')}
+                    </Label>
+                    <Input
+                      id='maas-admin-deposit-provider-event-id'
+                      value={depositProviderEventId}
+                      onChange={(event) =>
+                        setDepositProviderEventId(event.target.value)
+                      }
+                      placeholder='evt_...'
+                    />
+                  </div>
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-deposit-provider-order-id'>
+                    {t('Provider Order ID (Optional)')}
+                  </Label>
+                  <Input
+                    id='maas-admin-deposit-provider-order-id'
+                    value={depositProviderOrderId}
+                    onChange={(event) =>
+                      setDepositProviderOrderId(event.target.value)
+                    }
+                    placeholder='cs_... / pi_...'
+                  />
+                </div>
+                {!providerRecoveryValid && (
+                  <p className='text-destructive text-xs'>
+                    {t(
+                      'Provider Event ID is required when specifying payment provider recovery details.'
+                    )}
+                  </p>
+                )}
+                <div className='flex justify-end gap-2 pt-2'>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    onClick={() => setOrgDepositDialogOpen(false)}
+                  >
+                    {t('Cancel')}
+                  </Button>
+                  <Button
+                    type='submit'
+                    disabled={
+                      createOrgDepositMutation.isPending ||
+                      !depositOrgPublicId.trim() ||
+                      !depositBusinessKey.trim() ||
+                      !providerRecoveryValid ||
+                      !(
+                        Number.isFinite(
+                          Number.parseInt(depositAmountQuota.trim(), 10)
+                        ) && Number.parseInt(depositAmountQuota.trim(), 10) > 0
+                      )
+                    }
+                  >
+                    {t('Confirm Deposit')}
+                  </Button>
+                </div>
+              </form>
+            </Dialog>
+          )
+        })()}
+
+      {/* Reconcile Outcome-Unknown Operation Dialog */}
+      {showOperations &&
+        (() => {
+          const effectiveReconcileOpType =
+            reconcileOpType || reconcileManualModality
+          const reconcileUsageMode = resolveReconcileUsageMode(
+            effectiveReconcileOpType
+          )
+          const reconcileDurationMax =
+            reconcileUsageMode === 'video'
+              ? MAX_RECONCILE_VIDEO_DURATION_SECONDS
+              : MAX_RECONCILE_DURATION_SECONDS
+
+          let reconcileActualValid = true
+          let parsedDuration: number | undefined
+          let parsedImageCount: number | undefined
+          let parsedCharacters: number | undefined
+          let parsedPromptTokens: number | undefined
+          let parsedCompletionTokens: number | undefined
+
+          if (reconcileDecision === 'confirm_succeeded_settle') {
+            if (reconcileUsageMode === 'language') {
+              const promptRes = parseOptionalBoundedInteger(
+                reconcileActualPromptTokens,
+                0,
+                MAX_RECONCILE_TOKENS
+              )
+              const completionRes = parseOptionalBoundedInteger(
+                reconcileActualCompletionTokens,
+                0,
+                MAX_RECONCILE_TOKENS
+              )
+              reconcileActualValid = promptRes.valid && completionRes.valid
+              parsedPromptTokens = promptRes.value
+              parsedCompletionTokens = completionRes.value
+            } else if (reconcileUsageMode === 'image') {
+              const res = parseOptionalBoundedInteger(
+                reconcileActualImageCount,
+                1,
+                MAX_RECONCILE_IMAGE_COUNT
+              )
+              reconcileActualValid = res.valid
+              parsedImageCount = res.value
+            } else if (reconcileUsageMode === 'audio_speech') {
+              const res = parseOptionalBoundedInteger(
+                reconcileActualCharacters,
+                1,
+                MAX_RECONCILE_CHARACTERS
+              )
+              reconcileActualValid = res.valid
+              parsedCharacters = res.value
+            } else {
+              const res = parseOptionalBoundedInteger(
+                reconcileActualDuration,
+                1,
+                reconcileDurationMax
+              )
+              reconcileActualValid = res.valid
+              parsedDuration = res.value
+            }
+          }
+
+          let reconcileOutputUrlsValid = true
+          let parsedOutputUrlsList: string[] = []
+          if (
+            reconcileDecision === 'confirm_succeeded_settle' &&
+            (reconcileUsageMode === 'image' || reconcileUsageMode === 'video')
+          ) {
+            parsedOutputUrlsList = reconcileOutputUrlsText
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0)
+            reconcileOutputUrlsValid = parsedOutputUrlsList.every((rawUrl) => {
+              try {
+                const parsed = new URL(rawUrl)
+                return (
+                  (parsed.protocol === 'http:' ||
+                    parsed.protocol === 'https:') &&
+                  parsed.hostname.length > 0
+                )
+              } catch {
+                return false
+              }
+            })
+          }
+
+          return (
+            <Dialog
+              open={reconcileOpDialogOpen}
+              onOpenChange={(open) => {
+                setReconcileOpDialogOpen(open)
+                if (!open) {
+                  setReconcileOpPublicId('')
+                  setReconcileOpType('')
+                  setReconcileManualModality('audio.transcribe')
+                  setReconcileDecision('confirm_failed_release')
+                  setReconcileEvidenceNote('')
+                  setReconcileActualDuration('')
+                  setReconcileActualImageCount('')
+                  setReconcileActualCharacters('')
+                  setReconcileActualPromptTokens('')
+                  setReconcileActualCompletionTokens('')
+                  setReconcileOutputUrlsText('')
+                }
+              }}
+              title={t('Reconcile Outcome-Unknown Operation')}
+              description={t(
+                'Manually resolve an outcome-unknown job after verifying upstream execution, releasing or settling reserved funds with Step-Up MFA.'
+              )}
+            >
+              <form
+                className='flex flex-col gap-4'
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (!canWrite) return
+                  const trimmedOpId = reconcileOpPublicId.trim()
+                  const trimmedNote = reconcileEvidenceNote.trim()
+                  if (
+                    !trimmedOpId ||
+                    !trimmedNote ||
+                    !reconcileActualValid ||
+                    !reconcileOutputUrlsValid
+                  ) {
+                    return
+                  }
+                  const parsedOutputUrls = parsedOutputUrlsList
+                  reconcileOutcomeUnknownMutation.mutate({
+                    operationPublicId: trimmedOpId,
+                    decision: reconcileDecision,
+                    evidence_note: trimmedNote,
+                    ...(parsedDuration !== undefined
+                      ? { actual_duration_seconds: parsedDuration }
+                      : {}),
+                    ...(parsedImageCount !== undefined
+                      ? { actual_image_count: parsedImageCount }
+                      : {}),
+                    ...(parsedCharacters !== undefined
+                      ? { actual_characters: parsedCharacters }
+                      : {}),
+                    ...(parsedPromptTokens !== undefined
+                      ? { actual_prompt_tokens: parsedPromptTokens }
+                      : {}),
+                    ...(parsedCompletionTokens !== undefined
+                      ? { actual_completion_tokens: parsedCompletionTokens }
+                      : {}),
+                    ...(parsedOutputUrls.length > 0
+                      ? { output_urls: parsedOutputUrls }
+                      : {}),
+                  })
+                }}
+              >
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-reconcile-op-id'>
+                    {t('Operation Public ID')}
+                  </Label>
+                  <Input
+                    id='maas-admin-reconcile-op-id'
+                    value={reconcileOpPublicId}
+                    onChange={(event) => {
+                      const nextId = event.target.value
+                      setReconcileOpPublicId(nextId)
+                      const matchedOp = (
+                        outcomeUnknownOpsQuery.data?.items ?? []
+                      ).find((item) => item.public_id === nextId.trim())
+                      setReconcileOpType(matchedOp?.operation ?? '')
+                    }}
+                    placeholder='op_...'
+                    required
+                  />
+                </div>
+
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-reconcile-decision'>
+                    {t('Decision')}
+                  </Label>
+                  <NativeSelect
+                    id='maas-admin-reconcile-decision'
+                    aria-label={t('Decision')}
+                    className='w-full'
+                    value={reconcileDecision}
+                    onChange={(event) =>
+                      setReconcileDecision(
+                        event.target.value as OutcomeUnknownReconcileDecision
+                      )
+                    }
+                  >
+                    <NativeSelectOption value='confirm_failed_release'>
+                      {t('Confirm Failed (Release Funds)')}
+                    </NativeSelectOption>
+                    <NativeSelectOption value='confirm_succeeded_settle'>
+                      {t('Confirm Succeeded (Settle Funds)')}
+                    </NativeSelectOption>
+                  </NativeSelect>
+                </div>
+
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-reconcile-evidence'>
+                    {t('Evidence Note')}
+                  </Label>
+                  <Textarea
+                    id='maas-admin-reconcile-evidence'
+                    className='min-h-[80px]'
+                    value={reconcileEvidenceNote}
+                    onChange={(event) =>
+                      setReconcileEvidenceNote(event.target.value)
+                    }
+                    placeholder={t(
+                      'Describe upstream verification evidence...'
+                    )}
+                    required
+                  />
+                </div>
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  reconcileOpType === '' && (
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-modality'>
+                        {t('Operation Modality')}
+                      </Label>
+                      <NativeSelect
+                        id='maas-admin-reconcile-modality'
+                        aria-label={t('Operation Modality')}
+                        className='w-full'
+                        value={reconcileManualModality}
+                        onChange={(event) => {
+                          setReconcileManualModality(
+                            event.target.value as ManualReconcileModality
+                          )
+                          setReconcileActualDuration('')
+                          setReconcileActualImageCount('')
+                          setReconcileActualCharacters('')
+                          setReconcileActualPromptTokens('')
+                          setReconcileActualCompletionTokens('')
+                          setReconcileOutputUrlsText('')
+                        }}
+                      >
+                        <NativeSelectOption value='chat'>
+                          {`${t('Chat')} (chat)`}
+                        </NativeSelectOption>
+                        <NativeSelectOption value='responses'>
+                          {`${t('Responses')} (responses)`}
+                        </NativeSelectOption>
+                        <NativeSelectOption value='audio.transcribe'>
+                          {`${t('Audio Transcription')} (audio.transcribe)`}
+                        </NativeSelectOption>
+                        <NativeSelectOption value='video.generate'>
+                          {`${t('Video Generation')} (video.generate)`}
+                        </NativeSelectOption>
+                        <NativeSelectOption value='image.generate'>
+                          {`${t('Image Generation')} (image.generate)`}
+                        </NativeSelectOption>
+                        <NativeSelectOption value='audio.synthesize'>
+                          {`${t('Audio Synthesis')} (audio.synthesize)`}
+                        </NativeSelectOption>
+                      </NativeSelect>
+                    </div>
+                  )}
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  reconcileUsageMode === 'language' && (
+                    <div className='grid gap-3 sm:grid-cols-2'>
+                      <div className='flex flex-col gap-1.5'>
+                        <Label htmlFor='maas-admin-reconcile-prompt-tokens'>
+                          {t('Actual Prompt Tokens')}
+                        </Label>
+                        <Input
+                          id='maas-admin-reconcile-prompt-tokens'
+                          type='number'
+                          min={0}
+                          max={MAX_RECONCILE_TOKENS}
+                          step={1}
+                          value={reconcileActualPromptTokens}
+                          onChange={(event) =>
+                            setReconcileActualPromptTokens(event.target.value)
+                          }
+                          placeholder={t('Optional (0 or higher)')}
+                        />
+                      </div>
+                      <div className='flex flex-col gap-1.5'>
+                        <Label htmlFor='maas-admin-reconcile-completion-tokens'>
+                          {t('Actual Completion Tokens')}
+                        </Label>
+                        <Input
+                          id='maas-admin-reconcile-completion-tokens'
+                          type='number'
+                          min={0}
+                          max={MAX_RECONCILE_TOKENS}
+                          step={1}
+                          value={reconcileActualCompletionTokens}
+                          onChange={(event) =>
+                            setReconcileActualCompletionTokens(
+                              event.target.value
+                            )
+                          }
+                          placeholder={t('Optional (0 or higher)')}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  reconcileUsageMode === 'image' && (
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-image-count'>
+                        {t('Actual Image Count')}
+                      </Label>
+                      <Input
+                        id='maas-admin-reconcile-image-count'
+                        type='number'
+                        min={1}
+                        max={MAX_RECONCILE_IMAGE_COUNT}
+                        step={1}
+                        value={reconcileActualImageCount}
+                        onChange={(event) =>
+                          setReconcileActualImageCount(event.target.value)
+                        }
+                        placeholder={t('Optional (1-10)')}
+                      />
+                    </div>
+                  )}
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  reconcileUsageMode === 'audio_speech' && (
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-characters'>
+                        {t('Actual Characters')}
+                      </Label>
+                      <Input
+                        id='maas-admin-reconcile-characters'
+                        type='number'
+                        min={1}
+                        max={MAX_RECONCILE_CHARACTERS}
+                        step={1}
+                        value={reconcileActualCharacters}
+                        onChange={(event) =>
+                          setReconcileActualCharacters(event.target.value)
+                        }
+                        placeholder={t('Optional (1-100000)')}
+                      />
+                    </div>
+                  )}
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  (reconcileUsageMode === 'video' ||
+                    reconcileUsageMode === 'audio_transcribe') && (
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-duration'>
+                        {t('Actual Duration (Seconds)')}
+                      </Label>
+                      <Input
+                        id='maas-admin-reconcile-duration'
+                        type='number'
+                        min={1}
+                        max={reconcileDurationMax}
+                        step={1}
+                        value={reconcileActualDuration}
+                        onChange={(event) =>
+                          setReconcileActualDuration(event.target.value)
+                        }
+                        placeholder={
+                          reconcileUsageMode === 'video'
+                            ? t('Optional (1-300)')
+                            : t('Optional (1-7200)')
+                        }
+                      />
+                    </div>
+                  )}
+
+                {reconcileDecision === 'confirm_succeeded_settle' &&
+                  (reconcileUsageMode === 'image' ||
+                    reconcileUsageMode === 'video') && (
+                    <div className='flex flex-col gap-1.5'>
+                      <Label htmlFor='maas-admin-reconcile-output-urls'>
+                        {t('Output URLs (Optional, one per line)')}
+                      </Label>
+                      <Textarea
+                        id='maas-admin-reconcile-output-urls'
+                        className='min-h-[80px] font-mono text-xs'
+                        value={reconcileOutputUrlsText}
+                        onChange={(event) =>
+                          setReconcileOutputUrlsText(event.target.value)
+                        }
+                        placeholder={
+                          'https://example.com/output-1.png\nhttps://example.com/output-2.png'
+                        }
+                        aria-invalid={!reconcileOutputUrlsValid}
+                      />
+                      {!reconcileOutputUrlsValid && (
+                        <p className='text-destructive text-xs'>
+                          {t(
+                            'Each output URL must be a valid http:// or https:// URL.'
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                <div className='flex justify-end gap-2 pt-2'>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    onClick={() => setReconcileOpDialogOpen(false)}
+                  >
+                    {t('Cancel')}
+                  </Button>
+                  <Button
+                    type='submit'
+                    disabled={
+                      !canWrite ||
+                      reconcileOutcomeUnknownMutation.isPending ||
+                      !reconcileOpPublicId.trim() ||
+                      !reconcileEvidenceNote.trim() ||
+                      !reconcileActualValid ||
+                      !reconcileOutputUrlsValid
+                    }
+                  >
+                    {t('Confirm Reconciliation')}
+                  </Button>
+                </div>
+              </form>
+            </Dialog>
+          )
+        })()}
+
+      {/* Seal Monthly Statement Dialog */}
+      {showOperations &&
+        (() => {
+          const selectedSealOrg = organizationOptions.find(
+            (org) => org.public_id === sealOrgPublicId.trim()
+          )
+          const selectedSealCurrency = selectedSealOrg?.currency?.trim()
+          return (
+            <Dialog
+              open={sealStatementDialogOpen}
+              onOpenChange={(open) => {
+                setSealStatementDialogOpen(open)
+                if (!open) {
+                  setSealOrgPublicId('')
+                  setSealPeriodKey('')
+                  setSealTimezone('UTC')
+                }
+              }}
+              title={t('Seal Monthly Statement')}
+              description={t(
+                'Generate and seal an immutable monthly billing statement for an organization.'
+              )}
+            >
+              <form
+                className='flex flex-col gap-4'
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (!canWrite) return
+                  const trimmedOrg = sealOrgPublicId.trim()
+                  const trimmedPeriod = sealPeriodKey.trim()
+                  const trimmedTz = sealTimezone.trim() || 'UTC'
+                  if (!trimmedOrg || !/^\d{4}-\d{2}$/.test(trimmedPeriod)) {
+                    return
+                  }
+                  sealStatementMutation.mutate({
+                    orgPublicId: trimmedOrg,
+                    period_key: trimmedPeriod,
+                    business_timezone: trimmedTz,
+                    ...(selectedSealCurrency
+                      ? { currency: selectedSealCurrency }
+                      : {}),
+                  })
+                }}
+              >
+                {canRead && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-seal-org-picker'>
+                      {t('Organization Picker')}
+                    </Label>
+                    <NativeSelect
+                      id='maas-admin-seal-org-picker'
+                      aria-label={t('Organization Picker')}
+                      className='w-full'
+                      value={
+                        organizationOptions.some(
+                          (org) => org.public_id === sealOrgPublicId
+                        )
+                          ? sealOrgPublicId
+                          : ''
+                      }
+                      onChange={(event) => {
+                        if (event.target.value) {
+                          setSealOrgPublicId(event.target.value)
+                        }
+                      }}
+                    >
+                      <NativeSelectOption value=''>
+                        {organizationsQuery.isLoading
+                          ? t('Loading organizations...')
+                          : t('Select an organization')}
+                      </NativeSelectOption>
+                      {organizationOptions.map((org) => (
+                        <NativeSelectOption
+                          key={org.public_id}
+                          value={org.public_id}
+                        >
+                          {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </div>
+                )}
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-seal-org-id'>
+                    {t('Organization Public ID')}
+                  </Label>
+                  <Input
+                    id='maas-admin-seal-org-id'
+                    value={sealOrgPublicId}
+                    onChange={(event) => setSealOrgPublicId(event.target.value)}
+                    placeholder='org_...'
+                    required
+                  />
+                  {selectedSealCurrency && (
+                    <div
+                      className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                      data-testid='maas-admin-seal-org-currency'
+                    >
+                      <span>{t('Account Currency')}:</span>
+                      <Badge
+                        variant='outline'
+                        className='font-mono text-[11px]'
+                      >
+                        {selectedSealCurrency}
+                      </Badge>
+                    </div>
+                  )}
+                </div>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-seal-period'>
+                      {t('Period (YYYY-MM)')}
+                    </Label>
+                    <Input
+                      id='maas-admin-seal-period'
+                      value={sealPeriodKey}
+                      onChange={(event) => setSealPeriodKey(event.target.value)}
+                      placeholder='2026-04'
+                      required
+                    />
+                  </div>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-seal-timezone'>
+                      {t('Business Timezone')}
+                    </Label>
+                    <Input
+                      id='maas-admin-seal-timezone'
+                      value={sealTimezone}
+                      onChange={(event) => setSealTimezone(event.target.value)}
+                      placeholder='UTC'
+                      required
+                    />
+                  </div>
+                </div>
+                <div className='flex justify-end gap-2 pt-2'>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    onClick={() => setSealStatementDialogOpen(false)}
+                  >
+                    {t('Cancel')}
+                  </Button>
+                  <Button
+                    type='submit'
+                    disabled={
+                      !canWrite ||
+                      sealStatementMutation.isPending ||
+                      !sealOrgPublicId.trim() ||
+                      !/^\d{4}-\d{2}$/.test(sealPeriodKey.trim())
+                    }
+                  >
+                    {t('Confirm Seal')}
+                  </Button>
+                </div>
+              </form>
+            </Dialog>
+          )
+        })()}
 
       {/* Import Vendor Batch JSON Dialog */}
       {showOperations && (
@@ -4293,9 +4345,12 @@ export function MaaSAdminPricingWatchdogPanel(
           title={t('Vendor Batch Items')}
           description={
             inspectBatchPublicId
-              ? t('Inspect and approve or reject variance items for batch {{id}}.', {
-                  id: inspectBatchPublicId,
-                })
+              ? t(
+                  'Inspect and approve or reject variance items for batch {{id}}.',
+                  {
+                    id: inspectBatchPublicId,
+                  }
+                )
               : undefined
           }
           contentClassName='sm:max-w-4xl'
@@ -4305,252 +4360,256 @@ export function MaaSAdminPricingWatchdogPanel(
       )}
 
       {/* Migrate Legacy Balance Dialog */}
-      {showOperations && (() => {
-        const selectedMigrateOrg = organizationOptions.find(
-          (org) => org.public_id === migrateOrgPublicId.trim()
-        )
-        const selectedMigrateCurrency = selectedMigrateOrg?.currency?.trim()
-        return (
-          <Dialog
-            open={migrateBalanceDialogOpen}
-            onOpenChange={(open) => {
-              setMigrateBalanceDialogOpen(open)
-              if (!open) {
-                setMigrateOrgPublicId('')
-                setMigrateLegacyUserId('')
-                setMigrateAmountQuota('')
-                setMigrateFundingSource('legacy_paid')
-                setMigrateResponsibleParty('')
-                setMigrateReferenceNote('')
-              }
-            }}
-            title={t('Migrate Legacy Balance')}
-            description={t(
-              'Transfer an idempotent opening balance from a legacy user account into a MaaS organization.'
-            )}
-          >
-            <form
-              className='flex flex-col gap-4'
-              onSubmit={(event) => {
-                event.preventDefault()
-                if (!canWrite) return
-                const trimmedOrg = migrateOrgPublicId.trim()
-                const parsedLegacyUserId = Number.parseInt(
-                  migrateLegacyUserId.trim(),
-                  10
-                )
-                const parsedAmount = Number.parseInt(
-                  migrateAmountQuota.trim(),
-                  10
-                )
-                const trimmedParty = migrateResponsibleParty.trim()
-                const trimmedNote = migrateReferenceNote.trim()
-                if (
-                  !trimmedOrg ||
-                  !Number.isInteger(parsedLegacyUserId) ||
-                  parsedLegacyUserId <= 0 ||
-                  !Number.isInteger(parsedAmount) ||
-                  parsedAmount <= 0 ||
-                  !trimmedParty
-                ) {
-                  return
+      {showOperations &&
+        (() => {
+          const selectedMigrateOrg = organizationOptions.find(
+            (org) => org.public_id === migrateOrgPublicId.trim()
+          )
+          const selectedMigrateCurrency = selectedMigrateOrg?.currency?.trim()
+          return (
+            <Dialog
+              open={migrateBalanceDialogOpen}
+              onOpenChange={(open) => {
+                setMigrateBalanceDialogOpen(open)
+                if (!open) {
+                  setMigrateOrgPublicId('')
+                  setMigrateLegacyUserId('')
+                  setMigrateAmountQuota('')
+                  setMigrateFundingSource('legacy_paid')
+                  setMigrateResponsibleParty('')
+                  setMigrateReferenceNote('')
                 }
-                migrateLegacyBalanceMutation.mutate({
-                  orgPublicId: trimmedOrg,
-                  legacy_user_id: parsedLegacyUserId,
-                  amount_quota: parsedAmount,
-                  ...(selectedMigrateCurrency
-                    ? { currency: selectedMigrateCurrency }
-                    : {}),
-                  funding_source: migrateFundingSource,
-                  responsible_party: trimmedParty,
-                  ...(trimmedNote ? { reference_note: trimmedNote } : {}),
-                })
               }}
-            >
-              {canRead && (
-                <div className='flex flex-col gap-1.5'>
-                  <Label htmlFor='maas-admin-migrate-org-picker'>
-                    {t('Organization Picker')}
-                  </Label>
-                  <NativeSelect
-                    id='maas-admin-migrate-org-picker'
-                    aria-label={t('Organization Picker')}
-                    className='w-full'
-                    value={
-                      organizationOptions.some(
-                        (org) => org.public_id === migrateOrgPublicId
-                      )
-                        ? migrateOrgPublicId
-                        : ''
-                    }
-                    onChange={(event) => {
-                      if (event.target.value) {
-                        setMigrateOrgPublicId(event.target.value)
-                      }
-                    }}
-                  >
-                    <NativeSelectOption value=''>
-                      {organizationsQuery.isLoading
-                        ? t('Loading organizations...')
-                        : t('Select an organization')}
-                    </NativeSelectOption>
-                    {organizationOptions.map((org) => (
-                      <NativeSelectOption
-                        key={org.public_id}
-                        value={org.public_id}
-                      >
-                        {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
-                      </NativeSelectOption>
-                    ))}
-                  </NativeSelect>
-                </div>
+              title={t('Migrate Legacy Balance')}
+              description={t(
+                'Transfer an idempotent opening balance from a legacy user account into a MaaS organization.'
               )}
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-org-id'>
-                  {t('Organization Public ID')}
-                </Label>
-                <Input
-                  id='maas-admin-migrate-org-id'
-                  value={migrateOrgPublicId}
-                  onChange={(event) =>
-                    setMigrateOrgPublicId(event.target.value)
+            >
+              <form
+                className='flex flex-col gap-4'
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  if (!canWrite) return
+                  const trimmedOrg = migrateOrgPublicId.trim()
+                  const parsedLegacyUserId = Number.parseInt(
+                    migrateLegacyUserId.trim(),
+                    10
+                  )
+                  const parsedAmount = Number.parseInt(
+                    migrateAmountQuota.trim(),
+                    10
+                  )
+                  const trimmedParty = migrateResponsibleParty.trim()
+                  const trimmedNote = migrateReferenceNote.trim()
+                  if (
+                    !trimmedOrg ||
+                    !Number.isInteger(parsedLegacyUserId) ||
+                    parsedLegacyUserId <= 0 ||
+                    !Number.isInteger(parsedAmount) ||
+                    parsedAmount <= 0 ||
+                    !trimmedParty
+                  ) {
+                    return
                   }
-                  placeholder='org_...'
-                  required
-                />
-                {selectedMigrateCurrency && (
-                  <div
-                    className='text-muted-foreground flex items-center gap-1.5 text-xs'
-                    data-testid='maas-admin-migrate-org-currency'
-                  >
-                    <span>{t('Account Currency')}:</span>
-                    <Badge variant='outline' className='font-mono text-[11px]'>
-                      {selectedMigrateCurrency}
-                    </Badge>
+                  migrateLegacyBalanceMutation.mutate({
+                    orgPublicId: trimmedOrg,
+                    legacy_user_id: parsedLegacyUserId,
+                    amount_quota: parsedAmount,
+                    ...(selectedMigrateCurrency
+                      ? { currency: selectedMigrateCurrency }
+                      : {}),
+                    funding_source: migrateFundingSource,
+                    responsible_party: trimmedParty,
+                    ...(trimmedNote ? { reference_note: trimmedNote } : {}),
+                  })
+                }}
+              >
+                {canRead && (
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-migrate-org-picker'>
+                      {t('Organization Picker')}
+                    </Label>
+                    <NativeSelect
+                      id='maas-admin-migrate-org-picker'
+                      aria-label={t('Organization Picker')}
+                      className='w-full'
+                      value={
+                        organizationOptions.some(
+                          (org) => org.public_id === migrateOrgPublicId
+                        )
+                          ? migrateOrgPublicId
+                          : ''
+                      }
+                      onChange={(event) => {
+                        if (event.target.value) {
+                          setMigrateOrgPublicId(event.target.value)
+                        }
+                      }}
+                    >
+                      <NativeSelectOption value=''>
+                        {organizationsQuery.isLoading
+                          ? t('Loading organizations...')
+                          : t('Select an organization')}
+                      </NativeSelectOption>
+                      {organizationOptions.map((org) => (
+                        <NativeSelectOption
+                          key={org.public_id}
+                          value={org.public_id}
+                        >
+                          {`${org.name} (${org.public_id})${org.currency ? ` · ${org.currency}` : ''}`}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
                   </div>
                 )}
-              </div>
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-legacy-user-id'>
-                  {t('Legacy User ID')}
-                </Label>
-                <Input
-                  id='maas-admin-migrate-legacy-user-id'
-                  type='number'
-                  min={1}
-                  step={1}
-                  value={migrateLegacyUserId}
-                  onChange={(event) =>
-                    setMigrateLegacyUserId(event.target.value)
-                  }
-                  placeholder='1001'
-                  required
-                />
-              </div>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-amount'>
-                  {t('Amount (Quota)')}
-                </Label>
-                <Input
-                  id='maas-admin-migrate-amount'
-                  type='number'
-                  min={1}
-                  step={1}
-                  value={migrateAmountQuota}
-                  onChange={(event) =>
-                    setMigrateAmountQuota(event.target.value)
-                  }
-                  placeholder='500000'
-                  required
-                />
-              </div>
-            </div>
-            <div className='grid gap-3 sm:grid-cols-2'>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-funding-source'>
-                  {t('Funding Source')}
-                </Label>
-                <NativeSelect
-                  id='maas-admin-migrate-funding-source'
-                  aria-label={t('Funding Source')}
-                  className='w-full'
-                  value={migrateFundingSource}
-                  onChange={(event) =>
-                    setMigrateFundingSource(
-                      event.target.value as LegacyFundingSource
-                    )
-                  }
-                >
-                  <NativeSelectOption value='legacy_paid'>
-                    {t('Legacy Paid')}
-                  </NativeSelectOption>
-                  <NativeSelectOption value='legacy_grant'>
-                    {t('Legacy Grant')}
-                  </NativeSelectOption>
-                </NativeSelect>
-              </div>
-              <div className='flex flex-col gap-1.5'>
-                <Label htmlFor='maas-admin-migrate-responsible-party'>
-                  {t('Responsible Party')}
-                </Label>
-                <Input
-                  id='maas-admin-migrate-responsible-party'
-                  value={migrateResponsibleParty}
-                  onChange={(event) =>
-                    setMigrateResponsibleParty(event.target.value)
-                  }
-                  placeholder={t('e.g. finance-ops')}
-                  required
-                />
-              </div>
-            </div>
-            <div className='flex flex-col gap-1.5'>
-              <Label htmlFor='maas-admin-migrate-reference-note'>
-                {t('Reference Note (Optional)')}
-              </Label>
-              <Input
-                id='maas-admin-migrate-reference-note'
-                value={migrateReferenceNote}
-                onChange={(event) =>
-                  setMigrateReferenceNote(event.target.value)
-                }
-                placeholder={t('e.g. Migration ticket #402')}
-              />
-            </div>
-            <div className='flex justify-end gap-2 pt-2'>
-              <Button
-                type='button'
-                variant='outline'
-                onClick={() => setMigrateBalanceDialogOpen(false)}
-              >
-                {t('Cancel')}
-              </Button>
-              <Button
-                type='submit'
-                disabled={
-                  !canWrite ||
-                  migrateLegacyBalanceMutation.isPending ||
-                  !migrateOrgPublicId.trim() ||
-                  !(
-                    Number.isInteger(Number(migrateLegacyUserId.trim())) &&
-                    Number(migrateLegacyUserId.trim()) > 0
-                  ) ||
-                  !(
-                    Number.isInteger(Number(migrateAmountQuota.trim())) &&
-                    Number(migrateAmountQuota.trim()) > 0
-                  ) ||
-                  !migrateResponsibleParty.trim()
-                }
-              >
-                {t('Confirm Migration')}
-              </Button>
-            </div>
-          </form>
-        </Dialog>
-        )
-      })()}
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-migrate-org-id'>
+                    {t('Organization Public ID')}
+                  </Label>
+                  <Input
+                    id='maas-admin-migrate-org-id'
+                    value={migrateOrgPublicId}
+                    onChange={(event) =>
+                      setMigrateOrgPublicId(event.target.value)
+                    }
+                    placeholder='org_...'
+                    required
+                  />
+                  {selectedMigrateCurrency && (
+                    <div
+                      className='text-muted-foreground flex items-center gap-1.5 text-xs'
+                      data-testid='maas-admin-migrate-org-currency'
+                    >
+                      <span>{t('Account Currency')}:</span>
+                      <Badge
+                        variant='outline'
+                        className='font-mono text-[11px]'
+                      >
+                        {selectedMigrateCurrency}
+                      </Badge>
+                    </div>
+                  )}
+                </div>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-migrate-legacy-user-id'>
+                      {t('Legacy User ID')}
+                    </Label>
+                    <Input
+                      id='maas-admin-migrate-legacy-user-id'
+                      type='number'
+                      min={1}
+                      step={1}
+                      value={migrateLegacyUserId}
+                      onChange={(event) =>
+                        setMigrateLegacyUserId(event.target.value)
+                      }
+                      placeholder='1001'
+                      required
+                    />
+                  </div>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-migrate-amount'>
+                      {t('Amount (Quota)')}
+                    </Label>
+                    <Input
+                      id='maas-admin-migrate-amount'
+                      type='number'
+                      min={1}
+                      step={1}
+                      value={migrateAmountQuota}
+                      onChange={(event) =>
+                        setMigrateAmountQuota(event.target.value)
+                      }
+                      placeholder='500000'
+                      required
+                    />
+                  </div>
+                </div>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-migrate-funding-source'>
+                      {t('Funding Source')}
+                    </Label>
+                    <NativeSelect
+                      id='maas-admin-migrate-funding-source'
+                      aria-label={t('Funding Source')}
+                      className='w-full'
+                      value={migrateFundingSource}
+                      onChange={(event) =>
+                        setMigrateFundingSource(
+                          event.target.value as LegacyFundingSource
+                        )
+                      }
+                    >
+                      <NativeSelectOption value='legacy_paid'>
+                        {t('Legacy Paid')}
+                      </NativeSelectOption>
+                      <NativeSelectOption value='legacy_grant'>
+                        {t('Legacy Grant')}
+                      </NativeSelectOption>
+                    </NativeSelect>
+                  </div>
+                  <div className='flex flex-col gap-1.5'>
+                    <Label htmlFor='maas-admin-migrate-responsible-party'>
+                      {t('Responsible Party')}
+                    </Label>
+                    <Input
+                      id='maas-admin-migrate-responsible-party'
+                      value={migrateResponsibleParty}
+                      onChange={(event) =>
+                        setMigrateResponsibleParty(event.target.value)
+                      }
+                      placeholder={t('e.g. finance-ops')}
+                      required
+                    />
+                  </div>
+                </div>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='maas-admin-migrate-reference-note'>
+                    {t('Reference Note (Optional)')}
+                  </Label>
+                  <Input
+                    id='maas-admin-migrate-reference-note'
+                    value={migrateReferenceNote}
+                    onChange={(event) =>
+                      setMigrateReferenceNote(event.target.value)
+                    }
+                    placeholder={t('e.g. Migration ticket #402')}
+                  />
+                </div>
+                <div className='flex justify-end gap-2 pt-2'>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    onClick={() => setMigrateBalanceDialogOpen(false)}
+                  >
+                    {t('Cancel')}
+                  </Button>
+                  <Button
+                    type='submit'
+                    disabled={
+                      !canWrite ||
+                      migrateLegacyBalanceMutation.isPending ||
+                      !migrateOrgPublicId.trim() ||
+                      !(
+                        Number.isInteger(Number(migrateLegacyUserId.trim())) &&
+                        Number(migrateLegacyUserId.trim()) > 0
+                      ) ||
+                      !(
+                        Number.isInteger(Number(migrateAmountQuota.trim())) &&
+                        Number(migrateAmountQuota.trim()) > 0
+                      ) ||
+                      !migrateResponsibleParty.trim()
+                    }
+                  >
+                    {t('Confirm Migration')}
+                  </Button>
+                </div>
+              </form>
+            </Dialog>
+          )
+        })()}
 
       <SecureVerificationDialog {...verification.dialogProps} />
     </div>

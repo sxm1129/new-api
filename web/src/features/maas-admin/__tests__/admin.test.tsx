@@ -64,9 +64,7 @@ const mockRequestVerification = vi.fn()
 
 vi.mock('@/features/auth/secure-verification', async (importOriginal) => {
   const actual =
-    await importOriginal<
-      typeof import('@/features/auth/secure-verification')
-    >()
+    await importOriginal<typeof import('@/features/auth/secure-verification')>()
   return {
     ...actual,
     useSecureVerification: () => {
@@ -122,7 +120,8 @@ const sampleRevision: AdminModelRevision = {
   public_id: 'rev_v1',
   catalog_model_id: 10,
   revision: 'v1',
-  capability_schema: '{"operations":[{"operation":"chat","scenario":"default"}]}',
+  capability_schema:
+    '{"operations":[{"operation":"chat","scenario":"default"}]}',
   schema_version: 1,
   schema_hash: 'a'.repeat(64),
   lifecycle: 'draft',
@@ -364,7 +363,10 @@ function resolveP2DefaultGet(
     return Promise.resolve({
       data: {
         success: true,
-        data: { items, total: overrides?.deadLetterOutboxTotal ?? items.length },
+        data: {
+          items,
+          total: overrides?.deadLetterOutboxTotal ?? items.length,
+        },
       },
     })
   }
@@ -436,7 +438,9 @@ function resolveP2DefaultGet(
       },
     })
   }
-  if (url === '/api/maas/v1/admin/vendor-reconciliation/batches/vrb_2026_04_01') {
+  if (
+    url === '/api/maas/v1/admin/vendor-reconciliation/batches/vrb_2026_04_01'
+  ) {
     const items = overrides?.vendorItems ?? [sampleVendorItem]
     return Promise.resolve({
       data: {
@@ -580,9 +584,7 @@ describe('MaaSAdminWorkspace', () => {
   })
 
   test('displays products, models, revisions, bindings (with channel & status), and A06 per-scenario readiness', async () => {
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -645,9 +647,7 @@ describe('MaaSAdminWorkspace', () => {
       return Promise.reject(new Error(`Unexpected GET ${url}`))
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -724,9 +724,7 @@ describe('MaaSAdminWorkspace', () => {
       },
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -876,9 +874,7 @@ describe('MaaSAdminWorkspace', () => {
       },
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -967,9 +963,7 @@ describe('MaaSAdminWorkspace', () => {
       return Promise.reject(new Error(`Unexpected GET ${url}`))
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1022,9 +1016,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1120,19 +1112,27 @@ describe('MaaSAdminWorkspace', () => {
       .mockResolvedValueOnce({
         data: {
           success: true,
-          data: { ...sampleProduct, name: 'OpenAI GPT-Next', status: 'archived', version: 2 },
+          data: {
+            ...sampleProduct,
+            name: 'OpenAI GPT-Next',
+            status: 'archived',
+            version: 2,
+          },
         },
       })
       .mockResolvedValueOnce({
         data: {
           success: true,
-          data: { ...sampleModel, visibility: 'public', status: 'archived', version: 3 },
+          data: {
+            ...sampleModel,
+            visibility: 'public',
+            status: 'archived',
+            version: 3,
+          },
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1207,9 +1207,7 @@ describe('MaaSAdminWorkspace', () => {
       },
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1279,9 +1277,7 @@ describe('MaaSAdminWorkspace', () => {
       },
     })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1337,9 +1333,7 @@ describe('MaaSAdminWorkspace', () => {
   })
 
   test('loads and renders A05 verification history when clicking Verifications on a binding', async () => {
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1372,9 +1366,7 @@ describe('MaaSAdminWorkspace', () => {
   test('renders Prev/Next pagination for products and models when total exceeds page size', async () => {
     setupDefaultGets({ productsTotal: 25, modelsTotal: 25 })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1482,9 +1474,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1569,9 +1559,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1677,9 +1665,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -1719,10 +1705,9 @@ describe('MaaSAdminWorkspace', () => {
     fireEvent.change(await screen.findByLabelText('Cost Price Revision ID'), {
       target: { value: '502' },
     })
-    fireEvent.change(
-      screen.getByLabelText('Max Cost Per Operation (Quota)'),
-      { target: { value: '25000' } }
-    )
+    fireEvent.change(screen.getByLabelText('Max Cost Per Operation (Quota)'), {
+      target: { value: '25000' },
+    })
     fireEvent.click(
       screen.getByRole('checkbox', {
         name: 'Subsidy Approved (allow negative margin)',
@@ -1805,9 +1790,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -2003,9 +1986,7 @@ describe('MaaSAdminWorkspace', () => {
         },
       })
 
-    const pricePublishProofSpy = vi
-      .fn()
-      .mockResolvedValue('proof_price_pub_01')
+    const pricePublishProofSpy = vi.fn().mockResolvedValue('proof_price_pub_01')
 
     const queryClient = createTestQueryClient()
     render(
@@ -2403,14 +2384,23 @@ describe('MaaSAdminWorkspace', () => {
     mockedApi.patch.mockResolvedValueOnce({
       data: {
         success: true,
-        data: { ...subsidizedBinding, upstream_model: 'gpt-4o-updated', version: 4 },
+        data: {
+          ...subsidizedBinding,
+          upstream_model: 'gpt-4o-updated',
+          version: 4,
+        },
       },
     })
 
     const queryClient = createTestQueryClient()
     render(
       <QueryClientProvider client={queryClient}>
-        <MaaSAdminWorkspace canRead canWrite canPublish={false} canReadBilling />
+        <MaaSAdminWorkspace
+          canRead
+          canWrite
+          canPublish={false}
+          canReadBilling
+        />
       </QueryClientProvider>
     )
 
@@ -2855,9 +2845,7 @@ describe('MaaSAdminWorkspace', () => {
     expect(calledUrls).not.toContain('/api/maas/v1/admin/channels')
 
     // Switching to Catalog tab now opens Catalog for billing-only SoD admin
-    fireEvent.click(
-      screen.getByRole('tab', { name: /Catalog & Bindings/i })
-    )
+    fireEvent.click(screen.getByRole('tab', { name: /Catalog & Bindings/i }))
     expect(await screen.findByText('OpenAI GPT')).toBeInTheDocument()
   })
 
@@ -3580,9 +3568,10 @@ describe('MaaSAdminWorkspace', () => {
     fireEvent.change(screen.getByLabelText('Decision'), {
       target: { value: 'confirm_succeeded_settle' },
     })
-    expect(
-      screen.getByLabelText('Actual Duration (Seconds)')
-    ).toHaveAttribute('max', '300')
+    expect(screen.getByLabelText('Actual Duration (Seconds)')).toHaveAttribute(
+      'max',
+      '300'
+    )
     fireEvent.keyDown(document, { key: 'Escape' })
 
     // 3. Vendor Reconciliation Import Dialog CSV upload helper:
@@ -3591,10 +3580,9 @@ describe('MaaSAdminWorkspace', () => {
     fireEvent.click(screen.getByRole('button', { name: /Import Batch JSON/i }))
     const csvInput = await screen.findByTestId('maas-vendor-csv-input')
 
-    const badCsv = [
-      'external_item_id,billed_cost_quota',
-      'ext_bad,1e5',
-    ].join('\n')
+    const badCsv = ['external_item_id,billed_cost_quota', 'ext_bad,1e5'].join(
+      '\n'
+    )
     const badFile = new File([badCsv], 'bad.csv', { type: 'text/csv' })
     Object.defineProperty(badFile, 'text', {
       value: () => Promise.resolve(badCsv),
@@ -3858,9 +3846,10 @@ describe('MaaSAdminWorkspace', () => {
     expect(
       screen.queryByLabelText('Operation Modality')
     ).not.toBeInTheDocument()
-    expect(
-      screen.getByLabelText('Actual Duration (Seconds)')
-    ).toHaveAttribute('max', '300')
+    expect(screen.getByLabelText('Actual Duration (Seconds)')).toHaveAttribute(
+      'max',
+      '300'
+    )
     fireEvent.keyDown(document, { key: 'Escape' })
 
     // 2. Opened manually via header button -> select image.generate and submit actual_image_count
@@ -3882,9 +3871,10 @@ describe('MaaSAdminWorkspace', () => {
 
     // Switching to video.generate caps duration at 300
     fireEvent.change(modalitySelect, { target: { value: 'video.generate' } })
-    expect(
-      screen.getByLabelText('Actual Duration (Seconds)')
-    ).toHaveAttribute('max', '300')
+    expect(screen.getByLabelText('Actual Duration (Seconds)')).toHaveAttribute(
+      'max',
+      '300'
+    )
 
     // Switching to image.generate shows Actual Image Count (1-10)
     fireEvent.change(modalitySelect, { target: { value: 'image.generate' } })
@@ -4180,12 +4170,9 @@ describe('MaaSAdminWorkspace', () => {
     fireEvent.change(screen.getByLabelText('Cost Price Revision ID'), {
       target: { value: '502' },
     })
-    fireEvent.change(
-      screen.getByLabelText('Max Cost Per Operation (Quota)'),
-      {
-        target: { value: '80000' },
-      }
-    )
+    fireEvent.change(screen.getByLabelText('Max Cost Per Operation (Quota)'), {
+      target: { value: '80000' },
+    })
     fireEvent.click(
       screen.getByRole('checkbox', {
         name: /Subsidy Approved \(allow negative margin\)/i,
@@ -4251,9 +4238,7 @@ describe('MaaSAdminWorkspace', () => {
           },
         })
       }
-      if (
-        url === '/api/maas/v1/admin/endpoint-bindings/bnd_01/verifications'
-      ) {
+      if (url === '/api/maas/v1/admin/endpoint-bindings/bnd_01/verifications') {
         return Promise.resolve({
           data: {
             success: true,
@@ -4348,9 +4333,7 @@ describe('MaaSAdminWorkspace', () => {
 
       // Expand collapsible details
       fireEvent.click(screen.getByRole('button', { name: /Details/i }))
-      expect(
-        await screen.findByText(/invalid_api_key/)
-      ).toBeInTheDocument()
+      expect(await screen.findByText(/invalid_api_key/)).toBeInTheDocument()
     } finally {
       toastErrorSpy.mockRestore()
     }
@@ -4483,9 +4466,7 @@ describe('MaaSAdminWorkspace', () => {
     expect(marginTable).toHaveTextContent('USD')
 
     // 2. Deposit for EUR org passes currency: 'EUR'
-    fireEvent.click(
-      screen.getByRole('button', { name: /Record Org Deposit/i })
-    )
+    fireEvent.click(screen.getByRole('button', { name: /Record Org Deposit/i }))
     const depositPicker = await screen.findByLabelText('Organization Picker')
     await waitFor(() => {
       expect(depositPicker).toHaveTextContent('Euro Corp (org_eur) · EUR')

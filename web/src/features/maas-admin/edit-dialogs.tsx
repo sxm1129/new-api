@@ -26,10 +26,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea'
 import type {
   CatalogStatus,
@@ -448,7 +445,9 @@ export function EditProductDialog(props: EditProductDialogProps) {
             value={status}
             onChange={(event) => setStatus(event.target.value as CatalogStatus)}
           >
-            <NativeSelectOption value='active'>{t('Active')}</NativeSelectOption>
+            <NativeSelectOption value='active'>
+              {t('Active')}
+            </NativeSelectOption>
             <NativeSelectOption value='disabled'>
               {t('Disabled')}
             </NativeSelectOption>
@@ -463,9 +462,7 @@ export function EditProductDialog(props: EditProductDialogProps) {
           </Button>
           <Button
             type='submit'
-            disabled={
-              props.isPending || !name.trim() || !developerKey.trim()
-            }
+            disabled={props.isPending || !name.trim() || !developerKey.trim()}
           >
             {t('Save Changes')}
           </Button>
@@ -557,7 +554,9 @@ export function EditCatalogModelDialog(props: EditCatalogModelDialogProps) {
             value={status}
             onChange={(event) => setStatus(event.target.value as CatalogStatus)}
           >
-            <NativeSelectOption value='active'>{t('Active')}</NativeSelectOption>
+            <NativeSelectOption value='active'>
+              {t('Active')}
+            </NativeSelectOption>
             <NativeSelectOption value='disabled'>
               {t('Disabled')}
             </NativeSelectOption>
@@ -607,8 +606,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   const [isResolvingSalePrice, setIsResolvingSalePrice] = React.useState(false)
 
   const canWriteBilling = props.canWriteBilling ?? false
-  const canEditSchema =
-    props.revision?.lifecycle === 'draft' && props.canWrite
+  const canEditSchema = props.revision?.lifecycle === 'draft' && props.canWrite
   const canEditPricing =
     (props.revision?.lifecycle === 'draft' ||
       props.revision?.lifecycle === 'validated') &&
@@ -695,10 +693,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
           const trimmedManualSale = manualSalePricePublicId.trim()
 
           const finalizeSubmit = (parsedSalePriceId: number) => {
-            if (
-              !Number.isInteger(parsedSalePriceId) ||
-              parsedSalePriceId < 0
-            ) {
+            if (!Number.isInteger(parsedSalePriceId) || parsedSalePriceId < 0) {
               return
             }
             if (!canEditSchema) {
@@ -1143,7 +1138,9 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             disabled={!canWriteCatalog}
             onChange={(event) => setStatus(event.target.value as BindingStatus)}
           >
-            <NativeSelectOption value='active'>{t('Active')}</NativeSelectOption>
+            <NativeSelectOption value='active'>
+              {t('Active')}
+            </NativeSelectOption>
             <NativeSelectOption value='disabled'>
               {t('Disabled')}
             </NativeSelectOption>

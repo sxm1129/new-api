@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
+
 import { AmbientMesh } from '../ambient-mesh'
 import { RoutingVisualizer } from '../routing-visualizer'
 
@@ -23,8 +24,7 @@ interface HeroProps {
 export function Hero(props: HeroProps) {
   const { t } = useTranslation()
   const { status } = useStatus()
-  const docsUrl =
-    (status?.docs_link as string | undefined) || ''
+  const docsUrl = (status?.docs_link as string | undefined) || ''
 
   const renderDocsButton = () => {
     if (!docsUrl) {
@@ -33,7 +33,7 @@ export function Hero(props: HeroProps) {
     const isExternal = docsUrl.startsWith('http')
     const content = (
       <>
-        <BookOpen className='size-4 text-muted-foreground transition-colors group-hover:text-foreground' />
+        <BookOpen className='text-muted-foreground group-hover:text-foreground size-4 transition-colors' />
         <span>{t('Docs')}</span>
       </>
     )
@@ -43,7 +43,9 @@ export function Hero(props: HeroProps) {
         <Button
           variant='outline'
           className='group border-border/60 bg-background/50 hover:bg-muted/50 inline-flex h-11 items-center gap-2 rounded-xl px-5 text-sm font-medium backdrop-blur-md'
-          render={<a href={docsUrl} target='_blank' rel='noopener noreferrer' />}
+          render={
+            <a href={docsUrl} target='_blank' rel='noopener noreferrer' />
+          }
         >
           {content}
         </Button>
@@ -70,17 +72,17 @@ export function Hero(props: HeroProps) {
         <div className='flex flex-col items-start text-left lg:col-span-6'>
           {/* Enterprise Pill Badge */}
           <div
-            className='landing-animate-fade-up mb-6 inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary/[0.06] px-3.5 py-1.5 text-xs font-medium text-primary shadow-xs backdrop-blur-md dark:border-primary/30 dark:bg-primary/[0.1]'
+            className='landing-animate-fade-up border-primary/25 bg-primary/[0.06] text-primary dark:border-primary/30 dark:bg-primary/[0.1] mb-6 inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium shadow-xs backdrop-blur-md'
             style={{ animationDelay: '0ms' }}
           >
-            <Sparkles className='size-3.5 text-primary' />
+            <Sparkles className='text-primary size-3.5' />
             <span className='font-mono tracking-tight'>
               {t('Enterprise Model Routing & Reasoning Fabric')}
             </span>
           </div>
 
           <h1
-            className='landing-animate-fade-up text-[clamp(2.4rem,5vw,3.6rem)] leading-[1.12] font-extrabold tracking-tight text-foreground'
+            className='landing-animate-fade-up text-foreground text-[clamp(2.4rem,5vw,3.6rem)] leading-[1.12] font-extrabold tracking-tight'
             style={{ animationDelay: '60ms' }}
           >
             <span>{t('Unified Model Routing,')}</span>
@@ -91,7 +93,7 @@ export function Hero(props: HeroProps) {
           </h1>
 
           <p
-            className='landing-animate-fade-up mt-6 max-w-xl text-base leading-relaxed text-muted-foreground/90 opacity-0 md:text-[15.5px]'
+            className='landing-animate-fade-up text-muted-foreground/90 mt-6 max-w-xl text-base leading-relaxed opacity-0 md:text-[15.5px]'
             style={{ animationDelay: '120ms' }}
           >
             {t(
@@ -107,7 +109,7 @@ export function Hero(props: HeroProps) {
               <>
                 <Button
                   size='lg'
-                  className='group relative h-11 rounded-xl px-6 text-sm font-semibold shadow-md shadow-primary/20 transition-all hover:shadow-primary/35'
+                  className='group shadow-primary/20 hover:shadow-primary/35 relative h-11 rounded-xl px-6 text-sm font-semibold shadow-md transition-all'
                   render={<Link to='/dashboard' />}
                 >
                   {t('Go to Dashboard')}
@@ -119,7 +121,7 @@ export function Hero(props: HeroProps) {
               <>
                 <Button
                   size='lg'
-                  className='group relative h-11 rounded-xl px-6 text-sm font-semibold shadow-md shadow-primary/20 transition-all hover:shadow-primary/35'
+                  className='group shadow-primary/20 hover:shadow-primary/35 relative h-11 rounded-xl px-6 text-sm font-semibold shadow-md transition-all'
                   render={<Link to='/sign-up' />}
                 >
                   {t('Get Started')}
@@ -142,17 +144,24 @@ export function Hero(props: HeroProps) {
             className='landing-animate-fade-up mt-10 w-full opacity-0'
             style={{ animationDelay: '240ms' }}
           >
-            <div className='flex items-center gap-2 mb-3'>
-              <Layers className='size-3.5 text-muted-foreground/70' />
-              <span className='font-mono text-[11px] font-semibold tracking-wider text-muted-foreground/70 uppercase'>
+            <div className='mb-3 flex items-center gap-2'>
+              <Layers className='text-muted-foreground/70 size-3.5' />
+              <span className='text-muted-foreground/70 font-mono text-[11px] font-semibold tracking-wider uppercase'>
                 {t('Standard Protocols & Ecosystem Compatible')}
               </span>
             </div>
-            <div className='flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground'>
-              {['OpenAI SDK', 'Anthropic Claude', 'Gemini Native', 'LangChain', 'LlamaIndex', 'Dify'].map((name) => (
+            <div className='text-muted-foreground flex flex-wrap items-center gap-2 font-mono text-xs'>
+              {[
+                'OpenAI SDK',
+                'Anthropic Claude',
+                'Gemini Native',
+                'LangChain',
+                'LlamaIndex',
+                'Dify',
+              ].map((name) => (
                 <span
                   key={name}
-                  className='rounded-lg border border-border/50 bg-muted/20 px-2.5 py-1 text-[11.5px] transition-colors hover:border-border hover:bg-muted/40 hover:text-foreground'
+                  className='border-border/50 bg-muted/20 hover:border-border hover:bg-muted/40 hover:text-foreground rounded-lg border px-2.5 py-1 text-[11.5px] transition-colors'
                 >
                   {name}
                 </span>

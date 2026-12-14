@@ -48,10 +48,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea'
 import { TitledCard } from '@/components/ui/titled-card'
 import { listCatalogModels } from '@/features/maas-catalog/api'
@@ -107,7 +104,14 @@ const AUDIO_COMPATIBLE_MIME_TYPES = new Set([
   'video/x-matroska',
 ])
 
-const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'fable', 'onyx'] as const
+const TTS_VOICES = [
+  'alloy',
+  'nova',
+  'shimmer',
+  'echo',
+  'fable',
+  'onyx',
+] as const
 const TTS_OUTPUT_FORMATS = ['mp3', 'wav', 'opus', 'flac'] as const
 const ASR_OUTPUT_FORMATS = ['json', 'text', 'srt', 'vtt'] as const
 
@@ -561,11 +565,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
       createAssetDownloadUrl(input.scope, input.assetId, { audience: 'user' }),
     onSuccess: (result) => {
       if (typeof window !== 'undefined' && result.url) {
-        const opened = window.open(
-          result.url,
-          '_blank',
-          'noopener,noreferrer'
-        )
+        const opened = window.open(result.url, '_blank', 'noopener,noreferrer')
         if (!opened) {
           toast.warning(
             t('Popup blocked. Use the link to download the asset.'),
@@ -611,7 +611,9 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
       setAssetToDelete(null)
       if (getServerErrorStatus(error) === 409) {
         toast.error(
-          t('Cannot delete asset while it is referenced by an active operation.')
+          t(
+            'Cannot delete asset while it is referenced by an active operation.'
+          )
         )
         return
       }
@@ -1403,8 +1405,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     )
   }
 
-  const useFourColumnGrid =
-    isVideoOperation || isTtsOperation || isAsrOperation
+  const useFourColumnGrid = isVideoOperation || isTtsOperation || isAsrOperation
 
   return (
     <div className='flex flex-col gap-6'>
@@ -1707,9 +1708,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
                 type='submit'
                 size='sm'
                 disabled={
-                  !canMutate ||
-                  createJobMutation.isPending ||
-                  !isJobFormValid
+                  !canMutate || createJobMutation.isPending || !isJobFormValid
                 }
               >
                 {getJobSubmitLabel(jobOperation, t)}

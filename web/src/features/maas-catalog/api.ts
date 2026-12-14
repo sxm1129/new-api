@@ -40,8 +40,7 @@ import type {
 const MAAS_CATALOG_BASE = '/maas/v1/catalog'
 const MAAS_ESTIMATES_URL = '/maas/v1/estimates'
 
-export interface EstimateCatalogOperationPayload
-  extends EstimateMaaSOperationPayload {
+export interface EstimateCatalogOperationPayload extends EstimateMaaSOperationPayload {
   duration_seconds?: number
   input_characters?: number
   audio_duration_seconds?: number

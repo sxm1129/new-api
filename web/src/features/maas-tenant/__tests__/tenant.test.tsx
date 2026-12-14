@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import type { AxiosRequestConfig } from 'axios'
 import { toast } from 'sonner'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
@@ -225,20 +231,18 @@ function createTestQueryClient() {
   })
 }
 
-function renderWorkspace(
-  options?: {
-    initialOrganizationId?: string
-    initialProjectId?: string
-    requestKeyCreateProof?: (ctx: {
-      project_id: string
-      name?: string
-    }) => Promise<string>
-    requestTransferOwnershipProof?: (ctx: {
-      organization_id: string
-      target_user_id: number
-    }) => Promise<string>
-  }
-) {
+function renderWorkspace(options?: {
+  initialOrganizationId?: string
+  initialProjectId?: string
+  requestKeyCreateProof?: (ctx: {
+    project_id: string
+    name?: string
+  }) => Promise<string>
+  requestTransferOwnershipProof?: (ctx: {
+    organization_id: string
+    target_user_id: number
+  }) => Promise<string>
+}) {
   const queryClient = createTestQueryClient()
   return render(
     <QueryClientProvider client={queryClient}>
@@ -498,9 +502,13 @@ describe('MaaSTenantWorkspace', () => {
       screen.getByRole('button', { name: 'Copy quickstart command' })
     ).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'I have saved this key' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'I have saved this key' })
+    )
     await waitFor(() => {
-      expect(screen.queryByTestId('maas-created-raw-key')).not.toBeInTheDocument()
+      expect(
+        screen.queryByTestId('maas-created-raw-key')
+      ).not.toBeInTheDocument()
     })
     expect(
       screen.queryByTestId('maas-created-key-quickstart')
@@ -1058,9 +1066,7 @@ describe('MaaSTenantWorkspace', () => {
       initialProjectId: 'proj_one',
     })
 
-    fireEvent.click(
-      await screen.findByRole('tab', { name: 'Model Policies' })
-    )
+    fireEvent.click(await screen.findByRole('tab', { name: 'Model Policies' }))
     const addPolicyBtn = await screen.findByRole('button', {
       name: /Add Model Policy/i,
     })
@@ -1201,9 +1207,7 @@ describe('MaaSTenantWorkspace', () => {
     })
 
     // Switch to Model Policies tab
-    fireEvent.click(
-      await screen.findByRole('tab', { name: 'Model Policies' })
-    )
+    fireEvent.click(await screen.findByRole('tab', { name: 'Model Policies' }))
 
     // Table shows public_model_id instead of raw model_id
     expect(await screen.findByText('gpt-4o-preview')).toBeInTheDocument()
@@ -2003,9 +2007,7 @@ describe('MaaSTenantWorkspace', () => {
     expect(billingDetailDialog).toHaveTextContent('dep_reconcile_01')
     expect(billingDetailDialog).toHaveTextContent('Reconciliation Required')
     expect(billingDetailDialog).toHaveTextContent('10,000')
-    const closeButton = screen
-      .getAllByRole('button', { name: 'Close' })
-      .at(-1)
+    const closeButton = screen.getAllByRole('button', { name: 'Close' }).at(-1)
     expect(closeButton).toBeDefined()
     if (closeButton) {
       fireEvent.click(closeButton)
@@ -2595,7 +2597,9 @@ describe('MaaSTenantWorkspace', () => {
 
     // Switch to Model Policies tab
     fireEvent.click(screen.getByRole('tab', { name: 'Model Policies' }))
-    expect(await screen.findByText('Project Model Policies')).toBeInTheDocument()
+    expect(
+      await screen.findByText('Project Model Policies')
+    ).toBeInTheDocument()
 
     // Switch to Billing & Operations tab
     fireEvent.click(screen.getByRole('tab', { name: 'Billing & Operations' }))
@@ -2903,7 +2907,11 @@ describe('MaaSTenantWorkspace', () => {
           data: {
             success: true,
             data: {
-              asset: { ...readyAsset, public_id: 'ast_new_02', delivery_state: 'pending' },
+              asset: {
+                ...readyAsset,
+                public_id: 'ast_new_02',
+                delivery_state: 'pending',
+              },
               upload_token: 'tok_up_02',
               upload_url: '/maas/v1/assets/ast_new_02/upload?token=tok_up_02',
               expires_at: 1800000300,
@@ -2938,7 +2946,11 @@ describe('MaaSTenantWorkspace', () => {
         return Promise.resolve({
           data: {
             success: true,
-            data: { ...existingJob, id: 'op_job_02', execution_state: 'queued' },
+            data: {
+              ...existingJob,
+              id: 'op_job_02',
+              execution_state: 'queued',
+            },
           },
         })
       }
@@ -3697,7 +3709,11 @@ describe('MaaSTenantWorkspace', () => {
         return Promise.resolve({
           data: {
             success: true,
-            data: { ...ttsJob, id: 'op_audio_created', execution_state: 'queued' },
+            data: {
+              ...ttsJob,
+              id: 'op_audio_created',
+              execution_state: 'queued',
+            },
           },
         })
       }
@@ -3724,7 +3740,9 @@ describe('MaaSTenantWorkspace', () => {
       target: { value: 'audio.synthesize' },
     })
     expect(screen.queryByLabelText('Image Count')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('maas-job-input-assets')).not.toBeInTheDocument()
+    expect(
+      screen.queryByTestId('maas-job-input-assets')
+    ).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByLabelText('Model ID'), {
       target: { value: 'tts-1' },
@@ -3848,13 +3866,55 @@ describe('MaaSTenantWorkspace', () => {
     }
 
     const assets = [
-      { ...baseAsset, id: 401, public_id: 'ast_upper_audio', kind: 'input', mime_type: 'AUDIO/MPEG' },
-      { ...baseAsset, id: 402, public_id: 'ast_app_ogg', kind: 'input', mime_type: 'APPLICATION/OGG; codecs=opus' },
-      { ...baseAsset, id: 403, public_id: 'ast_video_webm', kind: 'input', mime_type: 'video/webm' },
-      { ...baseAsset, id: 404, public_id: 'ast_video_mp4', kind: 'input', mime_type: 'Video/MP4' },
-      { ...baseAsset, id: 405, public_id: 'ast_video_mkv', kind: 'input', mime_type: 'video/x-matroska' },
-      { ...baseAsset, id: 406, public_id: 'ast_bad_audio_kind', kind: 'audio', mime_type: 'image/png' },
-      { ...baseAsset, id: 407, public_id: 'ast_video_mov', kind: 'input', mime_type: 'video/quicktime' },
+      {
+        ...baseAsset,
+        id: 401,
+        public_id: 'ast_upper_audio',
+        kind: 'input',
+        mime_type: 'AUDIO/MPEG',
+      },
+      {
+        ...baseAsset,
+        id: 402,
+        public_id: 'ast_app_ogg',
+        kind: 'input',
+        mime_type: 'APPLICATION/OGG; codecs=opus',
+      },
+      {
+        ...baseAsset,
+        id: 403,
+        public_id: 'ast_video_webm',
+        kind: 'input',
+        mime_type: 'video/webm',
+      },
+      {
+        ...baseAsset,
+        id: 404,
+        public_id: 'ast_video_mp4',
+        kind: 'input',
+        mime_type: 'Video/MP4',
+      },
+      {
+        ...baseAsset,
+        id: 405,
+        public_id: 'ast_video_mkv',
+        kind: 'input',
+        mime_type: 'video/x-matroska',
+      },
+      {
+        ...baseAsset,
+        id: 406,
+        public_id: 'ast_bad_audio_kind',
+        kind: 'audio',
+        mime_type: 'image/png',
+      },
+      {
+        ...baseAsset,
+        id: 407,
+        public_id: 'ast_video_mov',
+        kind: 'input',
+        mime_type: 'video/quicktime',
+      },
     ]
 
     mockedApi.get.mockImplementation((url: string) => {
@@ -4149,7 +4209,9 @@ describe('MaaSTenantWorkspace', () => {
       const statementsCard = await screen.findByTestId(
         'maas-monthly-statements-card'
       )
-      expect(await within(statementsCard).findByText('2026-11')).toBeInTheDocument()
+      expect(
+        await within(statementsCard).findByText('2026-11')
+      ).toBeInTheDocument()
       expect(within(statementsCard).getByText('v1')).toBeInTheDocument()
       expect(within(statementsCard).getByText('Sealed')).toBeInTheDocument()
       expect(
@@ -4158,7 +4220,9 @@ describe('MaaSTenantWorkspace', () => {
       expect(
         within(statementsCard).getByText('7,500,000 quota')
       ).toBeInTheDocument()
-      expect(within(statementsCard).getByText('a1b2c3d4e5f6')).toBeInTheDocument()
+      expect(
+        within(statementsCard).getByText('a1b2c3d4e5f6')
+      ).toBeInTheDocument()
       expect(
         within(statementsCard).getByRole('button', { name: 'Copy SHA-256' })
       ).toBeInTheDocument()
@@ -4381,7 +4445,11 @@ describe('MaaSTenantWorkspace', () => {
           data: { success: true, data: projectWithBudgetDetail },
         })
       }
-      if (url.endsWith('/keys') || url.endsWith('/model-policies') || url.endsWith('/members')) {
+      if (
+        url.endsWith('/keys') ||
+        url.endsWith('/model-policies') ||
+        url.endsWith('/members')
+      ) {
         return Promise.resolve({
           data: {
             success: true,
@@ -4420,9 +4488,7 @@ describe('MaaSTenantWorkspace', () => {
     // Invalid: soft > hard -> error shown and submit disabled
     fireEvent.change(softInput, { target: { value: '300000' } })
     expect(screen.getByTestId('maas-project-budget-error')).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: 'Save Changes' })
-    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
 
     // Valid: update soft, hard, monthly caps
     fireEvent.change(softInput, { target: { value: '150000' } })
@@ -4534,9 +4600,7 @@ describe('MaaSTenantWorkspace', () => {
     })
     expect(screen.getByLabelText('Model ID')).toHaveValue('')
     await waitFor(() => {
-      expect(
-        screen.getByRole('option', { name: 'sora-2' })
-      ).toBeInTheDocument()
+      expect(screen.getByRole('option', { name: 'sora-2' })).toBeInTheDocument()
     })
     fireEvent.change(screen.getByLabelText('Published Model'), {
       target: { value: 'sora-2' },
@@ -4868,9 +4932,7 @@ describe('MaaSTenantWorkspace', () => {
       </QueryClientProvider>
     )
 
-    fireEvent.click(
-      screen.getByRole('button', { name: /Leave Organization/i })
-    )
+    fireEvent.click(screen.getByRole('button', { name: /Leave Organization/i }))
     fireEvent.click(
       await screen.findByRole('button', { name: 'Confirm Leave' })
     )

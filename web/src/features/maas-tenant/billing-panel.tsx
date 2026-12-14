@@ -45,10 +45,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { TableCell, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { TitledCard } from '@/components/ui/titled-card'
@@ -336,20 +333,14 @@ function getOperationTypeLabel(
   }
 }
 
-function formatSignedDelta(
-  value: number,
-  locale: string | undefined
-): string {
+function formatSignedDelta(value: number, locale: string | undefined): string {
   if (value > 0) {
     return `+${formatNumber(value, locale)}`
   }
   return formatNumber(value, locale)
 }
 
-function formatLatencyMs(
-  value: number,
-  locale: string | undefined
-): string {
+function formatLatencyMs(value: number, locale: string | undefined): string {
   if (value <= 0) {
     return '-'
   }
@@ -725,12 +716,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
     event: React.FormEvent<HTMLFormElement>
   ) => {
     event.preventDefault()
-    if (
-      !activeOrgId ||
-      !canTopUpViaStripe ||
-      !isOrgActive ||
-      isNonUsdAccount
-    ) {
+    if (!activeOrgId || !canTopUpViaStripe || !isOrgActive || isNonUsdAccount) {
       return
     }
     if (!isStripeAmountValid) return
@@ -815,7 +801,9 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
       {
         id: 'public_id',
         header: t('Operation ID'),
-        cell: (row) => <span className='font-mono text-xs'>{row.public_id}</span>,
+        cell: (row) => (
+          <span className='font-mono text-xs'>{row.public_id}</span>
+        ),
       },
       {
         id: 'type',
@@ -880,7 +868,9 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
       {
         id: 'public_id',
         header: t('Operation ID'),
-        cell: (row) => <span className='font-mono text-xs'>{row.public_id}</span>,
+        cell: (row) => (
+          <span className='font-mono text-xs'>{row.public_id}</span>
+        ),
       },
       {
         id: 'requested_model',
@@ -959,7 +949,9 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
         id: 'period_key',
         header: t('Period'),
         cell: (row) => (
-          <span className='font-mono text-xs font-medium'>{row.period_key}</span>
+          <span className='font-mono text-xs font-medium'>
+            {row.period_key}
+          </span>
         ),
       },
       {
@@ -1300,7 +1292,9 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
             <AlertTitle>{t('Billing Account Frozen')}</AlertTitle>
             <AlertDescription>
               {account.freeze_reason ||
-                t('New billable operations are blocked while this account is frozen.')}
+                t(
+                  'New billable operations are blocked while this account is frozen.'
+                )}
             </AlertDescription>
           </Alert>
         )}
@@ -1739,7 +1733,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   {t('Operation ID')}
                 </dt>
                 <dd className='flex items-center justify-between gap-2'>
-                  <code className='break-all font-mono text-xs'>
+                  <code className='font-mono text-xs break-all'>
                     {selectedOp.op.public_id}
                   </code>
                   <CopyButton
@@ -1757,7 +1751,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   {t('Root Request ID')}
                 </dt>
                 <dd className='flex items-center justify-between gap-2'>
-                  <code className='break-all font-mono text-xs'>
+                  <code className='font-mono text-xs break-all'>
                     {selectedOp.op.root_request_id || '-'}
                   </code>
                   {selectedOp.op.root_request_id && (
@@ -1861,7 +1855,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                 <dt className='text-muted-foreground text-xs'>
                   {t('Error Message')}
                 </dt>
-                <dd className='break-words text-xs'>
+                <dd className='text-xs break-words'>
                   {selectedOp.op.error_message || '-'}
                 </dd>
               </div>
@@ -1930,7 +1924,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   {t('Operation ID')}
                 </dt>
                 <dd className='flex items-center justify-between gap-2'>
-                  <code className='break-all font-mono text-xs'>
+                  <code className='font-mono text-xs break-all'>
                     {selectedOp.op.public_id}
                   </code>
                   <CopyButton
@@ -1948,7 +1942,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   {t('Business Key')}
                 </dt>
                 <dd className='flex items-center justify-between gap-2'>
-                  <code className='break-all font-mono text-xs'>
+                  <code className='font-mono text-xs break-all'>
                     {selectedOp.op.business_key || '-'}
                   </code>
                   {selectedOp.op.business_key && (
@@ -2023,7 +2017,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                 <dt className='text-muted-foreground text-xs'>
                   {t('Error Message')}
                 </dt>
-                <dd className='break-words text-xs'>
+                <dd className='text-xs break-words'>
                   {selectedOp.op.error_message || '-'}
                 </dd>
               </div>
@@ -2110,7 +2104,9 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   key={preset}
                   type='button'
                   size='sm'
-                  variant={parsedStripeAmount === preset ? 'default' : 'outline'}
+                  variant={
+                    parsedStripeAmount === preset ? 'default' : 'outline'
+                  }
                   onClick={() => setStripeAmountInput(String(preset))}
                 >
                   ${preset}

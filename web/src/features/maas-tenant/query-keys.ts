@@ -188,7 +188,14 @@ export const maasQueryKeys = {
     ['maas', 'admin', 'catalog-models', params ?? {}] as const,
 
   adminModelRevisions: (modelId: string, params?: Record<string, unknown>) =>
-    ['maas', 'admin', 'catalog-models', modelId, 'revisions', params ?? {}] as const,
+    [
+      'maas',
+      'admin',
+      'catalog-models',
+      modelId,
+      'revisions',
+      params ?? {},
+    ] as const,
 
   adminRevisionDetail: (revisionId: string) =>
     ['maas', 'admin', 'revisions', revisionId] as const,

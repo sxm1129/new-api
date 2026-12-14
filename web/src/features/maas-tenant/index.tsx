@@ -51,10 +51,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { TitledCard } from '@/components/ui/titled-card'
@@ -259,7 +256,11 @@ function formatLimitsForEditor(
     if (!trimmed) return ''
     try {
       const parsed: unknown = JSON.parse(trimmed)
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed)
+      ) {
         return JSON.stringify(parsed, null, 2)
       }
     } catch {
@@ -271,9 +272,10 @@ function formatLimitsForEditor(
   return JSON.stringify(limits, null, 2)
 }
 
-function parseLimitsJson(
-  text: string
-): { value: Record<string, unknown> | undefined; valid: boolean } {
+function parseLimitsJson(text: string): {
+  value: Record<string, unknown> | undefined
+  valid: boolean
+} {
   const trimmed = text.trim()
   if (!trimmed) {
     return { value: undefined, valid: true }
@@ -321,9 +323,10 @@ function formatOptionalQuotaField(value: unknown): string {
   return ''
 }
 
-function parseOptionalNonNegativeInt(
-  raw: string
-): { value: number | undefined; valid: boolean } {
+function parseOptionalNonNegativeInt(raw: string): {
+  value: number | undefined
+  valid: boolean
+} {
   const trimmed = raw.trim()
   if (!trimmed) {
     return { value: undefined, valid: true }
@@ -332,7 +335,11 @@ function parseOptionalNonNegativeInt(
     return { value: undefined, valid: false }
   }
   const parsed = Number.parseInt(trimmed, 10)
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_WALLET_QUOTA) {
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < 0 ||
+    parsed > MAX_WALLET_QUOTA
+  ) {
     return { value: undefined, valid: false }
   }
   return { value: parsed, valid: true }
@@ -350,7 +357,10 @@ const STANDARD_OPERATIONS: MaaSOperation[] = [
   'audio.transcribe',
 ]
 
-function encodeScopeSelection(modelId: string, item: OperationScenario): string {
+function encodeScopeSelection(
+  modelId: string,
+  item: OperationScenario
+): string {
   return `${modelId}${SCOPE_KEY_SEP}${item.operation}${SCOPE_KEY_SEP}${item.scenario}`
 }
 
@@ -505,23 +515,23 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
     tenant.organizationDetail?.role ?? tenant.organization?.role ?? null
   const canManageOrg = Boolean(
     tenant.organizationDetail?.permissions.can_manage ??
-      tenant.organization?.permissions?.can_manage
+    tenant.organization?.permissions?.can_manage
   )
   const canTransferOwnership = Boolean(
     tenant.organizationDetail?.permissions.can_transfer_ownership ??
-      tenant.organization?.permissions?.can_transfer_ownership
+    tenant.organization?.permissions?.can_transfer_ownership
   )
   const canManageProject = Boolean(
     tenant.projectDetail?.permissions.can_manage ??
-      tenant.project?.permissions?.can_manage
+    tenant.project?.permissions?.can_manage
   )
   const canManageKeys = Boolean(
     tenant.projectDetail?.permissions.can_manage_keys ??
-      tenant.project?.permissions?.can_manage_keys
+    tenant.project?.permissions?.can_manage_keys
   )
   const canInvoke = Boolean(
     tenant.projectDetail?.permissions.can_invoke ??
-      tenant.project?.permissions?.can_invoke
+    tenant.project?.permissions?.can_invoke
   )
   const orgActive =
     (tenant.organizationDetail?.organization.status ??
@@ -572,7 +582,8 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
         { page: 1, size: KEY_SCOPE_POLICIES_PAGE_SIZE },
         signal
       ),
-    enabled: Boolean(activeProjectId) && (createDialogOpen || editingKey !== null),
+    enabled:
+      Boolean(activeProjectId) && (createDialogOpen || editingKey !== null),
   })
 
   const catalogModelsQuery = useQuery({
@@ -1180,9 +1191,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
 
     const nowSec = Math.floor(Date.now() / 1000)
     const expiresAt =
-      expirationMode === 'never'
-        ? 0
-        : nowSec + DEFAULT_PROJECT_KEY_TTL_SECONDS
+      expirationMode === 'never' ? 0 : nowSec + DEFAULT_PROJECT_KEY_TTL_SECONDS
     const scopes = buildKeyModelScopes(
       createKeyScopeGroups,
       new Set(selectedScopeKeys)
@@ -1208,7 +1217,8 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
     if (editKeyExpirationMode === 'never') {
       expiresAt = 0
     } else if (editKeyExpirationMode === 'default_90d') {
-      expiresAt = Math.floor(Date.now() / 1000) + DEFAULT_PROJECT_KEY_TTL_SECONDS
+      expiresAt =
+        Math.floor(Date.now() / 1000) + DEFAULT_PROJECT_KEY_TTL_SECONDS
     }
 
     const scopes = buildKeyModelScopes(
@@ -1934,7 +1944,8 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             const trimmed = editOrgName.trim()
             if (!trimmed) return
             const shouldIncludeStatus =
-              orgRole === 'owner' && editOrgStatus !== tenant.organization.status
+              orgRole === 'owner' &&
+              editOrgStatus !== tenant.organization.status
             updateOrgMutation.mutate({
               organizationId: activeOrgId,
               name: trimmed,
@@ -2081,9 +2092,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             effectiveHardCap = monthlyVal
           }
           const isCapRangeValid =
-            softVal <= 0 ||
-            effectiveHardCap <= 0 ||
-            softVal <= effectiveHardCap
+            softVal <= 0 || effectiveHardCap <= 0 || softVal <= effectiveHardCap
           const areParsedCapsValid =
             softParsed.valid && hardParsed.valid && monthlyParsed.valid
           const isBudgetValid = areParsedCapsValid && isCapRangeValid
@@ -2096,7 +2105,9 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             budgetErrorMessage =
               hardVal > 0 && softVal > hardVal
                 ? t('Soft cap must be less than or equal to hard cap.')
-                : t('Soft cap must be less than or equal to monthly budget cap.')
+                : t(
+                    'Soft cap must be less than or equal to monthly budget cap.'
+                  )
           }
 
           return (
@@ -2104,7 +2115,9 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
               className='flex flex-col gap-4'
               onSubmit={(event) => {
                 event.preventDefault()
-                if (!activeProjectId || !tenant.project || !isBudgetValid) return
+                if (!activeProjectId || !tenant.project || !isBudgetValid) {
+                  return
+                }
                 const trimmed = editProjectName.trim()
                 if (!trimmed) return
 
@@ -2287,9 +2300,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             setPolicyLimitsError(null)
           }
         }}
-        title={
-          editingPolicy ? t('Edit Model Policy') : t('Add Model Policy')
-        }
+        title={editingPolicy ? t('Edit Model Policy') : t('Add Model Policy')}
         description={t(
           'Declare allowed operation scenarios and status for this model in the current project.'
         )}
@@ -2819,7 +2830,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
             <div className='flex items-center gap-2 rounded-lg border p-3'>
               <code
                 data-testid='maas-created-raw-key'
-                className='min-w-0 flex-1 break-all font-mono text-sm'
+                className='min-w-0 flex-1 font-mono text-sm break-all'
               >
                 {createdKey.rawKey}
               </code>
@@ -2846,7 +2857,7 @@ export function MaaSTenantWorkspace(props: MaaSTenantWorkspaceProps) {
                 </div>
                 <pre
                   data-testid='maas-created-key-quickstart'
-                  className='bg-muted overflow-x-auto rounded-lg border p-3 font-mono text-xs whitespace-pre-wrap break-all'
+                  className='bg-muted overflow-x-auto rounded-lg border p-3 font-mono text-xs break-all whitespace-pre-wrap'
                 >
                   {quickstartCurl}
                 </pre>

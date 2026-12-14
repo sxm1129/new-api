@@ -23,10 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { Main } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { MaaSCatalogWorkspace } from '@/features/maas-catalog'
 import { useMaaSTenant } from '@/features/maas-tenant/context'
 
@@ -63,7 +60,9 @@ function MaaSCatalogRoute() {
     const selectedOrg = tenant.organization
     if (
       selectedOrg &&
-      !tenant.organizations.some((org) => org.public_id === selectedOrg.public_id)
+      !tenant.organizations.some(
+        (org) => org.public_id === selectedOrg.public_id
+      )
     ) {
       return [selectedOrg, ...tenant.organizations]
     }

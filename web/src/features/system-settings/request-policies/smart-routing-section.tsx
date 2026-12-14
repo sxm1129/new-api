@@ -735,7 +735,9 @@ function SmartRoutingHealthPanel() {
                   <TableCell className='text-right'>
                     {formatNumber(item.consecutive_failures, locale)}
                   </TableCell>
-                  <TableCell>{formatHealthTimestamp(item.open_until)}</TableCell>
+                  <TableCell>
+                    {formatHealthTimestamp(item.open_until)}
+                  </TableCell>
                   <TableCell>
                     {formatHealthTimestamp(item.last_updated)}
                   </TableCell>

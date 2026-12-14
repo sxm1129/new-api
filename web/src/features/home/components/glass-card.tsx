@@ -16,7 +16,10 @@ export interface GlassCardProps extends ComponentPropsWithoutRef<'div'> {
 }
 
 export const GlassCard = forwardRef<HTMLDivElement, GlassCardProps>(
-  ({ className, glow = false, interactive = false, children, ...props }, ref) => {
+  (
+    { className, glow = false, interactive = false, children, ...props },
+    ref
+  ) => {
     return (
       <div
         ref={ref}
@@ -31,7 +34,8 @@ export const GlassCard = forwardRef<HTMLDivElement, GlassCardProps>(
             'hover:shadow-[0_12px_36px_-6px_rgba(0,0,0,0.08)]',
             'dark:hover:border-white/[0.16] dark:hover:shadow-[0_16px_44px_-8px_rgba(0,0,0,0.6)]',
           ],
-          glow && 'before:pointer-events-none before:absolute before:-inset-px before:rounded-2xl before:border before:border-primary/20 before:opacity-0 hover:before:opacity-100 before:transition-opacity',
+          glow &&
+            'before:pointer-events-none before:absolute before:-inset-px before:rounded-2xl before:border before:border-primary/20 before:opacity-0 hover:before:opacity-100 before:transition-opacity',
           className
         )}
         {...props}

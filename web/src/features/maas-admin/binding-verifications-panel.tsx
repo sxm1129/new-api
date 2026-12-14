@@ -249,7 +249,9 @@ export function BindingVerificationsPanel(
         </Button>
       }
     >
-      <div data-testid='maas-binding-verifications-panel'>{renderContent()}</div>
+      <div data-testid='maas-binding-verifications-panel'>
+        {renderContent()}
+      </div>
     </TitledCard>
   )
 }

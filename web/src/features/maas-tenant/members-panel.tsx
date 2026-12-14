@@ -46,10 +46,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import {
-  NativeSelect,
-  NativeSelectOption,
-} from '@/components/ui/native-select'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { TitledCard } from '@/components/ui/titled-card'
 import {
   SecureVerificationDialog,
@@ -180,7 +177,8 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
   const isCurrentUserOrgOwner =
     props.canTransferOwnership ||
     props.organization?.role === 'owner' ||
-    (currentUserId !== null && props.organization?.owner_user_id === currentUserId)
+    (currentUserId !== null &&
+      props.organization?.owner_user_id === currentUserId)
   const canSelfLeaveOrg = currentUserId !== null && !isCurrentUserOrgOwner
 
   // Organization member dialog states
@@ -802,9 +800,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
           <Users className='size-4' aria-hidden='true' />
           <AlertTitle>{t('Read-only access')}</AlertTitle>
           <AlertDescription>
-            {t(
-              'Project member management requires project admin permissions.'
-            )}
+            {t('Project member management requires project admin permissions.')}
           </AlertDescription>
         </Alert>
       )
@@ -916,10 +912,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
                 variant='outline'
                 onClick={() => setTransferDialogOpen(true)}
               >
-                <ArrowRightLeft
-                  className='mr-1.5 size-4'
-                  aria-hidden='true'
-                />
+                <ArrowRightLeft className='mr-1.5 size-4' aria-hidden='true' />
                 {t('Transfer Ownership')}
               </Button>
             )}
@@ -1186,11 +1179,7 @@ export function MaaSMembersPanel(props: MaaSMembersPanelProps) {
           className='flex flex-col gap-4'
           onSubmit={(event) => {
             event.preventDefault()
-            if (
-              !activeOrgId ||
-              !props.organization ||
-              !parsedTransferUserId
-            ) {
+            if (!activeOrgId || !props.organization || !parsedTransferUserId) {
               return
             }
             transferOwnershipMutation.mutate({

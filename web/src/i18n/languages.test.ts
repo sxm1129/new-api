@@ -53,7 +53,7 @@ describe('i18n locale overlays', () => {
   test('merges refact_main overlay additions and overrides on top of upstream locales', () => {
     expect(resources.en.translation['Adaptive EWMA']).toBe('Adaptive EWMA')
     expect(resources.en.translation['e.g. New API Console']).toBe(
-      'e.g. HMaas Console',
+      'e.g. HMaas Console'
     )
     expect(resources.zhCN.translation['Adaptive EWMA']).toBeTruthy()
   })

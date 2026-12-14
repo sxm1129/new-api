@@ -6,9 +6,9 @@ it under the terms of the GNU Affero General Public License as
 published by the Free Software Foundation, either version 3 of the
 License, or (at your option) any later version.
 */
+import { Activity, Gauge, Server, ShieldCheck } from 'lucide-react'
 import { useRef, useEffect, useCallback, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Activity, Gauge, Server, ShieldCheck } from 'lucide-react'
 
 import { GlassCard } from '../glass-card'
 
@@ -70,7 +70,7 @@ function Counter(props: CounterProps) {
   }, [animate, end, prefix, suffix, formatValue])
 
   return (
-    <span ref={ref} className='tabular-nums font-mono'>
+    <span ref={ref} className='font-mono tabular-nums'>
       {prefix}0{suffix}
     </span>
   )
@@ -132,15 +132,15 @@ export function Stats() {
             className='landing-animate-fade-up p-5'
             style={{ animationDelay: `${idx * 60}ms` }}
           >
-            <div className='flex items-center justify-between mb-3'>
-              <div className='flex size-9 items-center justify-center rounded-lg border border-border/50 bg-muted/30'>
+            <div className='mb-3 flex items-center justify-between'>
+              <div className='border-border/50 bg-muted/30 flex size-9 items-center justify-center rounded-lg border'>
                 {s.icon}
               </div>
-              <span className='font-mono text-[10px] uppercase tracking-wider text-muted-foreground/70'>
+              <span className='text-muted-foreground/70 font-mono text-[10px] tracking-wider uppercase'>
                 Metrics
               </span>
             </div>
-            <div className='text-3xl font-extrabold tracking-tight text-foreground'>
+            <div className='text-foreground text-3xl font-extrabold tracking-tight'>
               <Counter
                 end={s.end}
                 prefix={s.prefix}
@@ -148,10 +148,10 @@ export function Stats() {
                 decimals={s.decimals}
               />
             </div>
-            <div className='mt-2 font-medium text-sm text-foreground/90'>
+            <div className='text-foreground/90 mt-2 text-sm font-medium'>
               {t(s.titleKey)}
             </div>
-            <p className='mt-1 text-xs text-muted-foreground leading-normal'>
+            <p className='text-muted-foreground mt-1 text-xs leading-normal'>
               {t(s.subtitleKey)}
             </p>
           </GlassCard>

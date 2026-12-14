@@ -18,10 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, Outlet, redirect } from '@tanstack/react-router'
 
-import {
-  canReadMaaSBilling,
-  canReadMaaSCatalog,
-} from '@/lib/admin-permissions'
+import { canReadMaaSBilling, canReadMaaSCatalog } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/maas-admin')({

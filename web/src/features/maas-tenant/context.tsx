@@ -258,7 +258,9 @@ export function MaaSTenantProvider(props: MaaSTenantProviderProps) {
       organizationId &&
       (confirmedProjectDetail?.organization.public_id === organizationId ||
         confirmedProject.organization_id === confirmedOrganization?.id) &&
-      !projectItems.some((proj) => proj.public_id === confirmedProject.public_id)
+      !projectItems.some(
+        (proj) => proj.public_id === confirmedProject.public_id
+      )
     ) {
       return [confirmedProject, ...projectItems]
     }

@@ -70,7 +70,9 @@ export function formatJsonString(raw: string): string {
 
 export function validateJsonObject(
   raw: string
-): { ok: true; value: Record<string, unknown> } | { ok: false; reason: 'syntax' | 'not_object' } {
+):
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; reason: 'syntax' | 'not_object' } {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

@@ -454,7 +454,13 @@ export const maasAdminP2QueryKeys = {
   organizations: (params?: { q?: string; page?: number; size?: number }) =>
     ['maas', 'admin', 'organizations', params ?? {}] as const,
   vendorBatches: (params?: ListAdminVendorBatchesParams) =>
-    ['maas', 'admin', 'vendor-reconciliation', 'batches', params ?? {}] as const,
+    [
+      'maas',
+      'admin',
+      'vendor-reconciliation',
+      'batches',
+      params ?? {},
+    ] as const,
   vendorBatchDetail: (
     batchPublicId: string,
     params?: GetAdminVendorBatchParams
@@ -825,7 +831,9 @@ export async function migrateAdminLegacyBalance(
         skipErrorHandler: true,
         signal,
       }
-  const res = await api.post<MaaSApiEnvelope<AdminLegacyBalanceMigrationResult>>(
+  const res = await api.post<
+    MaaSApiEnvelope<AdminLegacyBalanceMigrationResult>
+  >(
     `${MAAS_ADMIN_BASE}/organizations/${encodeURIComponent(orgPublicId)}/billing/migrate-legacy-balance`,
     payload,
     requestConfig
