@@ -1869,3 +1869,37 @@ func TestGeminiStreamHandlerUnaccountedInlineImagesOnAbortAndCompleteResponse(t 
 		assert.Equal(t, 1400, usage.BillingUsage.OpenAIUsage.OutputTokensDetails.ImageTokens)
 	})
 }
+
+func TestGeminiInlineImageRemainderBoundaries(t *testing.T) {
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+	const model = "gemini-2.5-flash-image"
+	image := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: base64.StdEncoding.EncodeToString([]byte("image"))}}
+	invalid := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "%%%"}}
+	for _, tc := range []struct{ extra, missing int }{{199, 3}, {200, 2}, {999, 2}, {1000, 2}, {1999, 2}, {2000, 1}} {
+		for _, stream := range []bool{false, true} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: model, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}}
+			resp := dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{image, invalid, image, image}}}}}
+			meta := dto.GeminiUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: tc.extra, ThoughtsTokenCount: 80, TotalTokenCount: tc.extra + 90}
+			var usage dto.Usage
+			if stream {
+				data, err := common.Marshal(resp)
+				require.NoError(t, err)
+				tail, err := common.Marshal(dto.GeminiChatResponse{UsageMetadata: meta})
+				require.NoError(t, err)
+				got, apiErr := geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader("data: " + string(data) + "\ndata: " + string(tail) + "\n"))}, func(string, *dto.GeminiChatResponse) bool { return true })
+				require.Nil(t, apiErr)
+				require.NotNil(t, got)
+				usage = *got
+			} else {
+				resp.UsageMetadata = meta
+				usage = buildUsageFromGeminiResponse(c, info, &resp)
+			}
+			assert.Equal(t, tc.extra+80+1400*tc.missing, usage.CompletionTokens, "remainder %d, stream %t", tc.extra, stream)
+			assert.True(t, usage.BillingUsage.Estimated)
+		}
+	}
+}

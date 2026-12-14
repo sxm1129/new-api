@@ -91,6 +91,14 @@ func TestChannelTestFailureKeepsUpstreamDetailsPrivate(t *testing.T) {
 	}
 }
 
+func TestChannelTestCountsLocalFailure(t *testing.T) {
+	ch := &model.Channel{Type: constant.ChannelTypeSunoAPI, Status: common.ChannelStatusEnabled}
+	db := setupChannelRoutingTestDB(t)
+	require.NoError(t, db.Create(ch).Error)
+	summary := testChannelForHealthCheck(t.Context(), ch, 1, false, 60000)
+	assert.Equal(t, channelTestSummary{Tested: 1, Failed: 1}, summary)
+}
+
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs
 	constant.ChannelBaseURLs = append([]string(nil), originalBaseURLs...)

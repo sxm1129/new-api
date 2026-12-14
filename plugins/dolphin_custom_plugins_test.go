@@ -1196,6 +1196,8 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 			} else {
 				_, _ = w.Write([]byte(`{"job_id":"job_h3image_1","status":"completed"}`))
 			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_ltx_5/result":
+			_, _ = w.Write([]byte("video-bytes"))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/jobs/job_h3image_1/result":
 			w.Header().Set("Content-Type", "image/png")
 			_, _ = w.Write(pngBytes)
@@ -1326,6 +1328,28 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 	assert.Equal(t, server.URL+"/v1/jobs/job_ltx_5/result", contentReq["url"])
 	contentHeaders, _ := contentReq["headers"].(map[string]any)
 	assert.Equal(t, "h100-secret", contentHeaders["X-Api-Key"])
+	completed := callPluginMap(t, plugin, "parseTaskResult", map[string]any{}, map[string]any{"status": "completed"})
+	require.Equal(t, "SUCCESS", completed["status"])
+	assert.NotContains(t, completed, "url")
+	for action, want := range map[string]string{"extract": "result", "video": "video"} {
+		artifacts, err := plugin.Engine.Call(t.Context(), "listArtifacts", map[string]any{"status": completed["status"], "action": action})
+		require.NoError(t, err)
+		raw, err := common.Marshal(artifacts)
+		require.NoError(t, err)
+		var listed []struct{ Key string }
+		require.NoError(t, common.Unmarshal(raw, &listed))
+		require.Len(t, listed, 1)
+		assert.Equal(t, want, listed[0].Key)
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, contentReq["url"].(string), nil)
+	require.NoError(t, err)
+	request.Header.Set("X-Api-Key", contentHeaders["X-Api-Key"].(string))
+	download, err := server.Client().Do(request)
+	require.NoError(t, err)
+	defer download.Body.Close()
+	video, err := io.ReadAll(download.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "video-bytes", string(video))
 
 	// 4b. [P1-17] SSRF guard rejects backslashes, control chars, shorthand numeric/octal/hex hosts, and non-public/invalid IPv6 literals.
 	for _, ssrfURL := range []string{
@@ -1867,6 +1891,27 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 	assert.Equal(t, "https://oss.example/chair.glb", res3D["url"])
 	usage3D := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "tripo-h3.1"}, res3D, pollBody)
 	assert.Equal(t, float64(1), usage3D["count"])
+	for _, tc := range []struct {
+		output   map[string]any
+		delivery string
+	}{
+		{map[string]any{"model_urls": map[string]any{}, "render_urls": []any{}}, "model_unconfirmed"},
+		{map[string]any{"render_urls": []any{"https://oss.example/view.png"}}, "render_only"},
+		{map[string]any{"results": []any{nil, map[string]any{"url": "https://oss.example/chair.glb"}}}, ""},
+		{map[string]any{"model_urls": map[string]any{"glb": "https://oss.example/chair.glb"}}, ""},
+	} {
+		tc.output["task_status"] = "SUCCEEDED"
+		body := map[string]any{"output": tc.output}
+		res := callPluginMap(t, plugin, "parseTaskResult", qCtx, body)
+		assert.Equal(t, "SUCCESS", res["status"])
+		if tc.delivery != "" {
+			assert.Equal(t, map[string]any{"delivery": tc.delivery}, res["state"])
+			assert.NotContains(t, res, "url")
+		} else {
+			assert.Equal(t, "https://oss.example/chair.glb", res["url"])
+		}
+		assert.Equal(t, float64(1), callPluginMap(t, plugin, "extractUsageOnComplete", subCtx, res, body)["count"])
+	}
 }
 
 func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
@@ -2236,8 +2281,36 @@ func TestDolphinPlugins_Slice3Regressions(t *testing.T) {
 		assert.Equal(t, "720P", desc["body"].(map[string]any)["resolution"])
 		assert.Equal(t, "10", desc["body"].(map[string]any)["duration"])
 
+		for _, k := range []string{"seed", "negative_prompt", "watermark", "prompt_extend", "shot_type", "extra_body"} {
+			assert.NotContains(t, desc["body"], k)
+		}
+		fields := map[string][]string{
+			"prompt": {"test"}, "duration": {"5"}, "resolution": {"720P"},
+			"watermark": {"false"}, "extra_body": {`{"seed":0,"watermark":false,"prompt_extend":"false"}`},
+		}
+		decoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "wan3.0-video", "body": map[string]any{"kind": "multipart", "fields": fields},
+		})
+		require.NoError(t, err)
+		encoded, err := common.Marshal(decoded)
+		require.NoError(t, err)
+		var intent map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &intent))
+		intent["baseUrl"] = "https://nova.shanhaix.com"
+		sent := callPluginMap(t, plugin, "buildSubmitRequest", intent)
+		assert.NotContains(t, sent["body"], "extra_body")
+		assert.NotContains(t, sent["body"], "watermark")
+		assert.Equal(t, "5", sent["body"].(map[string]any)["duration"])
+		usage := callPluginMap(t, plugin, "extractUsage", intent)
+		assert.Equal(t, float64(5), usage["seconds"])
+		assert.Equal(t, "720P", usage["resolution"])
+
 		// Spoofed/conflicting/proto/forbidden-scheme extra_body still rejected with 400.
 		for _, badReq := range []map[string]any{
+			{"prompt": "sunset", "duration": 5, "parameters": map[string]any{"duration": 6}},
+			{"prompt": "sunset", "seed": 0, "extra_body": map[string]any{"seed": 42}},
+			{"prompt": "sunset", "extra_body": map[string]any{"seed": 0, "Seed": 1}},
+			{"prompt": "sunset", "extra_body": map[string]any{"watermark": false}, "extraBody": map[string]any{"watermark": true}},
 			{"prompt": "sunset", "extra_body": map[string]any{"Resolution": "1080P", "Duration": 15}},
 			{"prompt": "sunset", "duration": 5, "extra_body": map[string]any{"duration": 10}},
 			{"prompt": "sunset", "resolution": "720P", "extra_body": map[string]any{"resolution": "1080P"}},

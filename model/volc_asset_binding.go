@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -18,6 +19,7 @@ const (
 )
 
 var (
+	ErrVolcAssetChannelPresent    = errors.New("asset channel and credential still exist")
 	ErrVolcAssetInvalidBinding    = errors.New("volc asset binding requires resource_type, resource_id, channel_id and user_id")
 	ErrVolcAssetOwnershipConflict = errors.New("volc asset resource is already owned by another user")
 )
@@ -184,21 +186,43 @@ func UpdateVolcAssetBindingMetadata(resourceType, resourceId string, userId int,
 		Updates(fields).Error
 }
 
-// DeleteVolcAssetBinding removes a user-owned binding from the primary DB.
-func DeleteVolcAssetBinding(resourceType, resourceId string, userId int) error {
-	return DB.Where("resource_type = ? AND resource_id = ? AND user_id = ?", strings.TrimSpace(resourceType), strings.TrimSpace(resourceId), userId).
-		Delete(&VolcAssetBinding{}).Error
-}
-
-// DeleteVolcAssetBindingsByParentGroup removes user-owned asset bindings under
-// a deleted asset group from the primary DB.
-func DeleteVolcAssetBindingsByParentGroup(parentGroupId string, userId int) error {
-	parentGroupId = strings.TrimSpace(parentGroupId)
-	if parentGroupId == "" {
-		return nil
-	}
-	return DB.Where("resource_type = ? AND parent_group_id = ? AND user_id = ?", VolcAssetResourceTypeAsset, parentGroupId, userId).
-		Delete(&VolcAssetBinding{}).Error
+// DeleteOwnedVolcAsset removes the exact binding authorized by the caller. A
+// delayed upstream response must not delete a replacement with the same ID.
+func DeleteOwnedVolcAsset(binding *VolcAssetBinding, orphanOnly bool) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if orphanOnly {
+			var channel Channel
+			err := lockForUpdate(tx).Select("id").First(&channel, binding.ChannelId).Error
+			if err == nil {
+				var credential VolcAssetCredential
+				err = lockForUpdate(tx).Select("id").Where("channel_id = ?", binding.ChannelId).First(&credential).Error
+				if err == nil {
+					return ErrVolcAssetChannelPresent
+				}
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+		query := tx.Where("id = ? AND resource_type = ? AND resource_id = ? AND user_id = ? AND channel_id = ?",
+			binding.Id, binding.ResourceType, binding.ResourceId, binding.UserId, binding.ChannelId)
+		if binding.TokenId == 0 {
+			query = query.Where("(token_id = 0 OR token_id IS NULL)")
+		} else {
+			query = query.Where("token_id = ?", binding.TokenId)
+		}
+		res := query.Delete(&VolcAssetBinding{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrVolcAssetOwnershipConflict
+		}
+		if binding.ResourceType != VolcAssetResourceTypeGroup {
+			return nil
+		}
+		return tx.Where("resource_type = ? AND parent_group_id = ? AND user_id = ? AND channel_id = ?", VolcAssetResourceTypeAsset, binding.ResourceId, binding.UserId, binding.ChannelId).Delete(&VolcAssetBinding{}).Error
+	})
 }
 
 // DeleteVolcAssetBindingsByChannelId removes all bindings associated with a single channel.

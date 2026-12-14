@@ -628,7 +628,7 @@ function convertImage(ctx) {
   body.model = model;
   // Seedream 5.0 lite, 4.5 and 4.0 stream each image as it is generated; Ark
   // answers for the other models.
-  if (req.stream !== undefined && typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
+  if (req.stream !== undefined && req.stream !== null && typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
   if (req.stream === true) body.stream = true;
   for (const key of ["watermark", "optimize_prompt", "layer_decomposition"]) {
     if (body[key] !== undefined && typeof body[key] !== "boolean") throw new Error(key + " must be a boolean");
@@ -1295,7 +1295,7 @@ export const protocols = {
           });
         }
       } else throw new Error("JSON or multipart body required");
-      if (req.stream !== undefined && req.stream !== false)
+      if (req.stream !== undefined && req.stream !== null && req.stream !== false)
         throw new Error("stream is not supported; the complete image response is returned once all images are generated");
       if (req.response_format !== undefined && req.response_format !== "url" && req.response_format !== "b64_json")
         throw new Error("response_format must be url or b64_json");

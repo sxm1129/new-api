@@ -290,3 +290,32 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		assert.Equal(t, "1", webCount)
 	})
 }
+
+func TestRedisRateLimitAcrossIndependentGateways(t *testing.T) {
+	server, first := useRateLimitMiniRedis(t)
+	second := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = second.Close() })
+	var routers [2]*gin.Engine
+	for i := range routers {
+		r := gin.New()
+		require.NoError(t, r.SetTrustedProxies(nil))
+		r.GET("/limited", rateLimitFactory(2, 30, "shared"), func(c *gin.Context) { c.Status(204) })
+		routers[i] = r
+	}
+	request := func(i int, client *redis.Client) *httptest.ResponseRecorder {
+		common.RDB = client
+		return performRateLimitRequest(routers[i], "/limited", "192.0.2.12:1234")
+	}
+	assert.Equal(t, 204, request(0, first).Code)
+	server.FastForward(10 * time.Second)
+	assert.Equal(t, 204, request(1, second).Code)
+	limited := request(0, first)
+	assert.Equal(t, 429, limited.Code)
+	assert.Equal(t, "20", limited.Header().Get("Retry-After"))
+	server.SetError("ERR unavailable")
+	assert.Equal(t, 500, request(1, second).Code)
+	server.SetError("")
+	assert.Equal(t, 429, request(1, second).Code)
+	server.FastForward(20 * time.Second)
+	assert.Equal(t, 204, request(0, first).Code)
+}

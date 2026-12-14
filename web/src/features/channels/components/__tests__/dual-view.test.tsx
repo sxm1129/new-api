@@ -56,7 +56,7 @@ import {
   ChannelProtocolTag,
   TaskPluginChannelBadge,
 } from '../channel-type-badge'
-import { BalanceCell } from '../channels-columns'
+import { BalanceCell, WeightCell } from '../channels-columns'
 import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
@@ -1640,7 +1640,7 @@ describe('ModelRoutingView', () => {
                       priority: 500,
                       weight: 0,
                       cost_multiplier: 1,
-                      group: 'default',
+                      group: '',
                       response_time: 210,
                       test_time: 1700000000,
                       pool_id: 1,
@@ -1719,7 +1719,7 @@ describe('ModelRoutingView', () => {
       document.querySelector('[data-slot="vendor-scope-indicator"]')
     ).toHaveTextContent('Filtered by vendor: Claude (1)')
 
-    // Weight badges appear for weight > 0 (W100, W47) and are omitted when weight === 0
+    // Explicit weights stay visible in both editable and read-only views.
     const claudeCard = screen.getByText('claude-opus-4.8').closest('section')
     if (!claudeCard) {
       throw new Error('Expected claude model routing section')
@@ -1758,6 +1758,21 @@ describe('ModelRoutingView', () => {
     expect(
       screen.getByRole('button', { name: 'Edit weight (current: 0)' })
     ).toHaveTextContent('W0')
+    expect(screen.getByText('No group')).toBeVisible()
+    await act(async () => {
+      useAuthStore.getState().auth.setUser({
+        id: 2,
+        username: 'reader',
+        display_name: 'Reader',
+        role: 10,
+        group: 'default',
+      })
+    })
+    expect(screen.getByText('W0')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Edit weight (current: 0)' })
+    ).toBeNull()
+
     expect(
       document.querySelector('[data-slot="vendor-scope-indicator"]')
     ).toBeNull()
@@ -2762,4 +2777,47 @@ describe('Channel badges, privacy, drag hints, and search schema edge cases', ()
       screen.getByRole('button', { name: /DisabledSupplier/ })
     ).toHaveAttribute('aria-expanded', 'true')
   })
+})
+
+test('weight spinner supports keyboard commit, cancellation and failed writes', async () => {
+  const user = userEvent.setup()
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: false, message: 'failed' } })
+  const client = new QueryClient()
+  const channel = { id: 17, weight: 0 } as Channel
+  render(
+    <QueryClientProvider client={client}>
+      <WeightCell channel={channel} />
+    </QueryClientProvider>
+  )
+  expect(
+    screen.getByRole('button', { name: 'Decrement Weight' })
+  ).toBeDisabled()
+  const increase = screen.getByRole('button', { name: 'Increment Weight' })
+  increase.focus()
+  await user.keyboard('{Enter}{Tab}')
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+  expect(await screen.findByRole('button', { name: 'Weight 0' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Weight 0' }))
+  await user.keyboard('25{Escape}')
+  expect(put).toHaveBeenCalledTimes(1)
+  await user.click(screen.getByRole('button', { name: 'Weight 0' }))
+  await user.clear(screen.getByRole('textbox', { name: 'Weight' }))
+  await user.keyboard('18{Enter}')
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+  expect(put.mock.calls[1][1]).toEqual({ id: 17, weight: 18 })
+  expect(await screen.findByRole('button', { name: 'Weight 0' })).toBeVisible()
+  await act(async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 2,
+      username: 'reader',
+      display_name: 'Reader',
+      role: 10,
+      group: 'default',
+    })
+  })
+  expect(screen.getByText('W0')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Increment Weight' })).toBeNull()
+  client.clear()
 })

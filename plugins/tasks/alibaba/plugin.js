@@ -1780,7 +1780,7 @@ export const protocols = {
           else if (/^image(\[\d*\])?$/.test(file.field)) uploads.push(upload);
         }
       } else throw new Error("JSON or multipart body required");
-      if (req.stream !== undefined && req.stream !== false && req.stream !== "false")
+      if (req.stream !== undefined && req.stream !== null && req.stream !== false && req.stream !== "false")
         throw new Error("stream is not supported; the complete image response is returned once all images are generated");
       if (req.response_format !== undefined && req.response_format !== "url" && req.response_format !== "b64_json")
         throw new Error("response_format must be url or b64_json");

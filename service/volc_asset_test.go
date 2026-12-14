@@ -83,6 +83,7 @@ func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 		&model.Ability{},
 		&model.VolcAssetCredential{},
 		&model.VolcAssetBinding{},
+		&model.SystemTask{},
 	))
 	// Run AutoMigrate a second time to verify migration idempotency.
 	require.NoError(t, db.AutoMigrate(
@@ -91,6 +92,7 @@ func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 		&model.Ability{},
 		&model.VolcAssetCredential{},
 		&model.VolcAssetBinding{},
+		&model.SystemTask{},
 	))
 
 	model.DB = db
@@ -105,6 +107,7 @@ func setupVolcAssetTestDB(t *testing.T) *gorm.DB {
 		if dropTablesOnCleanup {
 			_ = db.Migrator().DropTable(
 				&model.VolcAssetBinding{},
+				&model.SystemTask{},
 				&model.VolcAssetCredential{},
 				&model.Ability{},
 				&model.Channel{},
@@ -2050,4 +2053,67 @@ func TestVolcAssetListDefaultGroupFilterPaginationOverflowEscapeAndUpdateStrip(t
 	require.Nil(t, delGrpErr)
 	_, err = model.GetVolcAssetBinding(model.VolcAssetResourceTypeGroup, "grp-custom-910")
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+func TestVolcAssetOrphanCleanupAtomic(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+	ctx := newVolcAssetGinContext(1, 11, "default", "default")
+	req := VolcAssetProxyRequest{Action: "DeleteAssetGroup", Version: VolcAssetAPIVersion, Body: map[string]any{"Id": "old-group"}}
+	for _, b := range []model.VolcAssetBinding{
+		{ResourceType: "group", ResourceId: "old-group", UserId: 1, ChannelId: 888, TokenId: 11},
+		{ResourceType: "asset", ResourceId: "child", ParentGroupId: "old-group", UserId: 1, ChannelId: 888, TokenId: 11},
+		{ResourceType: "asset", ResourceId: "other", ParentGroupId: "old-group", UserId: 2, ChannelId: 888},
+		{ResourceType: "asset", ResourceId: "other-channel", ParentGroupId: "old-group", UserId: 1, ChannelId: 777},
+	} {
+		_, err := model.CreateVolcAssetBinding(&b)
+		require.NoError(t, err)
+	}
+	_, denied := ProxyVolcAssetArkAction(newVolcAssetGinContext(2, 22, "default", "default"), req)
+	require.NotNil(t, denied)
+	assert.Equal(t, 403, denied.StatusCode)
+	deletes := 0
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:fail_cleanup", func(tx *gorm.DB) {
+		deletes++
+		if deletes == 2 {
+			tx.AddError(fmt.Errorf("private-db-marker"))
+		}
+	}))
+	_, failure := ProxyVolcAssetArkAction(ctx, req)
+	require.NotNil(t, failure)
+	assert.Equal(t, 503, failure.StatusCode)
+	assert.Equal(t, "asset_cleanup_failed", failure.Code)
+	assert.NotEmpty(t, failure.Message)
+	assert.NotContains(t, failure.Message, "private-db-marker")
+	original, err := model.GetVolcAssetBinding("group", "old-group")
+	require.NoError(t, err)
+	_, err = model.GetVolcAssetBinding("asset", "child")
+	require.NoError(t, err)
+	_, failure = ProxyVolcAssetArkAction(ctx, req)
+	require.Nil(t, failure)
+	_, err = model.GetVolcAssetBinding("group", "old-group")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	_, err = model.GetVolcAssetBinding("asset", "child")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	replacement, err := model.CreateVolcAssetBinding(&model.VolcAssetBinding{
+		ResourceType: "group", ResourceId: "old-group", UserId: 1, ChannelId: 888, TokenId: 11,
+	})
+	require.NoError(t, err)
+	assert.ErrorIs(t, model.DeleteOwnedVolcAsset(original, false), model.ErrVolcAssetOwnershipConflict)
+	seedVolcAssetChannel(t, db, 888, "default", "doubao-seedance-2.5", 100, &model.VolcAssetCredential{
+		BaseURL: "https://example.org/api/v3/ark", AccessKeyID: "test-id", SecretKey: "test-secret",
+	})
+	assert.ErrorIs(t, model.DeleteOwnedVolcAsset(replacement, true), model.ErrVolcAssetChannelPresent)
+	current, err := model.GetVolcAssetBinding("group", "old-group")
+	require.NoError(t, err)
+	assert.Equal(t, replacement.Id, current.Id)
+
+	for _, id := range []string{"other", "other-channel"} {
+		_, err := model.GetVolcAssetBinding("asset", id)
+		require.NoError(t, err)
+	}
+
+	legacy, err := model.GetVolcAssetBinding("asset", "other-channel")
+	require.NoError(t, err)
+	require.NoError(t, db.Model(legacy).Update("token_id", nil).Error)
+	require.NoError(t, model.DeleteOwnedVolcAsset(legacy, true))
 }

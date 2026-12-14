@@ -1,6 +1,9 @@
 -- =============================================================================
 -- DolphinLitePark -> new-api External Cost & Gross Margin Reconciliation SQL
 -- =============================================================================
+-- For a shared, read-only report across all three engines use audit_snapshot.py
+-- report --help. These legacy SQL comparisons require prevalidated JSON, use as_of
+-- as the exclusive lifecycle cutoff, and leave supplier prices unset by design.
 -- Target Engines:
 --   - Primary dialect: PostgreSQL >= 12 (JSONB operators `->>`, `#>`, `#>>`)
 --   - Annotated compatible counterpart: MySQL >= 8.0 (Section 4, including Relay,
@@ -559,6 +562,7 @@ WITH params AS (
   SELECT
     EXTRACT(EPOCH FROM (date_trunc('day', now() AT TIME ZONE 'UTC') - INTERVAL '1 day'))::bigint AS start_ts,
     EXTRACT(EPOCH FROM date_trunc('day', now() AT TIME ZONE 'UTC'))::bigint                      AS end_ts,
+    floor(EXTRACT(EPOCH FROM now()))::bigint AS as_of,
     500000.0::numeric                                                                           AS quota_per_unit
 ),
 parsed_logs AS (
@@ -709,6 +713,7 @@ bucket_rows AS (
     WHERE l_all.user_id = td.user_id AND l_all.channel_id = td.channel_id
       AND l_all.type IN (2, 6)
       AND l_all.created_at >= COALESCE(NULLIF(t.submit_time, 0), NULLIF(t.created_at, 0), p.start_ts) - 60
+      AND l_all.created_at < p.as_of
       AND COALESCE(
         CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
              THEN (l_all.other::jsonb)->>'is_task'
@@ -816,6 +821,7 @@ bucket_rows AS (
     WHERE l_all.user_id = t.user_id AND l_all.channel_id = t.channel_id
       AND l_all.type IN (2, 6)
       AND l_all.created_at >= COALESCE(NULLIF(t.submit_time, 0), NULLIF(t.created_at, 0), p.start_ts) - 60
+      AND l_all.created_at < p.as_of
       AND COALESCE(
         CASE WHEN l_all.other IS NOT NULL AND left(btrim(l_all.other), 1) = '{'
              THEN (l_all.other::jsonb)->>'is_task'
@@ -1140,6 +1146,7 @@ WITH params AS (
   SELECT
     TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', DATE_SUB(UTC_DATE(), INTERVAL 1 DAY)) AS start_ts,
     TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', UTC_DATE())                           AS end_ts,
+    UNIX_TIMESTAMP() AS as_of,
     500000.0                                                                           AS quota_per_unit
 ),
 parsed_logs AS (
@@ -1254,9 +1261,12 @@ bucket_rows AS (
       IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL) AS task_id,
       SUM(CASE WHEN l_all.type = 2 THEN l_all.quota WHEN l_all.type = 6 THEN -l_all.quota ELSE 0 END) AS net_quota
     FROM logs l_all
+    JOIN tasks origin ON origin.user_id = l_all.user_id AND origin.channel_id = l_all.channel_id
+      AND origin.task_id = IF(JSON_VALID(l_all.other), JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL)
     CROSS JOIN params p2
     WHERE l_all.type IN (2, 6)
-      AND l_all.created_at >= p2.start_ts - 259260
+      AND l_all.created_at >= COALESCE(NULLIF(origin.submit_time, 0), NULLIF(origin.created_at, 0), p2.start_ts) - 60
+      AND l_all.created_at < p2.as_of
       AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
       AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
     GROUP BY l_all.user_id, l_all.channel_id, IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL)
@@ -1275,9 +1285,12 @@ bucket_rows AS (
           ORDER BY l_all.id DESC
         ) AS rn
       FROM logs l_all
+      JOIN tasks origin ON origin.user_id = l_all.user_id AND origin.channel_id = l_all.channel_id
+        AND origin.task_id = IF(JSON_VALID(l_all.other), JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL)
       CROSS JOIN params p2
       WHERE l_all.type IN (2, 6)
-        AND l_all.created_at >= p2.start_ts - 259260
+        AND l_all.created_at >= COALESCE(NULLIF(origin.submit_time, 0), NULLIF(origin.created_at, 0), p2.start_ts) - 60
+        AND l_all.created_at < p2.as_of
         AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
         AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
         AND IF(JSON_VALID(l_all.other), JSON_TYPE(JSON_EXTRACT(l_all.other, '$.usage_facts')) = 'OBJECT', FALSE)
@@ -1342,9 +1355,12 @@ bucket_rows AS (
       IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL) AS task_id,
       SUM(CASE WHEN l_all.type = 2 THEN l_all.quota WHEN l_all.type = 6 THEN -l_all.quota ELSE 0 END) AS net_quota
     FROM logs l_all
+    JOIN tasks origin ON origin.user_id = l_all.user_id AND origin.channel_id = l_all.channel_id
+      AND origin.task_id = IF(JSON_VALID(l_all.other), JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL)
     CROSS JOIN params p2
-      WHERE l_all.type IN (2, 6)
-      AND l_all.created_at >= p2.start_ts - 259260
+    WHERE l_all.type IN (2, 6)
+      AND l_all.created_at >= COALESCE(NULLIF(origin.submit_time, 0), NULLIF(origin.created_at, 0), p2.start_ts) - 60
+      AND l_all.created_at < p2.as_of
       AND IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.is_task')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.is_task')), 'false'), 'false') = 'true'
       AND NULLIF(IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL), '') IS NOT NULL
     GROUP BY l_all.user_id, l_all.channel_id, IF(JSON_VALID(l_all.other), IF(JSON_TYPE(JSON_EXTRACT(l_all.other, '$.task_id')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(l_all.other, '$.task_id')), NULL), NULL)
@@ -1387,7 +1403,7 @@ ORDER BY b.variance_bucket, event_count DESC;
 --     5. `COUNT(*) FILTER (WHERE cond)` is supported on SQLite >= 3.30; for maximum
 --        compatibility use `SUM(CASE WHEN cond THEN 1 ELSE 0 END)`.
 --     6. Replace `JOIN LATERAL (...)` in Buckets 6 and 7 with a correlated subquery or grouped
---        CTE matching `json_extract(l_all.other, '$.task_id')` across `l_all.created_at >= start_ts - 259260`
+--        CTE matching `json_extract(l_all.other, '$.task_id')` across `COALESCE(NULLIF(t.submit_time,0), NULLIF(t.created_at,0), start_ts)-60 <= l_all.created_at AND l_all.created_at < as_of`
 --        (no `< end_ts` upper bound).
 --     7. SQLite stores JSON booleans as 1/0 via `json_extract`; check
 --        `json_extract(l.other, '$.is_task') IN (1, 'true')`.

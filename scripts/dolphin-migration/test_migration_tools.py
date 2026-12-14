@@ -1859,7 +1859,7 @@ def test_reconcile_cost_sql_json_guards_and_bucket6_dedup() -> None:
     assert "latest_log_usage_facts" in pg_bucket6
     assert "IS DISTINCT FROM lifecycle.latest_log_usage_facts" in pg_bucket6
     assert "FROM logs l_all" in pg_bucket6
-    assert "l_all.created_at <" not in pg_bucket6
+    assert "l_all.created_at < p.as_of" in pg_bucket6
     assert "jsonb_typeof(l_all.other::jsonb->'usage_facts') = 'object'" in pg_bucket6
     assert "jsonb_typeof(t.private_data::jsonb #> '{billing_context,tiered_snapshot,usage_facts}') = 'object'" in pg_bucket6
 
@@ -1868,7 +1868,7 @@ def test_reconcile_cost_sql_json_guards_and_bucket6_dedup() -> None:
     assert "latest_log_usage_facts" in mysql_bucket6
     assert "<=> ltf.latest_log_usage_facts" in mysql_bucket6
     assert "FROM logs l_all" in mysql_bucket6
-    assert "l_all.created_at <" not in mysql_bucket6
+    assert "l_all.created_at < p2.as_of" in mysql_bucket6
     assert "JSON_TYPE(JSON_EXTRACT(l_all.other, '$.usage_facts')) = 'OBJECT'" in mysql_bucket6
 
     # [P1-15] MySQL params CTEs use timezone-independent TIMESTAMPDIFF (never UNIX_TIMESTAMP(UTC_DATE())).
@@ -2131,7 +2131,7 @@ def test_p1_12_p2_13_p2_16_reconcile_sql_and_migration_regressions() -> None:
                 f"reconcile_cost.sql:{line_no} has unguarded PG column::jsonb cast outside CASE THEN: {stripped}"
             )
 
-    # 2. [P2-13] MySQL Section 4 Buckets 6 & 7 use >=72h lookback (259260s, never 24h 86400s),
+    # 2. [P2-13] MySQL Section 4 Buckets 6 & 7 use the task lifecycle and an exclusive cutoff,
     # MySQL Bucket 6 computes full-lifecycle net_quota via COALESCE(lifecycle.net_quota, td.net_quota),
     # and PG Section 1 + MySQL Relay check end_reason NOT IN ('', 'done', 'eof', 'handler_stop').
     assert "86400" not in sql
@@ -2147,8 +2147,9 @@ def test_p1_12_p2_13_p2_16_reconcile_sql_and_migration_regressions() -> None:
     mysql_bucket6 = mysql_section.split("Bucket 6:", 1)[1].split("Bucket 7:", 1)[0]
     mysql_bucket7 = mysql_section.split("Bucket 7:", 1)[1]
     assert "COALESCE(lifecycle.net_quota, td.net_quota) AS affected_quota" in mysql_bucket6
-    assert "p2.start_ts - 259260" in mysql_bucket6
-    assert "p2.start_ts - 259260" in mysql_bucket7
+    for bucket in (mysql_bucket6, mysql_bucket7):
+        assert "COALESCE(NULLIF(origin.submit_time, 0), NULLIF(origin.created_at, 0), p2.start_ts) - 60" in bucket
+        assert "l_all.created_at < p2.as_of" in bucket
 
     # 3. [P2-16a] sync_pricing.build_relay_expression sorts quality_prices ascending by (price, tier_name)
     # so the highest-priced tier is always the fallback `else` branch.
@@ -2330,3 +2331,117 @@ def test_reconcile_sql_cross_midnight_gating() -> None:
     assert "WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)" in mysql_task_sec
     assert "WHEN tr.task_status <> 'FAILURE' OR tr.net_quota > 0" not in mysql_task_sec
     assert "SUM(tr.net_quota) AS net_revenue_quota" in mysql_task_sec
+
+
+def test_read_only_channel_conflict_evidence():
+    from audit_snapshot import channel_conflicts
+
+    rows = [
+        dict(id=1, models="X,x,Y", provider_code="source", key="fake-secret", tag="display"),
+        dict(id=2, models="x", key="other\nfake-secret", provider_code="source"),
+        dict(id=3, models="Y", tag="display"),
+        dict(id=4, models="Y"),
+    ]
+    matches = channel_conflicts(rows)
+    assert matches == [
+        dict(channels=[1, 2], models=["X", "x"], reasons=["same_source", "same_key", "case_only"]),
+        dict(channels=[1, 2], models=["x", "x"], reasons=["same_source", "same_key"]),
+        dict(channels=[1, 3], models=["Y", "Y"], reasons=["same_display_group"]),
+    ]
+    assert not any(value in json.dumps(matches) for value in ["fake-secret", '"display"', '"source"'])
+    rows[1]["key"] = json.dumps(["fake-secret", "rotated"])
+    assert channel_conflicts(rows) == matches
+
+
+def test_snapshot_lifecycle_cutoff_pricing_and_conflicts():
+    from audit_snapshot import reconcile
+
+    event = dict(id=1, user_id=1, channel_id=2, type=2, quota=100, created_at=70,
+                 model_name="m", other=dict(is_task=True, task_id="t", billing_source="wallet"))
+    change = dict(event, id=2, quota=40, created_at=500000,
+                  other=dict(event["other"], pre_consumed_quota=100, actual_quota=140,
+                             matched_tier="HD", usage_facts=dict(seconds=7)))
+    task = dict(id=7, user_id=1, channel_id=2, task_id="t", status="SUCCESS", quota=140,
+                submit_time=0, created_at=70, finish_time=499999, action="video",
+                upstream_model_name="m", usage_facts=dict(seconds=7), matched_tier="HD")
+    meter = dict(kind="task", row_id=7, provider="p", model="m", action="video", tier="HD",
+                 quantity=7, unit="second", at=499999)
+    rate = dict(provider="p", model="m", action="video", tier="HD", unit="second",
+                start=1, end=500001, price="0.2", currency="CNY")
+    fx = dict(currency="CNY", start=1, end=500001, usd_per_unit="0.125")
+    data = dict(tasks=[task], logs=[event, change, change], meters=[meter], rates=[rate],
+                fx=[fx], quota_per_unit=100, complete_from=0, complete_until=600000)
+    def report():
+        return reconcile(data, 500000, 500001, 510000)
+    def row():
+        return report()["tasks"][0]
+
+    assert report()["visible_net_quota"] == 40
+    assert report()["duplicates"] == 1
+    assert row()["window_delta_quota"] == 100
+    assert row()["window_log_ids"] == [2]
+    assert row()["submitted_in_window"] is False
+    assert row()["lifecycle_net_quota"] == 140
+    assert row()["facts_source"] == "supplement"
+    assert row()["usage_facts"] == {"seconds": 7}
+    assert Decimal(row()["exact_cost_usd"]) == Decimal("0.175")
+    assert Decimal(row()["exact_gross_margin_usd"]) == Decimal("1.225")
+    cutoff = reconcile(data, 1, 500000, 500000)["tasks"][0]
+    assert cutoff["facts_source"] == "unverified_submit"
+    assert cutoff["log_ids"] == [1]
+    assert cutoff["usage_facts"] is None and cutoff["exact_cost_usd"] is None
+    earlier = reconcile(data, 1, 500000, 510000)
+    assert earlier["visible_net_quota"] == 100
+    assert earlier["tasks"][0]["adjusted_after_window"]
+    assert earlier["cost_coverage"] == {"covered": 1, "total": 1}
+    for key, value, reason in [
+        ("rates", [], "missing_rate"), ("rates", [rate, rate], "overlapping_rates"),
+        ("rates", [dict(rate, unit="token")], "unit_mismatch"), ("fx", [], "missing_fx"),
+        ("meters", [], "missing_meter"), ("complete_until", 500000, "incomplete"),
+        ("meters", [meter, meter], "ambiguous_meter"), ("complete_from", None, "incomplete"),
+        ("tasks", [task, dict(task, id=42)], "identity_unknown"),
+        ("tasks", [dict(task, upstream_model_name="other")], "meter_mismatch"),
+    ]:
+        altered = reconcile(dict(data, **{key: value}), 500000, 500001, 510000)["tasks"][0]
+        assert altered["cost_reason"] == reason
+        assert altered["exact_cost_usd"] is None and altered["exact_gross_margin_usd"] is None
+    change.update(type=6, other=dict(change["other"], actual_quota=60))
+    task.update(quota=60)
+    assert row()["facts_source"] == "reduction"
+    assert row()["visible_net_quota"] == -40
+    assert row()["usage_facts"] == {"seconds": 7}
+    task["billing_source"] = "subscription"
+    assert row()["billing_source"] == "conflict"
+    assert row()["exact_gross_margin_usd"] is None
+    change.update(type=6, quota=100, other=dict(event["other"], reason="failed"))
+    task.update(status="FAILURE", quota=0)
+    assert row()["facts_source"] == "failed_refunded"
+    assert row()["usage_facts"] == {}
+    assert row()["exact_cost_usd"] is not None
+    data["logs"] = [dict(event, other="{broken")]
+    missing = reconcile(data, 1, 500000, 510000)
+    assert missing["invalid_json"] == 1 and missing["visible_net_quota"] == 100
+    assert missing["tasks"][0]["facts_source"] == "missing_evidence"
+
+
+def test_snapshot_zero_delta_needs_confirmation_and_isolates_malformed_logs():
+    from audit_snapshot import reconcile
+
+    event = dict(id=1, user_id=1, channel_id=2, type=2, quota=100, created_at=70,
+                 model_name="m", other={"task_id": "t", "is_task": True})
+    task = dict(id=7, user_id=1, channel_id=2, task_id="t", status="SUCCESS", quota=100,
+                submit_time=70, finish_time=80, usage_facts={"seconds": 5}, matched_tier="HD")
+    bad = [{"root_info": [1]}, {"task_id": {}}, {"billing_source": []}, "{broken"]
+    data = dict(tasks=[task], complete_from=0, complete_until=100,
+                logs=[event] + [dict(event, id=i, other=v) for i, v in enumerate(bad, 2)])
+    report = reconcile(data, 60, 90, 100)
+    assert report["invalid_json"] == 4
+    assert report["funding_quota"] == {"unknown": 500}
+    assert report["facts_counts"] == {"unverified_submit": 1}
+    task["final_billing"] = dict(state="settled", target_quota=100, pre_consumed_quota=100, updated_at=80)
+    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"zero_delta": 1}
+    task["final_billing"]["updated_at"] = 100
+    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"write_conflict": 1}
+    task["final_billing"]["updated_at"] = 80
+    task["usage_facts"] = dict(image_count=2, images_up_to_1_5k=2)
+    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"ambiguous_images": 1}

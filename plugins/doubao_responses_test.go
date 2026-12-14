@@ -135,7 +135,7 @@ func TestDoubaoImageSubmission(t *testing.T) {
 			map[string]any{"prompt": "a cat", "size": "2K", "watermark": false, "response_format": "url", "stream": false, "seed": 42, "guidance_scale": 2.5},
 			"text_to_image", nil, facts(map[string]any{"images_above_1_5k": float64(1)})},
 		{"1K reserves the lower pricing tier", "doubao-seedream-4-0-250828",
-			map[string]any{"prompt": "a cat", "size": "1K", "optimize_prompt_options": nil},
+			map[string]any{"prompt": "a cat", "size": "1K", "optimize_prompt_options": nil, "stream": nil},
 			"text_to_image", nil, facts(map[string]any{"images_up_to_1_5k": float64(1)})},
 		{"lowercase presets are normalized", "doubao-seedream-4-0-250828",
 			map[string]any{"prompt": "a cat", "size": "2k"},
@@ -1055,7 +1055,7 @@ func TestDoubaoOpenAIImageProtocol(t *testing.T) {
 	}{
 		{"text to image", v40, "generate",
 			map[string]any{"prompt": "a cat", "size": "2K", "seed": 42, "watermark": false},
-			map[string]any{"n": 1, "response_format": "b64_json", "quality": "high", "user": "u1"}, facts(0, 1, 0, false)},
+			map[string]any{"n": 1, "response_format": "b64_json", "quality": "high", "user": "u1", "stream": nil}, facts(0, 1, 0, false)},
 		{"1K reserves the lower tier", pro, "generate",
 			map[string]any{"prompt": "a cat", "size": "1K", "output_format": "png"},
 			map[string]any{"response_format": "url", "style": "vivid", "stream": false}, facts(1, 0, 0, false)},

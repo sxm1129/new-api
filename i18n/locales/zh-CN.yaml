@@ -3,6 +3,8 @@
 
 # Errors returned to AI clients
 common.database_error: "数据库出错，请联系管理员"
+asset.cleanup_failed: "清理本地素材绑定失败，请重试。"
+common.json_object_required: "JSON 请求体必须是对象"
 auth.user_banned: "用户已被封禁"
 token.get_info_failed: "获取令牌信息失败，请稍后重试"
 token.invalid: "无效的令牌"

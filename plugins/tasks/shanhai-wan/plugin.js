@@ -138,18 +138,26 @@ function parseDurationToken(raw) {
 
 function parseRequestedDuration(req) {
   const paramsObj = plainObject(req.parameters) || {};
-  const raw = pickFirstDefined([req.duration, req.duration_seconds, req.seconds, paramsObj.duration, paramsObj.duration_seconds]);
-  if (raw === undefined) return { provided: false, value: null, reserveSeconds: DEFAULT_VIDEO_SECONDS };
-  return parseDurationToken(raw);
+  let duration;
+  for (const raw of [req.duration, req.duration_seconds, req.seconds, paramsObj.duration, paramsObj.duration_seconds]) {
+    if (raw == null || raw === "") continue;
+    const parsed = parseDurationToken(raw);
+    if (duration && parsed.value !== duration.value) throw new Error("Conflicting duration parameters");
+    duration = parsed;
+  }
+  return duration || { provided: false, value: null, reserveSeconds: DEFAULT_VIDEO_SECONDS };
 }
 
 function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInfo, topGenerateAudio) {
   const obj = plainObject(req);
-  if (!obj) return;
+  if (!obj) return new Map();
   const paramsObj = plainObject(obj.parameters) || {};
   const topRatio = pickFirstDefined([obj.ratio, obj.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio]);
   const topRatioNorm = topRatio !== undefined ? trimmed(String(topRatio)) : "";
 
+  // Compatible failover options have no verified Nova wire mapping. Keep
+  // them out of the submission, but never silently accept conflicting values.
+  const options = new Map();
   for (const fieldKey of ["extra_body", "extraBody"]) {
     const raw = obj[fieldKey];
     if (raw === undefined || raw === null) continue;
@@ -190,18 +198,33 @@ function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInf
       if (val === undefined || val === null) continue;
 
       if (ALLOWED_EXTRA_BODY_BENIGN_KEYS.has(lower)) {
+        let normalized = val;
         if (lower === "seed") {
           const seedNum = Number(val);
-          if ((typeof val !== "number" && (typeof val !== "string" || !val.trim())) || !Number.isInteger(seedNum)) {
+          if ((typeof val !== "number" && (typeof val !== "string" || !val.trim())) || !Number.isSafeInteger(seedNum)) {
             throw new Error("extra_body.seed must be an integer");
           }
+          normalized = seedNum;
         } else if (lower === "negative_prompt" || lower === "shot_type") {
           if (typeof val !== "string") {
             throw new Error("extra_body." + lower + " must be a string");
           }
         } else if (lower === "watermark" || lower === "prompt_extend") {
-          parseStrictOptionalBoolean(val, "extra_body." + lower, allowStringBoolean);
+          normalized = parseStrictOptionalBoolean(val, "extra_body." + lower, allowStringBoolean);
+          if (allowStringBoolean) extraObj[key] = normalized;
         }
+        for (let other of [obj[lower], paramsObj[lower], options.get(lower)]) {
+          if (other == null) continue;
+          if (lower === "seed") {
+            if (typeof other !== "number" && (typeof other !== "string" || !other.trim())) {
+              throw new Error("seed must be an integer");
+            }
+            other = Number(other);
+          }
+          if (lower === "watermark" || lower === "prompt_extend") other = parseStrictOptionalBoolean(other, lower, allowStringBoolean);
+          if (other !== normalized) throw new Error("Conflicting " + lower + " parameters");
+        }
+        options.set(lower, normalized);
         continue;
       }
 
@@ -235,6 +258,7 @@ function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInf
         extraRatio = ratioVal;
       } else if (lower === "generate_audio" || lower === "generateaudio") {
         const parsedBool = parseStrictOptionalBoolean(val, fieldKey + "." + key, allowStringBoolean);
+        if (allowStringBoolean) extraObj[key] = parsedBool;
         if (parsedBool !== undefined && topGenerateAudio !== undefined && parsedBool !== topGenerateAudio) {
           throw new Error("Conflicting generate_audio parameters");
         }
@@ -261,6 +285,7 @@ function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInf
       }
     }
   }
+  return options;
 }
 
 function parseStrictOptionalBoolean(val, fieldName, allowStringBoolean) {
@@ -494,7 +519,10 @@ export function buildSubmitRequest(ctx) {
   const durationInfo = parseRequestedDuration(req);
   const resInfo = parseRequestedResolution(req);
   const generateAudio = resolveGenerateAudio(req, false);
-  validateAndParseExtraBody(req, false, durationInfo, resInfo, generateAudio);
+  const compatibilityOptions = validateAndParseExtraBody(req, false, durationInfo, resInfo, generateAudio);
+  if (compatibilityOptions.size) {
+    console.log("Nova compatibility options omitted:", Array.from(compatibilityOptions.keys()).join(","));
+  }
   const media = extractMediaInputs(req);
 
   if (!prompt && !media.hasMedia) {
@@ -806,7 +834,7 @@ export const protocols = {
             configurable: true,
           });
         }
-        for (const boolKey of ["generate_audio", "generateAudio"]) {
+        for (const boolKey of ["generate_audio", "generateAudio", "watermark", "prompt_extend"]) {
           if (req[boolKey] === undefined) continue;
           const parsedBool = parseStrictOptionalBoolean(req[boolKey], boolKey, true);
           if (parsedBool === undefined) delete req[boolKey];
@@ -848,7 +876,6 @@ export const protocols = {
       const requestBody = Object.assign({}, req, { model: model });
       const durationInfo = parseRequestedDuration(requestBody);
       const resInfo = parseRequestedResolution(requestBody);
-      validateAndParseExtraBody(requestBody, isMultipart, durationInfo, resInfo, resolvedAudio);
       if (isMultipart) {
         for (const extraKey of ["extra_body", "extraBody"]) {
           if (typeof requestBody[extraKey] === "string") {
@@ -858,6 +885,7 @@ export const protocols = {
           }
         }
       }
+      validateAndParseExtraBody(requestBody, isMultipart, durationInfo, resInfo, resolvedAudio);
       const media = extractMediaInputs(requestBody);
       const prompt = extractPrompt(requestBody);
       if (!prompt && !media.hasMedia) {

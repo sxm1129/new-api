@@ -25,6 +25,7 @@ import { api, type ApiRequestConfig } from '@/lib/api'
 import type { LocalizedTextValue } from '@/lib/localized-text'
 import {
   createServerError,
+  getServerErrorStatus,
   requireServerSuccess,
 } from '@/lib/server-error-message'
 
@@ -198,6 +199,20 @@ export async function getChannels(
   return res.data
 }
 
+// Replace cached results on revocation. Other errors stay rejected so
+// the last successful snapshot can still be shown read-only.
+export async function channelSnapshot<T>(
+  request: Promise<T>
+): Promise<T | null> {
+  try {
+    return requireServerSuccess(await request)
+  } catch (error) {
+    const status = getServerErrorStatus(error)
+    if (status === 401 || status === 403) return null
+    throw error
+  }
+}
+
 async function channelSearch<T>(
   url: string,
   { keyword, ...params }: SearchChannelsParams | GetModelRoutingParams
@@ -205,9 +220,10 @@ async function channelSearch<T>(
   if (!keyword) return (await api.get<T>(url, { params })).data
   try {
     return (await api.post<T>(url, { keyword }, { params })).data
-  } catch {
+  } catch (error) {
     // Axios errors retain the submitted body in config.data.
     throw createServerError({
+      status: getServerErrorStatus(error),
       message: 'Failed to fetch channels. Please try again later',
     })
   }

@@ -21,6 +21,7 @@ import { describe, expect, test } from 'vitest'
 import {
   CHANNEL_FIELD_UPDATE_DELAY_MS,
   createChannelFieldUpdateScheduler,
+  createChannelFieldEditor,
 } from '../channel-field-update'
 
 function createFakeTimers() {
@@ -113,4 +114,43 @@ describe('channel field update scheduler', () => {
     scheduler.flush()
     expect(updates).toEqual([0])
   })
+})
+
+test('serializes edits and restores the newest confirmed value on failure', async () => {
+  const fake = createFakeTimers()
+  const requests: number[] = []
+  const replies: Array<(ok: boolean) => void> = []
+  let shown = 10
+  const editor = createChannelFieldEditor(
+    10,
+    (value) => {
+      requests.push(value)
+      return new Promise<boolean>((resolve) => replies.push(resolve))
+    },
+    (value) => {
+      shown = value
+    },
+    fake.timers
+  )
+  editor.schedule(11)
+  editor.flush()
+  editor.schedule(12)
+  editor.flush()
+  editor.sync(10)
+  expect(requests).toEqual([11])
+  replies[0](true)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(shown).toBe(12)
+  expect(requests).toEqual([11, 12])
+  editor.schedule(12)
+  editor.flush()
+  replies[1](false)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(shown).toBe(11)
+  editor.schedule(13)
+  editor.cancel()
+  fake.fireAll()
+  expect(requests).toEqual([11, 12])
 })

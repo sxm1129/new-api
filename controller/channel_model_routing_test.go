@@ -823,4 +823,23 @@ func TestChannelModelRoutingPartialOutageAndExactModelFilter(t *testing.T) {
 	require.Len(t, exactResp.Data.Items, 1)
 	assert.Equal(t, "gpt-4o", exactResp.Data.Items[0].Model)
 	assert.Equal(t, 1, exactResp.Data.Summary.TotalModels)
+	// Model lookup may match either spelling, but their routing pools are distinct.
+	zero := uint(0)
+	seedRoutingTestChannel(t, db, model.Channel{Id: 103, Name: "ungrouped", Status: common.ChannelStatusEnabled, Models: "GPT-4O", Group: " ", Weight: &zero})
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?model=gpt-4o", nil))
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &exactResp))
+	require.Len(t, exactResp.Data.Items, 2)
+	for _, item := range exactResp.Data.Items {
+		if item.Model == "GPT-4O" {
+			require.Len(t, item.Channels, 1)
+			assert.Empty(t, item.Groups)
+			assert.Equal(t, 0, item.Channels[0].Weight)
+			assert.False(t, item.Channels[0].WeightDefaulted)
+		} else {
+			assert.Equal(t, "gpt-4o", item.Model)
+			assert.Equal(t, 2, item.TotalCount)
+			assert.Equal(t, []string{"default", "beta"}, item.UnavailableGroups)
+		}
+	}
 }

@@ -326,7 +326,7 @@ func DeleteChannelVolcAsset(c *gin.Context) {
 	recordManageAudit(c, "channel.volc_asset.delete", map[string]any{
 		"channel_id": channelID,
 	})
-	common.ApiSuccess(c, gin.H{"deleted": true})
+	common.ApiSuccess(c, gin.H{"deleted": true, "bindings_retained": true, "remote_assets_deleted": false})
 }
 
 // TestChannelVolcAsset serves POST /api/channel/:id/volc-asset/test.

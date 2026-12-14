@@ -21,7 +21,7 @@ import {
   useReactTable,
   type ColumnFiltersState,
 } from '@tanstack/react-table'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -40,7 +40,10 @@ const filters = [
   },
 ]
 
-function Fixture(props: { collapsibleOnMobile?: boolean }) {
+function Fixture(props: {
+  collapsibleOnMobile?: boolean
+  controlledSearch?: { value: string; onChange: (value: string) => void }
+}) {
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([
     { id: 'status', value: ['enabled'] },
   ])
@@ -52,7 +55,15 @@ function Fixture(props: { collapsibleOnMobile?: boolean }) {
       { accessorKey: 'status' },
     ],
     getCoreRowModel: getCoreRowModel(),
-    state: { columnFilters },
+    state: {
+      columnFilters,
+      ...(props.controlledSearch && {
+        globalFilter: props.controlledSearch.value,
+      }),
+    },
+    ...(props.controlledSearch && {
+      onGlobalFilterChange: props.controlledSearch.onChange,
+    }),
     onColumnFiltersChange: setColumnFilters,
   })
   return (
@@ -143,6 +154,25 @@ it('retains mobile search and filter values after expanding and resets them whil
   expect(
     screen.queryByRole('button', { name: 'Reset' })
   ).not.toBeInTheDocument()
+})
+
+it('keeps newer input when a debounced filter is acknowledged late', async () => {
+  const onChange = vi.fn()
+  const view = (value: string) => (
+    <Fixture controlledSearch={{ value, onChange }} />
+  )
+  const { rerender } = render(view(''))
+  const search = screen.getByPlaceholderText('Search channels')
+  fireEvent.change(search, { target: { value: 'product' } })
+  await waitFor(() => expect(onChange).toHaveBeenCalledWith('product'))
+  fireEvent.change(search, { target: { value: 'producti' } })
+  rerender(view('product'))
+  expect(search).toHaveValue('producti')
+  await waitFor(() => expect(onChange).toHaveBeenLastCalledWith('producti'))
+  rerender(view('external'))
+  expect(search).toHaveValue('external')
+  rerender(view('product'))
+  expect(search).toHaveValue('product')
 })
 
 it.each([

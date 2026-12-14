@@ -978,7 +978,7 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		}
 	}
 
-	if newAPIError == nil {
+	if result.localErr == nil && newAPIError == nil {
 		summary.Succeeded++
 	} else {
 		summary.Failed++

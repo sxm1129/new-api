@@ -61,5 +61,76 @@ export function createChannelFieldUpdateScheduler(
       )
     },
     flush: commitPendingValue,
+    cancel() {
+      clearPendingTimer()
+      pendingValue = undefined
+    },
+  }
+}
+
+// One editor per channel and field. Serialize writes so a slower request cannot
+// overwrite a later value on the server. Only the newest edit controls display.
+export function createChannelFieldEditor(
+  initial: number,
+  save: (value: number) => Promise<boolean>,
+  display: (value: number) => void,
+  timers: ChannelFieldUpdateTimers = browserTimers
+) {
+  let confirmed = initial
+  let revision = 0
+  let pending = false
+  let inFlight: number | undefined
+  let latest: number | undefined
+  let queued: number | undefined
+  const scheduler = createChannelFieldUpdateScheduler(commit, timers)
+
+  async function commit(value: number) {
+    if (inFlight !== undefined) {
+      queued = value
+      return
+    }
+    const version = revision
+    if (value !== confirmed) {
+      inFlight = value
+      const success = await save(value).catch(() => false)
+      inFlight = undefined
+      if (success) confirmed = value
+    }
+    if (version === revision || (pending && latest === value)) {
+      queued = undefined
+      scheduler.cancel()
+      pending = false
+      display(confirmed)
+    }
+    if (queued !== undefined) {
+      const next = queued
+      queued = undefined
+      void commit(next)
+    }
+  }
+
+  return {
+    schedule(value: number) {
+      if (pending && latest === value) return
+      latest = value
+      revision++
+      pending = true
+      queued = undefined
+      display(value)
+      scheduler.schedule(value)
+    },
+    flush: scheduler.flush,
+    sync(value: number) {
+      if (!pending) {
+        confirmed = value
+        display(value)
+      }
+    },
+    cancel() {
+      revision++
+      queued = undefined
+      pending = false
+      scheduler.cancel()
+    },
   }
 }

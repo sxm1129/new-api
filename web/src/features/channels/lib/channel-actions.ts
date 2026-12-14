@@ -236,7 +236,7 @@ export async function handleUpdateChannelField(
   value: number,
   queryClient?: QueryClient,
   onSuccess?: () => void
-): Promise<void> {
+): Promise<boolean> {
   try {
     const response = await updateChannel(id, { [fieldName]: value })
     if (response.success) {
@@ -251,12 +251,14 @@ export async function handleUpdateChannelField(
       )
       void invalidateChannelQueries(queryClient)
       onSuccess?.()
+      return true
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
     handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
+  return false
 }
 
 /**
@@ -269,7 +271,7 @@ export async function handleUpdateTagField(
   queryClient?: QueryClient,
   onSuccess?: () => void,
   displayTag?: string
-): Promise<void> {
+): Promise<boolean> {
   try {
     const params = { tag, [fieldName]: value }
     const response = await editTagChannels(params)
@@ -286,12 +288,14 @@ export async function handleUpdateTagField(
       )
       void invalidateChannelQueries(queryClient)
       onSuccess?.()
+      return true
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
     handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
+  return false
 }
 
 /**

@@ -46,18 +46,20 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
+import { hasPermission } from '@/lib/admin-permissions'
 import {
   formatCurrencyFromUSD,
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
   translateServerText,
 } from '@/lib/server-error-message'
 import { truncateText } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -85,7 +87,7 @@ import {
   channelsQueryKeys,
   handleUpdateChannelField,
   handleUpdateTagField,
-  createChannelFieldUpdateScheduler,
+  createChannelFieldEditor,
   isTagAggregateRow,
   type TagRow,
 } from '../lib'
@@ -198,12 +200,28 @@ export function UpstreamUpdateTags({ channel }: { channel: Channel }) {
  * Priority cell component with inline editing
  */
 export function PriorityCell({ channel }: { channel: Channel }) {
+  const { i18n } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  if (!hasPermission(user, 'channel', 'write')) {
+    return channel.priority == null ? (
+      <span>–</span>
+    ) : (
+      <span className='font-mono text-xs'>
+        P
+        {formatNumber(
+          channel.priority,
+          toIntlLocale(i18n.resolvedLanguage || i18n.language)
+        )}
+      </span>
+    )
+  }
   if (isTagAggregateRow(channel)) {
     return <TagPriorityCell channel={channel} />
   }
 
   return (
     <ChannelFieldCell
+      key={channel.id}
       channelId={channel.id}
       value={channel.priority}
       field='priority'
@@ -217,6 +235,7 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   const queryClient = useQueryClient()
   const { sensitiveVisible } = useChannels()
   const priority = channel.priority
+  const [saving, setSaving] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = (channel.tag || '').trim()
@@ -230,6 +249,8 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   return (
     <>
       <NumericSpinnerInput
+        fieldLabel={t('Priority')}
+        disabled={saving}
         value={priority ?? 0}
         onChange={(value) => {
           setPendingValue(value)
@@ -246,9 +267,11 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
           { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(
+        isLoading={saving}
+        handleConfirm={async () => {
+          if (pendingValue !== null && !saving) {
+            setSaving(true)
+            const saved = await handleUpdateTagField(
               tag,
               'priority',
               pendingValue,
@@ -256,8 +279,9 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
               undefined,
               displayTag
             )
+            setSaving(false)
+            if (saved) setConfirmOpen(false)
           }
-          setConfirmOpen(false)
         }}
       />
     </>
@@ -275,22 +299,28 @@ function ChannelFieldCell({
   field: 'priority' | 'weight'
   min: number
 }) {
+  const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const fieldUpdateScheduler = useMemo(
-    () =>
-      createChannelFieldUpdateScheduler((nextValue) => {
-        void handleUpdateChannelField(channelId, field, nextValue, queryClient)
-      }),
-    [channelId, field, queryClient]
+  const [display, setDisplay] = useState(value ?? 0)
+  const [editor] = useState(() =>
+    createChannelFieldEditor(
+      value ?? 0,
+      (next) => handleUpdateChannelField(channelId, field, next, queryClient),
+      setDisplay
+    )
   )
-
-  useEffect(() => () => fieldUpdateScheduler.flush(), [fieldUpdateScheduler])
-
+  useEffect(() => {
+    editor.sync(value ?? 0)
+  }, [editor, value])
+  // Blur/Enter explicitly commit. A discarded view or revoked permission
+  // must not send an unsaved draft during unmount.
+  useEffect(() => () => editor.cancel(), [editor])
   return (
     <NumericSpinnerInput
-      value={value ?? 0}
-      onChange={fieldUpdateScheduler.schedule}
-      onCommit={fieldUpdateScheduler.flush}
+      fieldLabel={field === 'priority' ? t('Priority') : t('Weight')}
+      value={display}
+      onChange={editor.schedule}
+      onCommit={editor.flush}
       min={min}
     />
   )
@@ -300,12 +330,28 @@ function ChannelFieldCell({
  * Weight cell component with inline editing
  */
 export function WeightCell({ channel }: { channel: Channel }) {
+  const { i18n } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  if (!hasPermission(user, 'channel', 'write')) {
+    return channel.weight == null ? (
+      <span>–</span>
+    ) : (
+      <span className='font-mono text-xs'>
+        W
+        {formatNumber(
+          channel.weight,
+          toIntlLocale(i18n.resolvedLanguage || i18n.language)
+        )}
+      </span>
+    )
+  }
   if (isTagAggregateRow(channel)) {
     return <TagWeightCell channel={channel} />
   }
 
   return (
     <ChannelFieldCell
+      key={channel.id}
       channelId={channel.id}
       value={channel.weight}
       field='weight'
@@ -319,6 +365,7 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   const queryClient = useQueryClient()
   const { sensitiveVisible } = useChannels()
   const weight = channel.weight
+  const [saving, setSaving] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = (channel.tag || '').trim()
@@ -332,6 +379,8 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   return (
     <>
       <NumericSpinnerInput
+        fieldLabel={t('Weight')}
+        disabled={saving}
         value={weight ?? 0}
         onChange={(value) => {
           setPendingValue(value)
@@ -348,9 +397,11 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
           { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(
+        isLoading={saving}
+        handleConfirm={async () => {
+          if (pendingValue !== null && !saving) {
+            setSaving(true)
+            const saved = await handleUpdateTagField(
               tag,
               'weight',
               pendingValue,
@@ -358,8 +409,9 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
               undefined,
               displayTag
             )
+            setSaving(false)
+            if (saved) setConfirmOpen(false)
           }
-          setConfirmOpen(false)
         }}
       />
     </>

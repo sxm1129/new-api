@@ -46,6 +46,7 @@ import {
   useDebouncedColumnFilter,
   useDataTable,
 } from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
 import { PageFooterPortal } from '@/components/layout/components/page-footer'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -61,7 +62,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getChannels, searchChannels, getGroups } from '../api'
+import { channelSnapshot, getChannels, searchChannels, getGroups } from '../api'
 import {
   DEFAULT_PAGE_SIZE,
   CHANNEL_STATUS,
@@ -272,35 +273,59 @@ export function ChannelsTable() {
 
   // Fetch channels data
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  const { data, isLoading, isFetching, refetch } = useQuery({
-    queryKey: channelsQueryKeys.list({
-      searchId: providerSearch.search.id,
-      model: modelFilter,
-      group:
-        groupFilter.length > 0 && !groupFilter.includes('all')
-          ? groupFilter[0]
-          : undefined,
-      status:
-        statusFilter.length > 0 && !statusFilter.includes('all')
-          ? statusFilter[0]
-          : undefined,
-      type:
-        typeFilter.length > 0 && !typeFilter.includes('all')
-          ? Number(typeFilter[0])
-          : undefined,
-      tag_mode: enableTagMode,
-      include_untagged: isTreeLayout,
-      id_sort: idSort,
-      ...sortParams,
-      p: pagination.pageIndex + 1,
-      page_size: pagination.pageSize,
-    }),
-    queryFn: async () => {
-      if (shouldSearch) {
-        return requireServerSuccess(
-          await searchChannels({
-            keyword: globalFilter,
-            model: modelFilter,
+  const { data, isLoading, isFetching, isError, isPlaceholderData, refetch } =
+    useQuery({
+      queryKey: channelsQueryKeys.list({
+        searchId: providerSearch.search.id,
+        model: modelFilter,
+        group:
+          groupFilter.length > 0 && !groupFilter.includes('all')
+            ? groupFilter[0]
+            : undefined,
+        status:
+          statusFilter.length > 0 && !statusFilter.includes('all')
+            ? statusFilter[0]
+            : undefined,
+        type:
+          typeFilter.length > 0 && !typeFilter.includes('all')
+            ? Number(typeFilter[0])
+            : undefined,
+        tag_mode: enableTagMode,
+        include_untagged: isTreeLayout,
+        id_sort: idSort,
+        ...sortParams,
+        p: pagination.pageIndex + 1,
+        page_size: pagination.pageSize,
+      }),
+      queryFn: async () => {
+        if (shouldSearch) {
+          return channelSnapshot(
+            searchChannels({
+              keyword: globalFilter,
+              model: modelFilter,
+              group:
+                groupFilter.length > 0 && !groupFilter.includes('all')
+                  ? groupFilter[0]
+                  : undefined,
+              status:
+                statusFilter.length > 0 && !statusFilter.includes('all')
+                  ? statusFilter[0]
+                  : undefined,
+              type:
+                typeFilter.length > 0 && !typeFilter.includes('all')
+                  ? Number(typeFilter[0])
+                  : undefined,
+              tag_mode: enableTagMode,
+              include_untagged: isTreeLayout,
+              id_sort: idSort,
+              ...sortParams,
+              p: pagination.pageIndex + 1,
+              page_size: pagination.pageSize,
+            })
+          )
+        }
+        return channelSnapshot(
+          getChannels({
             group:
               groupFilter.length > 0 && !groupFilter.includes('all')
                 ? groupFilter[0]
@@ -321,34 +346,12 @@ export function ChannelsTable() {
             page_size: pagination.pageSize,
           })
         )
-      }
-      return requireServerSuccess(
-        await getChannels({
-          group:
-            groupFilter.length > 0 && !groupFilter.includes('all')
-              ? groupFilter[0]
-              : undefined,
-          status:
-            statusFilter.length > 0 && !statusFilter.includes('all')
-              ? statusFilter[0]
-              : undefined,
-          type:
-            typeFilter.length > 0 && !typeFilter.includes('all')
-              ? Number(typeFilter[0])
-              : undefined,
-          tag_mode: enableTagMode,
-          include_untagged: isTreeLayout,
-          id_sort: idSort,
-          ...sortParams,
-          p: pagination.pageIndex + 1,
-          page_size: pagination.pageSize,
-        })
-      )
-    },
-    gcTime: globalFilter ? 0 : undefined,
-    placeholderData: (previousData) => previousData,
-  })
+      },
+      gcTime: globalFilter ? 0 : undefined,
+      placeholderData: (previousData) => previousData,
+    })
 
+  const readOnlySnapshot = isError || isPlaceholderData || data === null
   const rawChannels = useMemo(() => data?.data?.items || [], [data])
   const totalCount = data?.data?.total || 0
   const typeCounts = data?.data?.type_counts
@@ -359,6 +362,7 @@ export function ChannelsTable() {
   const sortDesc = sorting[0]?.desc ?? true
   const [reorderEnabled, setReorderEnabled] = useState(false)
   const canReorder =
+    !readOnlySnapshot &&
     sortField === 'priority' &&
     !isTreeLayout &&
     hasPermission(user, 'channel', 'write')
@@ -466,10 +470,10 @@ export function ChannelsTable() {
   })
 
   useEffect(() => {
-    if (!batchMode) {
+    if (!batchMode || readOnlySnapshot) {
       table.resetRowSelection()
     }
-  }, [batchMode, table])
+  }, [batchMode, table, readOnlySnapshot])
 
   const rowSelectionState = table.getState().rowSelection
   const selectedIds = useMemo(() => {
@@ -726,9 +730,23 @@ export function ChannelsTable() {
     />
   )
 
+  if (data === null || (isError && !rawChannels.length)) {
+    return (
+      <ErrorState
+        title={
+          data === null
+            ? t('You do not have permission to perform this action.')
+            : t('Failed to fetch channels. Please try again later')
+        }
+        onRetry={() => void refetch()}
+      />
+    )
+  }
+
   return (
     <ChannelPriorityContext.Provider value={dragControls}>
-      {priorityActionContainer &&
+      {!readOnlySnapshot &&
+        priorityActionContainer &&
         createPortal(
           <ChannelPriorityModeToggle
             active={reorderActive}
@@ -743,76 +761,100 @@ export function ChannelsTable() {
         order={priorityOrder}
         channels={rawChannels}
       />
-      <div
-        ref={drag.root}
-        role='region'
-        aria-label={t('Channels')}
-        {...drag.rootEvents}
-        className='relative h-full min-h-0 data-[priority-dragging=true]:select-none data-[priority-dragging=true]:[&_[data-sortable-id]]:pointer-events-none'
-      >
-        {isTreeLayout ? (
-          <>
-            <div className='flex h-full min-h-0 flex-col gap-2.5 sm:gap-3'>
-              {toolbarNode}
-              <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
-                <ProviderGroupTree
-                  channels={rawChannels}
-                  isLoading={isLoading}
-                  isFetching={isFetching}
-                  autoExpand={hasActiveTreeFilters}
-                  autoExpandKey={treeAutoExpandKey}
-                  selectedIds={selectedIds}
-                  onToggleSelect={handleToggleTreeSelect}
-                  onToggleSelectMany={handleToggleTreeSelectMany}
-                  onModelClick={handleModelDrillDown}
-                  batchMode={batchMode}
-                />
-              </div>
-            </div>
-            <PageFooterPortal>
-              <DataTablePagination table={table} compact={isMobile} />
-            </PageFooterPortal>
-            {batchMode ? <DataTableBulkActions table={table} /> : null}
-          </>
-        ) : (
-          <DataTablePage
-            table={table}
-            columns={columns}
-            isLoading={isLoading}
-            isFetching={isFetching}
-            emptyTitle={t('No Channels Found')}
-            emptyDescription={t(
-              'No channels available. Create your first channel to get started.'
-            )}
-            skeletonKeyPrefix='channel-skeleton'
-            toolbar={toolbarNode}
-            enableCardView
-            viewMode={providerLayout === 'card' ? 'card' : 'table'}
-            renderCard={(row, { isSelected }) => (
-              <ChannelCard
-                row={row}
-                isSelected={isSelected}
-                reorderEnabled={reorderActive}
-                onModelClick={handleModelDrillDown}
-              />
-            )}
-            cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
-            applyHeaderSize
-            afterTable={<ChannelPriorityStatus order={priorityOrder} />}
-            getRowClassName={(row, { isMobile: rowIsMobile }) => {
-              if (!isDisabledChannelRow(row.original)) {
-                return undefined
-              }
-              if (rowIsMobile) {
-                return DISABLED_ROW_MOBILE
-              }
-              return DISABLED_ROW_DESKTOP
-            }}
-            bulkActions={
-              batchMode ? <DataTableBulkActions table={table} /> : null
-            }
-          />
+      <div className='flex h-full min-h-0 flex-col'>
+        {isError && (
+          <div
+            role='alert'
+            className='flex flex-wrap items-center gap-2 text-sm'
+          >
+            {t('Refresh failed. Showing the last successful snapshot.')}
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={isFetching}
+              onClick={() => void refetch()}
+            >
+              {t('Retry')}
+            </Button>
+          </div>
         )}
+        <div
+          key={isError ? 'snapshot' : 'active'}
+          inert={isError}
+          ref={drag.root}
+          role='region'
+          aria-label={t('Channels')}
+          {...drag.rootEvents}
+          className='relative h-full min-h-0 data-[priority-dragging=true]:select-none data-[priority-dragging=true]:[&_[data-sortable-id]]:pointer-events-none'
+        >
+          {isTreeLayout ? (
+            <>
+              <div className='flex h-full min-h-0 flex-col gap-2.5 sm:gap-3'>
+                {toolbarNode}
+                <div className='min-h-0 flex-1 overflow-auto pr-0.5'>
+                  <ProviderGroupTree
+                    channels={rawChannels}
+                    isLoading={isLoading}
+                    isFetching={isFetching}
+                    autoExpand={hasActiveTreeFilters}
+                    autoExpandKey={treeAutoExpandKey}
+                    selectedIds={selectedIds}
+                    onToggleSelect={handleToggleTreeSelect}
+                    onToggleSelectMany={handleToggleTreeSelectMany}
+                    onModelClick={handleModelDrillDown}
+                    batchMode={batchMode}
+                  />
+                </div>
+              </div>
+              <PageFooterPortal>
+                <DataTablePagination table={table} compact={isMobile} />
+              </PageFooterPortal>
+              {!readOnlySnapshot && batchMode ? (
+                <DataTableBulkActions table={table} />
+              ) : null}
+            </>
+          ) : (
+            <DataTablePage
+              table={table}
+              columns={columns}
+              isLoading={isLoading}
+              isFetching={isFetching}
+              emptyTitle={t('No Channels Found')}
+              emptyDescription={t(
+                'No channels available. Create your first channel to get started.'
+              )}
+              skeletonKeyPrefix='channel-skeleton'
+              toolbar={toolbarNode}
+              enableCardView
+              viewMode={providerLayout === 'card' ? 'card' : 'table'}
+              renderCard={(row, { isSelected }) => (
+                <ChannelCard
+                  row={row}
+                  isSelected={isSelected}
+                  reorderEnabled={reorderActive}
+                  onModelClick={handleModelDrillDown}
+                />
+              )}
+              cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
+              applyHeaderSize
+              afterTable={<ChannelPriorityStatus order={priorityOrder} />}
+              getRowClassName={(row, { isMobile: rowIsMobile }) => {
+                if (!isDisabledChannelRow(row.original)) {
+                  return undefined
+                }
+                if (rowIsMobile) {
+                  return DISABLED_ROW_MOBILE
+                }
+                return DISABLED_ROW_DESKTOP
+              }}
+              bulkActions={
+                !readOnlySnapshot && batchMode ? (
+                  <DataTableBulkActions table={table} />
+                ) : null
+              }
+            />
+          )}
+        </div>
       </div>
     </ChannelPriorityContext.Provider>
   )

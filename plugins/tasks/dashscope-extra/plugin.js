@@ -821,12 +821,11 @@ function extract3DModelUrl(output) {
       if (trimmed(modelUrls[key])) return trimmed(modelUrls[key]);
     }
   }
-  if (Array.isArray(output.results) && output.results.length > 0) {
-    const first = plainObject(output.results[0]);
-    if (first) {
-      const cand = trimmed(first.pbr_model_url || first.model_url || first.url);
-      if (cand) return cand;
-    }
+  for (const entry of Array.isArray(output.results) ? output.results : []) {
+    const result = plainObject(entry);
+    if (!result) continue;
+    const url = trimmed(result.pbr_model_url) || trimmed(result.model_url) || trimmed(result.url);
+    if (url) return url;
   }
   return "";
 }
@@ -840,7 +839,14 @@ export function parseTaskResult(_ctx, body) {
   if (status === "SUCCEEDED" || status === "COMPLETED" || status === "SUCCESS") {
     const modelUrl = extract3DModelUrl(output);
     const result = { status: "SUCCESS", progress: "100%" };
-    if (modelUrl) result.url = modelUrl;
+    if (modelUrl) {
+      result.url = modelUrl;
+    } else {
+      // Renders can be available without a downloadable model. Preserve
+      // terminal status and usage, and record the distinction for review.
+      const renders = Array.isArray(output.render_urls) && output.render_urls.some((url) => trimmed(url));
+      result.state = { delivery: renders ? "render_only" : "model_unconfirmed" };
+    }
     return result;
   }
   if (status === "FAILED" || status === "CANCELLED" || status === "CANCELED" || status === "ERROR") {

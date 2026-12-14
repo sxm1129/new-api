@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -1515,14 +1516,15 @@ func isChannelAllowedForUserGroups(c *gin.Context, channel *model.Channel, model
 	return false
 }
 
-func isOrphanVolcAssetChannel(channelId int) bool {
-	if _, err := model.GetChannelById(channelId, false); errors.Is(err, gorm.ErrRecordNotFound) {
-		return true
+func cleanupVolcAsset(c *gin.Context, binding *model.VolcAssetBinding, unavailable *VolcAssetError) *VolcAssetError {
+	err := model.DeleteOwnedVolcAsset(binding, unavailable != nil)
+	if errors.Is(err, model.ErrVolcAssetChannelPresent) {
+		return unavailable
 	}
-	if _, err := model.GetVolcAssetCredentialByChannelId(channelId); errors.Is(err, gorm.ErrRecordNotFound) {
-		return true
+	if err != nil {
+		return newVolcAssetError(http.StatusServiceUnavailable, "asset_cleanup_failed", i18n.T(c, i18n.MsgAssetCleanupFailed))
 	}
-	return false
+	return nil
 }
 
 func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, binding *model.VolcAssetBinding, tokenId int) *VolcAssetError {
@@ -1970,12 +1972,13 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
-			if action == "DeleteAssetGroup" && isOrphanVolcAssetChannel(binding.ChannelId) {
+			if action == "DeleteAssetGroup" {
 				if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
 					return nil, orphanErr
 				}
-				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
-				_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+				if cleanupErr := cleanupVolcAsset(c, binding, chErr); cleanupErr != nil {
+					return nil, cleanupErr
+				}
 				return buildLocalDeleteResponse(c, action, version, targetId)
 			}
 			return nil, chErr
@@ -1999,15 +2002,14 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 
 		respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
-		if upErr != nil {
-			if isVolcAssetNotFoundError(upErr) {
-				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
-				_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
+		if upErr == nil || isVolcAssetNotFoundError(upErr) {
+			if cleanupErr := cleanupVolcAsset(c, binding, nil); cleanupErr != nil {
+				return nil, cleanupErr
 			}
+		}
+		if upErr != nil {
 			return nil, upErr
 		}
-		_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeGroup, targetId, userId)
-		_ = model.DeleteVolcAssetBindingsByParentGroup(targetId, userId)
 		return respBytes, nil
 
 	case "CreateAsset":
@@ -2125,11 +2127,13 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 		ch, cred, chErr := resolveBoundVolcAssetChannel(binding.ChannelId)
 		if chErr != nil {
-			if action == "DeleteAsset" && isOrphanVolcAssetChannel(binding.ChannelId) {
+			if action == "DeleteAsset" {
 				if orphanErr := checkOrphanVolcAssetDeleteAllowed(c, binding, tokenId); orphanErr != nil {
 					return nil, orphanErr
 				}
-				_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+				if cleanupErr := cleanupVolcAsset(c, binding, chErr); cleanupErr != nil {
+					return nil, cleanupErr
+				}
 				return buildLocalDeleteResponse(c, action, version, targetId)
 			}
 			return nil, chErr
@@ -2180,13 +2184,14 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 
 		if action == "DeleteAsset" {
 			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
-			if upErr != nil {
-				if isVolcAssetNotFoundError(upErr) {
-					_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
+			if upErr == nil || isVolcAssetNotFoundError(upErr) {
+				if cleanupErr := cleanupVolcAsset(c, binding, nil); cleanupErr != nil {
+					return nil, cleanupErr
 				}
+			}
+			if upErr != nil {
 				return nil, upErr
 			}
-			_ = model.DeleteVolcAssetBinding(model.VolcAssetResourceTypeAsset, targetId, userId)
 			return respBytes, nil
 		}
 

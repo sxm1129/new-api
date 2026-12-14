@@ -372,6 +372,7 @@ export interface ModelRoutingChannel {
   status_reason?: string
   priority: number
   weight: number
+  weight_defaulted?: boolean
   cost_multiplier: number
   group: string
   response_time: number

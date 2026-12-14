@@ -7,6 +7,8 @@ package i18n
 // Errors returned to AI clients
 const (
 	MsgDatabaseError          = "common.database_error"
+	MsgAssetCleanupFailed     = "asset.cleanup_failed"
+	MsgJSONObjectRequired     = "common.json_object_required"
 	MsgAuthUserBanned         = "auth.user_banned"
 	MsgTokenGetInfoFailed     = "token.get_info_failed"
 	MsgTokenInvalid           = "token.invalid"

@@ -813,9 +813,16 @@ export function VolcAssetPanel(props: VolcAssetPanelProps) {
         onOpenChange={setClearConfirmOpen}
         destructive
         title={t('Clear Asset Library Configuration')}
-        desc={t(
-          'Are you sure you want to remove the Volcengine Asset Library credentials for this channel? This action cannot be undone.'
-        )}
+        desc={
+          <>
+            {t(
+              'Are you sure you want to remove the Volcengine Asset Library credentials for this channel? This action cannot be undone.'
+            )}{' '}
+            {t(
+              'Remote assets and local bindings will remain. Restore credentials to regain access, or explicitly remove orphaned bindings.'
+            )}
+          </>
+        }
         confirmText={t('Clear')}
         isLoading={deleteMutation.isPending}
         handleConfirm={() => {

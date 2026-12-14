@@ -81,7 +81,12 @@ import {
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getChannel, getChannelModelRouting, getGroups } from '../api'
+import {
+  channelSnapshot,
+  getChannel,
+  getChannelModelRouting,
+  getGroups,
+} from '../api'
 import { CHANNEL_STATUS } from '../constants'
 import {
   channelsQueryKeys,
@@ -363,8 +368,14 @@ function RoutingChannelNode(props: {
       <div className='flex items-center justify-between gap-2'>
         <div className='flex min-w-0 items-center gap-1.5'>
           <StatusBadge
-            label={roleBadge.label}
-            variant={roleBadge.variant}
+            label={
+              isEnabled && groups.length === 0
+                ? t('Check configuration')
+                : roleBadge.label
+            }
+            variant={
+              isEnabled && groups.length === 0 ? 'warning' : roleBadge.variant
+            }
             size='sm'
             copyable={false}
             showDot={false}
@@ -524,7 +535,7 @@ function RoutingChannelNode(props: {
                 />
               }
             >
-              P{node.priority}
+              P{formatNumber(node.priority, locale)}
             </PopoverTrigger>
             <PopoverContent align='start' className='w-auto p-2.5'>
               <form
@@ -577,7 +588,7 @@ function RoutingChannelNode(props: {
             variant='secondary'
             className='h-5 px-1.5 font-mono text-[11px] font-normal tabular-nums'
           >
-            P{node.priority}
+            P{formatNumber(node.priority, locale)}
           </Badge>
         )}
         {props.canWrite ? (
@@ -610,7 +621,7 @@ function RoutingChannelNode(props: {
                 />
               }
             >
-              W{node.weight}
+              W{formatNumber(node.weight, locale)}
             </PopoverTrigger>
             <PopoverContent align='start' className='w-auto p-2.5'>
               <form
@@ -656,13 +667,14 @@ function RoutingChannelNode(props: {
             </PopoverContent>
           </Popover>
         ) : (
-          node.weight > 0 && (
+          node.weight != null &&
+          !node.weight_defaulted && (
             <Badge
               variant='outline'
               className='text-muted-foreground h-5 px-1.5 font-mono text-[11px] font-normal tabular-nums'
-              title={`${t('Weight')}: ${node.weight}`}
+              title={`${t('Weight')}: ${formatNumber(node.weight, locale)}`}
             >
-              W{node.weight}
+              W{formatNumber(node.weight, locale)}
             </Badge>
           )
         )}
@@ -836,8 +848,8 @@ export function ModelRoutingView() {
     }),
     gcTime: debouncedKeyword.keyword ? 0 : undefined,
     queryFn: async () =>
-      requireServerSuccess(
-        await getChannelModelRouting({
+      channelSnapshot(
+        getChannelModelRouting({
           ...queryParams,
           keyword: debouncedKeyword.keyword,
         })
@@ -1038,8 +1050,8 @@ export function ModelRoutingView() {
               modelName={modelName}
               node={node}
               sensitiveVisible={sensitiveVisible}
-              canWrite={canWrite}
-              canOperate={canOperate}
+              canWrite={canWrite && !isError}
+              canOperate={canOperate && !isError}
               isEditing={editingChannelId === node.id}
               busyAction={busyChannelActions[node.id] ?? null}
               onRunAction={runChannelAction}
@@ -1074,8 +1086,8 @@ export function ModelRoutingView() {
             modelName={modelName}
             node={node}
             sensitiveVisible={sensitiveVisible}
-            canWrite={canWrite}
-            canOperate={canOperate}
+            canWrite={canWrite && !isError}
+            canOperate={canOperate && !isError}
             isEditing={editingChannelId === node.id}
             busyAction={busyChannelActions[node.id] ?? null}
             onRunAction={runChannelAction}
@@ -1138,10 +1150,12 @@ export function ModelRoutingView() {
           const healthBadge = getModelHealthBadge(item)
           const enabledChannels: ModelRoutingChannel[] = []
           const disabledChannels: ModelRoutingChannel[] = []
+          const ungrouped: ModelRoutingChannel[] = []
 
           for (const ch of item.channels) {
             if (ch.status === CHANNEL_STATUS.ENABLED && ch.tier_rank > 0) {
-              enabledChannels.push(ch)
+              if (parseGroupsList(ch.group).length === 0) ungrouped.push(ch)
+              else enabledChannels.push(ch)
             } else {
               disabledChannels.push(ch)
             }
@@ -1259,6 +1273,21 @@ export function ModelRoutingView() {
                 </div>
               </div>
 
+              {ungrouped.length > 0 && (
+                <div className='space-y-2'>
+                  <StatusBadge
+                    label={t('No group')}
+                    variant='warning'
+                    size='sm'
+                    copyable={false}
+                  />
+                  {ungrouped.map((ch) => (
+                    <div key={ch.id}>
+                      {renderChannelChain(item.model, [ch])}
+                    </div>
+                  ))}
+                </div>
+              )}
               {/* Ordered routing chain(s) */}
               {hasMultiplePools ? (
                 <div className='space-y-2'>
@@ -1361,6 +1390,14 @@ export function ModelRoutingView() {
     [t]
   )
 
+  if (data === null) {
+    return (
+      <ErrorState
+        title={t('You do not have permission to perform this action.')}
+        onRetry={() => void refetch()}
+      />
+    )
+  }
   return (
     <TooltipProvider delay={200}>
       <div className='flex h-full min-h-0 flex-1 flex-col gap-3'>
@@ -1723,6 +1760,27 @@ export function ModelRoutingView() {
           </Tooltip>
         </div>
 
+        {isError && data && (
+          <div
+            role='alert'
+            className='flex flex-wrap items-center gap-2 text-sm'
+          >
+            {t('Refresh failed. Showing the last successful snapshot.')}
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={isFetching}
+              onClick={() => void refetch()}
+            >
+              {t('Retry')}
+            </Button>
+          </div>
+        )}
+        <p className='text-muted-foreground text-xs'>
+          {t(
+            'Health covers all priorities. Shares are estimates within one tier and exclude live health, latency and circuit breakers.'
+          )}
+        </p>
         {/* Model vendor horizontal pills */}
         {(vendorStats.length > 1 || Boolean(selectedVendor)) && (
           <div

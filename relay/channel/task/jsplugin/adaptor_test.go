@@ -1478,6 +1478,24 @@ export function extractUsageOnComplete(task, result, body) { return (body || {})
 		})
 	}
 
+	t.Run("legacy numeric completion extensions share the submission ceiling", func(t *testing.T) {
+		for _, literal := range []string{"-1", "3601", "NaN", "Infinity", "-Infinity", "0", "3600"} {
+			code := strings.Replace(source, "return (body || {}).completionUsage || {};", "return {legacy:"+literal+", label:'ok', count:128, tokens:500000};", 1)
+			loaded, err := pluginruntime.NewRegistry().Register(code, pluginruntime.Options{})
+			require.NoError(t, err)
+			result, err := New(loaded).ParseTaskResult(&model.Task{}, &http.Response{StatusCode: 200}, []byte(`{}`))
+			require.NoError(t, err)
+			if literal == "0" || literal == "3600" {
+				want := 0.0
+				if literal == "3600" {
+					want = 3600
+				}
+				assert.Equal(t, map[string]any{"legacy": want, "label": "ok", "count": 128.0, "tokens": 500000.0}, result.UsageFacts)
+			} else {
+				assert.Nil(t, result.UsageFacts, literal)
+			}
+		}
+	})
 	t.Run("declared completion token unit is saturated instead of discarded", func(t *testing.T) {
 		adaptor, _, _ := newRequest(t, map[string]any{})
 		body, err := common.Marshal(map[string]any{"completionUsage": map[string]any{"tokens": 500000}})

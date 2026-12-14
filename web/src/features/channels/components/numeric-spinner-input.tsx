@@ -17,9 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Minus, Plus } from 'lucide-react'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 
-import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 
 interface NumericSpinnerInputProps {
@@ -31,7 +31,7 @@ interface NumericSpinnerInputProps {
   step?: number
   disabled?: boolean
   className?: string
-  label?: string
+  fieldLabel: string
 }
 
 export function NumericSpinnerInput({
@@ -43,18 +43,13 @@ export function NumericSpinnerInput({
   step = 1,
   disabled = false,
   className,
-  label,
+  fieldLabel,
 }: NumericSpinnerInputProps) {
-  const [localValue, setLocalValue] = useState(String(value ?? 0))
-  const [editing, setEditing] = useState(false)
+  const { t } = useTranslation()
+  const [draft, setDraft] = useState<string | null>(null)
+  const editing = draft !== null
+  const localValue = draft ?? String(value ?? 0)
   const inputRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    if (!editing) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setLocalValue(String(value ?? 0))
-    }
-  }, [value, editing])
 
   const clamp = (v: number) => {
     let result = v
@@ -67,43 +62,39 @@ export function NumericSpinnerInput({
     e.stopPropagation()
     if (disabled) return
     const next = clamp((Number(localValue) || 0) + step)
-    setLocalValue(String(next))
-    onChange(next)
+    if (Number.isSafeInteger(next) && next !== value) onChange(next)
   }
 
   const handleDecrement = (e: React.MouseEvent) => {
     e.stopPropagation()
     if (disabled) return
     const next = clamp((Number(localValue) || 0) - step)
-    setLocalValue(String(next))
-    onChange(next)
+    if (Number.isSafeInteger(next) && next !== value) onChange(next)
   }
 
   const handleStartEdit = () => {
     if (disabled) return
-    setEditing(true)
+    setDraft(String(value ?? 0))
     requestAnimationFrame(() => inputRef.current?.select())
   }
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value
     if (raw === '' || raw === '-') {
-      setLocalValue(raw)
+      setDraft(raw)
       return
     }
     if (!/^-?\d+$/.test(raw)) return
-    setLocalValue(raw)
+    setDraft(raw)
   }
 
   const commitValue = () => {
-    setEditing(false)
+    setDraft(null)
     const num = Number(localValue)
-    if (Number.isNaN(num) || localValue === '' || localValue === '-') {
-      setLocalValue(String(value ?? 0))
+    if (!Number.isSafeInteger(num) || localValue === '' || localValue === '-') {
       return
     }
     const clamped = clamp(num)
-    setLocalValue(String(clamped))
     if (clamped !== (value ?? 0)) {
       onChange(clamped)
     }
@@ -127,8 +118,7 @@ export function NumericSpinnerInput({
       // so commit and onCommit each fire exactly once.
       inputRef.current?.blur()
     } else if (e.key === 'Escape') {
-      setEditing(false)
-      setLocalValue(String(value ?? 0))
+      setDraft(null)
     }
   }
 
@@ -137,9 +127,6 @@ export function NumericSpinnerInput({
 
   return (
     <div className={cn('inline-flex items-center', className)}>
-      {label && (
-        <Label className='text-muted-foreground mr-1.5 text-xs'>{label}</Label>
-      )}
       <div
         onBlur={handleControlBlur}
         className={cn(
@@ -150,12 +137,11 @@ export function NumericSpinnerInput({
       >
         <button
           type='button'
-          tabIndex={-1}
-          aria-label='Decrement'
+          aria-label={t('Decrement {{field}}', { field: fieldLabel })}
           onClick={handleDecrement}
           disabled={disabled || atMin}
           className={cn(
-            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-l-md transition-colors',
+            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground focus-visible:text-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-l-md transition-colors',
             !disabled &&
               !atMin &&
               'group-hover/spinner:hover:text-foreground group-hover/spinner:hover:bg-muted',
@@ -169,6 +155,7 @@ export function NumericSpinnerInput({
           <input
             data-slot='numeric-spinner-value'
             ref={inputRef}
+            aria-label={fieldLabel}
             type='text'
             value={localValue}
             onChange={handleInputChange}
@@ -183,6 +170,7 @@ export function NumericSpinnerInput({
             type='button'
             onClick={handleStartEdit}
             disabled={disabled}
+            aria-label={`${fieldLabel} ${localValue}`}
             title={localValue}
             className={cn(
               'h-7 min-w-8 max-w-16 cursor-text truncate px-1 text-center font-mono text-sm tabular-nums',
@@ -195,12 +183,11 @@ export function NumericSpinnerInput({
 
         <button
           type='button'
-          tabIndex={-1}
-          aria-label='Increment'
+          aria-label={t('Increment {{field}}', { field: fieldLabel })}
           onClick={handleIncrement}
           disabled={disabled || atMax}
           className={cn(
-            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-r-md transition-colors',
+            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground focus-visible:text-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-r-md transition-colors',
             !disabled &&
               !atMax &&
               'group-hover/spinner:hover:text-foreground group-hover/spinner:hover:bg-muted',

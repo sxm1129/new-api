@@ -46,6 +46,7 @@ type FilterDef = {
 
 type SearchDraft = {
   baseValue: string
+  submittedValue?: string
   value: string
 }
 
@@ -178,12 +179,21 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
     : ((props.table.getState().globalFilter as string | undefined) ?? '')
 
   const [searchDraft, setSearchDraft] = useState<SearchDraft | null>(null)
-  const activeSearchDraft =
+  if (
     searchDraft &&
-    (isSearchComposing || searchDraft.baseValue === currentSearchValue)
-      ? searchDraft
-      : null
-  const searchValue = activeSearchDraft?.value ?? currentSearchValue
+    !isSearchComposing &&
+    searchDraft.baseValue !== currentSearchValue
+  ) {
+    // A delayed table update may acknowledge a prefix while typing continues.
+    // Rebase that draft once. Navigation and external resets discard it.
+    setSearchDraft(
+      searchDraft.submittedValue === currentSearchValue &&
+        searchDraft.value !== currentSearchValue
+        ? { baseValue: currentSearchValue, value: searchDraft.value }
+        : null
+    )
+  }
+  const searchValue = searchDraft?.value ?? currentSearchValue
   const searchDebounceMs = Math.max(0, props.searchDebounceMs ?? 0)
   const debouncedSearchValue = useDebounce(searchValue, searchDebounceMs)
 
@@ -193,6 +203,9 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
         return
       }
 
+      if (searchDebounceMs > 0) {
+        setSearchDraft((draft) => draft && { ...draft, submittedValue: value })
+      }
       if (props.searchKey) {
         props.table.getColumn(props.searchKey)?.setFilterValue(value)
         return
@@ -200,7 +213,7 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
 
       props.table.setGlobalFilter(value)
     },
-    [currentSearchValue, props.searchKey, props.table]
+    [currentSearchValue, props.searchKey, props.table, searchDebounceMs]
   )
 
   React.useEffect(() => {
@@ -221,19 +234,19 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
     searchValue,
   ])
 
-  const queueSearchValue = (value: string) => {
-    if (searchDebounceMs <= 0) {
+  const updateSearchDraft = (value: string, composing: boolean) => {
+    setSearchDraft((draft) => ({
+      ...draft,
+      baseValue: currentSearchValue,
+      value,
+    }))
+    if (!composing && searchDebounceMs <= 0) {
       commitSearchValue(value)
     }
   }
 
   const handleSearchChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const value = event.target.value
-    setSearchDraft({ baseValue: currentSearchValue, value })
-
-    if (!isSearchComposing) {
-      queueSearchValue(value)
-    }
+    updateSearchDraft(event.target.value, isSearchComposing)
   }
 
   const handleSearchCompositionStart = () => {
@@ -244,9 +257,7 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
     event: React.CompositionEvent<HTMLInputElement>
   ) => {
     setIsSearchComposing(false)
-    const value = event.currentTarget.value
-    setSearchDraft({ baseValue: currentSearchValue, value })
-    queueSearchValue(value)
+    updateSearchDraft(event.currentTarget.value, false)
   }
 
   const searchInput = (

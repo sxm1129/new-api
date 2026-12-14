@@ -25,7 +25,7 @@ import {
   redirect,
   RouterProvider,
 } from '@tanstack/react-router'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
@@ -88,7 +88,10 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function renderChannelsPage(searchGate: () => Promise<void>) {
+async function renderChannelsPage(
+  searchGate: () => Promise<void>,
+  expectData = true
+) {
   const post = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: { items: [channel('prod')], total: 1 } },
   })
@@ -139,7 +142,9 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
       </QueryClientProvider>
     </I18nextProvider>
   )
-  expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
+  if (expectData) {
+    expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
+  }
   return { get, post, router, client }
 }
 
@@ -204,3 +209,42 @@ it('refetches the channel list with the current filters and marks Refresh busy w
   release()
   await waitFor(() => expect(refresh).toHaveAttribute('aria-busy', 'false'))
 })
+
+it.each(['tree', 'table', 'card'])(
+  'distinguishes load errors, stale snapshots and revoked access in %s',
+  async (layout) => {
+    localStorage.setItem('channels:provider-layout:v2', layout)
+    let status = 503
+    const { client } = await renderChannelsPage(async () => {
+      if (status) {
+        throw Object.assign(new Error('upstream marker'), {
+          response: { status },
+        })
+      }
+    }, false)
+    expect(
+      await screen.findByText(
+        'Failed to fetch channels. Please try again later'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText('No Channels Found')).toBeNull()
+    const user = userEvent.setup()
+    status = 0
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
+    status = 503
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['channels'] })
+    })
+    expect(
+      await screen.findByText(
+        'Refresh failed. Showing the last successful snapshot.'
+      )
+    ).toBeVisible()
+    expect(screen.getAllByText('prod')[0].closest('[inert]')).not.toBeNull()
+    status = 403
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.queryByText('prod')).toBeNull())
+    expect(screen.queryByText('upstream marker')).toBeNull()
+  }
+)

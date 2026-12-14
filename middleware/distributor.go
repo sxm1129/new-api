@@ -334,6 +334,11 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 		}
 		_, _ = keys.Write(requestBody)
 	}
+	if !keys.rootObject && c.Request.Method == http.MethodPost {
+		if _, _, ok := jsplugin.LookupHostProtocolOperation(c.Request.Method, c.Request.URL.Path); ok {
+			return nil, errors.New(i18n.T(c, i18n.MsgJSONObjectRequired))
+		}
+	}
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
 	}

@@ -1087,6 +1087,7 @@ func TestPrepareTaskPluginEndpointRejectsModelDriftBeforeDistribution(t *testing
 }
 
 func TestPrepareTaskPluginEndpointAcceptsRegisteredVideoMultipartBody(t *testing.T) {
+	require.NoError(t, appI18n.Init())
 	const key = "endpoint-multipart-test"
 	_, err := jsplugin.DefaultRegistry.Register(taskProtocolPluginSource(
 		key,
@@ -1129,6 +1130,21 @@ func TestPrepareTaskPluginEndpointAcceptsRegisteredVideoMultipartBody(t *testing
 
 	assert.True(t, reachedDistribution)
 	assert.Equal(t, http.StatusNoContent, recorder.Code)
+	for _, tc := range []struct {
+		mime, body string
+		status     int
+	}{
+		{"application/x-www-form-urlencoded", "model=video-model&image=asset%3A%2F%2Fa&image=asset%3A%2F%2Fb", 415},
+		{"application/json", `[{"model":"video-model","image":"asset://a"}]`, 400},
+	} {
+		reachedDistribution = false
+		request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", tc.mime)
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		assert.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+		assert.False(t, reachedDistribution)
+	}
 }
 
 // The OpenAI Images edits endpoint accepts multipart uploads. Every file of a
@@ -2868,4 +2884,24 @@ func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.
 	common.SetContextKey(cAutoRetry, constant.ContextKeyTokenCrossGroupRetry, true)
 	filteredRetry := filterEligibleTaskPluginCandidates(cAutoRetry, "shared-scope-image", allCandidates)
 	require.Len(t, filteredRetry, 2)
+
+	// A group can serve the model and path without serving either plugin.
+	vipUpperBeta.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-other"})
+	require.NoError(t, model.DB.Model(&vipUpperBeta).Update("setting", vipUpperBeta.Setting).Error)
+	model.InitChannelCache()
+	require.Equal(t, []string{"vip", "default"}, service.GetRequestAutoGroups(cAutoNoRetry, "vip"))
+	scoped := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, scoped, 2)
+	service.GetChannelConstraints(cAutoNoRetry).Filters = []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "scope-beta"}}
+	selected, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: cAutoNoRetry, TokenGroup: "auto", ModelName: "shared-scope-image", RequestPath: "/v1/images/generations"})
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, "default", group)
+	assert.Equal(t, betaChannel.Id, selected.Id)
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip"})
+	assert.Empty(t, filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates))
+	service.GetChannelConstraints(cAutoNoRetry).AddPin(dto.ChannelPin{ChannelId: defaultAlpha.Id, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+	pinned := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, pinned, 1)
+	assert.Equal(t, "scope-alpha", pinned[0].Plugin.Meta.Key)
 }

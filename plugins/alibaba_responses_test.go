@@ -1357,7 +1357,7 @@ func TestAlibabaOpenAIImageDecodeAndSubmission(t *testing.T) {
 		wantFacts              map[string]any
 		wantRatios             map[string]any
 	}{
-		{"qwen-image-3.0-pro two images", "qwen-image-3.0-pro", "generate", map[string]any{"prompt": "a white siamese cat", "n": 2, "size": "1024x1024"},
+		{"qwen-image-3.0-pro two images", "qwen-image-3.0-pro", "generate", map[string]any{"prompt": "a white siamese cat", "n": 2, "size": "1024x1024", "stream": nil},
 			"multimodal-generation/generation", "", "text_to_image", 2,
 			map[string]any{"image_count": float64(2), "output_image_type": "qima_output_1k", "input_image_count": float64(0)}, map[string]any{"image_count": float64(2)}},
 		{"qwen-image-3.0-pro without size reserves the 2K tier", "qwen-image-3.0", "generate", map[string]any{"prompt": "poster"},

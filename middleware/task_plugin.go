@@ -1084,14 +1084,6 @@ func filterEligibleTaskPluginCandidates(
 	if !hasPin {
 		if usingGroup == "auto" {
 			groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
-			if !common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry) {
-				for _, g := range groups {
-					if hasEligibleChannelInGroup(g, baseFilters) {
-						groups = []string{g}
-						break
-					}
-				}
-			}
 		} else if usingGroup != "" {
 			groups = []string{usingGroup}
 		}
@@ -1100,6 +1092,9 @@ func filterEligibleTaskPluginCandidates(
 		}
 	}
 
+	// With retries off, only the earliest group matching a full plugin
+	// identity may decode the request. A model/path match alone is insufficient.
+	firstGroupOnly := usingGroup == "auto" && !common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
 	eligible := make([]pluginruntime.ProtocolBinding, 0, len(candidates))
 	for _, candidate := range candidates {
 		if candidate.Plugin == nil {
@@ -1127,8 +1122,12 @@ func filterEligibleTaskPluginCandidates(
 			}
 			continue
 		}
-		for _, g := range groups {
+		for i, g := range groups {
 			if hasEligibleChannelInGroup(g, candFilters) {
+				if firstGroupOnly && i+1 < len(groups) {
+					groups = groups[:i+1]
+					eligible = eligible[:0]
+				}
 				eligible = append(eligible, candidate)
 				break
 			}
