@@ -1412,6 +1412,8 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 		"http://0x7f.0.0.1/private.png",
 		`http://cdn.example.com\@127.0.0.1/private.png`,
 		"http://cdn.example.com/\x00bad.png",
+		"http://cdn.example.com/\x1fbad.png",
+		"http://cdn.example.com/\x7fbad.png",
 		"http://cdn.example.com/\nbad.png",
 		"http://[::1]/private.png",
 		"http://[::]/private.png",
@@ -1439,6 +1441,7 @@ func TestH100ClusterPluginRelayChainsAndTasks(t *testing.T) {
 	// Public IPv6 literal, ASCII domain, and punycode IDN remain allowed.
 	for _, safeURL := range []string{
 		"https://cdn.example.com/ok.png",
+		"https://cdn.example.com/图像.png",
 		"https://xn--nxasmq6b.com/ok.png",
 		"http://[2606:4700:4700::1111]/ok.png",
 	} {
@@ -1742,6 +1745,9 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 		"http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:443/audio.mp3",
 		"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:80/audio.mp3",
 		"https://aliyuncs.com.evil.com/audio.mp3",
+		"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/\\u0000audio.mp3",
+		"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/\\u001faudio.mp3",
+		"https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/\\u007faudio.mp3",
 		"https://user:pass@dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.mp3",
 		"file:///etc/passwd",
 		`https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com\\@evil.com/audio.mp3`,

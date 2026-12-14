@@ -91,7 +91,13 @@ const H3_METADATA_FIELDS = ["aigc_watermark"];
 // with the code in base_resp.
 const V1_ERROR_CODES = { 400: 2013, 401: 1004, 403: 1004, 404: 2013, 413: 2013, 429: 1002 };
 // The /v2 error types by HTTP status.
-const V2_ERROR_TYPES = { 401: "authorized_error", 402: "insufficient_balance_error", 403: "authorized_error", 422: "unprocessable_entity_error", 429: "rate_limit_error" };
+const V2_ERROR_TYPES = {
+  401: "authorized_error",
+  402: "insufficient_balance_error",
+  403: "authorized_error",
+  422: "unprocessable_entity_error",
+  429: "rate_limit_error",
+};
 
 export const meta = {
   apiVersion: 1,
@@ -632,7 +638,12 @@ export const native = {
     const targetModel = isH3(ctx.upstreamModel) ? trimmed(ctx.upstreamModel) : body.model;
     const content = validateH3Content(body.content, targetModel);
     h3Duration(body.duration, targetModel);
-    return { kind: "submit", model: body.model, action: h3HasVisualContent(content) ? "image_to_video" : "text_to_video", requestBody: { model: body.model, vendorBody: body } };
+    return {
+      kind: "submit",
+      model: body.model,
+      action: h3HasVisualContent(content) ? "image_to_video" : "text_to_video",
+      requestBody: { model: body.model, vendorBody: body },
+    };
   },
   // MiniMax answers /v1 with a base_resp envelope and /v2 with a bare task_id.
   taskCreated: function (ctx, task) {
@@ -776,7 +787,8 @@ export function extractUsage(ctx) {
         : 0,
     };
   }
-  if (req.vendorBody) return { seconds: outboundDuration(req.vendorBody), resolution: v1NativeResolution(model, req.vendorBody), input_images: 0, input_video_seconds: 0 };
+  if (req.vendorBody)
+    return { seconds: outboundDuration(req.vendorBody), resolution: v1NativeResolution(model, req.vendorBody), input_images: 0, input_video_seconds: 0 };
   return { seconds: outboundDuration(req), resolution: outboundResolution(req, model), input_images: 0, input_video_seconds: 0 };
 }
 
@@ -1027,8 +1039,8 @@ protocols.openai_video = {
         let parsed;
         try {
           parsed = JSON.parse(req.metadata);
-        } catch (e) {
-          throw new Error("metadata must be a JSON object string");
+        } catch (cause) {
+          throw new Error("metadata must be a JSON object string", { cause });
         }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
         req.metadata = parsed;

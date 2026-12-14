@@ -320,8 +320,12 @@ function isBlockedIPv6Literal(host) {
  * internal hostnames. Never applied to channel ctx.baseUrl.
  */
 function assertSafeMediaUrl(rawUrl, fieldName) {
-  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f\\]/.test(rawUrl)) {
+  if (typeof rawUrl !== "string" || rawUrl.includes("\\")) {
     throw new Error(fieldName + " must be a valid HTTP(S) URL");
+  }
+  for (let i = 0; i < rawUrl.length; i++) {
+    const code = rawUrl.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) throw new Error(fieldName + " must be a valid HTTP(S) URL");
   }
   const s = rawUrl.trim();
   if (!s || /\s/.test(s)) throw new Error(fieldName + " must be a valid HTTP(S) URL");
@@ -566,7 +570,11 @@ function convertImageRelayRequest(modelName, input) {
 
     if (!isEmptyField(rawReq.seed)) {
       if (Array.isArray(rawReq.seed)) {
-        if (rawReq.seed.some(function (s) { return typeof s !== "number" || !Number.isInteger(s) || s < 0; })) {
+        if (
+          rawReq.seed.some(function (s) {
+            return typeof s !== "number" || !Number.isInteger(s) || s < 0;
+          })
+        ) {
           throw new Error("Parameter 'seed' array must contain non-negative integers");
         }
         params.seed = rawReq.seed;
@@ -632,7 +640,9 @@ function convertImageRelayRequest(modelName, input) {
     if (normalizedImageUrl !== undefined) params.image_url = assertSafeMediaUrl(normalizedImageUrl, "image_url");
     if (rawReq.image_urls !== undefined && rawReq.image_urls !== null) {
       if (!Array.isArray(rawReq.image_urls)) throw new Error("image_urls must be an array of valid HTTP(S) URLs");
-      params.image_urls = rawReq.image_urls.map(function (u) { return assertSafeMediaUrl(u, "image_urls"); });
+      params.image_urls = rawReq.image_urls.map(function (u) {
+        return assertSafeMediaUrl(u, "image_urls");
+      });
     }
     if (normalizedImageBase64 !== undefined) params.image_base64 = normalizedImageBase64;
     if (rawReq.images_base64 !== undefined && rawReq.images_base64 !== null) params.images_base64 = rawReq.images_base64;
@@ -689,8 +699,8 @@ function convertImageRelayRequest(modelName, input) {
     if (typeof rawReq.boxes === "string") {
       try {
         params.boxes = JSON.parse(rawReq.boxes);
-      } catch (e) {
-        throw new Error("Parameter 'boxes' must be valid JSON");
+      } catch (cause) {
+        throw new Error("Parameter 'boxes' must be valid JSON", { cause });
       }
     } else {
       params.boxes = rawReq.boxes;
@@ -699,7 +709,9 @@ function convertImageRelayRequest(modelName, input) {
   if (rawReq.image_urls !== undefined && rawReq.image_urls !== null) {
     if (!Array.isArray(rawReq.image_urls)) throw new Error("image_urls must be an array of valid HTTP(S) URLs");
     if (rawReq.image_urls.length > 10) throw new Error("Model supports at most 10 reference images in image_urls");
-    params.image_urls = rawReq.image_urls.map(function (u) { return assertSafeMediaUrl(u, "image_urls"); });
+    params.image_urls = rawReq.image_urls.map(function (u) {
+      return assertSafeMediaUrl(u, "image_urls");
+    });
   }
   if (rawReq.input_images_base64 !== undefined && rawReq.input_images_base64 !== null) {
     if (Array.isArray(rawReq.input_images_base64) && rawReq.input_images_base64.length > 10) {
@@ -812,8 +824,8 @@ function convertTtsRelayRequest(modelName, input) {
       if (typeof rawReq.emo_vector === "string") {
         try {
           params.emo_vector = JSON.parse(rawReq.emo_vector);
-        } catch (e) {
-          throw new Error("Parameter 'emo_vector' must be valid JSON");
+        } catch (cause) {
+          throw new Error("Parameter 'emo_vector' must be valid JSON", { cause });
         }
       } else {
         params.emo_vector = rawReq.emo_vector;
@@ -945,10 +957,7 @@ export function convertResponse(ctx, res) {
     }
 
     if (jobStatus === "failed" || jobStatus === "error" || jobStatus === "cancelled" || jobStatus === "canceled") {
-      const reason = scrubClusterBranding(
-        (parsed && (parsed.error || parsed.message || parsed.detail)) || "",
-        "Upstream media job failed"
-      );
+      const reason = scrubClusterBranding((parsed && (parsed.error || parsed.message || parsed.detail)) || "", "Upstream media job failed");
       return { error: { status: 502, message: reason } };
     }
 
@@ -980,7 +989,9 @@ export function convertResponse(ctx, res) {
     if (!b64) {
       return { error: { status: 502, message: "Upstream returned empty audio payload" } };
     }
-    const upstreamCT = trimmed(getHeaderCI(res && res.headers, "content-type")).split(";")[0].toLowerCase();
+    const upstreamCT = trimmed(getHeaderCI(res && res.headers, "content-type"))
+      .split(";")[0]
+      .toLowerCase();
     const contentType = upstreamCT.startsWith("audio/") ? upstreamCT : st.format === "mp3" ? "audio/mpeg" : "audio/wav";
     return {
       bodyBase64: b64,
@@ -1184,11 +1195,7 @@ function buildVideoSubmit(ctx) {
       throw new Error("Video super-resolution copies the source audio track automatically; do not pass audio parameters");
     }
     const videoUrl =
-      req.video_url != null
-        ? req.video_url
-        : typeof req.input_video === "string" && /^https?:\/\//i.test(req.input_video)
-          ? req.input_video
-          : undefined;
+      req.video_url != null ? req.video_url : typeof req.input_video === "string" && /^https?:\/\//i.test(req.input_video) ? req.input_video : undefined;
     const videoBase64 =
       req.video_base64 != null
         ? req.video_base64
@@ -1227,7 +1234,14 @@ function buildVideoSubmit(ctx) {
     }
     if (videoFiles.length > 0) {
       const vf = videoFiles[0];
-      return buildTaskMultipart(ctx.baseUrl, ctx.apiKey, "flashvsr", params, [{ name: "video", fileRef: vf.ref, filename: vf.filename || "input.mp4" }], "video_upscale");
+      return buildTaskMultipart(
+        ctx.baseUrl,
+        ctx.apiKey,
+        "flashvsr",
+        params,
+        [{ name: "video", fileRef: vf.ref, filename: vf.filename || "input.mp4" }],
+        "video_upscale"
+      );
     }
     return buildTaskJson(ctx.baseUrl, ctx.apiKey, "flashvsr", params, "video_upscale");
   }
@@ -1236,11 +1250,7 @@ function buildVideoSubmit(ctx) {
     const videoFiles = findTaskFiles(ctx.files, ["video"]);
     const audioFiles = findTaskFiles(ctx.files, ["audio"]);
     const videoUrl =
-      req.video_url != null
-        ? req.video_url
-        : typeof req.input_video === "string" && /^https?:\/\//i.test(req.input_video)
-          ? req.input_video
-          : undefined;
+      req.video_url != null ? req.video_url : typeof req.input_video === "string" && /^https?:\/\//i.test(req.input_video) ? req.input_video : undefined;
     const videoBase64 =
       req.video_base64 != null
         ? req.video_base64
@@ -1248,11 +1258,7 @@ function buildVideoSubmit(ctx) {
           ? req.input_video
           : undefined;
     const audioUrl =
-      req.audio_url != null
-        ? req.audio_url
-        : typeof req.input_audio === "string" && /^https?:\/\//i.test(req.input_audio)
-          ? req.input_audio
-          : undefined;
+      req.audio_url != null ? req.audio_url : typeof req.input_audio === "string" && /^https?:\/\//i.test(req.input_audio) ? req.input_audio : undefined;
     const audioBase64 =
       req.audio_base64 != null
         ? req.audio_base64
@@ -1298,7 +1304,9 @@ function buildVideoSubmit(ctx) {
   // LTX 2.3 — service 'ltx'
   params.prompt = trimmed(req.prompt);
   const imageFiles = findTaskFiles(ctx.files, ["image", "input_reference"]);
-  const looksLikeUrl = function (v) { return /^https?:\/\//i.test(v); };
+  const looksLikeUrl = function (v) {
+    return /^https?:\/\//i.test(v);
+  };
 
   if (Array.isArray(req.content)) {
     const texts = [];
@@ -1380,7 +1388,14 @@ function buildVideoSubmit(ctx) {
 
   const action = imageFiles.length > 0 || params.image_url || params.image_base64 ? "image_to_video" : "text_to_video";
   if (imageFiles.length > 0) {
-    return buildTaskMultipart(ctx.baseUrl, ctx.apiKey, "ltx", params, [{ name: "image", fileRef: imageFiles[0].ref, filename: imageFiles[0].filename || "input.png" }], action);
+    return buildTaskMultipart(
+      ctx.baseUrl,
+      ctx.apiKey,
+      "ltx",
+      params,
+      [{ name: "image", fileRef: imageFiles[0].ref, filename: imageFiles[0].filename || "input.png" }],
+      action
+    );
   }
   return buildTaskJson(ctx.baseUrl, ctx.apiKey, "ltx", params, action);
 }

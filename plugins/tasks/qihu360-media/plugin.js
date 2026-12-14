@@ -333,9 +333,7 @@ function sanitizeExtraValue(value, label, depth) {
     }
     seenFolded[lower] = true;
 
-    const targetKey = Object.prototype.hasOwnProperty.call(CANONICAL_EXTRA_AXIS_KEYS, compact)
-      ? CANONICAL_EXTRA_AXIS_KEYS[compact]
-      : key;
+    const targetKey = Object.prototype.hasOwnProperty.call(CANONICAL_EXTRA_AXIS_KEYS, compact) ? CANONICAL_EXTRA_AXIS_KEYS[compact] : key;
     if (isProtoPollutionKey(targetKey)) {
       continue;
     }
@@ -522,8 +520,8 @@ function parseMultipartJsonObjectField(req, fieldName, label) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (_err) {
-    throw new Error(label + " must be a JSON object");
+  } catch (cause) {
+    throw new Error(label + " must be a JSON object", { cause });
   }
   const obj = plainObject(parsed);
   if (!obj) {
@@ -1171,10 +1169,15 @@ function extractWan3MediaFromSources(sources) {
       }
     }
     pushMedia(
-      mediaUrl(obj.first_frame || obj.first_frame_image || obj.first_frame_url || obj.img_url || obj.image_url || obj.image || obj.input_image || obj.input_reference),
+      mediaUrl(
+        obj.first_frame || obj.first_frame_image || obj.first_frame_url || obj.img_url || obj.image_url || obj.image || obj.input_image || obj.input_reference
+      ),
       "first_frame"
     );
-    pushMedia(mediaUrl(obj.last_frame || obj.end_frame || obj.last_frame_image || obj.last_frame_url || obj.last_frame_image_url || obj.end_frame_image), "last_frame");
+    pushMedia(
+      mediaUrl(obj.last_frame || obj.end_frame || obj.last_frame_image || obj.last_frame_url || obj.last_frame_image_url || obj.end_frame_image),
+      "last_frame"
+    );
     for (const pair of listMappings) {
       const values = obj[pair[0]];
       if (Array.isArray(values)) {
@@ -1211,7 +1214,8 @@ function buildWan3DashScopeInput(req, extra) {
     if (prompt) wanInput.prompt = prompt;
   }
 
-  const negPrompt = wanInput.negative_prompt !== undefined ? wanInput.negative_prompt : req.negative_prompt !== undefined ? req.negative_prompt : extra.negative_prompt;
+  const negPrompt =
+    wanInput.negative_prompt !== undefined ? wanInput.negative_prompt : req.negative_prompt !== undefined ? req.negative_prompt : extra.negative_prompt;
   if (typeof negPrompt === "string" && negPrompt.trim()) {
     wanInput.negative_prompt = negPrompt.trim();
   }
@@ -1253,17 +1257,7 @@ function buildWan3DashScopeInput(req, extra) {
   }
 
   // Strip canonicalized direct video/media aliases from extra so outbound DashScope input.media is authoritative.
-  for (const aliasKey of [
-    "video",
-    "video_url",
-    "video_urls",
-    "input_video",
-    "reference_video",
-    "reference_videos",
-    "ref_video",
-    "ref_videos",
-    "content",
-  ]) {
+  for (const aliasKey of ["video", "video_url", "video_urls", "input_video", "reference_video", "reference_videos", "ref_video", "ref_videos", "content"]) {
     delete extra[aliasKey];
     delete wanInput[aliasKey];
   }
@@ -1404,17 +1398,8 @@ function prepareImageOutbound(ctx, imageProto) {
         extraBody[field] = req[field];
       }
     }
-    const finalOutboundSize =
-      extraBody.size !== undefined && extraBody.size !== null && extraBody.size !== "" ? extraBody.size : body.size;
-    billingQuality =
-      highestSizeTier([
-        finalOutboundSize,
-        extraBody.quality,
-        extraBody.resolution,
-        body.quality,
-        req.quality,
-        req.resolution,
-      ]) || "2K";
+    const finalOutboundSize = extraBody.size !== undefined && extraBody.size !== null && extraBody.size !== "" ? extraBody.size : body.size;
+    billingQuality = highestSizeTier([finalOutboundSize, extraBody.quality, extraBody.resolution, body.quality, req.quality, req.resolution]) || "2K";
   } else {
     // Gemini image models on 360: align quality normalization and 1K default with visionular/linkmodel.
     const topQualityTier = normalizeGeminiQualityToken(req.quality);
@@ -1439,7 +1424,14 @@ function prepareImageOutbound(ctx, imageProto) {
       }
     }
 
-    const rawDim = req.resolution !== undefined ? req.resolution : req.aspect_ratio !== undefined ? req.aspect_ratio : req.aspectRatio !== undefined ? req.aspectRatio : req.ratio;
+    const rawDim =
+      req.resolution !== undefined
+        ? req.resolution
+        : req.aspect_ratio !== undefined
+          ? req.aspect_ratio
+          : req.aspectRatio !== undefined
+            ? req.aspectRatio
+            : req.ratio;
     if (req.size !== undefined && req.size !== null && req.size !== "") {
       body.size = topSizeTier ? req.size : normalizeGptSize(req) || req.size;
     } else if (rawDim !== undefined && rawDim !== null && rawDim !== "") {
@@ -1456,16 +1448,7 @@ function prepareImageOutbound(ctx, imageProto) {
     if (req.style !== undefined && req.style !== null) body.style = req.style;
     if (req.response_format !== undefined && req.response_format !== null) body.response_format = req.response_format;
 
-    billingQuality =
-      highestSizeTier([
-        extraQualityTier,
-        extraResTier,
-        extraSizeTier,
-        topQualityTier,
-        topResTier,
-        body.size,
-        req.size,
-      ]) || "1K";
+    billingQuality = highestSizeTier([extraQualityTier, extraResTier, extraSizeTier, topQualityTier, topResTier, body.size, req.size]) || "1K";
   }
 
   if (references.length > 0) {
@@ -1523,14 +1506,7 @@ function mediaListHasVideo(list) {
     if (!rec) return false;
     const t = foldExtraKey(rec.type || "");
     const role = foldExtraKey(rec.role || "");
-    if (
-      t === "referencevideo" ||
-      t === "video" ||
-      t === "videourl" ||
-      t === "inputvideo" ||
-      role === "referencevideo" ||
-      role === "video"
-    ) {
+    if (t === "referencevideo" || t === "video" || t === "videourl" || t === "inputvideo" || role === "referencevideo" || role === "video") {
       return true;
     }
     for (const k of Object.keys(rec)) {
@@ -1549,14 +1525,7 @@ function contentListHasVideo(list) {
     if (!part) return false;
     const t = foldExtraKey(part.type || "");
     const role = foldExtraKey(part.role || "");
-    if (
-      t === "videourl" ||
-      t === "video" ||
-      t === "referencevideo" ||
-      t === "inputvideo" ||
-      role === "referencevideo" ||
-      role === "video"
-    ) {
+    if (t === "videourl" || t === "video" || t === "referencevideo" || t === "inputvideo" || role === "referencevideo" || role === "video") {
       return true;
     }
     for (const k of Object.keys(part)) {
@@ -2009,8 +1978,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
     const input = sources.find((source) => source.input_video_duration != null);
     const output = sources.find((source) => source.output_video_duration != null);
     const rawInput = input && input.input_video_duration;
-    const durationSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload]
-      .find((source) => source && source.duration != null);
+    const durationSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload].find((source) => source && source.duration != null);
     const rawOutput = output ? output.output_video_duration : durationSource && durationSource.duration;
     // Match alibaba/plugin.js wan3.0-video: both input and output video durations are
     // required to establish total billable seconds; partial statistics keep the reservation.
@@ -2025,10 +1993,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
       }
     }
   } else {
-    const duration =
-      parsePositiveNumber(data.duration) ||
-      parsePositiveNumber(extraData.output_video_duration) ||
-      parsePositiveNumber(extraData.duration);
+    const duration = parsePositiveNumber(data.duration) || parsePositiveNumber(extraData.output_video_duration) || parsePositiveNumber(extraData.duration);
     if (duration !== null && duration <= MAX_VIDEO_SECONDS) {
       facts.seconds = duration;
     }

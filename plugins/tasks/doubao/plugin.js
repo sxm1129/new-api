@@ -1279,8 +1279,8 @@ export const protocols = {
           if (req[key] === undefined) continue;
           try {
             req[key] = JSON.parse(req[key]);
-          } catch (e) {
-            throw new Error(key + " must be a JSON string");
+          } catch (cause) {
+            throw new Error(key + " must be a JSON string", { cause });
           }
         }
         for (const file of ctx.body.files || []) {
@@ -1376,8 +1376,8 @@ protocols.openai_video = {
       let parsed;
       try {
         parsed = JSON.parse(req.metadata);
-      } catch (e) {
-        throw new Error("metadata must be a JSON object string");
+      } catch (cause) {
+        throw new Error("metadata must be a JSON object string", { cause });
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
       req.metadata = parsed;

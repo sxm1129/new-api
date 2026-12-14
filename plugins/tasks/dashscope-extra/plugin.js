@@ -73,21 +73,7 @@ const DASHSCOPE_VOICE_MAP = {
   longyue: "Cherry",
 };
 
-const OPENAI_PRESET_VOICES = [
-  "alloy",
-  "ash",
-  "ballad",
-  "cedar",
-  "coral",
-  "echo",
-  "fable",
-  "marin",
-  "nova",
-  "onyx",
-  "sage",
-  "shimmer",
-  "verse",
-];
+const OPENAI_PRESET_VOICES = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse"];
 
 const AUDIO_CONTENT_TYPE_BY_FORMAT = {
   mp3: "audio/mpeg",
@@ -99,8 +85,7 @@ const AUDIO_CONTENT_TYPE_BY_FORMAT = {
 };
 
 const SUPPORTED_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp);base64,/i;
-const UNSUPPORTED_MEDIA_EXT_RE =
-  /\.(?:svg|gif|bmp|tiff?|ico|pdf|mp4|mov|avi|mkv|webm|mp3|wav|ogg|flac|m4a|glb|gltf|obj|fbx|stl|zip|tar|gz|json|txt|csv)$/i;
+const UNSUPPORTED_MEDIA_EXT_RE = /\.(?:svg|gif|bmp|tiff?|ico|pdf|mp4|mov|avi|mkv|webm|mp3|wav|ogg|flac|m4a|glb|gltf|obj|fbx|stl|zip|tar|gz|json|txt|csv)$/i;
 
 function trimmed(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -178,7 +163,11 @@ function estimateWeightedTtsChars(text, instruction) {
  */
 function normalizeAndValidateDashScopeAudioUrl(rawUrl) {
   const s = trimmed(rawUrl);
-  if (!s || s.indexOf("\\") >= 0 || /[\s\u0000-\u001F\u007F]/.test(s)) return "";
+  if (!s || /[\s\\]/.test(s)) return "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return "";
+  }
   const match = /^(https?):\/\/([^/?#\s]+)([/?#].*)?$/i.exec(s);
   if (!match) return "";
   const scheme = match[1].toLowerCase();
@@ -217,8 +206,12 @@ function formatSubtitleTimestamp(totalSeconds, separator) {
   const totalMin = Math.floor(totalSec / 60);
   const min = totalMin % 60;
   const hr = Math.floor(totalMin / 60);
-  const pad2 = function (n) { return n < 10 ? "0" + n : String(n); };
-  const pad3 = function (n) { return n < 10 ? "00" + n : n < 100 ? "0" + n : String(n); };
+  const pad2 = function (n) {
+    return n < 10 ? "0" + n : String(n);
+  };
+  const pad3 = function (n) {
+    return n < 10 ? "00" + n : n < 100 ? "0" + n : String(n);
+  };
   return pad2(hr) + ":" + pad2(min) + ":" + pad2(sec) + separator + pad3(ms);
 }
 
@@ -334,20 +327,14 @@ function convertTtsRequest(modelName, body) {
   let mappedVoice = "Cherry";
   if (rawVoice) {
     const lowerVoice = rawVoice.toLowerCase();
-    mappedVoice = Object.prototype.hasOwnProperty.call(DASHSCOPE_VOICE_MAP, lowerVoice)
-      ? DASHSCOPE_VOICE_MAP[lowerVoice]
-      : rawVoice;
+    mappedVoice = Object.prototype.hasOwnProperty.call(DASHSCOPE_VOICE_MAP, lowerVoice) ? DASHSCOPE_VOICE_MAP[lowerVoice] : rawVoice;
   }
 
   // 2. CosyVoice models stay strictly bound to the requested/mapped CosyVoice model on SpeechSynthesizer
   if (isCosyVoiceModel) {
     const isCosyVoiceV35 = /^cosyvoice-v3\.5(?:[-_.]|$)/i.test(effectiveModelName);
     if (isCosyVoiceV35 && (!rawVoice || OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()))) {
-      throw new Error(
-        "Model '" +
-          effectiveModelName +
-          "' requires a custom voice ID; empty or OpenAI preset voices are not supported"
-      );
+      throw new Error("Model '" + effectiveModelName + "' requires a custom voice ID; empty or OpenAI preset voices are not supported");
     }
     const cosyVoice = rawVoice && !OPENAI_PRESET_VOICES.includes(rawVoice.toLowerCase()) ? rawVoice : mappedVoice;
     const parameters = {
@@ -593,7 +580,9 @@ function convertAsrResponse(res, st) {
 function convertTtsResponse(res, st) {
   const format = trimmed(st.format || "mp3").toLowerCase();
   const fallbackCT = AUDIO_CONTENT_TYPE_BY_FORMAT[format] || "audio/mpeg";
-  const upstreamCT = trimmed(getHeaderCI(res && res.headers, "content-type")).split(";")[0].toLowerCase();
+  const upstreamCT = trimmed(getHeaderCI(res && res.headers, "content-type"))
+    .split(";")[0]
+    .toLowerCase();
   const resolvedCT = upstreamCT.startsWith("audio/") ? upstreamCT : fallbackCT;
 
   if (st.step === "download") {

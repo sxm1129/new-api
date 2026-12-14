@@ -241,6 +241,36 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 	}
 }
 
+func TestBuiltInVideoDecodersRejectMalformedMetadataWithoutExposingInput(t *testing.T) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	require.NotNil(t, generation)
+	for _, tc := range []struct{ key, model string }{
+		{"alibaba", "wan2.2-t2v-plus"},
+		{"doubao", "doubao-seedance-2-0-260128"},
+		{"hailuo", "MiniMax-Hailuo-2.3"},
+		{"jimeng", "jimeng_vgfm_t2v_l20"},
+		{"kling", "kling-v3"},
+		{"sora", "sora-2-pro"},
+		{"vidu", "viduq2-turbo"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			plugin, found := generation.Get(tc.key)
+			require.True(t, found)
+			_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": tc.model,
+				"body": map[string]any{
+					"kind":   "multipart",
+					"fields": map[string][]string{"metadata": {"private-metadata"}},
+				},
+			})
+			var hookErr *jsplugin.HookError
+			require.ErrorAs(t, err, &hookErr)
+			assert.Equal(t, "metadata must be a JSON object string", hookErr.Message)
+			assert.NotContains(t, err.Error(), "private-metadata")
+		})
+	}
+}
+
 func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 	bodyOverrides := map[string]map[string]any{}
 	for _, key := range expectedKeys {

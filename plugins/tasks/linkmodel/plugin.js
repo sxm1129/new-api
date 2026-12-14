@@ -30,7 +30,7 @@ const VISIONULAR_RATIOS = [
 const VISIONULAR_SIZE_SET = new Set(
   VISIONULAR_RATIOS.map(function (item) {
     return item.name;
-  }),
+  })
 );
 
 const GPT_IMAGE_25_DIMENSIONS = {
@@ -529,8 +529,17 @@ export function parseTaskResult(_ctx, body) {
     if (errMsg) return { status: "FAILURE", reason: errMsg };
     return { status: "UNKNOWN", reason: "upstream reported success without output url" };
   }
-  if (rawStatus === "failed" || rawStatus === "failure" || rawStatus === "error" || rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "expired") {
-    const reason = trimmed(data.fail_reason || data.error_message || data.message || (plainObject(data.error) && data.error.message) || root.msg) || "image generation failed";
+  if (
+    rawStatus === "failed" ||
+    rawStatus === "failure" ||
+    rawStatus === "error" ||
+    rawStatus === "cancelled" ||
+    rawStatus === "canceled" ||
+    rawStatus === "expired"
+  ) {
+    const reason =
+      trimmed(data.fail_reason || data.error_message || data.message || (plainObject(data.error) && data.error.message) || root.msg) ||
+      "image generation failed";
     return { status: "FAILURE", reason: reason };
   }
   if (rawStatus === "queued" || rawStatus === "pending" || rawStatus === "submitted" || rawStatus === "waiting") {

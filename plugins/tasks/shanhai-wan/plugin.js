@@ -97,13 +97,7 @@ function pickFirstDefined(list) {
   return undefined;
 }
 
-const ALLOWED_EXTRA_BODY_BENIGN_KEYS = new Set([
-  "seed",
-  "negative_prompt",
-  "watermark",
-  "prompt_extend",
-  "shot_type",
-]);
+const ALLOWED_EXTRA_BODY_BENIGN_KEYS = new Set(["seed", "negative_prompt", "watermark", "prompt_extend", "shot_type"]);
 
 const ALLOWED_EXTRA_BODY_OVERLAP_KEYS = new Set([
   "duration",
@@ -168,8 +162,8 @@ function validateAndParseExtraBody(req, allowStringBoolean, durationInfo, resInf
       if (allowStringBoolean) {
         try {
           extraObj = plainObject(JSON.parse(s));
-        } catch (_err) {
-          throw new Error(fieldKey + " must be a JSON object");
+        } catch (cause) {
+          throw new Error(fieldKey + " must be a JSON object", { cause });
         }
       }
       if (!extraObj) {
@@ -700,9 +694,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   const sources = [obj, data, plainObject(obj.usage), plainObject(data.usage), plainObject(obj.metadata), plainObject(data.metadata)].filter(Boolean);
   const taskState = plainObject(task && task.state) || {};
   const taskReqBody = plainObject(task && task.requestBody);
-  const hasRefVideo =
-    taskState.hasReferenceVideo === true ||
-    Boolean(taskReqBody && hasReferenceVideos(taskReqBody));
+  const hasRefVideo = taskState.hasReferenceVideo === true || Boolean(taskReqBody && hasReferenceVideos(taskReqBody));
   const facts = {};
 
   const input = measuredDuration(sources, ["input_video_duration"]);
