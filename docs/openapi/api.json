@@ -2917,7 +2917,7 @@
       "get": {
         "summary": "搜索渠道",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "需要管理员身份及渠道读取权限。兼容旧客户端，新的自由文本搜索请用 POST。普通搜索不匹配渠道密钥。",
         "tags": [
           "渠道管理"
         ],
@@ -2964,6 +2964,46 @@
             "Combination1243": []
           }
         ]
+      },
+      "post": {
+        "summary": "按关键字搜索渠道",
+        "description": "需要管理员身份及渠道读取权限。分页和结构化筛选与 GET 一致。关键字只放在请求体中，不匹配渠道密钥。",
+        "tags": ["渠道管理"],
+        "parameters": [
+          { "name": "group", "in": "query", "schema": { "type": "string" } },
+          { "name": "model", "in": "query", "schema": { "type": "string" } },
+          { "name": "p", "in": "query", "schema": { "type": "integer" } },
+          { "name": "page_size", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "requestBody": { "$ref": "#/components/requestBodies/ChannelSearch" },
+        "responses": {
+          "200": { "description": "与 GET 搜索响应一致" },
+          "400": { "description": "关键字为空、请求格式错误或 URL 包含自由文本参数" },
+          "403": { "description": "跨站请求或无权限" }
+        },
+        "security": [{ "Combination343": [] }, { "Combination1243": [] }]
+      }
+    },
+    "/api/channel/model-routing": {
+      "post": {
+        "summary": "按关键字搜索模型路由",
+        "description": "需要管理员身份及渠道读取权限。关键字只放在请求体中，model 按完整模型名称筛选。",
+        "tags": ["渠道管理"],
+        "parameters": [
+          { "name": "group", "in": "query", "schema": { "type": "string" } },
+          { "name": "model", "in": "query", "schema": { "type": "string" } },
+          { "name": "status", "in": "query", "schema": { "type": "string" } },
+          { "name": "type", "in": "query", "schema": { "type": "integer" } },
+          { "name": "single_point_only", "in": "query", "schema": { "type": "boolean" } },
+          { "name": "disabled_only", "in": "query", "schema": { "type": "boolean" } }
+        ],
+        "requestBody": { "$ref": "#/components/requestBodies/ChannelSearch" },
+        "responses": {
+          "200": { "description": "与 GET 模型路由响应一致" },
+          "400": { "description": "关键字为空、请求格式错误或 URL 包含自由文本参数" },
+          "403": { "description": "跨站请求或无权限" }
+        },
+        "security": [{ "Combination343": [] }, { "Combination1243": [] }]
       }
     },
     "/api/channel/models": {
@@ -5372,6 +5412,23 @@
     }
   },
   "components": {
+    "requestBodies": {
+      "ChannelSearch": {
+        "required": true,
+        "description": "JSON 请求体最多 64 KiB。请勿提交密钥。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["keyword"],
+              "properties": {
+                "keyword": { "type": "string", "minLength": 1, "pattern": "\\S" }
+              }
+            }
+          }
+        }
+      }
+    },
     "schemas": {
       "ApiResponse": {
         "type": "object",

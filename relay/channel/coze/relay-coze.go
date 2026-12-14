@@ -202,6 +202,9 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 		helper.ObjectData(c, openaiResponse)
 
 	case "error":
+		if info != nil && info.IsChannelTest {
+			return
+		}
 		var errorData CozeError
 		err := json.Unmarshal([]byte(data), &errorData)
 		if err != nil {

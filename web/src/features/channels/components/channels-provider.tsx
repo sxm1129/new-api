@@ -72,6 +72,7 @@ type DialogType =
 type UpstreamUpdateState = ReturnType<typeof useChannelUpstreamUpdates>
 
 type ChannelsContextType = {
+  providerSearch: ReturnType<typeof usePrivateChannelSearch>
   open: DialogType
   setOpen: (open: DialogType) => void
   currentRow: Channel | null
@@ -105,7 +106,22 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 // Provider
 // ============================================================================
 
+// A keyword may be a credential. An opaque ID keeps concurrent queries
+// distinct without putting the text in query keys or browser history.
+export function usePrivateChannelSearch() {
+  const [search, setSearch] = useState({ keyword: '', id: '' })
+  const setKeyword = useCallback((text: string) => {
+    const keyword = text.trim()
+    const id = keyword
+      ? crypto.getRandomValues(new Uint32Array(4)).join('-')
+      : ''
+    setSearch((prev) => (prev.keyword === keyword ? prev : { keyword, id }))
+  }, [])
+  return useMemo(() => ({ search, setKeyword }), [search, setKeyword])
+}
+
 export function ChannelsProvider({ children }: { children: React.ReactNode }) {
+  const providerSearch = usePrivateChannelSearch()
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
@@ -153,6 +169,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<ChannelsContextType>(
     () => ({
+      providerSearch,
       open,
       setOpen,
       currentRow,
@@ -174,6 +191,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       upstream,
     }),
     [
+      providerSearch,
       open,
       currentRow,
       currentTag,

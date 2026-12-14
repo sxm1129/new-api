@@ -712,6 +712,8 @@ func executeTaskSubmissionWith(
 	// submission is validated, priced or reserved; a changed body is decoded
 	// again.
 	stage = "request_plugins"
+	protocolRequest, _ := common.GetContextKeyType[pluginruntime.ProtocolRequestContext](c, pluginruntime.ContextKeyProtocolRequest)
+	background := taskResponsesBackground(protocolRequest)
 	var format types.RelayFormat = types.RelayFormatTask
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && (pinned.Protocol == string(types.RelayFormatOpenAIResponses) || pinned.Protocol == pluginruntime.ProtocolOpenAIImage) {
@@ -911,7 +913,11 @@ func executeTaskSubmissionWith(
 		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
 		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
 	}
-	task.Quota = result.Quota
+	// The requested settlement can be zero while the reservation is still held.
+	// Insert both amounts before settling; the poller waits for confirmation.
+	task.PrivateData.SubmitBilling = service.NewTaskSubmitBilling(relayInfo, result.Quota)
+	task.Quota = task.PrivateData.SubmitBilling.PreConsumedQuota
+	task.PrivateData.ResponsesBackground = background
 	task.Data = result.TaskData
 	if len(result.PluginState) > 0 {
 		task.PrivateData.PluginState = result.PluginState
@@ -959,7 +965,11 @@ func executeTaskSubmissionWith(
 				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 				return nil, taskErr
 			}
-			service.LogTaskConsumption(c, relayInfo, task)
+			task.Quota = result.Quota
+			if failed := service.LogTaskConsumption(c, relayInfo, task); len(failed) != 0 {
+				logger.LogError(c, common.LogText("delivered task without a task row needs review (source=%s, reserved=%d, target=%d, accounting_errors=%v)",
+					relayInfo.BillingSource, task.PrivateData.SubmitBilling.PreConsumedQuota, result.Quota, failed))
+			}
 		}
 		return nil, taskErr
 	}
@@ -973,8 +983,7 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+	if settleErr := service.SettleTaskSubmission(c, relayInfo, task); settleErr != nil {
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr
@@ -985,7 +994,6 @@ func executeTaskSubmissionWith(
 	} else {
 		policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "stop", Reason: "task_failed", Source: "upstream"}})
 	}
-	service.LogTaskConsumption(c, relayInfo, task)
 	diagnostics.complete(task, result.Quota)
 
 	return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil

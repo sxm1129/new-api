@@ -61,19 +61,51 @@ func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTi
 }
 
 func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	processChannelError(c, channelError, err, err, relayInfo)
+}
+
+// ChannelTestFailure returns only locally defined text and codes. Upstreams
+// can put arbitrary response content into both the message and the code.
+func ChannelTestFailure(err *types.NewAPIError) *types.NewAPIError {
+	code := err.GetErrorCode()
+	switch code {
+	case types.ErrorCodeModelPriceError, types.ErrorCodeDoRequestFailed, types.ErrorCodeBadResponseBody,
+		types.ErrorCodeBadResponseStatusCode, types.ErrorCodeChannelResponseTimeExceeded:
+	default:
+		code = types.ErrorCodeBadResponse
+	}
+	status := 0
+	if err != nil {
+		status = err.StatusCode
+	}
+	return types.NewErrorWithStatusCode(common.NewMessage("Failed to test channel"), code, status)
+}
+
+func ProcessChannelTestError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
+	// The remote service controls its request-ID header too.
+	c.Set(common.UpstreamRequestIdKey, "")
+	processChannelError(c, channelError, err, ChannelTestFailure(err), nil)
+}
+
+// Disable rules, including linked account checks, need the original error.
+// Only the public error may reach logs, stored reasons and notifications.
+func processChannelError(c *gin.Context, channelError types.ChannelError, err, public *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	if err == nil {
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
-	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
+	reason := public.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(reason)))
 	if ShouldDisableChannel(err) && channelError.AutoBan {
-		reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+		accountLevel := isAccountLevelDisableReason(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))
 		gopool.Go(func() {
-			DisableChannel(channelError, reason)
+			disableChannel(channelError, reason, accountLevel)
 		})
 	}
 
-	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
+	if types.IsRecordErrorLog(err) {
+		RecordRelayErrorLog(c, channelError.ChannelId, public, relayInfo)
+	}
 }
 
 // RecordRelayErrorLog writes the error log of a failed relay request when

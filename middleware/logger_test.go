@@ -34,6 +34,10 @@ func TestSetUpLoggerMasksQueryCredentials(t *testing.T) {
 		{"/v1/models?alt=sse&api-version=2024-02-01", "/v1/models?alt=sse&api-version=2024-02-01"},
 		{"/v1/models", "/v1/models"},
 		{"/%61pi/oauth/test?code=secret&state=secret", "/api/oauth/test"},
+		{"/channels/?filter=private-marker&keyword=private-marker&view=provider", "/channels/"},
+		{"/console/channel?filter=private-marker", "/console/channel"},
+		{"/api/channel/search?%6beyword=private-marker&keyword=private-marker", "/api/channel/search"},
+		{"/api/channel/model-routing?keyword=private-marker", "/api/channel/model-routing"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			var output bytes.Buffer

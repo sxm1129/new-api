@@ -23,7 +23,10 @@ import type {
 import { getGroups as getUserGroups } from '@/features/users/api'
 import { api, type ApiRequestConfig } from '@/lib/api'
 import type { LocalizedTextValue } from '@/lib/localized-text'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
 import type { InferenceStatus } from './lib/inference-status'
@@ -195,14 +198,25 @@ export async function getChannels(
   return res.data
 }
 
-/**
- * Search channels with filters
- */
+async function channelSearch<T>(
+  url: string,
+  { keyword, ...params }: SearchChannelsParams | GetModelRoutingParams
+): Promise<T> {
+  if (!keyword) return (await api.get<T>(url, { params })).data
+  try {
+    return (await api.post<T>(url, { keyword }, { params })).data
+  } catch {
+    // Axios errors retain the submitted body in config.data.
+    throw createServerError({
+      message: 'Failed to fetch channels. Please try again later',
+    })
+  }
+}
+
 export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
-  const res = await api.get('/api/channel/search', { params })
-  return res.data
+  return channelSearch('/api/channel/search', params)
 }
 
 /**
@@ -211,8 +225,7 @@ export async function searchChannels(
 export async function getChannelModelRouting(
   params: GetModelRoutingParams = {}
 ): Promise<GetModelRoutingResponse> {
-  const res = await api.get('/api/channel/model-routing', { params })
-  return res.data
+  return channelSearch('/api/channel/model-routing', params)
 }
 
 /**

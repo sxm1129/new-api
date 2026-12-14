@@ -54,7 +54,7 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // node's channel cache, and a new status to the channel's abilities.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
 	var channel Channel
-	var keyChanged, statusChanged, written bool
+	var keyChanged, infoChanged, statusChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
 	changes := func() (map[string]any, error) {
 		key, status, otherInfo := channel.Key, channel.Status, channel.OtherInfo
@@ -79,7 +79,7 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		if next, err := common.Marshal(channel.ChannelInfo); err != nil {
 			return nil, err
 		} else if string(next) != string(info) {
-			updates["channel_info"] = channel.ChannelInfo
+			updates["channel_info"], infoChanged = channel.ChannelInfo, true
 		}
 		return updates, nil
 	}
@@ -124,8 +124,8 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 	if written {
 		defer BumpSyncTopic(SyncTopicChannels)
 	}
-	if keyChanged {
-		CacheUpdateChannelKey(channelID, channel.Key)
+	if keyChanged || infoChanged || statusChanged {
+		cacheUpdateChannelStatusInMemory(channelID, channel.Status, &channel)
 	}
 	if statusChanged {
 		if err := UpdateAbilityStatus(channelID, channel.Status == common.ChannelStatusEnabled); err != nil {
@@ -153,13 +153,12 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		defer keyLock.Unlock()
 	}
 	var statusChanged bool
-	var enabled bool
+	var target *Channel
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var channels []*Channel
 		if err := lockForUpdate(tx).Where("type = ?", constant.ChannelTypeTaskPlugin).Order("id").Find(&channels).Error; err != nil {
 			return err
 		}
-		var target *Channel
 		others := make([]*Channel, 0, len(channels))
 		for _, channel := range channels {
 			if channel.Id == channelID {
@@ -175,7 +174,7 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		if err := update(target, others); err != nil {
 			return err
 		}
-		statusChanged, enabled = target.Status != status, target.Status == common.ChannelStatusEnabled
+		statusChanged = target.Status != status
 		target.Keys = nil
 		updates := map[string]any{
 			"key":          target.Key,
@@ -189,8 +188,9 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
+	cacheUpdateChannelStatusInMemory(channelID, target.Status, target)
 	if statusChanged {
-		return UpdateAbilityStatus(channelID, enabled)
+		return UpdateAbilityStatus(channelID, target.Status == common.ChannelStatusEnabled)
 	}
 	return nil
 }

@@ -107,7 +107,7 @@ import {
   readStoredChannelStatusFilter,
   syncChannelStatusFilterStorage,
 } from './channels-columns'
-import { useChannels } from './channels-provider'
+import { useChannels, usePrivateChannelSearch } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
 const OTHER_VENDOR_KEY = '__other__'
@@ -719,8 +719,13 @@ export function ModelRoutingView() {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const search = route.useSearch()
   const navigate = route.useNavigate()
-  const { sensitiveVisible, setSensitiveVisible, setCurrentRow, setOpen } =
-    useChannels()
+  const {
+    providerSearch,
+    sensitiveVisible,
+    setSensitiveVisible,
+    setCurrentRow,
+    setOpen,
+  } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
 
   const canWrite = hasPermission(
@@ -735,9 +740,9 @@ export function ModelRoutingView() {
   )
 
   const exactModel = search.model?.trim() || ''
-  const urlKeyword = search.filter?.trim() || ''
-  const [keywordInput, setKeywordInput] = useState(urlKeyword)
-  const [pendingKeyword, setPendingKeyword] = useState(urlKeyword)
+  const [keywordInput, setKeywordInput] = useState('')
+  const { search: pendingKeyword, setKeyword: setPendingKeyword } =
+    usePrivateChannelSearch()
   const [editingChannelId, setEditingChannelId] = useState<number | null>(null)
   const [busyChannelActions, setBusyChannelActions] = useState<
     Record<number, ChannelBusyAction>
@@ -746,7 +751,6 @@ export function ModelRoutingView() {
   const editRequestSeqRef = useRef(0)
   const isMountedRef = useRef(true)
   const isComposingRef = useRef(false)
-  const lastSyncedKeywordRef = useRef(urlKeyword)
   const debouncedKeyword = useDebounce(pendingKeyword, 250)
 
   useEffect(() => {
@@ -801,36 +805,6 @@ export function ModelRoutingView() {
   const singlePointOnly = Boolean(search.singlePointOnly)
   const disabledOnly = Boolean(search.disabledOnly)
 
-  useEffect(() => {
-    if (urlKeyword === lastSyncedKeywordRef.current) {
-      return
-    }
-    lastSyncedKeywordRef.current = urlKeyword
-    if (!isComposingRef.current) {
-      setKeywordInput(urlKeyword)
-      setPendingKeyword(urlKeyword)
-    }
-  }, [urlKeyword])
-
-  useEffect(() => {
-    const normalized = debouncedKeyword.trim()
-    if (pendingKeyword.trim() !== normalized) {
-      return
-    }
-    if (normalized === lastSyncedKeywordRef.current) {
-      return
-    }
-    lastSyncedKeywordRef.current = normalized
-    void navigate({
-      search: (prev) => ({
-        ...prev,
-        filter: normalized || undefined,
-        model: undefined,
-      }),
-      replace: true,
-    })
-  }, [debouncedKeyword, pendingKeyword, navigate])
-
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
@@ -838,7 +812,6 @@ export function ModelRoutingView() {
 
   const queryParams = useMemo(
     () => ({
-      keyword: debouncedKeyword.trim() || undefined,
       model: exactModel || undefined,
       group: groupFilter !== 'all' ? groupFilter : undefined,
       status: statusFilter !== 'all' ? statusFilter : undefined,
@@ -847,7 +820,6 @@ export function ModelRoutingView() {
       disabled_only: disabledOnly || undefined,
     }),
     [
-      debouncedKeyword,
       exactModel,
       groupFilter,
       statusFilter,
@@ -858,9 +830,18 @@ export function ModelRoutingView() {
   )
 
   const { data, isLoading, isFetching, isError, refetch } = useQuery({
-    queryKey: channelsQueryKeys.modelRouting(queryParams),
+    queryKey: channelsQueryKeys.modelRouting({
+      ...queryParams,
+      searchId: debouncedKeyword.id,
+    }),
+    gcTime: debouncedKeyword.keyword ? 0 : undefined,
     queryFn: async () =>
-      requireServerSuccess(await getChannelModelRouting(queryParams)),
+      requireServerSuccess(
+        await getChannelModelRouting({
+          ...queryParams,
+          keyword: debouncedKeyword.keyword,
+        })
+      ),
     placeholderData: (prev) => prev,
   })
 
@@ -932,11 +913,11 @@ export function ModelRoutingView() {
     if (!trimmed) {
       return
     }
+    providerSearch.setKeyword(trimmed)
     void navigate({
       search: (prev) => ({
         ...prev,
         view: 'provider',
-        filter: trimmed,
         model: undefined,
         singlePointOnly: false,
         disabledOnly: false,
@@ -1541,6 +1522,7 @@ export function ModelRoutingView() {
             />
             <Input
               value={keywordInput}
+              autoComplete='off'
               onChange={(e) => {
                 const next = e.target.value
                 setKeywordInput(next)

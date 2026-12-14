@@ -34,7 +34,6 @@ const channelsSearchSchema = z.object({
     .transform((value) => Math.min(100, Math.max(1, Math.trunc(value))))
     .optional()
     .catch(undefined),
-  filter: z.string().optional().catch(''),
   status: z.array(z.string()).optional().catch([]),
   type: z.array(z.string()).optional().catch([]),
   group: z.array(z.string()).optional().catch([]),

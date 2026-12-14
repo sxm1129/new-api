@@ -194,6 +194,9 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 // or the protocol timeout elapses. A client disconnect stops waiting; the
 // background poller then finishes the durable task.
 func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtocolBridgeDeps) *dto.TaskError {
+	if task.SubmitBillingPending() {
+		return service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), deps.submissionTimeout)
 	defer cancel()
 	for {
@@ -224,6 +227,9 @@ func pollTaskPluginImageTask(ctx context.Context, task *model.Task) error {
 	upstreamID := task.GetUpstreamTaskID()
 	if upstreamID == "" {
 		return errors.New("task has no upstream id")
+	}
+	if !service.CanPollTaskNow(ctx, task) {
+		return nil
 	}
 	return service.UpdateVideoTasks(ctx, task.Platform, map[int][]string{task.ChannelId: {upstreamID}}, map[string]*model.Task{upstreamID: task})
 }

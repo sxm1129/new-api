@@ -372,7 +372,11 @@ func assignRoutingTiers(channels []ModelRoutingChannel, strategy string, groupSc
 }
 
 func GetChannelModelRouting(c *gin.Context) {
-	keyword := strings.TrimSpace(c.Query("keyword"))
+	keyword, ok := channelSearchKeyword(c)
+	if !ok {
+		return
+	}
+	keyword = strings.TrimSpace(keyword)
 	lowerKeyword := strings.ToLower(keyword)
 	exactModel := strings.TrimSpace(c.Query("model"))
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))

@@ -237,6 +237,7 @@ export interface ChannelTestResponse {
   success: boolean
   message?: string
   error_code?: string
+  request_id?: string
   time?: number
   data?: {
     response_time?: number

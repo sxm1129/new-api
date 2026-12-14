@@ -22,6 +22,7 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  redirect,
   RouterProvider,
 } from '@tanstack/react-router'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
@@ -31,6 +32,8 @@ import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { resolveLegacyRoute } from '@/lib/legacy-route'
+import { Route as ChannelsRoute } from '@/routes/_authenticated/channels'
 
 import type { Channel } from '../../types'
 import { ChannelsProvider } from '../channels-provider'
@@ -86,6 +89,9 @@ afterEach(() => {
 })
 
 async function renderChannelsPage(searchGate: () => Promise<void>) {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: { items: [channel('prod')], total: 1 } },
+  })
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/channel/search') {
       await searchGate()
@@ -102,11 +108,17 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     defaultOptions: { queries: { retry: false } },
   })
   clients.push(client)
-  const root = createRootRoute()
+  const root = createRootRoute({
+    beforeLoad: ({ location }) => {
+      const href = resolveLegacyRoute(location.href)
+      if (href) throw redirect({ href, replace: true })
+    },
+  })
   const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
   const channelsRoute = createRoute({
     getParentRoute: () => auth,
     path: 'channels/',
+    validateSearch: ChannelsRoute.options.validateSearch,
     component: () => (
       <ChannelsProvider>
         <ChannelsTable />
@@ -114,7 +126,7 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     ),
   })
   const initialEntry =
-    '/channels/?filter=prod&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
+    '/channels/?filter=legacy-marker&group=%5B%22vip%22%5D&status=%5B%22enabled%22%5D&model=gpt-4o'
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([channelsRoute])]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
@@ -128,12 +140,51 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     </I18nextProvider>
   )
   expect((await screen.findAllByText('prod')).length).toBeGreaterThan(0)
-  return get
+  return { get, post, router, client }
 }
+
+it('strips legacy search text before fetching and isolates each private search from URLs and cache keys', async () => {
+  const { get, post, router, client } = await renderChannelsPage(async () => {})
+  expect(router.state.location.href).not.toContain('legacy-marker')
+  expect(JSON.stringify(get.mock.calls)).not.toContain('legacy-marker')
+  expect(post).not.toHaveBeenCalled()
+  const user = userEvent.setup()
+  const input = screen.getByPlaceholderText('Filter by name or ID...')
+  for (const keyword of ['private-marker', 'another-marker']) {
+    await user.clear(input)
+    await user.type(input, keyword)
+    await waitFor(() =>
+      expect(post).toHaveBeenLastCalledWith(
+        '/api/channel/search',
+        { keyword },
+        expect.objectContaining({
+          params: expect.objectContaining({
+            group: 'vip',
+            status: 'enabled',
+            model: 'gpt-4o',
+          }),
+        })
+      )
+    )
+    expect(router.state.location.href).not.toContain(keyword)
+    expect(JSON.stringify(get.mock.calls)).not.toContain(keyword)
+    expect(JSON.stringify(post.mock.calls.at(-1)?.[2]?.params)).not.toContain(
+      keyword
+    )
+    expect(
+      JSON.stringify(
+        client
+          .getQueryCache()
+          .getAll()
+          .map((q) => q.queryKey)
+      )
+    ).not.toContain(keyword)
+  }
+})
 
 it('refetches the channel list with the current filters and marks Refresh busy while it runs', async () => {
   let gate = Promise.resolve()
-  const get = await renderChannelsPage(() => gate)
+  const { get } = await renderChannelsPage(() => gate)
   const searchCalls = () =>
     get.mock.calls.filter(([url]) => url === '/api/channel/search')
   const refresh = screen.getByRole('button', { name: 'Refresh' })

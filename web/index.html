@@ -2,6 +2,18 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="referrer" content="strict-origin" />
+    <!-- Clean legacy search URLs before analytics or the router can read them. -->
+    <script>
+      if (/^\/(channels|console\/channel)\/*$/.test(location.pathname)) {
+        const url = new URL(location.href)
+        if (url.searchParams.has('filter') || url.searchParams.has('keyword')) {
+          url.searchParams.delete('filter')
+          url.searchParams.delete('keyword')
+          history.replaceState(history.state, '', url)
+        }
+      }
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="google" content="notranslate" />
 

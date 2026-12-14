@@ -344,23 +344,39 @@ export async function handleTestChannel(
       }
       onTestComplete?.(true, responseTime)
     } else {
-      const errorMsg =
-        getServerMessage(response) || i18next.t(ERROR_MESSAGES.TEST_FAILED)
+      // Older servers may include the upstream payload in either field.
+      const errorMsg = i18next.t(ERROR_MESSAGES.TEST_FAILED)
+      const code =
+        response.error_code &&
+        [
+          'model_price_error',
+          'do_request_failed',
+          'bad_response',
+          'bad_response_body',
+          'bad_response_status_code',
+          'channel:response_time_exceeded',
+        ].includes(response.error_code)
+          ? response.error_code
+          : undefined
       if (!options?.silent) {
         handleServerError(response, undefined, {
           title: i18next.t('{{target}} test failed', { target }),
-          description: response.error_code
-            ? `${errorMsg} (${response.error_code})`
-            : errorMsg,
+          description: code ? `${errorMsg} (${code})` : errorMsg,
         })
       }
-      onTestComplete?.(false, responseTime, errorMsg, response.error_code)
+      const details = [errorMsg]
+      if (code) details.push(code)
+      // Only gateway-generated IDs (UTC timestamp, prefix, random suffix).
+      if (
+        typeof response.request_id === 'string' &&
+        /^\d{23}[A-Za-z0-9]{16}$/.test(response.request_id)
+      ) {
+        details.push(`${i18next.t('Request ID')} ${response.request_id}`)
+      }
+      onTestComplete?.(false, responseTime, details.join('\n'), code)
     }
   } catch (_error: unknown) {
-    const err = _error as { response?: { data?: unknown } }
-    const errorMsg =
-      getServerMessage(err?.response?.data) ||
-      i18next.t(ERROR_MESSAGES.TEST_FAILED)
+    const errorMsg = i18next.t(ERROR_MESSAGES.TEST_FAILED)
     const target = getChannelTestLabel(options)
     if (!options?.silent) {
       handleServerError(_error, undefined, {

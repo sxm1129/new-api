@@ -45,6 +45,49 @@ func seedRoutingTestChannel(t *testing.T, db *gorm.DB, ch model.Channel) {
 	require.NoError(t, db.Create(&ch).Error)
 }
 
+func TestChannelSearchBodyKeepsStructuredFiltersAndRejectsUnsafeRequests(t *testing.T) {
+	db := setupChannelRoutingTestDB(t)
+	seedRoutingTestChannel(t, db, model.Channel{Id: 1, Name: "Alpha", Key: "private-marker", Models: "model-a", Group: "vip"})
+	seedRoutingTestChannel(t, db, model.Channel{Id: 2, Name: "Beta", Key: "hidden", Models: "model-b", Group: "vip"})
+	router := gin.New()
+	router.POST("/search", SearchChannels)
+	router.GET("/search", SearchChannels)
+	router.POST("/model-routing", GetChannelModelRouting)
+	legacy := httptest.NewRecorder()
+	router.ServeHTTP(legacy, httptest.NewRequest(http.MethodGet, "/search?keyword=private-marker", nil))
+	require.Equal(t, http.StatusOK, legacy.Code)
+	assert.Contains(t, legacy.Body.String(), `"total":0`)
+	for _, tc := range []struct {
+		path, body, contentType, want string
+		status                        int
+	}{
+		{"/search?group=vip", `{"keyword":"Alpha"}`, "application/json", "Alpha", 200},
+		{"/search?group=vip", `{"keyword":"private-marker"}`, "application/json", `"total":0`, 200},
+		{"/search?group=vip&model=model-b", `{"keyword":"private-marker"}`, "application/json", `"total":0`, 200},
+		{"/search?group=default", `{"keyword":"Alpha"}`, "application/json", `"total":0`, 200},
+		{"/model-routing?group=vip", `{"keyword":"Alpha"}`, "application/json", "model-a", 200},
+		{"/model-routing", `{"keyword":"private-marker"}`, "text/plain", "", 400},
+		{"/search", `{"keyword":"private-marker"}{}`, "application/json", "", 400},
+		{"/search?keyword=private-marker", `{"keyword":"Alpha"}`, "application/json", "", 400},
+		{"/search", `{"keyword":"private-marker"}`, "application/json", "", 403},
+	} {
+		request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", tc.contentType)
+		if tc.status == http.StatusForbidden {
+			request.Header.Set("Sec-Fetch-Site", "cross-site")
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		require.Equal(t, tc.status, response.Code)
+		assert.Contains(t, response.Header().Get("Cache-Control"), "no-store")
+		assert.NotContains(t, response.Body.String(), "private-marker")
+		assert.NotContains(t, response.Body.String(), "Beta")
+		if tc.want != "" {
+			assert.Contains(t, response.Body.String(), tc.want)
+		}
+	}
+}
+
 func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
 	db := setupChannelRoutingTestDB(t)
 

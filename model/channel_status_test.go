@@ -1,7 +1,10 @@
 package model
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +21,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
 )
 
@@ -69,7 +73,7 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 			oldTag, newTag := "old-tag", "new-tag"
 			priority, weight := int64(7), uint(23)
 			channels := []Channel{
-				{Name: "enabled", Status: common.ChannelStatusEnabled},
+				{Name: "enabled", Status: common.ChannelStatusEnabled, Key: "private-marker%_!"},
 				{Name: "disabled", Status: common.ChannelStatusAutoDisabled},
 				{Name: "unselected", Status: common.ChannelStatusEnabled},
 			}
@@ -80,6 +84,20 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Create(channel).Error)
 				require.NoError(t, channel.AddAbilities(db))
 			}
+			t.Run("private search", func(t *testing.T) {
+				var logs bytes.Buffer
+				DB = db.Session(&gorm.Session{Logger: logger.New(log.New(&logs, "", 0), logger.Config{LogLevel: logger.Info})})
+				t.Cleanup(func() { DB = db })
+				found, err := SearchChannels(channels[0].Key, "default", "model-a", true)
+				require.NoError(t, err)
+				assert.Empty(t, found, "ordinary search must not match a credential")
+				found, err = SearchChannels(channels[0].Name, "default", "model-a", true)
+				require.NoError(t, err)
+				require.Len(t, found, 1)
+				assert.Equal(t, channels[0].Id, found[0].Id)
+				assert.Empty(t, found[0].Key)
+				assert.NotContains(t, logs.String(), "private-marker")
+			})
 			ids := []int{channels[0].Id, channels[1].Id}
 			for _, tc := range []struct {
 				name string
@@ -134,6 +152,294 @@ func setupChannelStatusTest(t *testing.T) {
 	t.Cleanup(func() {
 		common.MemoryCacheEnabled = memoryCacheEnabled
 	})
+}
+
+func TestChannelCacheReloadPreservesLastGoodRoutes(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	ch := Channel{Name: "cached", Models: "chat", Group: "default", Key: "first", Status: common.ChannelStatusEnabled}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, ReloadChannelCache())
+	require.True(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	require.NoError(t, DB.Model(&ch).Update("name", "pending").Error)
+
+	for _, table := range []string{"channels", "abilities"} {
+		t.Run(table, func(t *testing.T) {
+			require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:reload_failure", func(tx *gorm.DB) {
+				if strings.HasSuffix(tx.Statement.Table, table) {
+					tx.AddError(errors.New("unavailable"))
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:reload_failure")) })
+			require.ErrorContains(t, ReloadChannelCache(), "unavailable")
+			cached, err := CacheGetChannel(ch.Id)
+			require.NoError(t, err)
+			assert.Equal(t, "cached", cached.Name)
+			assert.True(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+		})
+	}
+	t.Run("unexpected error", func(t *testing.T) {
+		require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:reload_panic", func(tx *gorm.DB) {
+			panic("private cause")
+		}))
+		t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:reload_panic")) })
+		err := ReloadChannelCache()
+		require.ErrorContains(t, err, "panicked")
+		assert.NotContains(t, err.Error(), "private cause")
+		assert.True(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	})
+
+	require.NoError(t, DB.Model(&ch).Update("models", "chat,missing").Error)
+	require.NoError(t, ReloadChannelCache())
+	assert.True(t, IsChannelEnabledForGroupModel("default", "missing", ch.Id))
+	require.NoError(t, ch.DeleteAbilities())
+	require.ErrorContains(t, ReloadChannelCache(), "missing ability group")
+	assert.True(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	require.NoError(t, DB.Delete(&ch).Error)
+	require.NoError(t, ReloadChannelCache())
+	assert.False(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	_, err := CacheGetChannel(ch.Id)
+	assert.Error(t, err)
+}
+
+func TestChannelCacheRevocationsSurviveFailedReload(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	tag := "disabled"
+	channels := []Channel{{Name: "removed"}, {Name: "disabled", Tag: &tag}, {Name: "active"},
+		{Name: "managed"}, {Name: "plugin", Type: constant.ChannelTypeTaskPlugin}}
+	for i := range channels {
+		ch := &channels[i]
+		ch.Models, ch.Group, ch.Key, ch.Status = "chat", "default", ch.Name, common.ChannelStatusEnabled
+		require.NoError(t, ch.Insert())
+	}
+	require.NoError(t, ReloadChannelCache())
+	require.NoError(t, channels[0].Delete())
+	require.NoError(t, DisableChannelByTag(tag))
+	_, err := UpdateChannelLocked(channels[3].Id, func(row *Channel) error {
+		row.Status = common.ChannelStatusManuallyDisabled
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, UpdateTaskPluginChannelLocked(channels[4].Id, func(row *Channel, _ []*Channel) error {
+		row.Key = "rotated"
+		row.Status = common.ChannelStatusManuallyDisabled
+		return nil
+	}))
+	require.NoError(t, DB.Where("channel_id > ?", 0).Delete(&Ability{}).Error)
+	require.Error(t, ReloadChannelCache())
+
+	_, err = CacheGetChannel(channels[0].Id)
+	assert.Error(t, err)
+	disabled, err := CacheGetChannel(channels[1].Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, disabled.Status)
+	plugin, err := CacheGetChannel(channels[4].Id)
+	require.NoError(t, err)
+	assert.Equal(t, "rotated", plugin.Key)
+	candidates, err := GetCandidateChannels("default", "chat", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, channels[2].Id, candidates[0].Id)
+}
+
+func TestChannelForTaskPolling(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	require.NoError(t, ReloadChannelCache())
+	channel := Channel{Name: "gateway", Type: constant.ChannelTypeNewAPI, Models: "chat", Group: "default", Key: "first\nsecond",
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2}}
+	require.NoError(t, channel.Insert())
+
+	// A primary lookup on a cache miss may diagnose the row, never supply a key.
+	got, err := ChannelForTaskPolling(channel.Id)
+	require.ErrorIs(t, err, ErrPollingChannelUnavailable)
+	assert.Nil(t, got)
+	require.NoError(t, DB.Model(&channel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	_, err = ChannelForTaskPolling(channel.Id)
+	assert.ErrorIs(t, err, ErrPollingChannelDisabled)
+	require.NoError(t, DB.Model(&channel).Update("status", common.ChannelStatusEnabled).Error)
+	require.NoError(t, ReloadChannelCache())
+
+	task := &Task{ChannelId: channel.Id, PrivateData: TaskPrivateData{Key: "second"}}
+	got, err = ChannelForTaskPolling(channel.Id)
+	require.NoError(t, err)
+	key, err := got.TaskPollingKey(task)
+	require.NoError(t, err)
+	assert.Equal(t, "second", key)
+	require.True(t, UpdateChannelStatus(channel.Id, "second", common.ChannelStatusAutoDisabled, "disabled"))
+	_, err = got.TaskPollingKey(task)
+	assert.ErrorIs(t, err, ErrPollingKeyRevoked, "a long-running poll cannot keep using its original snapshot")
+	got, err = ChannelForTaskPolling(channel.Id)
+	require.NoError(t, err)
+	key, err = got.TaskPollingKey(task)
+	assert.ErrorIs(t, err, ErrPollingKeyRevoked)
+	assert.Empty(t, key)
+	task.PrivateData.Key = "first"
+	key, err = got.TaskPollingKey(task)
+	require.NoError(t, err)
+	assert.Equal(t, "first", key)
+
+	// A failed routing reload must not prolong a revoked channel credential.
+	require.NoError(t, channel.DeleteAbilities())
+	require.Error(t, ReloadChannelCache())
+	_, err = ChannelForTaskPolling(channel.Id)
+	require.NoError(t, err, "an unchanged credential is still usable")
+	t.Run("authorization cannot be verified", func(t *testing.T) {
+		require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:poll_read_error", func(tx *gorm.DB) {
+			tx.AddError(errors.New("unavailable"))
+		}))
+		t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:poll_read_error")) })
+		ch, err := ChannelForTaskPolling(channel.Id)
+		require.ErrorIs(t, err, ErrPollingChannelUnavailable)
+		assert.Nil(t, ch)
+	})
+	require.NoError(t, DB.Model(&channel).Update("key", "changed").Error)
+	require.Error(t, ReloadChannelCache())
+	got, err = ChannelForTaskPolling(channel.Id)
+	require.ErrorIs(t, err, ErrPollingKeyRevoked)
+	assert.Nil(t, got)
+	require.NoError(t, DB.Model(&channel).Update("status", common.ChannelStatusAutoDisabled).Error)
+	for _, enabled := range []bool{true, false} {
+		common.MemoryCacheEnabled = enabled
+		_, err = ChannelForTaskPolling(channel.Id)
+		assert.ErrorIs(t, err, ErrPollingChannelDisabled)
+		_, err = ChannelForTaskPolling(channel.Id + 1)
+		assert.ErrorIs(t, err, ErrPollingChannelMissing)
+	}
+}
+
+func TestTaskPollingKeyPreservesSubmittingIdentity(t *testing.T) {
+	previous := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() { common.MemoryCacheEnabled = previous })
+	for _, tc := range []struct {
+		name    string
+		channel Channel
+		stored  string
+		want    string
+	}{
+		{"single key", Channel{Type: constant.ChannelTypeGemini, Key: "current"}, "current", "current"},
+		{"rotated", Channel{Type: constant.ChannelTypeGemini, Key: "current"}, "expired", ""},
+		{"vertex account", Channel{Type: constant.ChannelTypeVertexAi, Key: `[{"id":1},{"id":2}]`, ChannelInfo: ChannelInfo{IsMultiKey: true}}, `{"id":2}`, `{"id":2}`},
+		{"plugin selects its account", Channel{Type: constant.ChannelTypeTaskPlugin, Key: "accounts"}, "", "accounts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.channel.Status = common.ChannelStatusEnabled
+			got, err := tc.channel.TaskPollingKey(&Task{PrivateData: TaskPrivateData{Key: tc.stored}})
+			if tc.want == "" {
+				require.ErrorIs(t, err, ErrPollingKeyRevoked)
+				assert.NotContains(t, err.Error(), tc.stored)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestChannelCacheReloadRacesWithDisableAndRotation(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	single := Channel{Name: "single", Models: "chat", Group: "default", Key: "first", Status: common.ChannelStatusEnabled}
+	multi := Channel{Name: "multi", Models: "chat", Group: "default", Key: "a\nb", Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+	rotated := Channel{Name: "rotated", Models: "chat", Group: "default", Key: "old", Status: common.ChannelStatusEnabled}
+	require.NoError(t, single.Insert())
+	require.NoError(t, multi.Insert())
+	require.NoError(t, rotated.Insert())
+	require.NoError(t, ReloadChannelCache())
+
+	// The reload has read all rows. Commit the changes before letting it publish.
+	var disabled atomic.Bool
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:disable_during_reload", func(tx *gorm.DB) {
+		if !strings.HasSuffix(tx.Statement.Table, "channels") || !disabled.CompareAndSwap(false, true) {
+			return
+		}
+		require.True(t, UpdateChannelStatus(single.Id, single.Key, common.ChannelStatusAutoDisabled, "disabled"))
+		require.True(t, UpdateChannelStatus(multi.Id, "a", common.ChannelStatusAutoDisabled, "disabled"))
+		require.NoError(t, DB.Model(&rotated).Update("key", "new").Error)
+		CacheUpdateChannelKey(rotated.Id, "new")
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:disable_during_reload")) })
+	require.NoError(t, ReloadChannelCache())
+	require.True(t, disabled.Load())
+	assert.False(t, IsChannelEnabledForGroupModel("default", "chat", single.Id))
+	cached, err := CacheGetChannel(multi.Id)
+	require.NoError(t, err)
+	key, _, keyErr := cached.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "b", key)
+	cached, err = CacheGetChannel(rotated.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "new", cached.Key)
+}
+
+func TestChannelCacheRejectsFailedStatusCommit(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	ch := Channel{Name: "multi", Models: "chat", Group: "default", Key: "a\nb", Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, ReloadChannelCache())
+	before := channelsRevision(t)
+	// Roll back the transaction after UPDATE succeeds so the subsequent commit fails.
+	require.NoError(t, DB.Callback().Update().After("gorm:update").Register("test:rollback_before_commit", func(tx *gorm.DB) {
+		if strings.HasSuffix(tx.Statement.Table, "abilities") {
+			require.NoError(t, tx.Statement.ConnPool.(gorm.TxCommitter).Rollback())
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove("test:rollback_before_commit")) })
+	assert.False(t, UpdateChannelStatus(ch.Id, "", common.ChannelStatusManuallyDisabled, "manual"))
+	assert.Equal(t, before, channelsRevision(t))
+	assert.True(t, IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	var ability Ability
+	require.NoError(t, DB.Where("channel_id = ?", ch.Id).First(&ability).Error)
+	assert.True(t, ability.Enabled)
+}
+
+func TestChannelCachePollingDuringReload(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	ch := Channel{Name: "polling", Models: "chat", Group: "default", Key: "a\nb", Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, ReloadChannelCache())
+	require.NoError(t, DB.Model(&ch).Update("name", "new").Error)
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:poll_during_reload", func(tx *gorm.DB) {
+		if !strings.HasSuffix(tx.Statement.Table, "abilities") {
+			return
+		}
+		cached, err := CacheGetChannel(ch.Id)
+		require.NoError(t, err)
+		key, _, keyErr := cached.GetNextEnabledKey()
+		require.Nil(t, keyErr)
+		assert.Equal(t, "a", key)
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:poll_during_reload")) })
+	require.NoError(t, ReloadChannelCache())
+	cached, err := CacheGetChannel(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "new", cached.Name)
+	key, _, keyErr := cached.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "b", key)
+}
+
+func TestChannelCacheRepeatedCredentialChanges(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	ch := Channel{Name: "rotating", Models: "chat", Group: "default", Key: "old", Status: common.ChannelStatusEnabled}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, ReloadChannelCache())
+	keys := []string{"first", "second"}
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:rotate_during_reload", func(tx *gorm.DB) {
+		if !strings.HasSuffix(tx.Statement.Table, "abilities") || len(keys) == 0 {
+			return
+		}
+		require.NoError(t, DB.Model(&ch).Update("key", keys[0]).Error)
+		CacheUpdateChannelKey(ch.Id, keys[0])
+		keys = keys[1:]
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove("test:rotate_during_reload")) })
+	require.Error(t, ReloadChannelCache())
+	cached, err := CacheGetChannel(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "second", cached.Key)
+	require.NoError(t, ReloadChannelCache())
 }
 
 func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -63,6 +64,13 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+	_, err := settleBilling(ctx, relayInfo, actualQuota)
+	return err
+}
+
+// Funding can succeed even when the token adjustment fails. A caller must
+// never refund a second time to compensate for a token error.
+func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) (fundingApplied bool, err error) {
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := actualQuota - preConsumed
@@ -86,7 +94,12 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		}
 
 		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
-			return err
+			if session, ok := relayInfo.Billing.(*BillingSession); ok {
+				session.mu.Lock()
+				fundingApplied = session.fundingSettled
+				session.mu.Unlock()
+			}
+			return fundingApplied, err
 		}
 
 		// 发送额度通知（订阅计费使用订阅剩余额度）
@@ -97,13 +110,89 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)
 			}
 		}
-		return nil
+		return true, nil
 	}
 
 	// 回退：无 BillingSession 时使用旧路径
 	quotaDelta := actualQuota - relayInfo.FinalPreConsumedQuota
 	if quotaDelta != 0 {
-		return PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
+		result, err := postConsumeQuotaWithResult(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
+		return result.FundingApplied, err
 	}
-	return nil
+	return true, nil
+}
+
+// NewTaskSubmitBilling captures the reservation after the last channel attempt
+// and any supplemental reserve. No API key or other credential is persisted.
+func NewTaskSubmitBilling(info *relaycommon.RelayInfo, target int) *model.TaskSubmitBilling {
+	submit := &model.TaskSubmitBilling{
+		State:            model.TaskSubmitPending,
+		PreConsumedQuota: info.FinalPreConsumedQuota,
+		TargetQuota:      target,
+		UpdatedAt:        common.GetTimestamp(),
+	}
+	if session, ok := info.Billing.(*BillingSession); ok {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		submit.PreConsumedQuota = session.preConsumedQuota
+		submit.ExtraReserved = session.extraReserved
+		submit.Trusted = session.trusted
+		tokenConsumed := session.tokenConsumed
+		if info.IsPlayground {
+			tokenConsumed = 0
+		}
+		submit.TokenConsumed = &tokenConsumed
+	} else if info.Billing != nil {
+		submit.PreConsumedQuota = info.Billing.GetPreConsumedQuota()
+	}
+	return submit
+}
+
+// SettleTaskSubmission owns the one submission attempt. A failed write leaves
+// the pending marker for manual reconciliation; it does not retry money moves.
+func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *model.Task) error {
+	if !task.ClaimSubmitBilling() {
+		return errors.New("missing pending task submission")
+	}
+	submit := task.PrivateData.SubmitBilling
+	funded, settleErr := settleBilling(ctx, info, submit.TargetQuota)
+	if funded {
+		// With Redis disabled the initial wallet reservation is a direct
+		// conditional UPDATE even in batch mode. A later reserve or adjustment
+		// can still be queued. Subscription funding always commits directly.
+		_, hasSession := info.Billing.(*BillingSession)
+		noAdjustment := submit.PreConsumedQuota == submit.TargetQuota
+		directReservation := hasSession && info.BillingSource == BillingSourceWallet && !common.RedisEnabled && submit.ExtraReserved == 0
+		if !common.BatchUpdateEnabled || info.BillingSource == BillingSourceSubscription ||
+			(noAdjustment && (submit.PreConsumedQuota == 0 || directReservation)) {
+			submit.ConfirmedQuota = new(submit.TargetQuota)
+		}
+		// A queued full refund has no receipt. Keep the reservation visible
+		// until reconciled, including when the provider failed immediately.
+		if submit.TargetQuota != 0 || submit.ConfirmedQuota != nil {
+			task.Quota = submit.TargetQuota
+		}
+	}
+	switch {
+	case settleErr != nil && funded:
+		submit.State = model.TaskSubmitTokenError
+	case settleErr != nil:
+		submit.State = model.TaskSubmitFundingError
+	case common.BatchUpdateEnabled:
+		submit.State = model.TaskSubmitQueued
+	default:
+		submit.State = model.TaskSubmitSettled
+	}
+	if settleErr == nil {
+		// The poller may adjust usage as soon as the task is published. Record
+		// the initial usage first, without retrying successful funding on error.
+		submit.AccountingErrors = LogTaskConsumption(ctx, info, task)
+	}
+	submit.UpdatedAt = common.GetTimestamp()
+	writeErr := task.UpdateSubmitBilling()
+	if settleErr != nil || writeErr != nil || len(submit.AccountingErrors) != 0 {
+		logger.LogError(ctx, common.LogText("task submission needs review (id=%d, source=%s, reserved=%d, target=%d, state=%s, accounting_errors=%v, write_failed=%t)",
+			task.ID, task.PrivateData.BillingSource, submit.PreConsumedQuota, submit.TargetQuota, submit.State, submit.AccountingErrors, writeErr != nil))
+	}
+	return errors.Join(settleErr, writeErr)
 }

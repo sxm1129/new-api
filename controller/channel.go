@@ -147,23 +147,8 @@ func restoreMultiKeyChannelIfAvailable(channel *model.Channel) {
 // another writer, on any node, makes to other_info meanwhile, such as a
 // balance query, is kept.
 func saveManagedKeyStatus(channelID int, change func(stored *model.Channel) error) error {
-	statusChanged, enabled := false, false
-	written, err := model.UpdateChannelOtherInfo(channelID, func(stored *model.Channel) (map[string]any, error) {
-		status := stored.Status
-		if err := change(stored); err != nil {
-			return nil, err
-		}
-		statusChanged, enabled = stored.Status != status, stored.Status == common.ChannelStatusEnabled
-		return map[string]any{"status": stored.Status, "channel_info": stored.ChannelInfo}, nil
-	})
-	if err != nil || !written {
-		return err
-	}
-	model.BumpSyncTopic(model.SyncTopicChannels)
-	if statusChanged {
-		return model.UpdateAbilityStatus(channelID, enabled)
-	}
-	return nil
+	_, err := model.UpdateChannelLocked(channelID, change)
+	return err
 }
 
 func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
@@ -419,8 +404,35 @@ func FixChannelsAbilities(c *gin.Context) {
 	})
 }
 
+// Legacy clients use GET. The console sends free text in a JSON body only,
+// keeping pagination and structured filters compatible with both methods.
+func channelSearchKeyword(c *gin.Context) (string, bool) {
+	c.Header("Cache-Control", "private, no-store")
+	if c.Request.Method == http.MethodGet {
+		return c.Query("keyword"), true
+	}
+	if c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	var body struct {
+		Keyword string `json:"keyword"`
+	}
+	query := c.Request.URL.Query()
+	if c.ContentType() != gin.MIMEJSON || query.Has("keyword") || query.Has("filter") ||
+		common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &body) != nil ||
+		strings.TrimSpace(body.Keyword) == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	return body.Keyword, true
+}
+
 func SearchChannels(c *gin.Context) {
-	keyword := c.Query("keyword")
+	keyword, ok := channelSearchKeyword(c)
+	if !ok {
+		return
+	}
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
 	statusParam := c.Query("status")
@@ -431,7 +443,7 @@ func SearchChannels(c *gin.Context) {
 	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
 	channelData, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
 	if err != nil {
-		common.SysError(common.LogText("failed to search channels: %s", err.Error()))
+		common.SysError(common.LogText("failed to search channels: %T", err))
 		common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 		return
 	}

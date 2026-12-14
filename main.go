@@ -102,20 +102,10 @@ func main() {
 		common.SysLog(common.LogText("memory cache enabled"))
 		common.SysLog(common.LogText("sync frequency: %d seconds", common.SyncFrequency))
 
-		// Add panic recovery and retry for InitChannelCache
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysLog(common.LogText("InitChannelCache panic: %v, retrying once", r))
-					// Retry once
-					_, _, fixErr := model.FixAbility()
-					if fixErr != nil {
-						common.FatalLog(common.LogText("InitChannelCache failed: %s", fixErr.Error()))
-					}
-				}
-			}()
-			model.InitChannelCache()
-		}()
+		if err := model.ReloadChannelCache(); err != nil {
+			common.FatalLog(common.LogText("failed to initialize channel cache: %v", err))
+			return
+		}
 
 		go model.SyncChannelCache(common.SyncFrequency)
 	}
@@ -135,7 +125,9 @@ func main() {
 	if common.MemoryCacheEnabled || common.IsMasterNode {
 		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
 			if common.MemoryCacheEnabled {
-				model.InitChannelCache()
+				if err := model.ReloadChannelCache(); err != nil {
+					return err
+				}
 			}
 			return service.ScanScheduledPlugins(ctx)
 		})

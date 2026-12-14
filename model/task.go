@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
+	"reflect"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -122,6 +125,8 @@ type TaskPrivateData struct {
 	TokenId        int                 `json:"token_id,omitempty"`        // 令牌 ID，用于令牌额度退款
 	NodeName       string              `json:"node_name,omitempty"`       // 发起任务的节点名，轮询结算阶段据此归属日志而非最后查询节点
 	BillingContext *TaskBillingContext `json:"billing_context,omitempty"` // 计费参数快照（用于轮询阶段重新计算）
+	SubmitBilling  *TaskSubmitBilling  `json:"submit_billing,omitempty"`
+	FinalBilling   *TaskFinalBilling   `json:"final_billing,omitempty"`
 	// ResponsesBackground records that the openai_responses create request
 	// asked for background:true. Every task is durable and survives client
 	// disconnect regardless; this only echoes the protocol-level request
@@ -132,6 +137,8 @@ type TaskPrivateData struct {
 	PluginState json.RawMessage `json:"plugin_state,omitempty"`
 	// PollFailures counts consecutive unrecognized or transient poll outcomes.
 	PollFailures int `json:"poll_failures,omitempty"`
+	// Local routing faults must not spend the upstream failure allowance.
+	PollRetry *TaskPollRetry `json:"poll_retry,omitempty"`
 	// ResultDiscarded marks an immediate result delivered inline by openai_image
 	// or a route with retainResult: false. Retrieval treats the task as missing.
 	ResultDiscarded bool `json:"result_discarded,omitempty"`
@@ -141,6 +148,49 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
+}
+
+const (
+	TaskSubmitPending      = "pending"
+	TaskSubmitFundingError = "funding_error"
+	TaskSubmitTokenError   = "token_error"
+	TaskSubmitQueued       = "queued"
+	TaskSubmitSettled      = "settled"
+)
+
+// TaskSubmitBilling records the reservation independently of the requested
+// settlement. An absent ConfirmedQuota is unknown, distinct from a refund to 0.
+type TaskSubmitBilling struct {
+	State            string   `json:"state"`
+	PreConsumedQuota int      `json:"pre_consumed_quota"`
+	TokenConsumed    *int     `json:"token_consumed,omitempty"`
+	ExtraReserved    int      `json:"extra_reserved"`
+	Trusted          bool     `json:"trusted"`
+	TargetQuota      int      `json:"target_quota"`
+	ConfirmedQuota   *int     `json:"confirmed_quota,omitempty"`
+	AccountingErrors []string `json:"accounting_errors,omitempty"`
+	UpdatedAt        int64    `json:"updated_at"`
+	fresh            bool     // Only the inserting request can settle. Never restored from storage.
+}
+
+type TaskPollRetry struct {
+	Class  string `json:"class"`
+	Count  int    `json:"count"`
+	NextAt int64  `json:"next_at"`
+}
+
+type TaskFinalBilling struct {
+	State            string `json:"state"`
+	PreConsumedQuota int    `json:"pre_consumed_quota"`
+	TargetQuota      *int   `json:"target_quota,omitempty"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+// Legacy tasks have no submission marker. Queued is accepted by the existing
+// batch accounting path and must never trigger a second settlement.
+func (t *Task) SubmitBillingPending() bool {
+	submit := t.PrivateData.SubmitBilling
+	return submit != nil && submit.State != TaskSubmitSettled && submit.State != TaskSubmitQueued
 }
 
 // TaskRequestPlugins is what the report of a task needs from its
@@ -243,9 +293,9 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 	}
 	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
-		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
+		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.SubmitBilling == nil && p.FinalBilling == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		p.PollRetry == nil && p.CredentialAccount == "" && !p.ResultDiscarded && p.RequestPlugins == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -400,41 +450,125 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 }
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
-	var tasks []*Task
-	err := DB.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
-		Where("submit_time < ?", cutoffUnix).
-		Order("submit_time").
-		Limit(limit).
-		Find(&tasks).Error
-	if err != nil {
-		return nil
-	}
-	return tasks
+	return pollableTasks(DB, &cutoffUnix, limit)
 }
 
 func GetAllUnFinishSyncTasks(limit int) []*Task {
+	return pollableTasks(DB, nil, limit)
+}
+
+func HasUnfinishedSyncTasks() bool {
+	return len(pollableTasks(DB.Select("id", "private_data").Session(&gorm.Session{}), nil, 1)) > 0
+}
+
+// Pending submissions must not consume the polling limit or expire while the
+// submitter is still settling. Page past them without dialect-specific JSON SQL.
+func pollableTasks(db *gorm.DB, cutoff *int64, limit int) []*Task {
 	var tasks []*Task
-	var err error
-	// Upstream progress can reach 100% before the task enters a terminal state.
-	err = DB.Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess).Limit(limit).Order("id").Find(&tasks).Error
-	if err != nil {
-		return nil
+	var last *Task
+	now := common.GetTimestamp()
+	for limit < 0 || len(tasks) < limit {
+		q := db.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess})
+		if cutoff != nil {
+			q = q.Where("submit_time < ?", *cutoff).Order("submit_time")
+			if last != nil {
+				q = q.Where("(submit_time > ? OR (submit_time = ? AND id > ?))", last.SubmitTime, last.SubmitTime, last.ID)
+			}
+		} else if last != nil {
+			q = q.Where("id > ?", last.ID)
+		}
+		size := limit
+		if last != nil {
+			size = max(32, limit-len(tasks))
+		}
+		var page []*Task
+		if err := q.Order("id").Limit(size).Find(&page).Error; err != nil {
+			common.SysError(common.LogText("failed to read tasks for polling: %v", err))
+			return nil
+		}
+		for _, task := range page {
+			if retry := task.PrivateData.PollRetry; cutoff == nil && retry != nil && retry.NextAt > now {
+				continue
+			}
+			if !task.SubmitBillingPending() {
+				tasks = append(tasks, task)
+				if len(tasks) == limit {
+					return tasks
+				}
+			}
+		}
+		if size < 0 || len(page) < size {
+			break
+		}
+		last = page[len(page)-1]
 	}
 	return tasks
 }
 
-// HasUnfinishedSyncTasks reports whether at least one async (Suno/video) task is
-// still in progress. It is a cheap existence check (LIMIT 1) used to decide
-// whether the async_task_poll system task needs to run; when no task is pending
-// the scheduler skips creating a row entirely.
-func HasUnfinishedSyncTasks() bool {
-	var id int64
-	err := DB.Model(&Task{}).
-		Where("status != ?", TaskStatusFailure).
-		Where("status != ?", TaskStatusSuccess).
-		Limit(1).
-		Pluck("id", &id).Error
-	return err == nil && id != 0
+// AmbiguousTaskIDs also checks unfinished rows outside the polling limit.
+// An upstream ID is only meaningful within its platform, channel and account.
+func AmbiguousTaskIDs(ctx context.Context, tasks []*Task) (map[int64]bool, error) {
+	type identity struct {
+		platform          constant.TaskPlatform
+		channel           int
+		account, upstream string
+	}
+	candidates := make(map[identity]int64, len(tasks))
+	conflicts := make(map[int64]bool)
+	channels := make(map[int]bool)
+	for _, task := range tasks {
+		if task.GetUpstreamTaskID() == "" {
+			continue
+		}
+		key := identity{task.Platform, task.ChannelId, task.PrivateData.CredentialAccount, task.GetUpstreamTaskID()}
+		if id, ok := candidates[key]; ok && id != task.ID {
+			conflicts[id], conflicts[task.ID] = true, true
+		}
+		candidates[key] = task.ID
+		channels[task.ChannelId] = true
+	}
+	if len(channels) == 0 {
+		return conflicts, nil
+	}
+	ids := make([]int, 0, len(channels))
+	for id := range channels {
+		ids = append(ids, id)
+	}
+	var rows []*Task
+	query := DB.WithContext(ctx).Select("id", "platform", "channel_id", "task_id", "private_data").
+		Where("channel_id IN ? AND status NOT IN ?", ids, []string{TaskStatusFailure, TaskStatusSuccess})
+	if len(tasks) == 1 {
+		query = query.Where("platform = ?", tasks[0].Platform)
+	}
+	err := query.FindInBatches(&rows, 128, func(_ *gorm.DB, _ int) error {
+		for _, row := range rows {
+			key := identity{row.Platform, row.ChannelId, row.PrivateData.CredentialAccount, row.GetUpstreamTaskID()}
+			if id, ok := candidates[key]; ok && id != row.ID {
+				conflicts[id] = true
+			}
+		}
+		return nil
+	}).Error
+	return conflicts, err
+}
+
+// DeferPolling only adds local retry information. A parallel poll of the
+// same status may already have replaced the plugin state or returned a URL.
+func (t *Task) DeferPolling(ctx context.Context, retry *TaskPollRetry) error {
+	if t.ID <= 0 {
+		return errors.New("cannot defer a task without a primary key")
+	}
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current Task
+		if err := lockForUpdate(tx).Select("status", "private_data").First(&current, t.ID).Error; err != nil {
+			return err
+		}
+		if current.Status != t.Status || current.SubmitBillingPending() {
+			return nil
+		}
+		current.PrivateData.PollRetry = retry
+		return tx.Model(&Task{}).Where("id = ? AND status = ?", t.ID, t.Status).Update("private_data", current.PrivateData).Error
+	})
 }
 
 func GetByOnlyTaskId(taskId string) (*Task, bool, error) {
@@ -528,7 +662,69 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 	if len(omitColumns) > 0 {
 		tx = tx.Omit(omitColumns...)
 	}
-	return tx.Create(Task).Error
+	result := tx.Create(Task)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 || Task.ID == 0 {
+		return errors.New("task insert did not persist a task")
+	}
+	if submit := Task.PrivateData.SubmitBilling; submit != nil && submit.State == TaskSubmitPending {
+		submit.fresh = true
+	}
+	return nil
+}
+
+// ClaimSubmitBilling consumes the inserting request's permission once. A
+// pending marker read from the database only authorizes manual review.
+func (t *Task) ClaimSubmitBilling() bool {
+	submit := t.PrivateData.SubmitBilling
+	if t.ID == 0 || submit == nil || !submit.fresh || submit.State != TaskSubmitPending {
+		return false
+	}
+	submit.fresh = false
+	return true
+}
+
+// UpdateSubmitBilling transitions the inserted pending task before it becomes
+// eligible for polling. The transition always changes private_data.
+func (t *Task) UpdateSubmitBilling() error {
+	submit := t.PrivateData.SubmitBilling
+	if t.ID == 0 || submit == nil || submit.State == TaskSubmitPending {
+		return errors.New("missing task submission result")
+	}
+	// Merge with the latest private data. SQL comparisons on the entire JSON
+	// value are not portable, and a concurrent metadata change must survive.
+	var current Task
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx).Select("private_data").First(&current, t.ID).Error; err != nil {
+			return err
+		}
+		pending := current.PrivateData.SubmitBilling
+		if pending == nil || pending.State != TaskSubmitPending ||
+			pending.PreConsumedQuota != submit.PreConsumedQuota || pending.TargetQuota != submit.TargetQuota {
+			return errors.New("task submission is no longer pending")
+		}
+		current.PrivateData.SubmitBilling = submit
+		if current.PrivateData.ResultDiscarded {
+			// Value omits inline results from storage. Keep the original URL
+			// for the response presenter and the one submission report.
+			current.PrivateData.ResultURL = t.PrivateData.ResultURL
+		}
+		result := tx.Model(t).Where("status = ? AND quota = ?", t.Status, submit.PreConsumedQuota).
+			Updates(map[string]any{"quota": t.Quota, "private_data": current.PrivateData})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("task changed during submission settlement")
+		}
+		return nil
+	})
+	if err == nil {
+		t.PrivateData = current.PrivateData
+	}
+	return err
 }
 
 type taskSnapshot struct {
@@ -541,6 +737,7 @@ type taskSnapshot struct {
 	Data         json.RawMessage
 	PluginState  json.RawMessage
 	PollFailures int
+	PollRetry    *TaskPollRetry
 }
 
 func (s taskSnapshot) Equal(other taskSnapshot) bool {
@@ -552,7 +749,7 @@ func (s taskSnapshot) Equal(other taskSnapshot) bool {
 		s.ResultURL == other.ResultURL &&
 		bytes.Equal(s.Data, other.Data) &&
 		bytes.Equal(s.PluginState, other.PluginState) &&
-		s.PollFailures == other.PollFailures
+		s.PollFailures == other.PollFailures && s.PollRetry == other.PollRetry
 }
 
 func (t *Task) Snapshot() taskSnapshot {
@@ -566,6 +763,7 @@ func (t *Task) Snapshot() taskSnapshot {
 		Data:         t.Data,
 		PluginState:  t.PrivateData.PluginState,
 		PollFailures: t.PrivateData.PollFailures,
+		PollRetry:    t.PrivateData.PollRetry,
 	}
 }
 
@@ -580,14 +778,52 @@ func (t *Task) UpdateQuota() error {
 }
 
 func (t *Task) UpdatePrivateData() error {
-	return DB.Model(t).Update("private_data", t.PrivateData).Error
+	return t.updateBillingSnapshot(false)
 }
 
 func (t *Task) UpdateQuotaAndPrivateData() error {
-	return DB.Model(t).Updates(map[string]any{
-		"quota":        t.Quota,
-		"private_data": t.PrivateData,
-	}).Error
+	return t.updateBillingSnapshot(true)
+}
+
+func (t *Task) updateBillingSnapshot(includeQuota bool) error {
+	if t.ID <= 0 {
+		return errors.New("cannot update a task without a primary key")
+	}
+	values := map[string]any{"private_data": t.PrivateData}
+	if includeQuota {
+		values["quota"] = t.Quota
+	}
+	result := DB.Model(t).Where("status = ?", t.Status).Updates(values)
+	if result.Error != nil || result.RowsAffected == 1 {
+		return result.Error
+	}
+	// MySQL can report zero changed rows for an identical snapshot. Verify it
+	// against the primary rather than accepting a missing or superseded task.
+	var stored Task
+	if err := DB.Select("status", "quota", "private_data").First(&stored, t.ID).Error; err != nil {
+		return err
+	}
+	if stored.Status != t.Status || (includeQuota && stored.Quota != t.Quota) {
+		return errors.New("task changed during settlement")
+	}
+	// MySQL stores JSON objects in its own key order and normalizes whitespace
+	// even inside a plugin's RawMessage. Compare their decoded contents.
+	var snapshots [2]any
+	for i, data := range []TaskPrivateData{stored.PrivateData, t.PrivateData} {
+		value, err := data.Value()
+		if err != nil {
+			return err
+		}
+		if value != nil {
+			if err := common.UnmarshalJsonStr(value.(string), &snapshots[i]); err != nil {
+				return err
+			}
+		}
+	}
+	if !reflect.DeepEqual(snapshots[0], snapshots[1]) {
+		return errors.New("task billing snapshot was not persisted")
+	}
+	return nil
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
@@ -600,6 +836,9 @@ func (t *Task) UpdateQuotaAndPrivateData() error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
+	if t.ID <= 0 {
+		return false, errors.New("cannot transition a task without a primary key")
+	}
 	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error

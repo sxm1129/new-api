@@ -130,3 +130,35 @@ test('a built-in channel offers every endpoint', async () => {
   expect(options).toContain('OpenAI (/v1/chat/completions)')
   expect(api.get).not.toHaveBeenCalledWith('/api/task_plugin_options')
 })
+
+test('batch failure details copy only the safe code and local request ID', async () => {
+  const user = userEvent.setup()
+  const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+  const requestId = '20260829150203123456789f35f8a90abcdefgh'
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: false,
+      message: 'private-marker',
+      error_code: 'bad_response_body',
+      request_id: requestId,
+    },
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+  await user.click(await screen.findByRole('button', { name: 'Details' }))
+  expect(document.body).not.toHaveTextContent('private-marker')
+  await user.click(await screen.findByRole('button', { name: 'Copy' }))
+  expect(copy).toHaveBeenCalledWith(expect.stringContaining(requestId))
+  expect(copy).toHaveBeenCalledWith(
+    expect.stringContaining('bad_response_body')
+  )
+  expect(copy).not.toHaveBeenCalledWith(
+    expect.stringContaining('private-marker')
+  )
+})

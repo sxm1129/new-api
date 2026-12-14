@@ -38,7 +38,11 @@ import { Route as ChannelsRoute } from '@/routes/_authenticated/channels'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CHANNEL_STATUS } from '../../constants'
-import { channelsQueryKeys, handleUpdateChannelField } from '../../lib'
+import {
+  channelsQueryKeys,
+  handleTestChannel,
+  handleUpdateChannelField,
+} from '../../lib'
 import type { Channel } from '../../types'
 import { SupplierCostRangeBadge } from '../channel-cost-badge'
 import { ChannelGroupBadge } from '../channel-group-badge'
@@ -1122,7 +1126,7 @@ describe('ModelRoutingView', () => {
     )
   })
 
-  test('syncs filters to URL search params, seeds keyword from search.model, preserves type, and masks sensitive data in UI and test toasts', async () => {
+  test('keeps exact model and type in the URL but keeps free text private, and masks sensitive data in UI and test toasts', async () => {
     const routingParams: Array<Record<string, unknown> | undefined> = []
     const testDeferred: { resolve?: (val: unknown) => void } = {}
     const toggleDeferred: { resolve?: (val: unknown) => void } = {}
@@ -1299,6 +1303,30 @@ describe('ModelRoutingView', () => {
     await waitFor(() => {
       expect(disableButton).toHaveAttribute('aria-busy', 'false')
     })
+    const keyword = 'private-marker'
+    await user.type(
+      screen.getByPlaceholderText('Filter by model, supplier, or channel...'),
+      keyword
+    )
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith(
+        '/api/channel/model-routing',
+        { keyword },
+        expect.objectContaining({
+          params: expect.objectContaining({ type: 60 }),
+        })
+      )
+    })
+    expect(router.state.location.href).not.toContain(keyword)
+    expect(JSON.stringify(vi.mocked(api.get).mock.calls)).not.toContain(keyword)
+    expect(
+      JSON.stringify(
+        client
+          .getQueryCache()
+          .getAll()
+          .map((q) => q.queryKey)
+      )
+    ).not.toContain(keyword)
   })
 
   test('never draws failover arrows into or between disabled channels in single-pool and disabled-only cards', async () => {
@@ -1934,7 +1962,7 @@ describe('ModelRoutingView', () => {
     const listCalls: Array<{ url: string; params?: Record<string, unknown> }> =
       []
 
-    vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/group/') {
         return { data: { success: true, data: ['default'] } }
       }
@@ -1982,7 +2010,11 @@ describe('ModelRoutingView', () => {
           },
         }
       }
-      if (url === '/api/channel' || url === '/api/channel/search') {
+      return { data: { success: true, data: [] } }
+    })
+    vi.spyOn(api, 'post').mockImplementation(async (url, body, config) => {
+      if (url === '/api/channel/search') {
+        expect(body).toEqual({ keyword: 'AcmeCloud' })
         const params = config?.params as Record<string, unknown> | undefined
         listCalls.push({ url, params })
         const page = Number(params?.p ?? 1)
@@ -2080,8 +2112,8 @@ describe('ModelRoutingView', () => {
     expect(await screen.findByText('Acme-Claude')).toBeVisible()
     expect(router.state.location.search).toMatchObject({
       view: 'provider',
-      filter: 'AcmeCloud',
     })
+    expect(router.state.location.href).not.toContain('AcmeCloud')
     expect(listCalls.at(-1)?.params?.status).toBeUndefined()
 
     // In Supplier Tree mode, table column View dropdown is hidden
@@ -2091,7 +2123,7 @@ describe('ModelRoutingView', () => {
 
     // Navigating to Page 2 while search is active auto-expands Page 2 suppliers
     await act(async () => {
-      history.push('/channels/?view=provider&filter=AcmeCloud&page=2')
+      history.push('/channels/?view=provider&page=2')
       await router.load()
     })
     expect(await screen.findByText('Page2-Channel')).toBeVisible()
@@ -2116,6 +2148,37 @@ describe('ModelRoutingView', () => {
 })
 
 describe('Channel badges, privacy, drag hints, and search schema edge cases', () => {
+  test('channel test failures never forward vendor text or unrecognized codes to toasts and silent details', async () => {
+    const failure = {
+      success: false,
+      message: 'private-marker',
+      error_code: 'private-marker',
+    }
+    vi.spyOn(api, 'get')
+      .mockResolvedValueOnce({ data: failure })
+      .mockRejectedValueOnce({ response: { data: failure } })
+      .mockResolvedValueOnce({
+        data: { ...failure, error_code: 'model_price_error' },
+      })
+    const toastError = vi.spyOn(toast, 'error')
+    const complete = vi.fn()
+    await handleTestChannel(77, {}, complete)
+    await handleTestChannel(77, { silent: true }, complete)
+    await handleTestChannel(77, { silent: true }, complete)
+    expect(toastError).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(toastError.mock.calls)).not.toContain(
+      'private-marker'
+    )
+    expect(complete).toHaveBeenCalledTimes(3)
+    expect(JSON.stringify(complete.mock.calls)).not.toContain('private-marker')
+    expect(complete).toHaveBeenLastCalledWith(
+      false,
+      undefined,
+      expect.any(String),
+      'model_price_error'
+    )
+  })
+
   test('ChannelGroupBadge renders a neutral masked StatusBadge without color hash leak when hidden', () => {
     const { container } = render(
       <ChannelGroupBadge group='vip-secret' sensitiveVisible={false} />

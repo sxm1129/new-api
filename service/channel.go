@@ -45,6 +45,10 @@ func afterChannelAutoDisabled(channelId int, channelName, usingKey, reason strin
 
 // disable & notify
 func DisableChannel(channelError types.ChannelError, reason string) {
+	disableChannel(channelError, reason, isAccountLevelDisableReason(reason))
+}
+
+func disableChannel(channelError types.ChannelError, reason string, accountLevel bool) {
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
@@ -56,7 +60,7 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
 		channel := afterChannelAutoDisabled(channelError.ChannelId, channelError.ChannelName, channelError.UsingKey, reason)
-		if channel != nil && (channel.Status != common.ChannelStatusEnabled || (channel.ChannelInfo.IsMultiKey && strings.TrimSpace(channelError.UsingKey) != "")) {
+		if accountLevel && channel != nil && (channel.Status != common.ChannelStatusEnabled || (channel.ChannelInfo.IsMultiKey && strings.TrimSpace(channelError.UsingKey) != "")) {
 			disableLinkedSplitTierChannels(channel, channelError.UsingKey, reason)
 		}
 	}
@@ -106,7 +110,7 @@ func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reas
 		return
 	}
 	tag := strings.TrimSpace(source.GetTag())
-	if tag == "" || !isAccountLevelDisableReason(reason) {
+	if tag == "" {
 		return
 	}
 	failedKey := strings.TrimSpace(usingKey)

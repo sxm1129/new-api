@@ -778,14 +778,27 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
 // 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
 func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
-	channelModel, err := model.GetChannelById(task.ChannelId, true)
+	if task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil || task.Status == model.TaskStatusFailure {
+		return nil
+	}
+	channelModel, err := model.ChannelForTaskPolling(task.ChannelId)
 	if err != nil {
 		return nil
 	}
 	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
 		return nil
 	}
+	if task.Status == model.TaskStatusSuccess && !isOpenAIVideoAPI {
+		return realtimeVideoResponse(task, task.Data)
+	}
+	if !service.CanPollTaskNow(context.Background(), task) {
+		return nil
+	}
 
+	key, err := channelModel.TaskPollingKey(task)
+	if err != nil {
+		return nil
+	}
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
 	if channelModel.GetBaseURL() != "" {
 		baseURL = channelModel.GetBaseURL()
@@ -799,12 +812,12 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		ChannelType:     channelModel.Type,
 		ChannelId:       channelModel.Id,
 		ChannelBaseUrl:  baseURL,
-		ApiKey:          channelModel.Key,
+		ApiKey:          key,
 		ChannelSetting:  channelModel.GetSetting(),
 		HeadersOverride: channelModel.GetHeaderOverride(),
 	}})
 
-	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
+	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil || resp == nil {
 		return nil
 	}
@@ -822,7 +835,7 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	snap := task.Snapshot()
 	status := model.TaskStatus(ti.Status)
 	finished := status == model.TaskStatusSuccess || status == model.TaskStatusFailure
-	if finished && snap.Status != model.TaskStatusSuccess && snap.Status != model.TaskStatusFailure {
+	if finished {
 		// Finishing a task settles or refunds it. Let the poller record the
 		// final status, as it does for every other task, so that happens once.
 		upstreamID := task.GetUpstreamTaskID()
@@ -836,13 +849,8 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		if ti.Progress != "" {
 			task.Progress = ti.Progress
 		}
-		if strings.HasPrefix(ti.Url, "data:") {
-			// data: URI — kept in Data, not ResultURL
-		} else if ti.Url != "" {
+		if ti.Url != "" && !strings.HasPrefix(ti.Url, "data:") {
 			task.PrivateData.ResultURL = ti.Url
-		} else if task.Status == model.TaskStatusSuccess {
-			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
 
 		if !snap.Equal(task.Snapshot()) {
@@ -855,15 +863,25 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 
-	// 非 OpenAI Video API: 构建自定义格式响应
+	return realtimeVideoResponse(task, body)
+}
+
+func realtimeVideoResponse(task *model.Task, body []byte) []byte {
 	format := detectVideoFormat(body)
+	url := task.GetResultURL()
+	if task.Status == model.TaskStatusSuccess && url == "" {
+		url = taskcommon.BuildProxyURL(task.TaskID)
+	}
+	if task.Status == model.TaskStatusFailure {
+		url = ""
+	}
 	out := map[string]any{
 		"error":    nil,
 		"format":   format,
 		"metadata": nil,
 		"status":   mapTaskStatusToSimple(task.Status),
 		"task_id":  task.TaskID,
-		"url":      task.GetResultURL(),
+		"url":      url,
 	}
 	respBody, _ := common.Marshal(dto.TaskResponse[any]{
 		Code: "success",

@@ -1826,31 +1826,49 @@ func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
 	}{
 		{
 			name:            "nonzero delta persists both quota and settled private_data",
-			preConsumed:     25,
-			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(5)},
-			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(5)},
-			wantQuota:       50,
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(14)},
+			wantQuota:       140,
 			wantTier:        "1080P",
-			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(5)},
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(14)},
+		},
+		{
+			name:            "negative delta records the settled facts on the refund",
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(6)},
+			wantQuota:       60,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(6)},
 		},
 		{
 			name:            "zero delta with updated usage facts still persists private_data",
-			preConsumed:     50,
-			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(10)},
-			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(5)},
-			wantQuota:       50,
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(10)},
+			wantQuota:       100,
 			wantTier:        "1080P",
-			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(5)},
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(10)},
+		},
+		{
+			name:        "zero delta with unchanged usage preserves the submit event",
+			preConsumed: 100,
+			submitFacts: map[string]any{"resolution": "720P", "seconds": float64(20)},
+			wantQuota:   100,
+			wantTier:    "720P",
+			wantFacts:   map[string]any{"resolution": "720P", "seconds": float64(20)},
 		},
 	}
 
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			truncate(t)
+			useTaskPollingDatabase(t)
 			userID := 40 + i
-			seedUser(t, userID, 10_000)
+			seedUser(t, userID, 10_000-tc.preConsumed)
+			seedChannel(t, userID)
 
-			task := makeTask(userID, 0, tc.preConsumed, 0, BillingSourceWallet, 0)
+			task := makeTask(userID, userID, tc.preConsumed, 0, BillingSourceWallet, 0)
 			task.TaskID = fmt.Sprintf("task_persist_%d", i)
 			task.Status = model.TaskStatusSuccess
 			task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
@@ -1864,6 +1882,14 @@ func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
 				EstimatedTier:    "720P",
 			}
 			require.NoError(t, model.DB.Create(task).Error)
+			callLogTaskConsumption(t, &relaycommon.RelayInfo{
+				UserId:                userID,
+				OriginModelName:       task.Properties.OriginModelName,
+				ChannelMeta:           &relaycommon.ChannelMeta{ChannelId: task.ChannelId},
+				TaskRelayInfo:         &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+				PriceData:             types.PriceData{Quota: tc.preConsumed},
+				TieredBillingSnapshot: task.PrivateData.BillingContext.TieredSnapshot,
+			}, task)
 
 			settled := settleTaskBillingOnComplete(
 				context.Background(),
@@ -1878,11 +1904,50 @@ func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
 
 			var reloaded model.Task
 			require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
+			assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), reloaded.Status)
 			assert.Equal(t, tc.wantQuota, reloaded.Quota)
 			require.NotNil(t, reloaded.PrivateData.BillingContext)
 			require.NotNil(t, reloaded.PrivateData.BillingContext.TieredSnapshot)
 			assert.Equal(t, tc.wantTier, reloaded.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
 			assert.Equal(t, tc.wantFacts, reloaded.PrivateData.BillingContext.TieredSnapshot.UsageFacts)
+
+			var user model.User
+			require.NoError(t, model.DB.First(&user, userID).Error)
+			assert.Equal(t, 10_000-tc.wantQuota, user.Quota)
+			assert.Equal(t, tc.wantQuota, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.EqualValues(t, tc.wantQuota, getChannelUsedQuota(t, task.ChannelId))
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND channel_id = ?", userID, task.ChannelId).Order("id").Find(&logs).Error)
+			require.NotEmpty(t, logs)
+			assert.Equal(t, model.LogTypeConsume, logs[0].Type)
+			assert.Equal(t, tc.preConsumed, logs[0].Quota)
+			var submit map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &submit))
+			assert.Equal(t, true, submit["is_task"])
+			assert.Equal(t, "720P", submit["matched_tier"])
+			assert.Equal(t, task.TaskID, submit["task_id"])
+			assert.Equal(t, tc.submitFacts, submit["usage_facts"])
+			if tc.wantQuota == tc.preConsumed {
+				assert.Len(t, logs, 1)
+				return
+			}
+			require.Len(t, logs, 2)
+			if tc.wantQuota > tc.preConsumed {
+				assert.Equal(t, model.LogTypeConsume, logs[1].Type)
+				assert.Equal(t, tc.wantQuota-tc.preConsumed, logs[1].Quota)
+			} else {
+				assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+				assert.Equal(t, tc.preConsumed-tc.wantQuota, logs[1].Quota)
+			}
+			var adjustment map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[1].Other, &adjustment))
+			assert.Equal(t, true, adjustment["is_task"])
+			assert.Equal(t, task.TaskID, adjustment["task_id"])
+			assert.EqualValues(t, tc.preConsumed, adjustment["pre_consumed_quota"])
+			assert.EqualValues(t, tc.wantQuota, adjustment["actual_quota"])
+			assert.Equal(t, tc.wantTier, adjustment["matched_tier"])
+			assert.Equal(t, tc.wantFacts, adjustment["usage_facts"])
 		})
 	}
 }

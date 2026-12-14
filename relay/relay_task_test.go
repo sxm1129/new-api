@@ -55,6 +55,7 @@ func setupRelayChannelDB(t *testing.T) *gorm.DB {
 
 func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Task{}))
 	service.InitHttpClient()
 	requests := make(chan *http.Request, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +66,8 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 	headerOverride := `{"X-API-Key":"{api_key}"}`
 	channel := &model.Channel{
 		Name: "realtime-header-override", Type: constant.ChannelTypeGemini,
-		Key: "channel-key", BaseURL: &server.URL, HeaderOverride: &headerOverride,
+		Key: "channel-key\nsaved-key", BaseURL: &server.URL, HeaderOverride: &headerOverride,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
 	}
 	require.NoError(t, database.Create(channel).Error)
 	task := &model.Task{
@@ -76,6 +78,7 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 		},
 	}
 
+	require.NoError(t, database.Create(task).Error)
 	tryRealtimeFetch(task, true)
 
 	require.Len(t, requests, 1)
@@ -83,6 +86,24 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 	assert.Equal(t, "/v1beta/operations/task-1", request.URL.Path)
 	assert.Equal(t, "saved-key", request.Header.Get("X-API-Key"))
 	assert.Equal(t, "saved-key", request.Header.Get("X-Goog-Api-Key"))
+	duplicate := *task
+	duplicate.ID, duplicate.UserId, duplicate.TaskID = 0, 42, "another-task"
+	require.NoError(t, database.Create(&duplicate).Error)
+	tryRealtimeFetch(task, true)
+	require.Empty(t, requests, "ambiguous operations cannot be queried using the synchronous path")
+	require.NoError(t, database.Delete(&duplicate).Error)
+	task.PrivateData.PollRetry = nil
+	task.Status = model.TaskStatusFailure
+	assert.Nil(t, tryRealtimeFetch(task, false))
+	require.Empty(t, requests, "an already refunded task cannot deliver a late upstream result")
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.ResultURL = "https://cdn.example.com/confirmed"
+	assert.Contains(t, string(tryRealtimeFetch(task, false)), task.PrivateData.ResultURL)
+	require.Empty(t, requests)
+	task.Status = model.TaskStatusInProgress
+	require.NoError(t, database.Model(channel).Update("key", "channel-key").Error)
+	tryRealtimeFetch(task, true)
+	assert.Empty(t, requests, "the removed key must never be used")
 }
 
 func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {

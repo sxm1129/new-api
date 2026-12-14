@@ -2,13 +2,16 @@ package model
 
 import (
 	"cmp"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"gorm.io/gorm"
 )
 
 var group2model2channels map[string]map[string][]int // enabled channel
@@ -24,103 +28,186 @@ var channelsIDM map[int]*Channel                     // all channels include dis
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
 var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
-var channelSyncLock sync.RWMutex
 
-// channelCacheReloadLock runs one channel cache reload at a time, so a reload
-// that read the database earlier never publishes over a later one.
+// A full reload must not overwrite an intervening local write. Counting
+// exclusive sections also covers credential rotation and scheduled updates.
+// The polling cursor is carried forward at publication, not a route change.
+type channelCacheMutex struct {
+	sync.RWMutex
+	revision uint64
+}
+
+func (m *channelCacheMutex) Unlock() {
+	m.revision++
+	m.RWMutex.Unlock()
+}
+
+var channelSyncLock channelCacheMutex
+
+// Serialize full reloads and the health information reported for them.
 var channelCacheReloadLock sync.Mutex
+var channelCacheLastSuccess time.Time
+var channelCacheFailures atomic.Uint64
 
+// InitChannelCache is used after an already committed write. A failed reload
+// must not make a caller repeat the write.
 func InitChannelCache() {
+	if err := ReloadChannelCache(); err != nil {
+		common.SysError(common.LogText("failed to refresh channel cache: %v", err))
+	}
+}
+
+// ReloadChannelCache reports failures to startup and node sync. Keep recovery
+// inside each attempt so a periodic worker can continue after an unexpected panic.
+func ReloadChannelCache() (err error) {
 	channelCacheReloadLock.Lock()
 	defer channelCacheReloadLock.Unlock()
-	if !common.MemoryCacheEnabled {
-		InvalidateVolcAssetCredentialCache()
-		InvalidatePricingCache()
-		rebuildTaskAliasView()
-		return
-	}
-	newChannelId2channel := make(map[int]*Channel)
-	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
-	var channels []*Channel
-	DB.Find(&channels)
-	for _, channel := range channels {
-		newChannelId2channel[channel.Id] = channel
-		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-				newChannel2advancedCustomConfig[channel.Id] = config
-			}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("channel cache reload panicked (%T)", recovered)
 		}
-	}
-	var abilities []*Ability
-	DB.Find(&abilities)
-	groups := make(map[string]bool)
-	for _, ability := range abilities {
-		groups[ability.Group] = true
-	}
-	newGroup2model2channels := make(map[string]map[string][]int)
-	for group := range groups {
-		newGroup2model2channels[group] = make(map[string][]int)
-	}
-	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
+		if err == nil {
+			channelCacheFailures.Store(0)
+			channelCacheLastSuccess = time.Now()
+			return
 		}
-		groups := strings.SplitSeq(channel.Group, ",")
-		for group := range groups {
-			models := channel.GetModels()
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
-			}
+		failures := channelCacheFailures.Add(1)
+		lastSuccess, age := "never", "unknown"
+		if !channelCacheLastSuccess.IsZero() {
+			lastSuccess = channelCacheLastSuccess.Format(time.RFC3339)
+			age = time.Since(channelCacheLastSuccess).Round(time.Second).String()
 		}
-	}
+		err = fmt.Errorf("last_success=%s age=%s consecutive_failures=%d: %w", lastSuccess, age, failures, err)
+	}()
+	// Credential revocations must not wait for a successful routing refresh.
+	defer InvalidateVolcAssetCredentialCache()
+	if common.MemoryCacheEnabled {
+		for attempt := range 2 {
+			channelSyncLock.RLock()
+			revision := channelSyncLock.revision
+			channelSyncLock.RUnlock()
 
-	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
-		}
-	}
-
-	channelSyncLock.Lock()
-	group2model2channels = newGroup2model2channels
-	//channelsIDM = newChannelId2channel
-	for i, channel := range newChannelId2channel {
-		if channel.ChannelInfo.IsMultiKey {
-			channel.Keys = channel.GetKeys()
-			if channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-				if oldChannel, ok := channelsIDM[i]; ok {
-					// 存在旧的渠道，如果是多key且轮询，保留轮询索引信息
-					if oldChannel.ChannelInfo.IsMultiKey && oldChannel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-						channel.ChannelInfo.MultiKeyPollingIndex = oldChannel.ChannelInfo.MultiKeyPollingIndex
-					}
+			var next channelCacheSnapshot
+			loadErr := next.load()
+			if loadErr != nil {
+				channelSyncLock.RLock()
+				stale := revision != channelSyncLock.revision
+				channelSyncLock.RUnlock()
+				if stale && attempt == 0 {
+					continue
 				}
+				return loadErr
+			}
+			if next.publish(revision) {
+				break
+			}
+			if attempt == 1 {
+				return errors.New("channels changed during both reload attempts")
 			}
 		}
 	}
-	channelsIDM = newChannelId2channel
-	channel2advancedCustomConfig = newChannel2advancedCustomConfig
-	channelSyncLock.Unlock()
-	// Lock ordering: InvalidatePricingCache acquires updatePricingLock, and
-	// GetPricing (holding updatePricingLock) nests channelSyncLock.RLock via
-	// loadPricingAdvancedCustomConfigs. channelSyncLock MUST be released before
-	// invalidating the pricing cache, otherwise the reversed order deadlocks.
-	InvalidateVolcAssetCredentialCache()
+	// GetPricing holds updatePricingLock and takes channelSyncLock.RLock.
+	// Never invalidate pricing while holding the cache publication lock.
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
-	common.SysLog(common.LogText("channels synced from database"))
+	if common.MemoryCacheEnabled {
+		common.SysLog(common.LogText("channels synced from database"))
+	}
+	return nil
+}
+
+type channelCacheSnapshot struct {
+	channels map[int]*Channel
+	routes   map[string]map[string][]int
+	advanced map[int]*kitdto.AdvancedCustomConfig
+}
+
+func (s *channelCacheSnapshot) load() error {
+	var channels []*Channel
+	if err := DB.Find(&channels).Error; err != nil {
+		return fmt.Errorf("load channels: %w", err)
+	}
+	var abilities []Ability
+	if err := DB.Find(&abilities).Error; err != nil {
+		return fmt.Errorf("load abilities: %w", err)
+	}
+	// The memory router uses abilities for the set of groups and channels
+	// for the model list. Missing individual model rows do not remove routes.
+	s.routes = make(map[string]map[string][]int)
+	for _, ability := range abilities {
+		if s.routes[ability.Group] == nil {
+			s.routes[ability.Group] = make(map[string][]int)
+		}
+	}
+
+	s.channels = make(map[int]*Channel, len(channels))
+	s.advanced = make(map[int]*kitdto.AdvancedCustomConfig)
+	for _, channel := range channels {
+		s.channels[channel.Id] = channel
+		if channel.ChannelInfo.IsMultiKey {
+			channel.Keys = channel.GetKeys()
+		}
+		if channel.Type == constant.ChannelTypeAdvancedCustom && channel.OtherSettings != "" {
+			// GetOtherSettings clears invalid JSON in the database. A reload
+			// must leave the source intact and reject a malformed snapshot.
+			var settings kitdto.ChannelOtherSettings
+			if err := common.UnmarshalJsonStr(channel.OtherSettings, &settings); err != nil {
+				return fmt.Errorf("invalid advanced settings for channel #%d: %w", channel.Id, err)
+			}
+			if settings.AdvancedCustom != nil {
+				s.advanced[channel.Id] = settings.AdvancedCustom
+			}
+		}
+		if channel.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		models := channel.GetModels()
+		for group := range strings.SplitSeq(channel.Group, ",") {
+			routes := s.routes[group]
+			if routes == nil && len(models) > 0 {
+				return fmt.Errorf("missing ability group %q for channel #%d", group, channel.Id)
+			}
+			for _, model := range models {
+				routes[model] = append(routes[model], channel.Id)
+			}
+		}
+	}
+	for _, routes := range s.routes {
+		for _, ids := range routes {
+			sort.Slice(ids, func(i, j int) bool {
+				return s.channels[ids[i]].GetPriority() > s.channels[ids[j]].GetPriority()
+			})
+		}
+	}
+	return nil
+}
+
+func (s *channelCacheSnapshot) publish(revision uint64) bool {
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	if channelSyncLock.revision != revision {
+		return false
+	}
+	for id, channel := range s.channels {
+		if !channel.ChannelInfo.IsMultiKey || channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModePolling {
+			continue
+		}
+		old := channelsIDM[id]
+		if old != nil && old.ChannelInfo.IsMultiKey && old.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
+			channel.ChannelInfo.MultiKeyPollingIndex = old.ChannelInfo.MultiKeyPollingIndex
+		}
+	}
+	group2model2channels, channelsIDM, channel2advancedCustomConfig = s.routes, s.channels, s.advanced
+	return true
 }
 
 func SyncChannelCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing channels from database"))
-		InitChannelCache()
+		if err := ReloadChannelCache(); err != nil {
+			common.SysError(common.LogText("periodic channel cache refresh failed: %v", err))
+		}
 	}
 }
 
@@ -301,6 +388,103 @@ func CacheGetChannel(id int) (*Channel, error) {
 	return c, nil
 }
 
+var (
+	ErrPollingChannelMissing     = errors.New("polling channel does not exist")
+	ErrPollingChannelDisabled    = errors.New("polling channel is disabled")
+	ErrPollingChannelUnavailable = errors.New("polling channel is unavailable")
+	ErrPollingKeyRevoked         = errors.New("task polling credential is no longer enabled")
+)
+
+// ChannelForTaskPolling never replaces a missing cache entry with a database
+// credential. During a failed reload only use a snapshot whose authorization
+// still matches the primary. A polling cursor change does not affect access.
+func ChannelForTaskPolling(id int) (*Channel, error) {
+	channel, err := CacheGetChannel(id)
+	if channel != nil && channel.Status != common.ChannelStatusEnabled {
+		return nil, ErrPollingChannelDisabled
+	}
+	if common.MemoryCacheEnabled && (err != nil || channelCacheFailures.Load() > 0) {
+		fields := []string{"status"}
+		if channel != nil {
+			fields = append(fields, "type", "key", "channel_info", "base_url")
+		}
+		var current Channel
+		err = DB.Select(fields).Where("id = ?", id).Take(&current).Error
+		if err == nil {
+			if current.Status != common.ChannelStatusEnabled {
+				return nil, ErrPollingChannelDisabled
+			}
+			if channel == nil {
+				return nil, ErrPollingChannelUnavailable
+			}
+			if !channel.samePollingCredentials(&current) {
+				return nil, ErrPollingKeyRevoked
+			}
+		}
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrPollingChannelMissing
+	}
+	if err != nil || channel == nil {
+		return nil, ErrPollingChannelUnavailable
+	}
+	return channel, nil
+}
+
+func (channel *Channel) samePollingCredentials(other *Channel) bool {
+	return channel.Type == other.Type && channel.GetBaseURL() == other.GetBaseURL() &&
+		subtle.ConstantTimeCompare([]byte(channel.Key), []byte(other.Key)) == 1 &&
+		channel.ChannelInfo.IsMultiKey == other.ChannelInfo.IsMultiKey &&
+		maps.Equal(channel.ChannelInfo.MultiKeyStatusList, other.ChannelInfo.MultiKeyStatusList)
+}
+
+// RecheckPollingCredentials verifies that the adaptor initialized for an
+// earlier request may still use the same channel and credentials.
+func (channel *Channel) RecheckPollingCredentials() error {
+	current, err := ChannelForTaskPolling(channel.Id)
+	if err != nil {
+		return err
+	}
+	if channel != current && !channel.samePollingCredentials(current) {
+		return ErrPollingKeyRevoked
+	}
+	return nil
+}
+
+// TaskPollingKey preserves the submitting identity for Gemini, Vertex AI
+// and New API. A revoked key must never fall back to another account.
+func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
+	if channel.Status != common.ChannelStatusEnabled {
+		return "", ErrPollingChannelDisabled
+	}
+	// A pass can wait between tasks. Check for local revocation again before
+	// handing the credential to the adaptor, which may still hold the old key.
+	if common.MemoryCacheEnabled {
+		if err := channel.RecheckPollingCredentials(); err != nil {
+			return "", err
+		}
+	}
+	pinned := task.PrivateData.Key
+	if pinned == "" {
+		// Account-based credentials are resolved by the adaptor.
+		return channel.Key, nil
+	}
+	keys := []string{channel.Key}
+	if channel.ChannelInfo.IsMultiKey {
+		keys = channel.GetKeys()
+	}
+	for index, key := range keys {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(pinned)) != 1 {
+			continue
+		}
+		if status, ok := channel.ChannelInfo.MultiKeyStatusList[index]; channel.ChannelInfo.IsMultiKey && ok && status != common.ChannelStatusEnabled {
+			return "", ErrPollingKeyRevoked
+		}
+		return key, nil
+	}
+	return "", ErrPollingKeyRevoked
+}
+
 func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	if !common.MemoryCacheEnabled {
 		channel, err := GetChannelById(id, true)
@@ -319,7 +503,37 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	return &c.ChannelInfo, nil
 }
 
-func cacheUpdateChannelStatusInMemory(id int, status int) (transitionedToEnabled bool) {
+// Do not let a subsequent database read failure keep revoked credentials
+// selectable. Only remove rows after their deletion has committed.
+func evictDeletedChannels(ids []int) {
+	if !common.MemoryCacheEnabled || len(ids) == 0 {
+		return
+	}
+	removed := make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		removed[id] = struct{}{}
+	}
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	for id := range removed {
+		delete(channelsIDM, id)
+		delete(channel2advancedCustomConfig, id)
+	}
+	removeCachedRoutesLocked(removed)
+}
+
+func removeCachedRoutesLocked(removed map[int]struct{}) {
+	for _, routes := range group2model2channels {
+		for model, ids := range routes {
+			routes[model] = slices.DeleteFunc(ids, func(id int) bool {
+				_, match := removed[id]
+				return match
+			})
+		}
+	}
+}
+
+func cacheUpdateChannelStatusInMemory(id int, status int, stored *Channel) (transitionedToEnabled bool) {
 	if !common.MemoryCacheEnabled {
 		return false
 	}
@@ -327,29 +541,29 @@ func cacheUpdateChannelStatusInMemory(id int, status int) (transitionedToEnabled
 	defer channelSyncLock.Unlock()
 	if channel, ok := channelsIDM[id]; ok {
 		transitionedToEnabled = channel.Status != common.ChannelStatusEnabled && status == common.ChannelStatusEnabled
-		channel.Status = status
+		updated := *channel
+		updated.Status = status
+		if stored != nil {
+			if stored.Key != updated.Key {
+				updated.Key, updated.Keys = stored.Key, nil
+				updated.Keys = updated.GetKeys()
+			}
+			updated.ChannelInfo = stored.ChannelInfo
+			updated.ChannelInfo.MultiKeyPollingIndex = channel.ChannelInfo.MultiKeyPollingIndex
+			updated.OtherInfo = stored.OtherInfo
+		}
+		channelsIDM[id] = &updated
 	} else if status == common.ChannelStatusEnabled {
 		transitionedToEnabled = true
 	}
 	if status != common.ChannelStatusEnabled {
-		// delete the channel from group2model2channels
-		for group, model2channels := range group2model2channels {
-			for model, channels := range model2channels {
-				for i, channelId := range channels {
-					if channelId == id {
-						// remove the channel from the slice
-						group2model2channels[group][model] = append(channels[:i], channels[i+1:]...)
-						break
-					}
-				}
-			}
-		}
+		removeCachedRoutesLocked(map[int]struct{}{id: {}})
 	}
 	return transitionedToEnabled
 }
 
 func CacheUpdateChannelStatus(id int, status int) {
-	if cacheUpdateChannelStatusInMemory(id, status) {
+	if cacheUpdateChannelStatusInMemory(id, status, nil) {
 		InitChannelCache()
 	}
 }

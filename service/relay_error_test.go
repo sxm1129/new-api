@@ -80,7 +80,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}, &model.SystemTask{}))
 	model.DB = database
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	common.MemoryCacheEnabled, common.RedisEnabled = false, false
@@ -124,6 +124,45 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	assert.NotContains(t, notification.Content, "review-token")
 	assert.NotContains(t, notification.Content, "review-secret")
 	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+
+	// Scheduled and batch tests use the same raw keyword rules, including
+	// account-wide disabling, but publish only the test failure summary.
+	var recorded *model.Log
+	oldSink := model.LogSink
+	t.Cleanup(func() { model.LogSink = oldSink })
+	constant.ErrorLogEnabled = true
+	model.LogSink = func(entry *model.Log) error {
+		recorded = entry
+		return nil
+	}
+	tag := "test-account"
+	var channels []*model.Channel
+	for _, name := range []string{"source", "linked"} {
+		ch := &model.Channel{Name: name, Tag: &tag, Key: "shared", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model"}
+		require.NoError(t, ch.Insert())
+		channels = append(channels, ch)
+	}
+	c.Set("id", root.Id)
+	c.Set(common.UpstreamRequestIdKey, "private-marker")
+	testErr := types.WithOpenAIError(types.OpenAIError{Message: "Your credit balance is too low private-marker", Code: "private-marker"}, http.StatusForbidden)
+	ProcessChannelTestError(c, types.ChannelError{ChannelId: channels[0].Id, ChannelName: channels[0].Name, AutoBan: true}, testErr)
+	require.NotNil(t, recorded)
+	assert.Equal(t, "status_code=403, Failed to test channel", recorded.Content)
+	assert.NotContains(t, recorded.Other, "private-marker")
+	assert.Empty(t, recorded.UpstreamRequestId)
+	for _, ch := range channels {
+		select {
+		case payload := <-notifications:
+			assert.NotContains(t, string(payload), "private-marker")
+			assert.Contains(t, string(payload), "Failed to test channel")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing disable notification for %s", ch.Name)
+		}
+		loaded, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, common.ChannelStatusAutoDisabled, loaded.Status)
+		assert.NotContains(t, loaded.OtherInfo, "private-marker")
+	}
 }
 
 // Only addresses the admin configured are masked: a channel on the base URL

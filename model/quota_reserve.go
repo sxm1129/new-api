@@ -142,7 +142,7 @@ func persistTokenQuotaDelta(id int, delta int) error {
 	if result.Error != nil {
 		return result.Error
 	}
-	if result.RowsAffected != 1 {
+	if delta != 0 && result.RowsAffected != 1 {
 		return gorm.ErrRecordNotFound
 	}
 	return nil

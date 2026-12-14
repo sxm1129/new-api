@@ -112,6 +112,8 @@ export function ChannelsPrimaryButtons() {
       search: (previous) => ({
         ...previous,
         view: nextView,
+        model: undefined,
+        page: undefined,
       }),
       replace: true,
     })

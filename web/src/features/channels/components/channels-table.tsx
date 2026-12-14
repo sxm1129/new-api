@@ -117,6 +117,7 @@ function isDisabledChannelRow(channel: Channel) {
 export function ChannelsTable() {
   const { t } = useTranslation()
   const {
+    providerSearch,
     providerLayout,
     setProviderLayout,
     enableTagMode,
@@ -141,7 +142,6 @@ export function ChannelsTable() {
         search: (prev) => ({
           ...prev,
           view: 'model-routing',
-          filter: undefined,
           model: trimmed,
           vendor: '',
           singlePointOnly: false,
@@ -155,8 +155,6 @@ export function ChannelsTable() {
 
   // URL state management
   const {
-    globalFilter,
-    onGlobalFilterChange,
     columnFilters,
     onColumnFiltersChange,
     pagination,
@@ -169,7 +167,7 @@ export function ChannelsTable() {
       defaultPage: 1,
       defaultPageSize: isMobile ? 10 : DEFAULT_PAGE_SIZE,
     },
-    globalFilter: { enabled: true, key: 'filter' },
+    globalFilter: { enabled: false },
     columnFilters: [
       {
         columnId: 'status',
@@ -186,6 +184,16 @@ export function ChannelsTable() {
       { columnId: 'model', searchKey: 'model', type: 'string' },
     ],
   })
+
+  const globalFilter = providerSearch.search.keyword
+  const onGlobalFilterChange: OnChangeFn<string> = (updater) => {
+    providerSearch.setKeyword(
+      typeof updater === 'function' ? updater(globalFilter) : updater
+    )
+    if (pagination.pageIndex > 0) {
+      onPaginationChange({ ...pagination, pageIndex: 0 })
+    }
+  }
 
   const handleColumnFiltersChange: OnChangeFn<ColumnFiltersState> = (
     updater
@@ -266,7 +274,7 @@ export function ChannelsTable() {
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: channelsQueryKeys.list({
-      keyword: globalFilter,
+      searchId: providerSearch.search.id,
       model: modelFilter,
       group:
         groupFilter.length > 0 && !groupFilter.includes('all')
@@ -337,6 +345,7 @@ export function ChannelsTable() {
         })
       )
     },
+    gcTime: globalFilter ? 0 : undefined,
     placeholderData: (previousData) => previousData,
   })
 
@@ -364,7 +373,7 @@ export function ChannelsTable() {
     idSort,
     enableTagMode,
     columnFilters,
-    globalFilter,
+    providerSearch.search.id,
     pagination,
     rawChannels.map((channel) => [channel.id, channel.priority]),
   ])
@@ -516,7 +525,7 @@ export function ChannelsTable() {
     typeFilter.some((v) => v && v !== 'all')
   )
   const treeAutoExpandKey = JSON.stringify([
-    globalFilter ?? '',
+    providerSearch.search.id,
     modelFilter,
     groupFilter,
     statusFilter,
@@ -636,7 +645,7 @@ export function ChannelsTable() {
       table={table}
       collapsibleOnMobile
       hideViewOptions={isTreeLayout}
-      searchPlaceholder={t('Filter by supplier, name, ID, or key...')}
+      searchPlaceholder={t('Filter by name or ID...')}
       searchDebounceMs={500}
       onReset={() => {
         resetModelFilterInput()

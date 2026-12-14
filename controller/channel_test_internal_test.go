@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -22,6 +27,69 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChannelTestFailureKeepsUpstreamDetailsPrivate(t *testing.T) {
+	var logs bytes.Buffer
+	oldDebug := common.DebugEnabled
+	common.DebugEnabled = true
+	common.LogWriterMu.Lock()
+	oldWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logs
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.DebugEnabled = oldDebug
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = oldWriter
+		common.LogWriterMu.Unlock()
+	})
+	t.Run("adapter debug logs", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		logger.SuppressChannelTestLogs(c)
+		body := `{"error":{"type":"upstream_error","message":"private-marker"}}`
+		info := &relaycommon.RelayInfo{IsChannelTest: true, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI}}
+		_, err := openai.OpenaiHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)),
+		})
+		require.ErrorContains(t, err, "private-marker")
+		logger.LogError(c.Request.Context(), err.Error())
+		logger.LogError(t.Context(), service.ChannelTestFailure(err).Error())
+		assert.NotContains(t, logs.String(), "private-marker")
+		assert.Contains(t, logs.String(), "Failed to test channel")
+	})
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		code       relaytypes.ErrorCode
+	}{
+		{"plain", "private-marker", 401, relaytypes.ErrorCodeBadResponseStatusCode},
+		{"unrecognized JSON", `{"note":"private-marker"}`, 403, relaytypes.ErrorCodeBadResponseStatusCode},
+		{"untrusted error code", `{"error":{"message":"private-marker","code":"private-marker"}}`, 503, relaytypes.ErrorCodeBadResponse},
+		{"JSON", `{"error":{"message":"private-marker"}}`, 200, relaytypes.ErrorCodeBadResponseBody},
+		{"SSE", "data: " + `{"error":{"message":"private-marker"}}` + "\n\n", 200, relaytypes.ErrorCodeBadResponseBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			var err *relaytypes.NewAPIError
+			if tc.status == http.StatusOK {
+				bodyErr := validateTestResponseBody([]byte(tc.body), tc.name == "SSE")
+				require.Error(t, bodyErr)
+				err = relaytypes.NewOpenAIError(bodyErr, relaytypes.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			} else {
+				err = service.RelayErrorHandler(t.Context(), &http.Response{
+					StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body)),
+				}, true)
+			}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set(common.RequestIdKey, "request-1")
+			writeChannelTestFailure(c, err, 1.25)
+			assert.ErrorContains(t, err, "private-marker", "health rules still see the original error")
+			assert.NotContains(t, logs.String(), "private-marker")
+			assert.JSONEq(t, fmt.Sprintf(`{"success":false,"message":"Failed to test channel","message_key":"Failed to test channel","time":1.25,"error_code":%q,"request_id":"request-1"}`, tc.code), recorder.Body.String())
+		})
+	}
+}
 
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs

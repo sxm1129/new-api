@@ -356,7 +356,7 @@ test('mobile view controls stay available with the filter panel collapsed', asyn
   const user = userEvent.setup()
   await user.click(screen.getByRole('button', { name: 'Collapse' }))
   expect(
-    screen.queryByPlaceholderText('Filter by supplier, name, ID, or key...')
+    screen.queryByPlaceholderText('Filter by name or ID...')
   ).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Refresh' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Drag mode' })).toBeVisible()

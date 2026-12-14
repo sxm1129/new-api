@@ -25,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 const (
@@ -296,8 +297,12 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		for i := range keys {
 			idx := (start + i) % len(keys)
 			if getStatus(idx) == common.ChannelStatusEnabled {
-				// update polling index for next call (point to the next position)
+				// The per-channel lock serializes cursor writers. Prevent a
+				// full cache publication from copying the cursor mid-write
+				// without advancing the routing revision on every request.
+				channelSyncLock.RLock()
 				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
+				channelSyncLock.RUnlock()
 				return keys[idx], idx, nil
 			}
 		}
@@ -472,8 +477,8 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 
 	order := resolveChannelSortOptions(idSort, sortOptions)
 
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
+	// A credential may be pasted here by mistake. Keep free text out of SQL logs.
+	baseQuery := DB.Session(&gorm.Session{Logger: gormlogger.Discard}).Model(&Channel{}).Omit("key")
 
 	escapeLike := func(s string) string {
 		s = strings.ReplaceAll(s, "!", "!!")
@@ -485,8 +490,8 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	escapedModel := "%" + escapeLike(model) + "%"
 
 	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? ESCAPE '!' OR " + tagCol + " LIKE ? ESCAPE '!' OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
-	args := []any{common.String2Int(keyword), escapedKeyword, escapedKeyword, keyword, escapedKeyword, escapedModel}
+	whereClause := "(id = ? OR name LIKE ? ESCAPE '!' OR " + tagCol + " LIKE ? ESCAPE '!' OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
+	args := []any{common.String2Int(keyword), escapedKeyword, escapedKeyword, escapedKeyword, escapedModel}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 
 	// 执行查询
@@ -589,6 +594,7 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	evictDeletedChannels(ids)
 	InvalidateVolcAssetCredentialCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return deletedCount, nil
@@ -738,6 +744,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	evictDeletedChannels([]int{channel.Id})
 	InvalidateVolcAssetCredentialCache()
 	BumpSyncTopic(SyncTopicChannels)
 	return nil
@@ -966,7 +973,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 				common.SysLog(common.LogText("failed to update ability status: channel_id=%d, error=%v", channelId, err))
 			}
 		}
-		if shouldRefreshCache && changed && common.MemoryCacheEnabled {
+		if shouldRefreshCache && common.MemoryCacheEnabled {
 			InitChannelCache()
 		}
 		if changed && bump {
@@ -1043,7 +1050,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			isKnownMultiKey = true
 			err = nil
 		} else if written && common.MemoryCacheEnabled {
-			if cacheUpdateChannelStatusInMemory(channelId, finalStatus) {
+			if cacheUpdateChannelStatusInMemory(channelId, finalStatus, nil) {
 				shouldRefreshCache = true
 			}
 		}
@@ -1095,8 +1102,12 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			if uErr := tx.Model(&Channel{}).Where("id = ?", channelId).Updates(updates).Error; uErr != nil {
 				return uErr
 			}
+			if beforeStatus != stored.Status {
+				if err := tx.Model(&Ability{}).Where("channel_id = ?", channelId).Update("enabled", stored.Status == common.ChannelStatusEnabled).Error; err != nil {
+					return err
+				}
+			}
 			written = true
-			shouldUpdateAbilities = beforeStatus != stored.Status
 			finalStatus = stored.Status
 			if beforeStatus != common.ChannelStatusEnabled && stored.Status == common.ChannelStatusEnabled {
 				bump = true
@@ -1105,18 +1116,15 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			finalChannel = stored
 			return nil
 		})
-		if written && common.MemoryCacheEnabled {
-			channelSyncLock.Lock()
-			if cached, ok := channelsIDM[channelId]; ok && cached != nil {
-				pollingIdx := cached.ChannelInfo.MultiKeyPollingIndex
-				cached.ChannelInfo = finalChannel.ChannelInfo
-				cached.ChannelInfo.MultiKeyPollingIndex = pollingIdx
-				cached.OtherInfo = finalChannel.OtherInfo
-			}
-			channelSyncLock.Unlock()
-			if cacheUpdateChannelStatusInMemory(channelId, finalStatus) {
-				shouldRefreshCache = true
-			}
+		if err != nil && written {
+			// The callback completed but COMMIT failed. Re-read primary
+			// state outside the locks without publishing the tentative row
+			// or notifying other nodes of an unconfirmed change.
+			written = false
+			shouldRefreshCache = true
+		}
+		if written && cacheUpdateChannelStatusInMemory(channelId, finalStatus, &finalChannel) {
+			shouldRefreshCache = true
 		}
 	}
 
@@ -1166,6 +1174,22 @@ func DisableChannelByTag(tag string) error {
 	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
 	if err != nil {
 		return err
+	}
+	if common.MemoryCacheEnabled {
+		disabled := make(map[int]struct{}, len(channels))
+		for _, channel := range channels {
+			disabled[channel.Id] = struct{}{}
+		}
+		channelSyncLock.Lock()
+		for id := range disabled {
+			if cached := channelsIDM[id]; cached != nil {
+				updated := *cached
+				updated.Status = common.ChannelStatusManuallyDisabled
+				channelsIDM[id] = &updated
+			}
+		}
+		removeCachedRoutesLocked(disabled)
+		channelSyncLock.Unlock()
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	err = UpdateAbilityStatusByTag(tag, false)
@@ -1229,19 +1253,24 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	return nil
 }
 
-func UpdateChannelUsedQuota(id int, quota int) {
+func UpdateChannelUsedQuota(id int, quota int) error {
 	if common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
-		return
+		return nil
 	}
-	updateChannelUsedQuota(id, quota)
+	return updateChannelUsedQuota(id, quota)
 }
 
-func updateChannelUsedQuota(id int, quota int) {
-	err := DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
+func updateChannelUsedQuota(id int, quota int) error {
+	result := DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota))
+	err := result.Error
+	if err == nil && quota != 0 && result.RowsAffected != 1 {
+		err = gorm.ErrRecordNotFound
+	}
 	if err != nil {
 		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
+	return err
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {
@@ -1250,6 +1279,7 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 	hasBindingTable := DB.Migrator().HasTable(&VolcAssetBinding{})
 
 	var deletedCount int64
+	var deletedIDs []int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var candidateIDs []int
 		if qErr := lockForUpdate(tx).Model(&Channel{}).Where("status = ?", status).Pluck("id", &candidateIDs).Error; qErr != nil {
@@ -1287,6 +1317,7 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 				}
 			}
 			deletedCount += res.RowsAffected
+			deletedIDs = append(deletedIDs, actuallyDeleted...)
 			if hasAbilityTable {
 				if delErr := tx.Where("channel_id IN ?", actuallyDeleted).Delete(&Ability{}).Error; delErr != nil {
 					return delErr
@@ -1306,6 +1337,7 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 		return nil
 	})
 	if err == nil && deletedCount > 0 {
+		evictDeletedChannels(deletedIDs)
 		InvalidateVolcAssetCredentialCache()
 		BumpSyncTopic(SyncTopicChannels)
 	}
@@ -1393,6 +1425,7 @@ func DeleteDisabledChannelsAtomic() (deletedCount int64, deletedIDs []int, revok
 		return nil
 	})
 	if err == nil && deletedCount > 0 {
+		evictDeletedChannels(deletedIDs)
 		InvalidateVolcAssetCredentialCache()
 		BumpSyncTopic(SyncTopicChannels)
 	}

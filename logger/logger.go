@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -26,9 +27,8 @@ const (
 
 const maxLogCount = 1000000
 
-var logCount int
+var logCount atomic.Uint64
 var setupLogLock sync.Mutex
-var setupLogWorking bool
 var currentLogPath string
 var currentLogPathMu sync.RWMutex
 var currentLogFile *os.File
@@ -40,9 +40,6 @@ func GetCurrentLogPath() string {
 }
 
 func SetupLogger() {
-	defer func() {
-		setupLogWorking = false
-	}()
 	if *common.LogDir != "" {
 		ok := setupLogLock.TryLock()
 		if !ok {
@@ -96,9 +93,22 @@ func LogDebug(ctx context.Context, msg string, args ...any) {
 	}
 }
 
+const channelTestLogKey = "suppress_channel_test_logs"
+
+// SuppressChannelTestLogs isolates adaptor output, including raw JSON and
+// stream frames. The test runner logs a summary on its outer context.
+func SuppressChannelTestLogs(c *gin.Context) {
+	c.Set(channelTestLogKey, true)
+	ctx := context.WithValue(c.Request.Context(), channelTestLogKey, true)
+	c.Request = c.Request.WithContext(ctx)
+}
+
 func logHelper(ctx context.Context, level string, msg string) {
 	var id any = "SYSTEM"
 	if ctx != nil {
+		if ctx.Value(channelTestLogKey) == true {
+			return
+		}
 		if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
 			id = requestID
 		}
@@ -111,13 +121,8 @@ func logHelper(ctx context.Context, level string, msg string) {
 	}
 	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
 	common.LogWriterMu.RUnlock()
-	logCount++ // we don't need accurate count, so no lock here
-	if logCount > maxLogCount && !setupLogWorking {
-		logCount = 0
-		setupLogWorking = true
-		gopool.Go(func() {
-			SetupLogger()
-		})
+	if logCount.Add(1)%(maxLogCount+1) == 0 {
+		gopool.Go(SetupLogger)
 	}
 }
 

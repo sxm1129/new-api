@@ -612,11 +612,11 @@ function ChannelTestDialogContent({
             updateTestResult(model, finalResult)
           }
         )
-      } catch (error: unknown) {
+      } catch {
         finalResult = {
           status: 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error: t('Test failed'),
         }
         updateTestResult(model, finalResult)
       } finally {
@@ -674,10 +674,10 @@ function ChannelTestDialogContent({
       let failedCount = 0
 
       try {
-        const createFallbackResult = (error?: unknown): TestResult => ({
+        const createFallbackResult = (): TestResult => ({
           status: 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error: t('Test failed'),
         })
 
         const recordBatchResult = (result: TestResult) => {
@@ -718,8 +718,8 @@ function ChannelTestDialogContent({
               }
               recordBatchResult(finalResult)
               return finalResult
-            } catch (error: unknown) {
-              const fallbackResult = createFallbackResult(error)
+            } catch {
+              const fallbackResult = createFallbackResult()
               updateTestResult(modelName, fallbackResult)
               recordBatchResult(fallbackResult)
               return fallbackResult
