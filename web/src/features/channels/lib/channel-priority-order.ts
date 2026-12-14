@@ -30,11 +30,13 @@ export type PriorityChange = {
   priority: number | null
 }
 export type PriorityOrder = {
+  undo_token?: string
   revision: string
   items: { id: number; priority: number | null }[]
   changes: PriorityChange[]
 }
 export type PriorityMove = Partial<PriorityDrop> & {
+  undo_token?: string
   revision: string
   preview?: boolean
   restore?: PriorityChange[]

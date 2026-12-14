@@ -25,7 +25,14 @@ import {
   getRouteApi,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18n from 'i18next'
 import { useState } from 'react'
@@ -45,6 +52,7 @@ import {
   handleTestChannel,
   handleUpdateChannelField,
 } from '../../lib'
+import { aggregateChannelsByTag } from '../../lib/channel-utils'
 import type { Channel, GetModelRoutingParams } from '../../types'
 import { SupplierCostRangeBadge } from '../channel-cost-badge'
 import { ChannelGroupBadge } from '../channel-group-badge'
@@ -58,7 +66,7 @@ import {
   ChannelProtocolTag,
   TaskPluginChannelBadge,
 } from '../channel-type-badge'
-import { BalanceCell, WeightCell } from '../channels-columns'
+import { BalanceCell, PriorityCell, WeightCell } from '../channels-columns'
 import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
@@ -2996,4 +3004,67 @@ test('duplicate weight submissions across editors share one result and preserve 
   expect(await Promise.all(responses)).toEqual([true, true, true, true])
   expect(sent).toEqual([11, 12, 11])
   client.clear()
+})
+
+test('tag aggregation treats minus one as a priority, including the first member', () => {
+  const [row] = aggregateChannelsByTag([
+    makeChannel({ id: 1, tag: 'vip', priority: -1, weight: 0 }),
+    makeChannel({ id: 2, tag: 'vip', priority: 5, weight: 0 }),
+  ])
+  expect(row).toMatchObject({ priority: null, weight: 0 })
+})
+
+test('inline routing rejects malformed and excessive values without clamping legacy priorities', async () => {
+  const user = userEvent.setup()
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const channel = makeChannel({ id: 17, weight: 999999, priority: 1000009 })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <WeightCell channel={channel} />
+      <PriorityCell channel={channel} />
+    </QueryClientProvider>
+  )
+  expect(
+    screen.getByRole('button', { name: 'Increment Weight' })
+  ).toBeDisabled()
+  expect(
+    screen.getByRole('button', { name: 'Decrement Priority' })
+  ).toBeDisabled()
+  for (const value of ['2.5', '1000000', '-1', '12x']) {
+    await user.click(screen.getByRole('button', { name: 'Weight 999999' }))
+    const input = screen.getByRole('textbox', { name: 'Weight' })
+    fireEvent.change(input, { target: { value } })
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    await user.keyboard('{Enter}')
+    expect(put).not.toHaveBeenCalled()
+  }
+  await user.click(screen.getByRole('button', { name: 'Priority 1000009' }))
+  const input = screen.getByRole('textbox', { name: 'Priority' })
+  expect(input).toHaveValue('1000009')
+  fireEvent.change(input, { target: { value: '-999' } })
+  await user.keyboard('{Enter}')
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toEqual({ id: 17, priority: -999 })
+})
+
+test('saving an explicit zero over a missing weight sends the change', async () => {
+  const user = userEvent.setup()
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <WeightCell channel={makeChannel({ id: 18, weight: null })} />
+    </QueryClientProvider>
+  )
+  await user.click(screen.getByRole('button', { name: 'Weight –' }))
+  await user.clear(screen.getByRole('textbox', { name: 'Weight' }))
+  await user.keyboard('0{Enter}')
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toEqual({ id: 18, weight: 0 })
+  expect(
+    await screen.findByRole('button', { name: 'Weight 0' })
+  ).toHaveAccessibleDescription(/zero weight can still receive requests/)
 })

@@ -58,6 +58,7 @@ const initial: PriorityOrder = {
 }
 const applied: PriorityOrder = {
   revision: 'applied',
+  undo_token: 'committed-move',
   items: [
     { id: 1, priority: 100 },
     { id: 2, priority: 80 },
@@ -67,6 +68,7 @@ const applied: PriorityOrder = {
 }
 let current: PriorityOrder
 let requests: PriorityMove[]
+let legacyServer: boolean
 let failSave: boolean
 const pointerMethods = [
   'setPointerCapture',
@@ -110,6 +112,7 @@ function channel(item: { id: number; priority: number | null }): Channel {
 beforeEach(() => {
   current = initial
   requests = []
+  legacyServer = false
   failSave = false
   localStorage.clear()
   for (const key of Object.values(CHANNEL_PRIORITY_GUIDE_KEYS)) {
@@ -167,6 +170,7 @@ beforeEach(() => {
     }
     const joined: PriorityOrder = {
       revision: 'joined',
+      undo_token: 'committed-join',
       items: [
         { id: 1, priority: 100 },
         { id: 2, priority: 80 },
@@ -177,6 +181,9 @@ beforeEach(() => {
     let result = applied
     if (move.restore) result = initial
     else if (move.position === 'same') result = joined
+    if (legacyServer || move.preview) {
+      result = { ...result, undo_token: undefined }
+    }
     if (!move.preview) current = result
     return { data: { success: true, data: result } }
   })
@@ -279,6 +286,7 @@ test.each(['table', 'card'] as const)(
     )
     expect(requests.at(-1)).toEqual({
       revision: 'applied',
+      undo_token: 'committed-move',
       restore: [{ id: 3, previous: 90, priority: 0 }],
     })
   }
@@ -304,6 +312,19 @@ test('switching sort exits reorder mode without automatically reopening it', asy
     screen.queryByRole('button', { name: 'Reorder channel 3' })
   ).not.toBeInTheDocument()
   expect(requests).toEqual([])
+})
+
+test('an old server can save a move without offering unverified undo', async () => {
+  legacyServer = true
+  await mount()
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Reorder channel 3' }), {
+    key: 'ArrowUp',
+  })
+  await waitFor(() => expect(requests).toHaveLength(1))
+  await waitFor(() =>
+    expect(orderInView()).toEqual(['channel:1', 'channel:3', 'channel:2'])
+  )
+  expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
 })
 
 test('failed save restores the visible order and does not offer undo', async () => {

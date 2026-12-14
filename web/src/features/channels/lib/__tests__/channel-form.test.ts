@@ -259,3 +259,35 @@ describe('skip_balance_sync channel other setting', () => {
     })
   })
 })
+
+describe('manual routing edits', () => {
+  test.each([
+    ['priority', -1000],
+    ['priority', 1000000],
+    ['priority', 1.5],
+    ['weight', -1],
+    ['weight', 1000000],
+    ['weight', 0.1],
+  ] as const)('rejects %s = %s', (field, value) => {
+    const result = channelFormSchema.safeParse(
+      validChannelForm({ [field]: value })
+    )
+    expect(result.success).toBe(false)
+    expect(result.error?.issues[0].path).toEqual([field])
+  })
+  test('distinguishes explicit zero from omitted fields when serializing', () => {
+    const zero = validChannelForm({ weight: 0, priority: 0 })
+    expect(transformFormDataToCreatePayload(zero).channel).toMatchObject({
+      weight: 0,
+      priority: 0,
+    })
+    const omitted = validChannelForm({ weight: undefined, priority: undefined })
+    for (const payload of [
+      transformFormDataToUpdatePayload(omitted, 42),
+      transformFormDataToCreatePayload(omitted).channel,
+    ]) {
+      expect(payload).not.toHaveProperty('priority')
+      expect(payload).not.toHaveProperty('weight')
+    }
+  })
+})

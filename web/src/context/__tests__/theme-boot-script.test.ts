@@ -81,6 +81,23 @@ describe('index.html theme boot script', () => {
     expect(document.documentElement).toHaveClass('dark')
   })
 
+  it('removes repeated and mixed-case search keys before the channel page loads', () => {
+    const state = { page: 2 }
+    window.history.replaceState(
+      state,
+      '',
+      '/channels/?%4Beyword=old&FILTER=x&group=vip&filter=y&FILTER=z#list'
+    )
+    mockSystemDarkMode(false)
+
+    runBootScripts()
+
+    expect(window.location.href).toBe(
+      `${window.location.origin}/channels/?group=vip#list`
+    )
+    expect(window.history.state).toEqual(state)
+  })
+
   it('applies the saved dark preference to html before React mounts', () => {
     mockSystemDarkMode(false)
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'dark')

@@ -1,0 +1,408 @@
+# DolphinLitePark -> new-api Model Metadata SSOT Overlay
+#
+# Companion to `scripts/dolphin-migration/canonical_models.yaml`.
+# Every model in `canonical_models.yaml` must resolve to complete metadata
+# through: upstream exact match -> upstream_aliases -> custom_models.
+# All icon strings are validated against `web/node_modules/@lobehub/icons/es/toc.json`
+# and `web/src/lib/lobe-icon.tsx#CUSTOM_ICONS` (`Wan`, `SGLang`, `Sub2API`).
+
+schema_version: 1
+
+# Unified canonical brand vendors (clean Model Square sidebar grouping).
+vendors:
+  OpenAI:
+    icon: OpenAI
+    description: OpenAI 通用大模型与多模态图像模型
+  Anthropic:
+    icon: Claude.Color
+    description: Anthropic Claude 系列大语言模型
+  Google:
+    icon: Gemini.Color
+    description: Google Gemini 系列多模态与图像模型
+  Alibaba:
+    icon: Qwen.Color
+    description: 阿里云通义千问、通义万相与语音/向量模型
+  Volcengine:
+    icon: Volcengine.Color
+    description: 字节跳动火山方舟豆包、Seedance 视频与 Seedream 图像模型
+  MiniMax:
+    icon: Minimax.Color
+    description: MiniMax 文本与海螺视频/图像生成模型
+  DeepSeek:
+    icon: DeepSeek.Color
+    description: DeepSeek 深度求索大语言模型
+  Zhipu:
+    icon: Zhipu.Color
+    description: 智谱 GLM 系列大语言模型
+  Moonshot:
+    icon: Kimi.Color
+    description: 月之暗面 Kimi 系列大语言模型
+  Xiaomi:
+    icon: XiaomiMiMo
+    description: 小米 MiMo 系列大语言模型
+  Black Forest Labs:
+    icon: Flux
+    description: Black Forest Labs FLUX 图像生成模型
+  Tripo:
+    icon: Tripo.Color
+    description: Tripo 3D 模型生成服务
+  Lightricks:
+    icon: Lightricks
+    description: Lightricks LTX 视频生成模型
+  IndexTTS:
+    icon: BilibiliIndex
+    description: Bilibili IndexTTS 语音合成模型
+  OpenSource:
+    icon: HuggingFace.Color
+    description: 开源社区文档解析、语音合成与视频增强模型
+
+# Map fragmented upstream vendor names onto the unified canonical vendors above.
+vendor_aliases:
+  Alibaba (China): Alibaba
+  Alibaba Token Plan: Alibaba
+  Volcengine Ark: Volcengine
+  Volcengine Ark Coding Plan: Volcengine
+  MiniMax (minimax.io): MiniMax
+  Moonshot AI: Moonshot
+  Z.AI: Zhipu
+
+# 15 canonical models that exist upstream under a different naming convention
+# (dot vs hyphen, -preview/-preview-edit suffix, or casing).
+upstream_aliases:
+  claude-fable-5.1:
+    upstream: claude-fable-5-1
+  claude-fable-5.2:
+    upstream: claude-fable-5-2
+  claude-haiku-4.5:
+    upstream: claude-haiku-4-5
+  claude-haiku-5.5:
+    upstream: claude-haiku-5-5
+  claude-opus-4.5:
+    upstream: claude-opus-4-5
+  claude-opus-4.6:
+    upstream: claude-opus-4-6
+  claude-opus-4.7:
+    upstream: claude-opus-4-7
+  claude-opus-4.8:
+    upstream: claude-opus-4-8
+  claude-opus-5.5:
+    upstream: claude-opus-5-5
+  claude-sonnet-4.6:
+    upstream: claude-sonnet-4-6
+  claude-sonnet-5.5:
+    upstream: claude-sonnet-5-5
+  gemini-3-pro-image-preview:
+    upstream: gemini-3-pro-image
+  gemini-3-pro-image-preview-edit:
+    upstream: gemini-3-pro-image
+    description: Gemini 3 Pro 图像编辑预览版，支持多图参考与精细指令编辑
+    tags: 图像编辑,多模态
+  gemini-3.1-flash-image-preview:
+    upstream: gemini-3.1-flash-image
+  minimax-m4:
+    upstream: MiniMax-M4
+
+# Optional per-model field overrides applied on top of upstream-matched models.
+model_overrides:
+  MiniMax-H3:
+    icon: Hailuo.Color
+  MiniMax-H3-Max:
+    icon: Hailuo.Color
+  doubao-seed-2.1-lite:
+    icon: Doubao.Color
+  doubao-seed-2.1-pro:
+    icon: Doubao.Color
+  doubao-seed-evolving:
+    icon: Doubao.Color
+  happyhorse-1.1-i2v:
+    icon: Wan
+  happyhorse-1.1-r2v:
+    icon: Wan
+  happyhorse-1.1-t2v:
+    icon: Wan
+
+# 54 canonical models absent from upstream basellm/llm-metadata.
+custom_models:
+  # --- Video (22) ---
+  wan3.0-video:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里通义万相 3.0 视频生成模型，支持文生视频、图生视频与音画同步，最高 1080P
+    tags: 视频生成,文生视频,图生视频,音画同步
+  wan2.7-i2v:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里通义万相 2.7 图生视频模型，支持首尾帧控制与高保真动态画面生成
+    tags: 视频生成,图生视频,多模态
+  wan2.7-r2v:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里通义万相 2.7 参考生视频模型，支持多主体参考与一致性视频生成
+    tags: 视频生成,参考生视频,多模态
+  wan2.7-videoedit:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里通义万相 2.7 视频编辑模型，支持指令驱动的视频内容修改与重绘
+    tags: 视频编辑,多模态
+  happywan:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里万相通用视频生成模型，兼顾生成质量与推理速度
+    tags: 视频生成,多模态
+  happywan-prime:
+    vendor: Alibaba
+    icon: Wan
+    description: 阿里万相旗舰视频生成模型，支持输入视频参考与复杂运镜表现
+    tags: 视频生成,视频参考,多模态
+  happyhorse-1.0-t2v:
+    vendor: Alibaba
+    icon: Wan
+    description: HappyHorse 1.0 文生视频模型，面向提示词驱动的高质量视频生成
+    tags: 视频生成,文生视频
+  happyhorse-1.0-i2v:
+    vendor: Alibaba
+    icon: Wan
+    description: HappyHorse 1.0 图生视频模型，支持图像输入与流畅动态延展
+    tags: 视频生成,图生视频
+  happyhorse-1.0-r2v:
+    vendor: Alibaba
+    icon: Wan
+    description: HappyHorse 1.0 参考生视频模型，支持参考图角色与场景一致性控制
+    tags: 视频生成,参考生视频
+  happyhorse-1.0-video-edit:
+    vendor: Alibaba
+    icon: Wan
+    description: HappyHorse 1.0 视频编辑模型，面向视频局部编辑与风格转换
+    tags: 视频编辑,多模态
+  doubao-seedance-1.0-pro:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 1.0 Pro 视频生成模型，支持最高 1080P 高清文/图生视频
+    tags: 视频生成,文生视频,图生视频
+  doubao-seedance-1.0-pro-fast:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 1.0 Pro Fast 极速版视频生成模型，高性价比快速出片
+    tags: 视频生成,极速,图生视频
+  doubao-seedance-2.0:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 2.0 旗舰视频生成模型，支持音频同步与多模态参考，最高 4K
+    tags: 视频生成,音画同步,多模态,4K
+  doubao-seedance-2.0-fast:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 2.0 Fast 轻量极速视频生成模型，低延迟高吞吐
+    tags: 视频生成,极速,音画同步
+  doubao-seedance-2.0-mini:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 2.0 Mini 经济版视频生成模型，适合批量短视频生成
+    tags: 视频生成,经济,短视频
+  doubao-seedance-2.5:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 2.5 新一代视频生成模型，增强物理真实感与复杂动作连贯性
+    tags: 视频生成,音画同步,多模态
+  doubao-seedance-2.5-flash:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedance 2.5 Flash 高速视频生成模型，兼顾速度与视觉表现力
+    tags: 视频生成,极速,多模态
+  MiniMax-H3-Highspeed:
+    vendor: MiniMax
+    icon: Hailuo.Color
+    description: MiniMax 海螺 H3 极速版视频生成模型，更快响应与稳定画质输出
+    tags: 视频生成,极速,多模态
+  MiniMax-H3-Lite:
+    vendor: MiniMax
+    icon: Hailuo.Color
+    description: MiniMax 海螺 H3 轻量版视频生成模型，低成本日常视频创作
+    tags: 视频生成,轻量,多模态
+  ltx-2.3:
+    vendor: Lightricks
+    icon: Lightricks
+    description: Lightricks LTX 2.3 开源视频生成模型，支持高帧率文生视频与图生视频
+    tags: 视频生成,开源权重,多模态
+  flashvsr:
+    vendor: OpenSource
+    icon: HuggingFace.Color
+    description: FlashVSR 实时视频超分辨率增强模型，提升视频清晰度与细节表现
+    tags: 视频超分,视频增强,开源权重
+  latentsync-1.6:
+    vendor: OpenSource
+    icon: ByteDance.Color
+    description: LatentSync 1.6 音频驱动口型同步视频模型，实现自然精准的唇形对齐
+    tags: 口型同步,视频生成,开源权重
+
+  # --- Image (16) ---
+  doubao-seedream-4.0:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 4.0 图像生成与编辑模型，支持高分辨率文生图与图生图
+    tags: 图像生成,图像编辑,多模态
+  doubao-seedream-4.5:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 4.5 图像生成模型，强化排版文字渲染与细节质感
+    tags: 图像生成,图像编辑,多模态
+  doubao-seedream-5.0:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 5.0 图像生成与编辑模型，支持复杂语义理解与多图融合
+    tags: 图像生成,图像编辑,多模态
+  doubao-seedream-5.0-flash:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 5.0 Flash 极速图像生成模型，适合高频交互生图
+    tags: 图像生成,极速,多模态
+  doubao-seedream-5.0-pro:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 5.0 Pro 专业图像生成模型，支持分层输出与高保真商业设计
+    tags: 图像生成,专业设计,多模态
+  doubao-seedream-5.5:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seedream 5.5 旗舰图像生成与编辑模型，支持 4K 输出与精细图文控制
+    tags: 图像生成,图像编辑,4K,多模态
+  gpt-image-2.5-flare:
+    vendor: OpenAI
+    icon: OpenAI
+    description: OpenAI GPT Image 2.5 Flare 高速图像生成与编辑模型，兼顾响应速度与画质
+    tags: 图像生成,图像编辑,极速
+  gpt-image-2.5-sunburst:
+    vendor: OpenAI
+    icon: OpenAI
+    description: OpenAI GPT Image 2.5 Sunburst 高质量图像生成与编辑模型，擅长复杂场景构图
+    tags: 图像生成,图像编辑,高保真
+  gpt-image-2.6-flare:
+    vendor: OpenAI
+    icon: OpenAI
+    description: OpenAI GPT Image 2.6 Flare 新一代快速图像生成模型，优化指令遵循与出图效率
+    tags: 图像生成,图像编辑,极速
+  gpt-image-2.6-sunburst:
+    vendor: OpenAI
+    icon: OpenAI
+    description: OpenAI GPT Image 2.6 Sunburst 旗舰图像生成模型，高保真视觉细节与精准文字排版
+    tags: 图像生成,图像编辑,高保真
+  gemini-nano-banana-2.1:
+    vendor: Google
+    icon: Gemini.Color
+    description: Google Nano Banana 2.1 轻量多模态图像生成与编辑模型，低延迟高效出图
+    tags: 图像生成,图像编辑,多模态
+  gemini-nano-banana-3:
+    vendor: Google
+    icon: Gemini.Color
+    description: Google Nano Banana 3 原生多模态图像生成与编辑模型，支持精准指令理解与高保真生成
+    tags: 图像生成,图像编辑,多模态
+  minimax-h3-image:
+    vendor: MiniMax
+    icon: Minimax.Color
+    description: MiniMax H3 图像生成模型，支持高审美文生图与人物/风格一致性控制
+    tags: 图像生成,多模态
+  minimax-h3-image-highspeed:
+    vendor: MiniMax
+    icon: Minimax.Color
+    description: MiniMax H3 极速版图像生成模型，低延迟批量出图
+    tags: 图像生成,极速,多模态
+  qwen-image-edit-plus:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen Image Edit Plus 图像编辑模型，支持中英文精准文字编辑与局部修改
+    tags: 图像编辑,多模态
+  flux3:
+    vendor: Black Forest Labs
+    icon: Flux
+    description: FLUX 3 图像生成模型，具备卓越的写实光影、构图与提示词遵循能力
+    tags: 图像生成,高保真
+
+  # --- Audio TTS (6) ---
+  cosyvoice-v3.5-flash:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 阿里云 CosyVoice v3.5 Flash 超低延迟语音合成模型，支持多语种与情感表达
+    tags: 语音合成,TTS,极速
+  qwen-audio-3.1-tts-plus:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen Audio 3.1 TTS Plus 高自然度语音合成模型，支持多音色与细腻韵律
+    tags: 语音合成,TTS,多语种
+  qwen3-tts-flash:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen3 TTS Flash 实时语音合成模型，适用于流式交互与播报场景
+    tags: 语音合成,TTS,极速
+  indextts:
+    vendor: IndexTTS
+    icon: BilibiliIndex
+    description: IndexTTS 高拟真语音合成模型，支持零样本音色克隆与中文韵律优化
+    tags: 语音合成,TTS,开源权重
+  indextts-2.5:
+    vendor: IndexTTS
+    icon: BilibiliIndex
+    description: IndexTTS 2.5 新一代语音合成模型，增强情感控制与跨语种音色还原
+    tags: 语音合成,TTS,开源权重
+  voxcpm2:
+    vendor: OpenSource
+    icon: HuggingFace.Color
+    description: VoxCPM 2 开源语音合成模型，支持自然对话韵律与零样本声音克隆
+    tags: 语音合成,TTS,开源权重
+
+  # --- Text / OCR (5) ---
+  doubao-seed-2.0-lite:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seed 2.0 Lite 轻量大语言模型，高性价比低延迟通用对话与工具调用
+    tags: 文本,推理,工具,极速
+  doubao-seed-2.0-pro:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seed 2.0 Pro 旗舰大语言模型，面向复杂推理、代码与多模态理解
+    tags: 文本,推理,工具,多模态
+  doubao-seed-2.1-turbo:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包 Seed 2.1 Turbo 高速大语言模型，平衡智能度与响应速度
+    tags: 文本,推理,工具,极速
+  doubao-seed-character:
+    vendor: Volcengine
+    icon: Doubao.Color
+    description: 火山方舟豆包角色扮演专用模型，优化人设一致性、情绪表达与长对话体验
+    tags: 文本,角色扮演,对话
+  qwen3.5-ocr:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen3.5 OCR 专用视觉识别模型，高精度提取复杂文档、表格与公式文本
+    tags: OCR,文档识别,多模态
+
+  # --- Embedding (2) ---
+  text-embedding-v3:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 阿里云通用文本向量模型 v3，支持多语种语义检索、聚类与 RAG 应用
+    tags: 向量,Embedding,检索
+  text-embedding-v4:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 阿里云新一代通用文本向量模型 v4，提供更高精度的语义表征与多维度输出
+    tags: 向量,Embedding,检索
+
+  # --- 3D (2) ---
+  tripo-h3.1:
+    vendor: Tripo
+    icon: Tripo.Color
+    description: Tripo H3.1 高精度 3D 生成模型，支持文生 3D 与图生 3D 及 PBR 材质贴图
+    tags: 3D生成,文生3D,图生3D
+  tripo-p1.0:
+    vendor: Tripo
+    icon: Tripo.Color
+    description: Tripo P1.0 极速 3D 资产生成模型，面向快速原型与批量 3D 建模场景
+    tags: 3D生成,极速,多模态
+
+  # --- Document (1) ---
+  mineru-html:
+    vendor: OpenSource
+    icon: HuggingFace.Color
+    description: MinerU HTML 文档解析模型，将复杂网页与排版文档结构化提取为干净 Markdown/JSON
+    tags: 文档解析,HTML,开源权重

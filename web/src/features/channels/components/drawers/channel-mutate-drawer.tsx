@@ -159,6 +159,8 @@ import {
   FIELD_PLACEHOLDERS,
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
+  ROUTING_LIMITS,
+  isManualRoutingValue,
 } from '../../constants'
 import { useChannelKeyDisclosure } from '../../hooks/use-channel-key-disclosure'
 import {
@@ -174,6 +176,7 @@ import {
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
+  channelFormForEdit,
   channelsQueryKeys,
   channelGroupOptions,
   channelModelOptions,
@@ -581,9 +584,11 @@ export function ChannelMutateDrawer({
     }
     previousProviderPicker.current = showProviderPicker
   }, [open, showProviderPicker])
-  const loadedForm = useRef<{ channelId: number; snapshot: string } | null>(
-    null
-  )
+  const loadedForm = useRef<{
+    channelId: number
+    snapshot: string
+    routing: Pick<ChannelFormValues, 'priority' | 'weight'>
+  } | null>(null)
 
   const { data: defaultBaseURLs } = useQuery({
     queryKey: channelsQueryKeys.defaultBaseURLs(),
@@ -638,7 +643,14 @@ export function ChannelMutateDrawer({
 
   // Form setup
   const form = useForm<ChannelFormValues>({
-    resolver: zodResolver(channelFormSchema),
+    resolver: (values, context, options) => {
+      const loaded = loadedForm.current
+      const schema =
+        isEditing && loaded && loaded.channelId === channelId
+          ? channelFormForEdit(loaded.routing)
+          : channelFormSchema
+      return zodResolver(schema)(values, context, options)
+    },
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
 
@@ -1201,6 +1213,7 @@ export function ChannelMutateDrawer({
       loadedForm.current = {
         channelId: channelData.data.id,
         snapshot: JSON.stringify(form.getValues()),
+        routing: { priority: defaults.priority, weight: defaults.weight },
       }
       setProviderTarget(
         defaults.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -2525,13 +2538,26 @@ export function ChannelMutateDrawer({
               <FormControl>
                 <Input
                   type='number'
+                  step='any'
                   placeholder='0'
                   {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : e.target.valueAsNumber
+                    )
+                  }
                 />
               </FormControl>
               <FormDescription>
-                {t(FIELD_DESCRIPTIONS.PRIORITY)}
+                {t(FIELD_DESCRIPTIONS.PRIORITY)} ·{' '}
+                {t(ROUTING_LIMITS.priority.message)}{' '}
+                {field.value !== undefined &&
+                  !isManualRoutingValue('priority', field.value) &&
+                  field.value === form.formState.defaultValues?.priority &&
+                  t(
+                    'Legacy or sort-generated priority. Leave unchanged to preserve it.'
+                  )}
               </FormDescription>
               <FormMessage />
             </FormItem>
@@ -2547,12 +2573,22 @@ export function ChannelMutateDrawer({
               <FormControl>
                 <Input
                   type='number'
+                  step='any'
                   placeholder='0'
                   {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : e.target.valueAsNumber
+                    )
+                  }
                 />
               </FormControl>
-              <FormDescription>{t(FIELD_DESCRIPTIONS.WEIGHT)}</FormDescription>
+              <FormDescription>
+                {t(ROUTING_LIMITS.weight.message)}{' '}
+                {field.value === 0 &&
+                  t('Channels with zero weight can still receive requests.')}
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}

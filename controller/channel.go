@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -404,22 +405,25 @@ func FixChannelsAbilities(c *gin.Context) {
 	})
 }
 
-// Legacy clients use GET. The console sends free text in a JSON body only,
-// keeping pagination and structured filters compatible with both methods.
+// Both methods accept structured filters. Free text belongs in the POST
+// body only, never in a URL that can be retained by browsers and proxies.
 func channelSearchKeyword(c *gin.Context) (string, bool) {
 	c.Header("Cache-Control", "private, no-store")
-	if c.Request.Method == http.MethodGet {
-		return c.Query("keyword"), true
-	}
-	if c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+	if c.Request.Method == http.MethodPost && c.GetHeader("Sec-Fetch-Site") == "cross-site" {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid request"))
 		return "", false
+	}
+	if _, valid := middleware.ChannelSearchQuery(c.Request.URL.RawQuery); !valid {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	if c.Request.Method == http.MethodGet {
+		return "", true
 	}
 	var body struct {
 		Keyword string `json:"keyword"`
 	}
-	query := c.Request.URL.Query()
-	if c.ContentType() != gin.MIMEJSON || query.Has("keyword") || query.Has("filter") ||
+	if c.ContentType() != gin.MIMEJSON ||
 		common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &body) != nil ||
 		strings.TrimSpace(body.Keyword) == "" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request"))
@@ -642,12 +646,30 @@ func normalizePluginConfig(channel *model.Channel, plugin *jsplugin.LoadedPlugin
 	return nil
 }
 
+func channelInputError(err error) error {
+	var field *json.UnmarshalTypeError
+	if errors.As(err, &field) {
+		switch field.Field {
+		case "channel.priority", "priority":
+			return common.NewMessage(model.PriorityRangeMessage)
+		case "channel.weight", "weight":
+			return common.NewMessage(model.WeightRangeMessage)
+		}
+	}
+	return common.NewMessage("Invalid parameters")
+}
+
 // validateChannel 通用的渠道校验函数
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
 	}
 
+	if isAdd {
+		if err := model.ValidateChannelRouting(channel.Priority, channel.Weight, nil); err != nil {
+			return err
+		}
+	}
 	// 校验 channel settings
 	if err := channel.ValidateSettings(); err != nil {
 		return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": err.Error()})
@@ -882,9 +904,9 @@ func getVertexArrayKeys(keys string) ([]string, []int, error) {
 
 func AddChannel(c *gin.Context) {
 	addChannelRequest := AddChannelRequest{}
-	err := c.ShouldBindJSON(&addChannelRequest)
+	err := common.DecodeJsonBody(c.Request.Body, &addChannelRequest)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 
@@ -1164,9 +1186,9 @@ func EnableTagChannels(c *gin.Context) {
 
 func EditTagChannels(c *gin.Context) {
 	channelTag := ChannelTag{}
-	err := c.ShouldBindJSON(&channelTag)
+	err := common.DecodeJsonBody(c.Request.Body, &channelTag)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 	if channelTag.Tag == "" {
@@ -1196,7 +1218,16 @@ func EditTagChannels(c *gin.Context) {
 	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
-		common.ApiError(c, err)
+		var message *common.Message
+		if errors.As(err, &message) {
+			common.ApiError(c, message)
+			return
+		}
+		common.SysError(common.LogText("failed to edit channels by tag: %T", err))
+		common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Failed to update channel"))
+		recordManageAudit(c, "channel.tag_edit", map[string]any{
+			"tag": channelTag.Tag, "success": false,
+		})
 		return
 	}
 	model.InitChannelCache()
@@ -1272,7 +1303,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	if err := common.Unmarshal(rawBody, &channel); err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 	var requestData map[string]any
@@ -1919,6 +1950,10 @@ func CopyChannel(c *gin.Context) {
 		return
 	}
 
+	if err := model.ValidateChannelRouting(origin.Priority, origin.Weight, nil); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
 	clone.Id = 0     // let DB auto-generate

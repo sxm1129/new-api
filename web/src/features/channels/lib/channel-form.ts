@@ -26,6 +26,8 @@ import {
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_STATUS,
+  ROUTING_LIMITS,
+  isManualRoutingValue,
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
@@ -229,7 +231,7 @@ function addRequiredIssue(
   })
 }
 
-export const channelFormSchema = z
+const channelFormBase = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
@@ -464,7 +466,25 @@ export const channelFormSchema = z
     }
   })
 
-export type ChannelFormValues = z.infer<typeof channelFormSchema>
+export type ChannelFormValues = z.infer<typeof channelFormBase>
+type RoutingDefaults = Pick<ChannelFormValues, 'weight' | 'priority'>
+
+export function channelFormForEdit(original?: RoutingDefaults) {
+  return channelFormBase.superRefine((data, ctx) => {
+    for (const field of ['priority', 'weight'] as const) {
+      const value = data[field]
+      if (
+        value !== undefined &&
+        value !== original?.[field] &&
+        !isManualRoutingValue(field, value)
+      ) {
+        addRequiredIssue(ctx, field, ROUTING_LIMITS[field].message)
+      }
+    }
+  })
+}
+
+export const channelFormSchema = channelFormForEdit()
 
 // ============================================================================
 // Default Form Values
@@ -682,8 +702,8 @@ export function transformChannelToFormDefaults(
     models: channel.models || '',
     group: parseGroups(channel.group || 'default'),
     model_mapping: channel.model_mapping || '',
-    priority: channel.priority || 0,
-    weight: channel.weight || 0,
+    priority: channel.priority ?? undefined,
+    weight: channel.weight ?? undefined,
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
     status: channel.status,
@@ -1015,8 +1035,8 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     models: formData.models,
     group: formatGroups(formData.group),
     model_mapping: formData.model_mapping || null,
-    priority: formData.priority || null,
-    weight: formData.weight || null,
+    ...(formData.priority === undefined ? {} : { priority: formData.priority }),
+    ...(formData.weight === undefined ? {} : { weight: formData.weight }),
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status: formData.status,
@@ -1063,8 +1083,8 @@ export function transformFormDataToUpdatePayload(
     models: formData.models,
     group: formatGroups(formData.group),
     model_mapping: formData.model_mapping || null,
-    priority: formData.priority ?? 0,
-    weight: formData.weight ?? 0,
+    ...(formData.priority === undefined ? {} : { priority: formData.priority }),
+    ...(formData.weight === undefined ? {} : { weight: formData.weight }),
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status_code_mapping: formData.status_code_mapping || null,

@@ -7,9 +7,11 @@
     <script>
       if (/^\/(channels|console\/channel)\/*$/.test(location.pathname)) {
         const url = new URL(location.href)
-        if (url.searchParams.has('filter') || url.searchParams.has('keyword')) {
-          url.searchParams.delete('filter')
-          url.searchParams.delete('keyword')
+        // Snapshot the keys before deleting so adjacent entries aren't skipped.
+        for (const key of [...url.searchParams.keys()]) {
+          if (/^(filter|keyword)$/iu.test(key)) url.searchParams.delete(key)
+        }
+        if (url.href !== location.href) {
           history.replaceState(history.state, '', url)
         }
       }

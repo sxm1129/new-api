@@ -156,14 +156,14 @@ function enqueueFieldWrite(
   return request
 }
 
-export function createChannelFieldEditor(
-  initial: number,
+export function createChannelFieldEditor<T extends number | null>(
+  initial: T,
   save: (value: number) => Promise<boolean>,
-  display: (value: number) => void,
+  display: (value: T | number) => void,
   timers: ChannelFieldUpdateTimers = browserTimers,
   write: FieldWriter = enqueueFieldWrite.bind(null, new Map(), 'field')
 ) {
-  let confirmed = initial
+  let confirmed: T | number = initial
   let revision = 0
   let pending: number | undefined
   let committed = 0
@@ -191,7 +191,7 @@ export function createChannelFieldEditor(
       scheduler.schedule(value)
     },
     flush: scheduler.flush,
-    sync(value: number) {
+    sync(value: T | number) {
       // A preceding editor may have saved since this row mounted. Keep the
       // fresh rollback value without replacing the user's pending edit.
       confirmed = value

@@ -129,8 +129,101 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 					}
 				})
 			}
+			t.Run("edit by tag", testEditChannelByTag)
 		})
 	}
+}
+
+// Exercise the same tagged channels through both in-place edits and route rebuilds.
+func testEditChannelByTag(t *testing.T) {
+	tag, destination := "source", "destination"
+	weight, priority := uint(100), int64(12)
+	channels := []Channel{
+		{Name: "active", Tag: &tag, Status: common.ChannelStatusEnabled},
+		{Name: "inactive", Tag: &tag, Status: common.ChannelStatusManuallyDisabled},
+		{Name: "other", Tag: &destination, Status: common.ChannelStatusEnabled},
+	}
+	for i := range channels {
+		ch := &channels[i]
+		ch.Group, ch.Models, ch.Weight, ch.Priority = "a,b", "one", &weight, &priority
+		require.NoError(t, DB.Create(ch).Error)
+		require.NoError(t, ch.AddAbilities(DB))
+	}
+	// A pre-existing route override must survive a rename into its tag.
+	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channels[2].Id).Update("enabled", false).Error)
+	checkRoutes := func(t *testing.T, idx int, wantTag, model string, wantWeight uint, wantPriority int64, enabled bool) {
+		t.Helper()
+		var stored Channel
+		require.NoError(t, DB.First(&stored, channels[idx].Id).Error)
+		assert.Equal(t, &wantTag, stored.Tag)
+		assert.Equal(t, model, stored.Models)
+		assert.Equal(t, &wantWeight, stored.Weight)
+		assert.Equal(t, &wantPriority, stored.Priority)
+		var routes []Ability
+		require.NoError(t, DB.Where("channel_id = ?", stored.Id).Find(&routes).Error)
+		require.Len(t, routes, 2)
+		assert.ElementsMatch(t, []string{"a", "b"}, []string{routes[0].Group, routes[1].Group})
+		for _, route := range routes {
+			assert.Equal(t, &wantTag, route.Tag)
+			assert.Equal(t, model, route.Model)
+			assert.Equal(t, wantWeight, route.Weight)
+			assert.Equal(t, &wantPriority, route.Priority)
+			assert.Equal(t, enabled, route.Enabled)
+		}
+	}
+
+	revision := channelsRevision(t)
+	t.Run("failed weight update", func(t *testing.T) {
+		fail := errors.New("ability update failed")
+		require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("fail_tag_update", func(tx *gorm.DB) {
+			if tx.Statement.Schema.Name == "Ability" {
+				tx.AddError(fail)
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove("fail_tag_update")) })
+		err := EditChannelByTag(tag, nil, nil, nil, nil, nil, new(uint(44)), nil, nil)
+		assert.ErrorIs(t, err, fail)
+		assert.Equal(t, revision, channelsRevision(t))
+		for i := range 2 {
+			checkRoutes(t, i, tag, "one", weight, priority, i == 0)
+		}
+	})
+
+	require.NoError(t, EditChannelByTag(tag, nil, nil, nil, nil, nil, new(uint(0)), nil, nil))
+	assert.Greater(t, channelsRevision(t), revision)
+	for i := range 2 {
+		checkRoutes(t, i, tag, "one", 0, priority, i == 0)
+	}
+	revision = channelsRevision(t)
+	t.Run("failed second rebuild", func(t *testing.T) {
+		fail := errors.New("ability insert failed")
+		inserts := 0
+		require.NoError(t, DB.Callback().Create().Before("gorm:create").Register("fail_tag_rebuild", func(tx *gorm.DB) {
+			if tx.Statement.Schema.Name == "Ability" {
+				inserts++
+				if inserts == 2 {
+					tx.AddError(fail)
+				}
+			}
+		}))
+		t.Cleanup(func() { require.NoError(t, DB.Callback().Create().Remove("fail_tag_rebuild")) })
+		err := EditChannelByTag(tag, &destination, nil, new("two"), nil, new(int64(0)), nil, nil, nil)
+		assert.ErrorIs(t, err, fail)
+		assert.Equal(t, revision, channelsRevision(t))
+		for i := range 2 {
+			checkRoutes(t, i, tag, "one", 0, priority, i == 0)
+		}
+	})
+	require.NoError(t, EditChannelByTag(tag, &destination, nil, new("two"), nil, new(int64(0)), nil, nil, nil))
+	assert.Greater(t, channelsRevision(t), revision)
+	for i := range 2 {
+		checkRoutes(t, i, destination, "two", 0, 0, i == 0)
+	}
+	checkRoutes(t, 2, destination, "one", weight, priority, false)
+
+	revision = channelsRevision(t)
+	require.NoError(t, EditChannelByTag(tag, nil, nil, nil, nil, nil, new(uint(55)), nil, nil))
+	assert.Equal(t, revision, channelsRevision(t), "the source tag no longer has any members")
 }
 
 // channelsRevision is the id of the newest channels sync task, 0 without one.

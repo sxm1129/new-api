@@ -38,7 +38,7 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
-import { CHANNEL_PRIORITY_GUIDE_KEYS } from '../constants'
+import { CHANNEL_PRIORITY_GUIDE_KEYS, isManualRoutingValue } from '../constants'
 import type { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
 import type { ChannelSortBy } from '../types'
 import { ChannelPriorityContext } from './channel-priority-context'
@@ -241,6 +241,9 @@ export function ChannelPriorityStatus(props: {
       priority: formatNumber(value, locale),
       count: hover.preview.changes.length,
     })
+    if (!isManualRoutingValue('priority', value)) {
+      message += ` · ${t('Legacy or sort-generated priority. Leave unchanged to preserve it.')}`
+    }
     if (hidden) {
       message += ` · ${t('{{count}} outside this view', { count: hidden })}`
     }

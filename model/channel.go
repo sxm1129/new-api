@@ -159,13 +159,6 @@ func NormalizeChannelGroupFilter(group string) string {
 	return group
 }
 
-func channelGroupFilterCondition() string {
-	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		return `CONCAT(',', ` + commonGroupCol + `, ',') LIKE ? ESCAPE '!'`
-	}
-	return `(',' || ` + commonGroupCol + ` || ',') LIKE ? ESCAPE '!'`
-}
-
 func channelGroupFilterPattern(group string) string {
 	group = strings.NewReplacer(
 		"!", "!!",
@@ -180,7 +173,12 @@ func ApplyChannelGroupFilter(query *gorm.DB, group string) *gorm.DB {
 	if group == "" {
 		return query
 	}
-	return query.Where(channelGroupFilterCondition(), channelGroupFilterPattern(group))
+	// Let the active GORM dialect quote the reserved column name.
+	condition := `(',' || ? || ',') LIKE ? ESCAPE '!'`
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		condition = `CONCAT(',', ?, ',') LIKE ? ESCAPE '!'`
+	}
+	return query.Where(condition, clause.Column{Name: "group"}, channelGroupFilterPattern(group))
 }
 
 // Value implements driver.Valuer interface
@@ -551,6 +549,11 @@ func BatchInsertChannels(channels []Channel) error {
 	if len(channels) == 0 {
 		return nil
 	}
+	for i := range channels {
+		if err := ValidateChannelRouting(channels[i].Priority, channels[i].Weight, nil); err != nil {
+			return err
+		}
+	}
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return tx.Error
@@ -662,14 +665,14 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
-	var err error
-	err = DB.Create(channel).Error
-	if err != nil {
+	if err := ValidateChannelRouting(channel.Priority, channel.Weight, nil); err != nil {
+		return err
+	}
+	if err := DB.Create(channel).Error; err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	err = channel.AddAbilities(nil)
-	return err
+	return channel.AddAbilities(nil)
 }
 
 // ReplaceKeys carries the status of retained credentials across append,
@@ -730,7 +733,18 @@ func (channel *Channel) UpdateWithKeys(edit func(*Channel) error) error {
 
 // Routing fields, credential changes and the derived abilities commit together.
 func (channel *Channel) updateRouting(tx *gorm.DB, stored *Channel) error {
-	if err := tx.Model(channel).Omit("key", "channel_info", "status", "other_info").Updates(channel).Error; err != nil {
+	if err := ValidateChannelRouting(channel.Priority, channel.Weight, stored); err != nil {
+		return err
+	}
+	// Leave unchanged values out of the write without mutating the request.
+	omit := []string{"key", "channel_info", "status", "other_info"}
+	if equalPriority(channel.Priority, stored.Priority) {
+		omit = append(omit, "priority")
+	}
+	if channel.Weight != nil && stored.Weight != nil && *channel.Weight == *stored.Weight {
+		omit = append(omit, "weight")
+	}
+	if err := tx.Model(channel).Omit(omit...).Updates(channel).Error; err != nil {
 		return err
 	}
 	*stored = Channel{}
@@ -1255,60 +1269,92 @@ func setChannelStatusByTag(tag string, status int) error {
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
-	updateData := Channel{}
-	shouldReCreateAbilities := false
-	updatedTag := tag
-	// 如果 newTag 不为空且不等于 tag，则更新 tag
+	update := Channel{
+		ModelMapping: modelMapping, Priority: priority, Weight: weight,
+		ParamOverride: paramOverride, HeaderOverride: headerOverride,
+	}
+	// A map preserves an explicit zero weight on Ability (a non-pointer field).
+	routeChanges := make(map[string]any)
 	if newTag != nil && *newTag != tag {
-		updateData.Tag = newTag
-		updatedTag = *newTag
-	}
-	if modelMapping != nil {
-		updateData.ModelMapping = modelMapping
-	}
-	if models != nil && *models != "" {
-		shouldReCreateAbilities = true
-		updateData.Models = *models
-	}
-	if group != nil && *group != "" {
-		shouldReCreateAbilities = true
-		updateData.Group = *group
-	}
-	if priority != nil {
-		updateData.Priority = priority
+		update.Tag = newTag
+		routeChanges["tag"] = *newTag
 	}
 	if weight != nil {
-		updateData.Weight = weight
+		routeChanges["weight"] = *weight
 	}
-	if paramOverride != nil {
-		updateData.ParamOverride = paramOverride
+	if priority != nil {
+		routeChanges["priority"] = *priority
 	}
-	if headerOverride != nil {
-		updateData.HeaderOverride = headerOverride
+	if models != nil {
+		update.Models = *models
+	}
+	if group != nil {
+		update.Group = *group
+	}
+	rebuild := update.Models != "" || update.Group != ""
+	if !rebuild && len(routeChanges) == 0 && modelMapping == nil && paramOverride == nil && headerOverride == nil {
+		return nil
 	}
 
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
-		if err == nil {
-			for _, channel := range channels {
-				err = channel.UpdateAbilities(nil)
-				if err != nil {
-					common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
+	// Freeze membership before renaming. A destination tag can already own
+	// other channels, and ability tags are not authoritative.
+	var ids []int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var members []Channel
+		if err := lockForUpdate(tx).Select("id", "priority", "weight").Where("tag = ?", tag).Order("id").Find(&members).Error; err != nil {
+			return err
+		}
+		if len(members) == 0 {
+			return ValidateChannelRouting(priority, weight, nil)
+		}
+		ids = make([]int, len(members))
+		for i := range members {
+			if err := ValidateChannelRouting(priority, weight, &members[i]); err != nil {
+				return err
+			}
+			ids[i] = members[i].Id
+		}
+		// An out-of-range input can only be the unchanged value of every member.
+		// Do not propagate it to ability rows on an unrelated tag edit.
+		if ValidateChannelRouting(priority, nil, nil) != nil {
+			update.Priority = nil
+			delete(routeChanges, "priority")
+		}
+		if ValidateChannelRouting(nil, weight, nil) != nil {
+			update.Weight = nil
+			delete(routeChanges, "weight")
+		}
+		for batch := range slices.Chunk(ids, 200) {
+			if err := tx.Model(&Channel{}).Where("id IN ?", batch).Updates(update).Error; err != nil {
+				return err
+			}
+			if !rebuild {
+				if len(routeChanges) == 0 {
+					continue
+				}
+				if err := tx.Model(&Ability{}).Where("channel_id IN ?", batch).Updates(routeChanges).Error; err != nil {
+					return err
+				}
+				continue
+			}
+
+			var channels []Channel
+			if err := tx.Select("id", "status", "models", "group", "tag", "priority", "weight").
+				Where("id IN ?", batch).Order("id").Find(&channels).Error; err != nil {
+				return err
+			}
+			for i := range channels {
+				if err := channels[i].UpdateAbilities(tx); err != nil {
+					return err
 				}
 			}
 		}
-	} else {
-		err := UpdateAbilityByTag(tag, newTag, priority, weight)
-		if err != nil {
-			return err
-		}
+		return nil
+	})
+	if err == nil && len(ids) > 0 {
+		BumpSyncTopic(SyncTopicChannels)
 	}
-	return nil
+	return err
 }
 
 func UpdateChannelUsedQuota(id int, quota int) error {
@@ -1508,50 +1554,6 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 		Limit(limit).
 		Find(&tags).Error
 	return tags, err
-}
-
-func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
-	var tags []*string
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
-	order := "priority desc"
-	if idSort {
-		order = "id desc"
-	}
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	subQuery := baseQuery.
-		Select("tag").
-		Where("tag != ''").
-		Order(order)
-
-	err := DB.Table("(?) as sub", subQuery).
-		Select("DISTINCT tag").
-		Find(&tags).Error
-
-	if err != nil {
-		return nil, err
-	}
-
-	return tags, nil
 }
 
 func (channel *Channel) ValidateSettings() error {

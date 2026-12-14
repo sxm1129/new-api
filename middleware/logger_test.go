@@ -135,3 +135,39 @@ func TestSetUpLoggerOmitsQueryCredentialsTakenOutByHandlers(t *testing.T) {
 		})
 	}
 }
+
+// Gin can redirect trailing slashes before any Gin middleware runs.
+func TestChannelSearchRedirectPrivacy(t *testing.T) {
+	engine := gin.New()
+	for _, route := range []string{"/channels", "/console/channel", "/unrelated"} {
+		engine.GET(route, func(c *gin.Context) { c.Status(http.StatusOK) })
+	}
+	for _, route := range []string{"/api/channel/search", "/api/channel/model-routing"} {
+		engine.GET(route, func(c *gin.Context) { c.Status(http.StatusUnauthorized) })
+		engine.POST(route, func(c *gin.Context) { c.Status(http.StatusUnauthorized) })
+	}
+	handler := ProtectChannelSearchURLs(engine)
+	for _, route := range []string{"/channels/", "/console/channel"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, route+"?%4Beyword=private-marker&filter=x&group=vip&FILTER=y&model=a%2Bb", nil)
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusSeeOther, rec.Code)
+		assert.Equal(t, strings.TrimSuffix(route, "/")+"?group=vip&model=a%2Bb", rec.Header().Get("Location"))
+		assert.Contains(t, rec.Header().Get("Cache-Control"), "no-store")
+		assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"))
+		assert.NotContains(t, rec.Body.String(), "private-marker")
+	}
+	for _, route := range []string{"/api/channel/search/", "/api/channel/model-routing/"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(method, route+"?keyword=private-marker", nil))
+			assert.Equal(t, http.StatusUnauthorized, rec.Code, "must reach authentication without a redirect")
+			assert.Empty(t, rec.Header().Get("Location"))
+		}
+	}
+	for _, target := range []string{"/channels?group=vip", "/unrelated?filter=keep"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+	}
+}

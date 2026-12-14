@@ -747,3 +747,174 @@ func TestChannelStatusReportsRollback(t *testing.T) {
 		reject = false
 	}
 }
+
+func TestChannelTagEditReportsRollbackAndRefreshesCacheOnRetry(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	tag, weight := "bulk", uint(100)
+	require.NoError(t, model.BatchSetChannelTag([]int{ch.Id}, &tag))
+	require.NoError(t, model.EditChannelByTag(tag, nil, nil, nil, nil, nil, &weight, nil, nil))
+	require.NoError(t, model.ReloadChannelCache())
+
+	reject := true
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:tag_failure", func(tx *gorm.DB) {
+		if reject && strings.HasSuffix(tx.Statement.Table, "abilities") {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	for _, want := range []struct {
+		code, weight int
+		success      bool
+	}{
+		{http.StatusServiceUnavailable, 100, false},
+		{http.StatusOK, 0, true},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/tag", strings.NewReader(`{"tag":"bulk","weight":0}`))
+		EditTagChannels(c)
+		require.Equal(t, want.code, rec.Code)
+		var response struct {
+			Success bool `json:"success"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		assert.Equal(t, want.success, response.Success)
+		assert.NotContains(t, rec.Body.String(), gorm.ErrInvalidTransaction.Error())
+		cached, err := model.CacheGetChannel(ch.Id)
+		require.NoError(t, err)
+		assert.Equal(t, want.weight, cached.GetWeight())
+		var event model.AuditLog
+		require.NoError(t, model.LOG_DB.Last(&event).Error)
+		assert.Equal(t, "channel.tag_edit", event.Action)
+		assert.Equal(t, want.success, event.Success)
+		assert.Equal(t, want.code, event.Status)
+		reject = false
+	}
+}
+
+func TestChannelManualRoutingLimits(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	require.NoError(t, model.BatchSetChannelTag([]int{ch.Id}, new("bulk")))
+	for _, tc := range []struct{ field, value string }{
+		{"priority", "-1000"}, {"priority", "1000000"}, {"priority", "2.5"},
+		{"weight", "-1"}, {"weight", "1000000"}, {"weight", "0.5"}, {"weight", "18446744073709551616"},
+	} {
+		for _, route := range []string{"create", "edit", "tag"} {
+			field := fmt.Sprintf(`"%s":%s`, tc.field, tc.value)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Set("id", 1)
+			c.Set("role", common.RoleRootUser)
+			switch route {
+			case "create":
+				c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/", strings.NewReader(`{"mode":"batch","channel":{"type":1,"name":"bad","key":"first\nsecond","models":"chat","group":"default",`+field+`}}`))
+				AddChannel(c)
+			case "edit":
+				c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(fmt.Sprintf(`{"id":%d,"name":"bad",%s}`, ch.Id, field)))
+				UpdateChannel(c)
+			case "tag":
+				c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/tag", strings.NewReader(`{"tag":"bulk","new_tag":"bad",`+field+`}`))
+				EditTagChannels(c)
+			}
+			var result struct {
+				Success bool
+				Message string
+			}
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+			assert.False(t, result.Success, route+" "+field)
+			assert.Contains(t, strings.ToLower(result.Message), tc.field+" must be an integer", route+" "+field)
+		}
+	}
+	var rows []model.Channel
+	require.NoError(t, db.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, ch.Name, rows[0].Name)
+	assert.Equal(t, "bulk", rows[0].GetTag())
+}
+
+func TestChannelManualRoutingLegacyEdits(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	require.NoError(t, db.Model(ch).Updates(map[string]any{"priority": 1000009, "weight": 1000001, "tag": "legacy"}).Error)
+	for _, tc := range []struct {
+		handler            gin.HandlerFunc
+		method, path, body string
+		ok                 bool
+		priority           int64
+		weight             uint
+	}{
+		{UpdateChannel, http.MethodPut, "/", `{"id":%d,"name":"renamed","priority":1000009,"weight":1000001}`, true, 1000009, 1000001},
+		{UpdateChannel, http.MethodPut, "/", `{"id":%d,"priority":null,"weight":null}`, true, 1000009, 1000001},
+		{EditTagChannels, http.MethodPut, "/tag", `{"tag":"legacy","new_tag":"retained","priority":1000009,"weight":1000001}`, true, 1000009, 1000001},
+		{CopyChannel, http.MethodPost, "/copy", "", false, 1000009, 1000001},
+		{UpdateChannel, http.MethodPut, "/", `{"id":%d,"priority":-999,"weight":0}`, true, -999, 0},
+		{EditTagChannels, http.MethodPut, "/tag", `{"tag":"retained","priority":999999,"weight":999999}`, true, 999999, 999999},
+	} {
+		body := tc.body
+		if strings.Contains(body, "%d") {
+			body = fmt.Sprintf(body, ch.Id)
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Params = gin.Params{idParam(ch.Id)}
+		c.Request = httptest.NewRequest(tc.method, "/api/channel"+tc.path, strings.NewReader(body))
+		tc.handler(c)
+		var response struct {
+			Success bool
+			Message string
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		require.Equal(t, tc.ok, response.Success, response.Message)
+		if !tc.ok {
+			assert.Equal(t, model.PriorityRangeMessage, response.Message)
+		}
+		var channels []model.Channel
+		require.NoError(t, db.Find(&channels).Error)
+		require.Len(t, channels, 1)
+		assert.Equal(t, "renamed", channels[0].Name)
+		assert.Equal(t, ch.Key, channels[0].Key)
+		assert.Equal(t, new(tc.priority), channels[0].Priority)
+		assert.Equal(t, new(tc.weight), channels[0].Weight)
+		var ability model.Ability
+		require.NoError(t, db.First(&ability, "channel_id = ?", ch.Id).Error)
+		assert.Equal(t, new(tc.priority), ability.Priority)
+		assert.EqualValues(t, tc.weight, ability.Weight)
+	}
+}
+
+func TestChannelManualUndoUsesAuthenticatedActor(t *testing.T) {
+	_, ch := setupManagedChannel(t)
+	peer := model.Channel{Name: "peer", Key: "test", Type: ch.Type, Models: ch.Models, Group: ch.Group, Status: ch.Status, Priority: new(int64(999999))}
+	require.NoError(t, peer.Insert())
+	order, err := model.GetChannelPriorityOrder()
+	require.NoError(t, err)
+	post := func(actor int, body gin.H, success bool) model.ChannelPriorityOrder {
+		raw, err := common.Marshal(body)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", actor)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/priority/reorder", strings.NewReader(string(raw)))
+		ReorderChannelPriority(c)
+		require.Equal(t, "private, no-store", rec.Header().Get("Cache-Control"))
+		var response struct {
+			Success bool
+			Data    model.ChannelPriorityOrder
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &response))
+		require.Equal(t, success, response.Success)
+		return response.Data
+	}
+	applied := post(7, gin.H{"revision": order.Revision, "id": ch.Id, "target_id": peer.Id, "position": "before"}, true)
+	require.NotEmpty(t, applied.UndoToken)
+	require.Len(t, applied.Changes, 1)
+	change := applied.Changes[0]
+	undo := gin.H{"revision": applied.Revision, "undo_token": applied.UndoToken, "ActorID": 7, "actor_id": 7, "restore": []model.ChannelPriorityChange{{ID: ch.Id, Previous: change.Priority, Priority: change.Previous}}}
+	post(8, undo, false)
+	restored := post(7, undo, true)
+	assert.Equal(t, order.Items, restored.Items)
+	assert.Empty(t, restored.UndoToken)
+	post(7, undo, false)
+}

@@ -1696,3 +1696,205 @@ export function parseTaskResult(){return {};}
 		})
 	}
 }
+
+func TestSyncUpstreamNormalizedMatching(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	for _, name := range []string{"claude-opus-4.6", "minimax-m4", "gemini-3-pro-image-preview", "gemini-3-pro-image-preview-edit", "ambiguous-model", "wildcard.rule"} {
+		require.NoError(t, db.Create(&model.Ability{Model: name, Group: "default", ChannelId: 1, Enabled: true}).Error)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload any
+		if strings.HasSuffix(r.URL.Path, "vendors.json") {
+			payload = []upstreamVendor{
+				{Name: "Anthropic", Icon: "Claude.Color", Status: 1},
+				{Name: "MiniMax", Icon: "Minimax.Color", Status: 1},
+				{Name: "Google", Icon: "Gemini.Color", Status: 1},
+			}
+		} else {
+			payload = []upstreamModel{
+				{ModelName: "claude-opus-4-6", Description: "Claude Opus 4.6", Icon: "Claude.Color", VendorName: "Anthropic", Tags: "推理", Status: 1},
+				{ModelName: "MiniMax-M4", Description: "MiniMax M4", Icon: "Minimax.Color", VendorName: "MiniMax", Tags: "文本", Status: 1},
+				{ModelName: "gemini-3-pro-image", Description: "Gemini 3 Pro Image", Icon: "Gemini.Color", VendorName: "Google", Tags: "图像", Status: 1},
+				{ModelName: "ambiguous.model", Description: "Ambiguous A", Status: 1},
+				{ModelName: "ambiguous_model", Description: "Ambiguous B", Status: 1},
+				{ModelName: "wildcard-rule", Description: "Upstream prefix rule", NameRule: model.NameRulePrefix, Status: 1},
+			}
+		}
+		encoded, err := common.Marshal(payload)
+		require.NoError(t, err)
+		_, _ = w.Write(encoded)
+	}))
+	defer upstream.Close()
+	t.Setenv("SYNC_UPSTREAM_BASE", upstream.URL)
+	t.Setenv("SYNC_HTTP_RETRY", "1")
+
+	var preview struct {
+		Success bool
+		Data    struct {
+			Source     metadataSyncSource
+			Candidates []metadataSyncCandidate
+		}
+	}
+	resp := modelManagementRequest(t, SyncUpstreamPreview, http.MethodGet, "/api/models/sync_upstream/preview?locale=zh", nil, &preview)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.True(t, preview.Success)
+
+	byName := make(map[string]metadataSyncCandidate, len(preview.Data.Candidates))
+	for _, candidate := range preview.Data.Candidates {
+		byName[candidate.ModelName] = candidate
+	}
+
+	// Separator normalization (. -> -)
+	assert.Equal(t, "site", byName["claude-opus-4.6"].Scope)
+	assert.Equal(t, "create", byName["claude-opus-4.6"].Kind)
+	assert.Equal(t, "claude-opus-4-6", byName["claude-opus-4.6"].MatchedUpstreamName)
+	// Upstream exact entry remains catalog scope with empty MatchedUpstreamName
+	assert.Equal(t, "catalog", byName["claude-opus-4-6"].Scope)
+	assert.Empty(t, byName["claude-opus-4-6"].MatchedUpstreamName)
+
+	// Case-insensitive match
+	assert.Equal(t, "site", byName["minimax-m4"].Scope)
+	assert.Equal(t, "create", byName["minimax-m4"].Kind)
+	assert.Equal(t, "MiniMax-M4", byName["minimax-m4"].MatchedUpstreamName)
+
+	// Conservative suffix fallback (-preview / -preview-edit)
+	assert.Equal(t, "create", byName["gemini-3-pro-image-preview"].Kind)
+	assert.Equal(t, "gemini-3-pro-image", byName["gemini-3-pro-image-preview"].MatchedUpstreamName)
+	assert.Equal(t, "create", byName["gemini-3-pro-image-preview-edit"].Kind)
+	assert.Equal(t, "gemini-3-pro-image", byName["gemini-3-pro-image-preview-edit"].MatchedUpstreamName)
+
+	// Ambiguous normalized bucket must NOT match
+	assert.Equal(t, "missing_upstream", byName["ambiguous-model"].Kind)
+	assert.Empty(t, byName["ambiguous-model"].MatchedUpstreamName)
+
+	// Upstream wildcard rules (NameRule != NameRuleExact) must NOT enter normalized index
+	assert.Equal(t, "missing_upstream", byName["wildcard.rule"].Kind)
+	assert.Empty(t, byName["wildcard.rule"].MatchedUpstreamName)
+
+	// Apply normalized selections and verify local model names are persisted
+	applyBody := map[string]any{
+		"locale":         "zh",
+		"source_version": preview.Data.Source.Version,
+		"selections": []model.MetadataSyncSelection{
+			{ModelName: "claude-opus-4.6", RecordVersion: byName["claude-opus-4.6"].RecordVersion, Create: true},
+			{ModelName: "minimax-m4", RecordVersion: byName["minimax-m4"].RecordVersion, Create: true},
+			{ModelName: "gemini-3-pro-image-preview", RecordVersion: byName["gemini-3-pro-image-preview"].RecordVersion, Create: true},
+		},
+	}
+	var applyResult struct {
+		Success bool
+		Data    model.MetadataSyncResult
+	}
+	resp = modelManagementRequest(t, SyncUpstreamModels, http.MethodPost, "/api/models/sync_upstream", applyBody, &applyResult)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.True(t, applyResult.Success)
+	assert.ElementsMatch(t, []string{"claude-opus-4.6", "minimax-m4", "gemini-3-pro-image-preview"}, applyResult.Data.CreatedModels)
+
+	var createdClaude model.Model
+	require.NoError(t, db.Where("model_name = ?", "claude-opus-4.6").First(&createdClaude).Error)
+	assert.Equal(t, "Claude Opus 4.6", createdClaude.Description)
+	assert.Equal(t, "Claude.Color", createdClaude.Icon)
+	assert.Positive(t, createdClaude.VendorID)
+
+	var createdMiniMax model.Model
+	require.NoError(t, db.Where("model_name = ?", "minimax-m4").First(&createdMiniMax).Error)
+	assert.Equal(t, "MiniMax M4", createdMiniMax.Description)
+}
+
+func TestGetUnusedModels(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+
+	vendor := model.Vendor{Name: "Unused Test Vendor", Icon: "OpenAI", Status: 1}
+	require.NoError(t, db.Create(&vendor).Error)
+
+	enabledCh := model.Channel{Name: "Enabled Channel", Type: 1, Status: common.ChannelStatusEnabled, Models: "used-enabled"}
+	disabledCh := model.Channel{Name: "Disabled Channel", Type: 1, Status: common.ChannelStatusManuallyDisabled, Models: "used-disabled"}
+	require.NoError(t, db.Create(&enabledCh).Error)
+	require.NoError(t, db.Create(&disabledCh).Error)
+
+	records := []model.Model{
+		{ModelName: "used-enabled", VendorID: vendor.Id, Status: 1, SyncOfficial: 1, NameRule: model.NameRuleExact},
+		{ModelName: "used-disabled", VendorID: vendor.Id, Status: 1, SyncOfficial: 1, NameRule: model.NameRuleExact},
+		{ModelName: "unused-unlocked", VendorID: vendor.Id, Icon: "OpenAI", Status: 1, SyncOfficial: 1, NameRule: model.NameRuleExact},
+		{ModelName: "unused-locked", VendorID: vendor.Id, Status: 1, SyncOfficial: 0, NameRule: model.NameRuleExact},
+		{ModelName: "unused-prefix-", VendorID: vendor.Id, Status: 1, SyncOfficial: 1, NameRule: model.NameRulePrefix},
+	}
+	for i := range records {
+		require.NoError(t, records[i].Insert())
+	}
+
+	var defaultResp struct {
+		Success bool
+		Data    model.UnusedModelsResult
+	}
+	resp := modelManagementRequest(t, GetUnusedModels, http.MethodGet, "/api/models/unused", nil, &defaultResp)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.True(t, defaultResp.Success)
+	assert.Equal(t, 1, defaultResp.Data.Total)
+	assert.Equal(t, 1, defaultResp.Data.LockedSkipped)
+	assert.Equal(t, 1, defaultResp.Data.RuleSkipped)
+	require.Len(t, defaultResp.Data.Items, 1)
+	assert.Equal(t, "unused-unlocked", defaultResp.Data.Items[0].ModelName)
+	assert.Equal(t, "Unused Test Vendor", defaultResp.Data.Items[0].VendorName)
+
+	var lockedResp struct {
+		Success bool
+		Data    model.UnusedModelsResult
+	}
+	resp = modelManagementRequest(t, GetUnusedModels, http.MethodGet, "/api/models/unused?include_locked=true", nil, &lockedResp)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.True(t, lockedResp.Success)
+	assert.Equal(t, 2, lockedResp.Data.Total)
+	assert.Equal(t, 0, lockedResp.Data.LockedSkipped)
+	assert.Equal(t, 1, lockedResp.Data.RuleSkipped)
+	names := make([]string, 0, len(lockedResp.Data.Items))
+	for _, item := range lockedResp.Data.Items {
+		names = append(names, item.ModelName)
+	}
+	assert.ElementsMatch(t, []string{"unused-unlocked", "unused-locked"}, names)
+
+	// BatchDeleteModelMeta with only_unused=true rejects in-use (even disabled channel) and rule models atomically
+	var usedDisabled, unusedUnlocked, unusedRule model.Model
+	require.NoError(t, db.Where("model_name = ?", "used-disabled").First(&usedDisabled).Error)
+	require.NoError(t, db.Where("model_name = ?", "unused-unlocked").First(&unusedUnlocked).Error)
+	require.NoError(t, db.Where("model_name = ?", "unused-prefix-").First(&unusedRule).Error)
+
+	// 1. Contains model bound to disabled channel -> entire batch rejected, nothing deleted
+	var errResp struct {
+		Success bool
+		Message string
+	}
+	resp = modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", map[string]any{
+		"model_ids":            []int{unusedUnlocked.Id, usedDisabled.Id},
+		"remove_from_channels": false,
+		"remove_pricing":       false,
+		"only_unused":          true,
+	}, &errResp)
+	assert.False(t, errResp.Success)
+	assert.Contains(t, errResp.Message, "in use")
+	var stillPresent int64
+	require.NoError(t, db.Model(&model.Model{}).Where("id = ?", unusedUnlocked.Id).Count(&stillPresent).Error)
+	assert.Equal(t, int64(1), stillPresent)
+
+	// 2. Contains matching rule -> rejected
+	resp = modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", map[string]any{
+		"model_ids":   []int{unusedRule.Id},
+		"only_unused": true,
+	}, &errResp)
+	assert.False(t, errResp.Success)
+	assert.Contains(t, errResp.Message, "exact-match")
+
+	// 3. Pure unused exact model -> deleted cleanly
+	var okResp struct {
+		Success bool
+		Data    model.ModelDeleteResult
+	}
+	resp = modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", map[string]any{
+		"model_ids":   []int{unusedUnlocked.Id},
+		"only_unused": true,
+	}, &okResp)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.True(t, okResp.Success)
+	assert.Equal(t, 1, okResp.Data.DeletedCount)
+}

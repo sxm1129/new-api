@@ -3785,3 +3785,33 @@ test('editing routing can explicitly clear nonzero weight while leaving priority
   expect(put.mock.calls[0][1]).toMatchObject({ id: 42, weight: 0 })
   expect(put.mock.calls[0][1]).not.toHaveProperty('priority')
 })
+
+test('an unrelated edit retains legacy routing and a different out-of-range priority blocks saving', async () => {
+  editingChannel = { ...editingChannel, priority: 1000009, weight: 1000001 }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await user.type(
+    await screen.findByDisplayValue('Existing channel'),
+    ' renamed'
+  )
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  const priority = screen.getByLabelText('Priority')
+  expect(priority).toHaveValue(1000009)
+  expect(screen.getByLabelText('Weight')).toHaveValue(1000001)
+  expect(screen.getByText(/Legacy or sort-generated priority/)).toBeVisible()
+  fireEvent.change(priority, { target: { value: '1000010' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(priority).toHaveAttribute('aria-invalid', 'true'))
+  expect(put).not.toHaveBeenCalled()
+  fireEvent.change(priority, { target: { value: '1000009' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toMatchObject({
+    name: 'Existing channel renamed',
+  })
+  expect(put.mock.calls[0][1]).not.toHaveProperty('priority')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('weight')
+})

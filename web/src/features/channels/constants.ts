@@ -17,6 +17,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+export const ROUTING_LIMITS = {
+  priority: {
+    min: -999,
+    max: 999999,
+    message: 'Priority must be an integer from -999 to 999999.',
+  },
+  weight: {
+    min: 0,
+    max: 999999,
+    message: 'Weight must be an integer from 0 to 999999.',
+  },
+} as const
+
+export function isManualRoutingValue(
+  field: keyof typeof ROUTING_LIMITS,
+  value: number
+) {
+  const { min, max } = ROUTING_LIMITS[field]
+  return Number.isSafeInteger(value) && value >= min && value <= max
+}
+
 export const CHANNEL_PRIORITY_GUIDE_KEYS = {
   card: 'channels:priority-drag-guide:card:v1',
   table: 'channels:priority-drag-guide:v1',

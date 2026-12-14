@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -27,18 +25,9 @@ func setupChannelRoutingTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, i18n.Init())
 
 	originalDB := model.DB
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
-
+	db, _ := openTaskDialectDatabase(t, &model.Channel{}, &model.Ability{})
 	model.DB = db
-	t.Cleanup(func() {
-		model.DB = originalDB
-		if sqlDB, closeErr := db.DB(); closeErr == nil {
-			_ = sqlDB.Close()
-		}
-	})
+	t.Cleanup(func() { model.DB = originalDB })
 	return db
 }
 
@@ -55,10 +44,27 @@ func TestChannelSearchBodyKeepsStructuredFiltersAndRejectsUnsafeRequests(t *test
 	router.POST("/search", SearchChannels)
 	router.GET("/search", SearchChannels)
 	router.POST("/model-routing", GetChannelModelRouting)
-	legacy := httptest.NewRecorder()
-	router.ServeHTTP(legacy, httptest.NewRequest(http.MethodGet, "/search?keyword=private-marker", nil))
-	require.Equal(t, http.StatusOK, legacy.Code)
-	assert.Contains(t, legacy.Body.String(), `"total":0`)
+	router.GET("/model-routing", GetChannelModelRouting)
+	for _, endpoint := range []string{"/search", "/model-routing"} {
+		for _, query := range []string{"keyword=private-marker", "filter=private-marker", "%6Beyword=private-marker&keyword=", "KEYWORD=private-marker", "filter=", "keyword=private-marker%ZZ"} {
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				var req *http.Request
+				target := endpoint + "?group=vip&" + query
+				if method == http.MethodPost {
+					req = httptest.NewRequest(method, target, strings.NewReader(`{"keyword":"Alpha"}`))
+					req.Header.Set("Content-Type", gin.MIMEJSON)
+				} else {
+					req = httptest.NewRequest(method, target, nil)
+				}
+				res := httptest.NewRecorder()
+				router.ServeHTTP(res, req)
+				assert.Equal(t, http.StatusBadRequest, res.Code, "%s %s", method, target)
+				assert.Contains(t, res.Header().Get("Cache-Control"), "no-store")
+				assert.NotContains(t, res.Body.String(), "private-marker")
+				assert.NotContains(t, res.Body.String(), "Alpha")
+			}
+		}
+	}
 	for _, tc := range []struct {
 		path, body, contentType, want string
 		status                        int
@@ -68,9 +74,11 @@ func TestChannelSearchBodyKeepsStructuredFiltersAndRejectsUnsafeRequests(t *test
 		{"/search?group=vip&model=model-b", `{"keyword":"private-marker"}`, "application/json", `"total":0`, 200},
 		{"/search?group=default", `{"keyword":"Alpha"}`, "application/json", `"total":0`, 200},
 		{"/model-routing?group=vip", `{"keyword":"Alpha"}`, "application/json", "model-a", 200},
+		{"/model-routing", `{"keyword":"private-marker"}`, "application/json", `"items":[]`, 200},
 		{"/model-routing", `{"keyword":"private-marker"}`, "text/plain", "", 400},
 		{"/search", `{"keyword":"private-marker"}{}`, "application/json", "", 400},
-		{"/search?keyword=private-marker", `{"keyword":"Alpha"}`, "application/json", "", 400},
+		{"/search", `{"keyword":"   "}`, "application/json", "", 400},
+		{"/model-routing", `{"keyword":"` + strings.Repeat("a", 64<<10) + `"}`, "application/json", "", 400},
 		{"/search", `{"keyword":"private-marker"}`, "application/json", "", 403},
 	} {
 		request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
@@ -110,8 +118,10 @@ func TestChannelSearchOpenAPIContracts(t *testing.T) {
 			for _, field := range fields {
 				assert.Contains(t, names, field)
 			}
+			assert.NotContains(t, names, "keyword")
+			assert.NotContains(t, names, "filter")
+			assert.True(t, op.Get("responses.400").Exists())
 			if method == "post" {
-				assert.NotContains(t, names, "keyword")
 				assert.Equal(t, "#/components/requestBodies/ChannelSearch", op.Get("requestBody.$ref").String())
 			}
 			ref := op.Get("responses.200.$ref").String()
@@ -121,6 +131,27 @@ func TestChannelSearchOpenAPIContracts(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "boolean", gjson.GetBytes(spec, "components.schemas.ModelRoutingChannel.properties.weight_defaulted.type").String())
+}
+
+func TestChannelManualRoutingOpenAPI(t *testing.T) {
+	spec, err := os.ReadFile("../docs/openapi/api.json")
+	require.NoError(t, err)
+	for _, prefix := range []string{"components.schemas.ChannelManualRouting.properties.", "paths./api/channel/tag.put.requestBody.content.application/json.schema.properties."} {
+		for field, minimum := range map[string]int64{"priority": model.ChannelPriorityMin, "weight": 0} {
+			schema := gjson.GetBytes(spec, prefix+field)
+			require.Equal(t, "integer", schema.Get("type").String())
+			require.True(t, schema.Get("minimum").Exists())
+			assert.Equal(t, minimum, schema.Get("minimum").Int())
+			assert.EqualValues(t, model.ChannelRoutingMax, schema.Get("maximum").Int())
+			assert.True(t, schema.Get("nullable").Bool())
+		}
+	}
+	for _, path := range []string{"post.requestBody.content.application/json.schema.properties.channel", "put.requestBody.content.application/json.schema"} {
+		assert.Contains(t, gjson.GetBytes(spec, "paths./api/channel/."+path+".allOf.#.$ref").String(), "#/components/schemas/ChannelManualRouting")
+	}
+	for _, schema := range []string{"ChannelPriorityMove", "ChannelPriorityOrder"} {
+		assert.Equal(t, "string", gjson.GetBytes(spec, "components.schemas."+schema+".properties.undo_token.type").String())
+	}
 }
 
 func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
@@ -184,6 +215,7 @@ func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
 	router := gin.New()
 	router.GET("/api/channel/", GetAllChannels)
 	router.GET("/api/channel/search", SearchChannels)
+	router.POST("/api/channel/search", SearchChannels)
 
 	// 1. include_untagged=true returns both tagged groups and the untagged group at the end.
 	rec := httptest.NewRecorder()
@@ -242,7 +274,8 @@ func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {
 
 	// 4. Search keyword matches Chinese tag directly.
 	recTagKW := httptest.NewRecorder()
-	reqTagKW := httptest.NewRequest(http.MethodGet, "/api/channel/search?tag_mode=true&include_untagged=true&keyword=%E9%B2%B8%E5%BD%A9&p=1&page_size=20", nil)
+	reqTagKW := httptest.NewRequest(http.MethodPost, "/api/channel/search?tag_mode=true&include_untagged=true&p=1&page_size=20", strings.NewReader(`{"keyword":"鲸彩"}`))
+	reqTagKW.Header.Set("Content-Type", gin.MIMEJSON)
 	router.ServeHTTP(recTagKW, reqTagKW)
 	require.Equal(t, http.StatusOK, recTagKW.Code)
 	var kwResp struct {
@@ -713,6 +746,7 @@ func TestChannelModelRoutingSelectivePoolExpansionStrategyAndCounts(t *testing.T
 	})
 
 	router := gin.New()
+	router.POST("/api/channel/model-routing", GetChannelModelRouting)
 	router.GET("/api/channel/model-routing", GetChannelModelRouting)
 
 	// 1. adaptive_ewma strategy: wBase = max(ch.Weight, 100) -> w0=100 vs w300=300 => 25% vs 75%!
@@ -773,7 +807,9 @@ func TestChannelModelRoutingSelectivePoolExpansionStrategyAndCounts(t *testing.T
 	// 2. latency_p2c strategy: static share is uniform 1.0 (50% vs 50% regardless of weight 300 vs 0).
 	routingSetting.Strategy = operation_setting.SmartRoutingStrategyLatencyP2C
 	recP2C := httptest.NewRecorder()
-	router.ServeHTTP(recP2C, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?keyword=bridge-model&status=enabled", nil))
+	reqP2C := httptest.NewRequest(http.MethodPost, "/api/channel/model-routing?status=enabled", strings.NewReader(`{"keyword":"bridge-model"}`))
+	reqP2C.Header.Set("Content-Type", gin.MIMEJSON)
+	router.ServeHTTP(recP2C, reqP2C)
 	require.Equal(t, http.StatusOK, recP2C.Code)
 	var p2cResp struct {
 		Data struct {
@@ -792,7 +828,9 @@ func TestChannelModelRoutingSelectivePoolExpansionStrategyAndCounts(t *testing.T
 
 	// 3. Group filter "internal" reports single_point=true with single_point_groups=["internal"].
 	recGrp := httptest.NewRecorder()
-	router.ServeHTTP(recGrp, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing?keyword=bridge-model&group=internal", nil))
+	reqGrp := httptest.NewRequest(http.MethodPost, "/api/channel/model-routing?group=internal", strings.NewReader(`{"keyword":"bridge-model"}`))
+	reqGrp.Header.Set("Content-Type", gin.MIMEJSON)
+	router.ServeHTTP(recGrp, reqGrp)
 	require.Equal(t, http.StatusOK, recGrp.Code)
 	var grpResp struct {
 		Data struct {

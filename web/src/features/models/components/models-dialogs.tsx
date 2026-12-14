@@ -25,6 +25,7 @@ import { ModelSquareOrderDialog } from './dialogs/model-square-order-dialog'
 import { PrefillGroupManagement } from './dialogs/prefill-group-management'
 import { PriceSyncDialog } from './dialogs/price-sync-dialog'
 import { SyncWizardDialog } from './dialogs/sync-wizard-dialog'
+import { UnusedModelsCleanupDialog } from './dialogs/unused-models-cleanup-dialog'
 import { VendorMutateDialog } from './dialogs/vendor-mutate-dialog'
 import { ModelMutateDrawer } from './drawers/model-mutate-drawer'
 import { useModels } from './models-provider'
@@ -71,6 +72,12 @@ export function ModelsDialogs() {
       {/* Missing Models Dialog */}
       <MissingModelsDialog
         open={open === 'missing-models'}
+        onOpenChange={(v) => !v && setOpen(null)}
+      />
+
+      {/* Unused Models Cleanup Dialog */}
+      <UnusedModelsCleanupDialog
+        open={open === 'unused-models'}
         onOpenChange={(v) => !v && setOpen(null)}
       />
 

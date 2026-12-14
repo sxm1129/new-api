@@ -22,9 +22,12 @@ if str(MIGRATION_DIR) not in sys.path:
     sys.path.insert(0, str(MIGRATION_DIR))
 
 import import_channels as ic
+import sync_metadata as sm
 import sync_pricing as sp
 
 SSOT_PATH = MIGRATION_DIR / "canonical_models.yaml"
+METADATA_OVERLAY_PATH = MIGRATION_DIR / "model_metadata.yaml"
+LOBE_TOC_PATH = MIGRATION_DIR.parent.parent / "web" / "node_modules" / "@lobehub" / "icons" / "es" / "toc.json"
 RECONCILE_SQL_PATH = MIGRATION_DIR / "reconcile_cost.sql"
 
 
@@ -408,6 +411,15 @@ def test_normalize_base_url_rejects_invalid_urls(bad_url: str) -> None:
 )
 def test_discrete_priority_ladder_exact_decimal(k_val: float, expected_priority: int) -> None:
     assert ic.compute_discrete_priority(k_val) == expected_priority
+
+
+def test_import_weight_upper_limit() -> None:
+    ssot = make_minimal_ssot()
+    ssot["channels"][0]["weight"] = 999999
+    assert ic.build_and_validate_channel_plans(ssot)[0].weight == 999999
+    ssot["channels"][0]["weight"] = 1000000
+    with pytest.raises(ic.ValidationError, match="weight"):
+        ic.build_and_validate_channel_plans(ssot)
 
 
 def test_invalid_weight_and_cost_multiplier_rejected() -> None:
@@ -2603,3 +2615,478 @@ def test_snapshot_token_quantities_and_damaged_task_isolation():
     report = reconcile(data, 60, 90, 100)
     assert report["facts_counts"] == {"invalid_evidence": count + 1}
     assert report["visible_net_quota"] == (count + 1) * 100
+
+
+# ---------------------------------------------------------------------------
+# Model & Vendor Metadata Sync Tests (sync_metadata.py + model_metadata.yaml)
+# ---------------------------------------------------------------------------
+
+
+def make_synthetic_upstream_catalog(ssot: dict[str, Any], overlay: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build deterministic offline upstream models.json covering exact + alias models."""
+    custom_models = set(overlay.get("custom_models") or {})
+    upstream_aliases = overlay.get("upstream_aliases") or {}
+    vendor_by_prefix = [
+        ("gpt-", ("OpenAI", "OpenAI")),
+        ("claude-", ("Anthropic", "Claude.Color")),
+        ("gemini-", ("Google", "Gemini.Color")),
+        ("doubao-", ("Volcengine Ark Coding Plan", "Doubao.Color")),
+        ("happyhorse-", ("Alibaba Token Plan", "Qwen.Color")),
+        ("qwen", ("Alibaba (China)", "Qwen.Color")),
+        ("MiniMax-", ("MiniMax (minimax.io)", "Minimax.Color")),
+        ("minimax-", ("MiniMax (minimax.io)", "Minimax.Color")),
+        ("deepseek-", ("DeepSeek", "DeepSeek.Color")),
+        ("glm-", ("Z.AI", "Zhipu.Color")),
+        ("kimi-", ("Moonshot AI", "Kimi.Color")),
+        ("mimo-", ("Xiaomi", "XiaomiMiMo")),
+    ]
+    catalog: dict[str, dict[str, Any]] = {}
+    for model_name in sorted(ssot["models"]):
+        if model_name in custom_models:
+            continue
+        alias_cfg = upstream_aliases.get(model_name)
+        up_name = alias_cfg["upstream"] if isinstance(alias_cfg, dict) else (alias_cfg or model_name)
+        vendor_name, icon = "OpenAI", "OpenAI"
+        for prefix, pair in vendor_by_prefix:
+            if up_name.startswith(prefix) or model_name.startswith(prefix):
+                vendor_name, icon = pair
+                break
+        catalog[up_name] = {
+            "model_name": up_name,
+            "vendor_name": vendor_name,
+            "icon": icon,
+            "description": f"Upstream description for {up_name}",
+            "tags": "文本,多模态",
+            "endpoints": None,
+            "status": 1,
+            "name_rule": 0,
+        }
+    return catalog
+
+
+def test_metadata_overlay_100_percent_coverage_and_verified_icons() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    overlay = sm.load_metadata_overlay(METADATA_OVERLAY_PATH)
+    upstream = make_synthetic_upstream_catalog(ssot, overlay)
+
+    vendor_plans, model_plans, vendor_aliases = sm.build_metadata_plans(ssot, overlay, upstream)
+    assert len(model_plans) == len(ssot["models"]) == 132
+    assert len(vendor_plans) == 15
+
+    by_name = {p.model_name: p for p in model_plans}
+    # Alias resolution + vendor normalization + icon overrides
+    assert by_name["claude-opus-4.6"].source == "upstream_alias"
+    assert by_name["claude-opus-4.6"].upstream_name == "claude-opus-4-6"
+    assert by_name["claude-opus-4.6"].vendor == "Anthropic"
+    assert by_name["minimax-m4"].upstream_name == "MiniMax-M4"
+    assert by_name["minimax-m4"].vendor == "MiniMax"
+    assert by_name["qwen-long"].vendor == "Alibaba"
+    assert by_name["doubao-seed-2.1-pro"].vendor == "Volcengine"
+    assert by_name["glm-5.4"].vendor == "Zhipu"
+    assert by_name["kimi-k3"].vendor == "Moonshot"
+    # Custom models & visibility -> status derivation
+    assert by_name["wan3.0-video"].source == "custom"
+    assert by_name["wan3.0-video"].icon == "Wan"
+    assert by_name["wan3.0-video"].vendor == "Alibaba"
+    assert by_name["wan3.0-video"].status == 1
+    assert by_name["wan2.7-videoedit"].status == 0  # internal_only -> hidden on plaza
+    assert "Alibaba Token Plan" in vendor_aliases
+
+    # Every icon in vendors + all 132 models must exist in LobeHub toc.json or CUSTOM_ICONS
+    if LOBE_TOC_PATH.exists():
+        icon_errors = sm.validate_icons_against_toc(vendor_plans, model_plans, LOBE_TOC_PATH)
+        assert icon_errors == []
+
+        # Guard catches invalid icon names and unsupported variants (e.g. OpenAI.Color)
+        bad_errors = sm.validate_icons_against_toc(
+            [sm.VendorPlan(name="Bad", icon="OpenAI.Color")],
+            [
+                sm.ModelMetadataPlan(
+                    model_name="bad-model",
+                    vendor="Bad",
+                    icon="DefinitelyNotAnIcon",
+                    description="desc",
+                    tags="",
+                    status=1,
+                )
+            ],
+            LOBE_TOC_PATH,
+        )
+        assert len(bad_errors) == 2
+
+
+def test_metadata_plan_fail_fast_gates() -> None:
+    ssot = ic.load_ssot(SSOT_PATH)
+    overlay = sm.load_metadata_overlay(METADATA_OVERLAY_PATH)
+    upstream = make_synthetic_upstream_catalog(ssot, overlay)
+
+    # 1. Missing model fails 100% coverage gate
+    missing_up = dict(upstream)
+    missing_up.pop("gpt-6-sol")
+    with pytest.raises(ic.ValidationError, match="100% coverage gate failed"):
+        sm.build_metadata_plans(ssot, overlay, missing_up)
+
+    # 2. Orphan entry in custom_models fails fast
+    bad_overlay = copy.deepcopy(overlay)
+    bad_overlay["custom_models"]["non-existent-ssot-model"] = {
+        "vendor": "OpenAI",
+        "icon": "OpenAI",
+        "description": "Orphan",
+    }
+    with pytest.raises(ic.ValidationError, match="not in SSOT"):
+        sm.build_metadata_plans(ssot, bad_overlay, upstream)
+
+
+class FakeMetadataServer:
+    """In-memory mock of new-api `/api/vendors/*` and `/api/models/*` endpoints."""
+
+    def __init__(self, *, support_unused_endpoint: bool = True) -> None:
+        self.support_unused_endpoint = support_unused_endpoint
+        self.next_vendor_id = 10
+        self.next_model_id = 100
+        self.vendors: dict[int, dict[str, Any]] = {}
+        self.models: dict[int, dict[str, Any]] = {}
+        self.delete_payloads: list[dict[str, Any]] = []
+        self.writes: list[tuple[str, str]] = []
+
+    def add_vendor(self, name: str, icon: str = "", description: str = "") -> int:
+        vid = self.next_vendor_id
+        self.next_vendor_id += 1
+        self.vendors[vid] = {"id": vid, "name": name, "icon": icon, "description": description, "status": 1, "version": f"v{vid}"}
+        return vid
+
+    def add_model(
+        self,
+        model_name: str,
+        *,
+        vendor_id: int = 0,
+        icon: str = "",
+        description: str = "",
+        tags: str = "",
+        endpoints: str = "",
+        status: int = 1,
+        sync_official: int = 1,
+        name_rule: int = 0,
+        configured_channel_count: int = 0,
+    ) -> int:
+        mid = self.next_model_id
+        self.next_model_id += 1
+        self.models[mid] = {
+            "id": mid,
+            "model_name": model_name,
+            "vendor_id": vendor_id,
+            "icon": icon,
+            "description": description,
+            "tags": tags,
+            "endpoints": endpoints,
+            "status": status,
+            "sync_official": sync_official,
+            "name_rule": name_rule,
+            "configured_channel_count": configured_channel_count,
+        }
+        return mid
+
+    def _vendor_model_count(self, vid: int) -> int:
+        return sum(1 for m in self.models.values() if m["vendor_id"] == vid)
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        parsed = ic.urllib.parse.urlparse(url)
+        path = parsed.path
+        query = ic.urllib.parse.parse_qs(parsed.query)
+        payload = json.loads(body.decode("utf-8")) if body else None
+        if method != "GET":
+            self.writes.append((method, path))
+
+        if method == "GET" and path == "/api/vendors/":
+            items = [dict(v, model_count=self._vendor_model_count(v["id"])) for v in self.vendors.values()]
+            return 200, json.dumps({"success": True, "data": {"items": items, "total": len(items)}}).encode("utf-8")
+        if method == "POST" and path == "/api/vendors/":
+            if any(v["name"].casefold() == payload["name"].casefold() for v in self.vendors.values()):
+                return 400, json.dumps({"success": False, "message": "vendor name already exists"}).encode("utf-8")
+            vid = self.add_vendor(payload["name"], payload.get("icon", ""), payload.get("description", ""))
+            return 200, json.dumps({"success": True, "data": self.vendors[vid]}).encode("utf-8")
+        if method == "PUT" and path == "/api/vendors/":
+            vid = int(payload["id"])
+            self.vendors[vid].update(
+                {
+                    "name": payload.get("name", self.vendors[vid]["name"]),
+                    "icon": payload.get("icon", ""),
+                    "description": payload.get("description", ""),
+                }
+            )
+            return 200, json.dumps({"success": True, "data": self.vendors[vid]}).encode("utf-8")
+        if method == "DELETE" and path.startswith("/api/vendors/"):
+            vid = int(path.rsplit("/", 1)[-1])
+            if self._vendor_model_count(vid) > 0:
+                return 409, json.dumps({"success": False, "message": "vendor referenced"}).encode("utf-8")
+            self.vendors.pop(vid, None)
+            return 200, json.dumps({"success": True, "data": None}).encode("utf-8")
+
+        if method == "GET" and path == "/api/models/":
+            items = list(self.models.values())
+            return 200, json.dumps({"success": True, "data": {"items": items, "total": len(items)}}).encode("utf-8")
+        if method == "GET" and path == "/api/models/unused":
+            if not self.support_unused_endpoint:
+                # Match real pre-S01 new-api behavior where Gin routes `/api/models/unused`
+                # to `GET /api/models/:id` and `strconv.Atoi("unused")` returns HTTP 200 + success:false.
+                return 200, json.dumps(
+                    {"success": False, "message": 'strconv.Atoi: parsing "unused": invalid syntax'}
+                ).encode("utf-8")
+            include_locked = query.get("include_locked", ["false"])[0] == "true"
+            unused_items = []
+            for m in self.models.values():
+                if m["name_rule"] != 0 or m["configured_channel_count"] > 0:
+                    continue
+                if not include_locked and m["sync_official"] == 0:
+                    continue
+                unused_items.append({"id": m["id"], "model_name": m["model_name"]})
+            return 200, json.dumps({"success": True, "data": {"items": unused_items, "total": len(unused_items)}}).encode("utf-8")
+        if method == "POST" and path == "/api/models/":
+            mid = self.add_model(
+                payload["model_name"],
+                vendor_id=payload["vendor_id"],
+                icon=payload.get("icon", ""),
+                description=payload.get("description", ""),
+                tags=payload.get("tags", ""),
+                endpoints=payload.get("endpoints", ""),
+                status=payload.get("status", 1),
+                sync_official=payload.get("sync_official", 1),
+                name_rule=payload.get("name_rule", 0),
+                configured_channel_count=1,
+            )
+            return 200, json.dumps({"success": True, "data": self.models[mid]}).encode("utf-8")
+        if method == "PUT" and path == "/api/models/":
+            mid = int(payload["id"])
+            self.models[mid].update(
+                {
+                    "vendor_id": payload["vendor_id"],
+                    "icon": payload.get("icon", ""),
+                    "description": payload.get("description", ""),
+                    "tags": payload.get("tags", ""),
+                    "endpoints": payload.get("endpoints", ""),
+                    "status": payload.get("status", 1),
+                }
+            )
+            return 200, json.dumps({"success": True, "data": self.models[mid]}).encode("utf-8")
+        if method == "POST" and path == "/api/models/delete":
+            self.delete_payloads.append(payload)
+            ids = payload["model_ids"]
+            assert payload["remove_from_channels"] is False
+            assert payload["remove_pricing"] is False
+            for mid in ids:
+                self.models.pop(mid, None)
+            return 200, json.dumps({"success": True, "data": {"deleted_count": len(ids), "updated_channels": 0}}).encode("utf-8")
+        return 404, json.dumps({"success": False, "message": f"unhandled {method} {path}"}).encode("utf-8")
+
+
+@pytest.mark.parametrize("support_unused_endpoint", [True, False])
+def test_reconcile_metadata_dry_run_apply_idempotent_and_safe_prune(support_unused_endpoint: bool) -> None:
+    vendor_plans = [
+        sm.VendorPlan(name="Alibaba", icon="Qwen.Color", description="Ali"),
+        sm.VendorPlan(name="Anthropic", icon="Claude.Color", description="Anth"),
+    ]
+    model_plans = [
+        sm.ModelMetadataPlan(
+            model_name="wan3.0-video",
+            vendor="Alibaba",
+            icon="Wan",
+            description="Wan 3.0 video",
+            tags="视频生成",
+            status=1,
+            source="custom",
+        ),
+        sm.ModelMetadataPlan(
+            model_name="claude-opus-4.6",
+            vendor="Anthropic",
+            icon="Claude.Color",
+            description="Claude 4.6",
+            tags="推理",
+            status=1,
+            source="upstream_alias",
+            upstream_name="claude-opus-4-6",
+        ),
+        sm.ModelMetadataPlan(
+            model_name="locked-ssot",
+            vendor="Alibaba",
+            icon="Qwen.Color",
+            description="Should stay untouched",
+            tags="",
+            status=1,
+            source="custom",
+        ),
+    ]
+    vendor_aliases = {"Alibaba Token Plan": "Alibaba", "Alibaba (China)": "Alibaba"}
+
+    server = FakeMetadataServer(support_unused_endpoint=support_unused_endpoint)
+    legacy_vid = server.add_vendor("Alibaba Token Plan", icon="Qwen.Color")
+    empty_alias_vid = server.add_vendor("Alibaba (China)", icon="Qwen.Color")
+    # Existing SSOT model on legacy vendor with custom endpoints to preserve
+    server.add_model(
+        "claude-opus-4.6",
+        vendor_id=legacy_vid,
+        icon="OldIcon",
+        description="Old desc",
+        endpoints='{"anthropic":"/v1/messages"}',
+        configured_channel_count=1,
+    )
+    # Admin-locked SSOT model (sync_official=0) must be skipped by default
+    server.add_model(
+        "locked-ssot",
+        vendor_id=legacy_vid,
+        icon="CustomIcon",
+        description="Admin manual edit",
+        sync_official=0,
+        configured_channel_count=1,
+    )
+    # Extra non-SSOT models to test pruning safety boundaries:
+    server.add_model("extra-unused-a", vendor_id=legacy_vid, configured_channel_count=0, sync_official=1)
+    server.add_model("extra-unused-on-empty-alias", vendor_id=empty_alias_vid, configured_channel_count=0, sync_official=1)
+    server.add_model("extra-in-use", vendor_id=legacy_vid, configured_channel_count=1, sync_official=1)
+    server.add_model("extra-locked", vendor_id=legacy_vid, configured_channel_count=0, sync_official=0)
+    server.add_model("extra-prefix-", vendor_id=legacy_vid, configured_channel_count=0, sync_official=1, name_rule=1)
+
+    client = sm.NewAPIMetadataClient("https://example.test", "sk-test-token", transport=server)
+
+    # 1. Dry-run performs zero remote writes and matches apply vendor-pruning parity
+    dry = sm.reconcile_metadata(
+        client, vendor_plans, model_plans, vendor_aliases, apply=False, prune=True, prune_vendors=True
+    )
+    assert server.writes == []
+    assert dry.models_created == ["wan3.0-video"]
+    assert dry.models_updated == ["claude-opus-4.6"]
+    assert dry.models_locked_skipped == ["locked-ssot"]
+    assert dry.models_pruned == ["extra-unused-a", "extra-unused-on-empty-alias"]
+    assert dry.models_prune_protected_in_use == ["extra-in-use"]
+    assert dry.models_prune_protected_locked == ["extra-locked"]
+    assert dry.models_prune_protected_rules == ["extra-prefix-"]
+    # `Alibaba (China)` becomes empty after pruning `extra-unused-on-empty-alias`;
+    # `Alibaba Token Plan` stays referenced by protected models so MUST NOT appear in dry-run.
+    assert dry.vendors_pruned == ["Alibaba (China)"]
+
+    # 2. Apply creates/updates SSOT models, preserves endpoints & locked records, prunes only safe unused
+    applied = sm.reconcile_metadata(
+        client, vendor_plans, model_plans, vendor_aliases, apply=True, prune=True, prune_vendors=True
+    )
+    assert applied.models_created == ["wan3.0-video"]
+    assert applied.models_updated == ["claude-opus-4.6"]
+    assert applied.models_locked_skipped == ["locked-ssot"]
+    assert applied.models_pruned == ["extra-unused-a", "extra-unused-on-empty-alias"]
+    assert applied.vendors_pruned == dry.vendors_pruned == ["Alibaba (China)"]
+    assert legacy_vid in server.vendors
+    assert empty_alias_vid not in server.vendors
+
+    by_name = {m["model_name"]: m for m in server.models.values()}
+    assert by_name["claude-opus-4.6"]["endpoints"] == '{"anthropic":"/v1/messages"}'
+    assert by_name["locked-ssot"]["description"] == "Admin manual edit"
+    assert "extra-unused-a" not in by_name
+    assert "extra-unused-on-empty-alias" not in by_name
+    assert "extra-in-use" in by_name
+    assert "extra-locked" in by_name
+    assert "extra-prefix-" in by_name
+
+    # 3. Second run is completely idempotent (0 writes)
+    server.writes.clear()
+    second = sm.reconcile_metadata(
+        client, vendor_plans, model_plans, vendor_aliases, apply=True, prune=True, prune_vendors=True
+    )
+    assert server.writes == []
+    assert second.models_created == []
+    assert second.models_updated == []
+    assert second.models_pruned == []
+    assert second.vendors_pruned == []
+    assert second.models_unchanged == 2
+    assert second.models_locked_skipped == ["locked-ssot"]
+
+
+def test_sync_metadata_cli_dry_run_flag_and_pagination_dedup() -> None:
+    parser = sm.build_arg_parser()
+    args = parser.parse_args(["--dry-run", "--prune"])
+    assert args.dry_run is True
+    assert args.apply is False
+    assert args.prune is True
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--dry-run", "--apply"])
+
+    # Simulate ORDER BY id DESC page shift with duplicate ID across page 1 & page 2
+    pages = {
+        1: {"items": [{"id": 3, "model_name": "m3"}, {"id": 2, "model_name": "m2"}], "total": 3},
+        2: {"items": [{"id": 2, "model_name": "m2"}, {"id": 1, "model_name": "m1"}], "total": 3},
+    }
+
+    def transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        query = ic.urllib.parse.parse_qs(ic.urllib.parse.urlparse(url).query)
+        assert query["page_size"] == [str(sm.DEFAULT_PAGE_SIZE)] == ["100"]
+        page = int(query["p"][0])
+        return 200, json.dumps({"success": True, "data": pages.get(page, {"items": [], "total": 3})}).encode("utf-8")
+
+    client = sm.NewAPIMetadataClient("https://example.test", "sk-test-token", transport=transport)
+    rows = client.list_models()
+    assert [r["id"] for r in rows] == [3, 2, 1]
+
+
+def test_sync_metadata_fail_closed_prune_case_insensitive_vendor_and_partial_error() -> None:
+    vendor_plans = [sm.VendorPlan(name="Alibaba", icon="Qwen.Color", description="Ali")]
+    model_plans = [
+        sm.ModelMetadataPlan(
+            model_name="wan3.0-video",
+            vendor="Alibaba",
+            icon="Wan",
+            description="Wan 3.0",
+            tags="",
+            status=1,
+            source="custom",
+        ),
+        sm.ModelMetadataPlan(
+            model_name="wan2.7-i2v",
+            vendor="Alibaba",
+            icon="Wan",
+            description="Wan 2.7",
+            tags="",
+            status=1,
+            source="custom",
+        ),
+    ]
+
+    # 1. P0 Fail-Closed: older server lacks /api/models/unused AND omits configured_channel_count -> MUST refuse --prune
+    old_server = FakeMetadataServer(support_unused_endpoint=False)
+    old_vid = old_server.add_vendor("alibaba", icon="OldIcon")
+    in_use_mid = old_server.add_model("active-non-ssot", vendor_id=old_vid, configured_channel_count=1)
+    # Simulate v1.0.0-rc.34..rc.35 where configured_channel_count key is absent from GET /api/models/
+    del old_server.models[in_use_mid]["configured_channel_count"]
+
+    client = sm.NewAPIMetadataClient("https://example.test", "sk-test-token", transport=old_server)
+    with pytest.raises(ic.ValidationError, match="fail-closed"):
+        sm.reconcile_metadata(client, vendor_plans, model_plans, {}, apply=True, prune=True)
+    assert old_server.delete_payloads == []
+    assert in_use_mid in old_server.models
+
+    # 2. P1 Case-insensitive vendor match: existing lowercase "alibaba" is updated via PUT instead of crashing POST 400
+    assert old_server.vendors[old_vid]["name"] == "Alibaba"
+    assert old_server.vendors[old_vid]["icon"] == "Qwen.Color"
+
+    # 3. P2 PartialMetadataSyncError: failure on 2nd model reports ONLY 1st completed model (never over-counts failed)
+    fail_server = FakeMetadataServer(support_unused_endpoint=True)
+    orig_call = fail_server.__call__
+
+    def failing_transport(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
+        if method == "POST" and url.endswith("/api/models/") and body and b"wan2.7-i2v" in body:
+            return 500, json.dumps({"success": False, "message": "db write failure"}).encode("utf-8")
+        return orig_call(method, url, headers, body)
+
+    fail_client = sm.NewAPIMetadataClient("https://example.test", "sk-test-token", transport=failing_transport)
+    with pytest.raises(sm.PartialMetadataSyncError) as exc_info:
+        sm.reconcile_metadata(fail_client, vendor_plans, model_plans, {}, apply=True)
+    assert exc_info.value.failed_item == "model:wan2.7-i2v"
+    assert exc_info.value.report.models_created == ["wan3.0-video"]
+    assert "wan2.7-i2v" not in exc_info.value.report.models_created
+
+    # 4. P3 YAML `tags: null` resolves to empty string, never literal "None"
+    ssot = {"models": {"gpt-test": {"visibility": "public_plaza"}}}
+    overlay = {
+        "vendors": {"OpenAI": {"icon": "OpenAI", "description": "OpenAI"}},
+        "model_overrides": {"gpt-test": {"tags": None}},
+    }
+    up = {"gpt-test": {"model_name": "gpt-test", "vendor_name": "OpenAI", "icon": "OpenAI", "description": "Test", "tags": "x"}}
+    _, plans, _ = sm.build_metadata_plans(ssot, overlay, up)
+    assert plans[0].tags == ""

@@ -82,7 +82,11 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getChannel, getChannelModelRouting } from '../api'
-import { CHANNEL_STATUS } from '../constants'
+import {
+  CHANNEL_STATUS,
+  ROUTING_LIMITS,
+  isManualRoutingValue,
+} from '../constants'
 import {
   channelsQueryKeys,
   channelGroupOptions,
@@ -117,10 +121,6 @@ import { useChannels, usePrivateChannelSearch } from './channels-provider'
 const route = getRouteApi('/_authenticated/channels/')
 const OTHER_VENDOR_KEY = '__other__'
 const SENSITIVE_MASK = '••••'
-const PRIORITY_MIN = -999
-const PRIORITY_MAX = 999999
-const WEIGHT_MIN = 0
-const WEIGHT_MAX = 999999
 
 type ChannelBusyAction = 'toggle' | 'test' | 'priority' | 'weight'
 
@@ -271,17 +271,12 @@ function RoutingChannelNode(props: {
   const parsedPriority = Number(trimmedPriorityDraft)
   const isPriorityDraftValid =
     trimmedPriorityDraft !== '' &&
-    Number.isSafeInteger(parsedPriority) &&
-    parsedPriority >= PRIORITY_MIN &&
-    parsedPriority <= PRIORITY_MAX
+    isManualRoutingValue('priority', parsedPriority)
 
   const trimmedWeightDraft = weightDraft.trim()
   const parsedWeight = Number(trimmedWeightDraft)
   const isWeightDraftValid =
-    trimmedWeightDraft !== '' &&
-    Number.isSafeInteger(parsedWeight) &&
-    parsedWeight >= WEIGHT_MIN &&
-    parsedWeight <= WEIGHT_MAX
+    trimmedWeightDraft !== '' && isManualRoutingValue('weight', parsedWeight)
 
   const handleSavePriority = async () => {
     if (!isPriorityDraftValid || busy) {
@@ -308,7 +303,11 @@ function RoutingChannelNode(props: {
     if (!isWeightDraftValid || busy) {
       return
     }
-    if (parsedWeight === (writeWeight.pending()?.value ?? node.weight)) {
+    if (
+      parsedWeight ===
+      (writeWeight.pending()?.value ??
+        (node.weight_defaulted ? undefined : node.weight))
+    ) {
       setWeightOpen(false)
       return
     }
@@ -554,8 +553,8 @@ function RoutingChannelNode(props: {
                   <Input
                     id={priorityInputId}
                     type='number'
-                    min={PRIORITY_MIN}
-                    max={PRIORITY_MAX}
+                    min={ROUTING_LIMITS.priority.min}
+                    max={ROUTING_LIMITS.priority.max}
                     step={1}
                     value={priorityDraft}
                     onChange={(e) => setPriorityDraft(e.target.value)}
@@ -579,6 +578,13 @@ function RoutingChannelNode(props: {
                     )}
                   </Button>
                 </div>
+                <p className='text-muted-foreground max-w-56 text-xs'>
+                  {t(ROUTING_LIMITS.priority.message)}{' '}
+                  {!isManualRoutingValue('priority', node.priority) &&
+                    t(
+                      'Legacy or sort-generated priority. Leave unchanged to preserve it.'
+                    )}
+                </p>
               </form>
             </PopoverContent>
           </Popover>
@@ -639,8 +645,8 @@ function RoutingChannelNode(props: {
                   <Input
                     id={weightInputId}
                     type='number'
-                    min={WEIGHT_MIN}
-                    max={WEIGHT_MAX}
+                    min={ROUTING_LIMITS.weight.min}
+                    max={ROUTING_LIMITS.weight.max}
                     step={1}
                     value={weightDraft}
                     onChange={(e) => setWeightDraft(e.target.value)}
@@ -664,6 +670,11 @@ function RoutingChannelNode(props: {
                     )}
                   </Button>
                 </div>
+                <p className='text-muted-foreground max-w-56 text-xs'>
+                  {t(ROUTING_LIMITS.weight.message)}{' '}
+                  {parsedWeight === 0 &&
+                    t('Channels with zero weight can still receive requests.')}
+                </p>
               </form>
             </PopoverContent>
           </Popover>

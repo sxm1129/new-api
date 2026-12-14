@@ -95,6 +95,7 @@ VISIBILITY_ALLOWED_GROUPS: dict[str, frozenset[str]] = {
 
 MAX_REMARK_LEN = 255
 MIN_WEIGHT = 100
+MAX_WEIGHT = 999999
 PRIORITY_FLOOR = 10
 PRIORITY_BASE = 1000
 PRIORITY_STEP_K = Decimal("0.05")
@@ -648,8 +649,8 @@ def build_and_validate_channel_plans(
         group_set = set(groups)
 
         weight = ch.get("weight")
-        if not isinstance(weight, int) or isinstance(weight, bool) or weight < MIN_WEIGHT:
-            raise ValidationError(f"channel {name}: weight must be integer >= {MIN_WEIGHT}, got {weight!r}")
+        if not isinstance(weight, int) or isinstance(weight, bool) or not MIN_WEIGHT <= weight <= MAX_WEIGHT:
+            raise ValidationError(f"channel {name}: weight must be integer from {MIN_WEIGHT} to {MAX_WEIGHT}, got {weight!r}")
 
         cost_multiplier = ch.get("cost_multiplier")
         if cost_multiplier is None:

@@ -231,7 +231,6 @@ export function PriorityCell({ channel, readOnly }: ChannelCellProps) {
       channelId={channel.id}
       value={channel.priority}
       field='priority'
-      min={-999}
     />
   )
 }
@@ -257,12 +256,12 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
       <NumericSpinnerInput
         fieldLabel={t('Priority')}
         disabled={saving}
-        value={priority ?? 0}
+        value={priority}
         onChange={(value) => {
           setPendingValue(value)
           setConfirmOpen(true)
         }}
-        min={-999}
+        field='priority'
       />
       <ConfirmDialog
         open={confirmOpen}
@@ -298,19 +297,17 @@ function ChannelFieldCell({
   channelId,
   value,
   field,
-  min,
 }: {
   channelId: number
   value: number | null | undefined
   field: 'priority' | 'weight'
-  min: number
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const [display, setDisplay] = useState(value ?? 0)
+  const [display, setDisplay] = useState(value ?? null)
   const [editor] = useState(() =>
     createChannelFieldEditor(
-      value ?? 0,
+      value ?? null,
       (next) => handleUpdateChannelField(channelId, field, next, queryClient),
       setDisplay,
       undefined,
@@ -318,7 +315,7 @@ function ChannelFieldCell({
     )
   )
   useEffect(() => {
-    editor.sync(value ?? 0)
+    editor.sync(value ?? null)
   }, [editor, value])
   // Blur/Enter explicitly commit. A discarded view or revoked permission
   // must not send an unsaved draft during unmount.
@@ -329,7 +326,7 @@ function ChannelFieldCell({
       value={display}
       onChange={editor.schedule}
       onCommit={editor.flush}
-      min={min}
+      field={field}
     />
   )
 }
@@ -363,7 +360,6 @@ export function WeightCell({ channel, readOnly }: ChannelCellProps) {
       channelId={channel.id}
       value={channel.weight}
       field='weight'
-      min={0}
     />
   )
 }
@@ -389,12 +385,12 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
       <NumericSpinnerInput
         fieldLabel={t('Weight')}
         disabled={saving}
-        value={weight ?? 0}
+        value={weight}
         onChange={(value) => {
           setPendingValue(value)
           setConfirmOpen(true)
         }}
-        min={0}
+        field='weight'
       />
       <ConfirmDialog
         open={confirmOpen}
