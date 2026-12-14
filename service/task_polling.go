@@ -904,11 +904,10 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		}
 		completion := *bc.TieredSnapshot
 		completion.UsageFacts, completion.EstimatedTier = usageFacts, result.MatchedTier
-		applyTaskSettlement(ctx, task, taskQuotaAdjustment{
+		return applyTaskSettlement(ctx, task, taskQuotaAdjustment{
 			target: result.ActualQuotaAfterGroup, reason: common.NewMessage("Settled by the task usage expression"),
 			clamps: []*common.QuotaClamp{result.Clamp}, completion: &completion,
 		})
-		return true
 	}
 	// 按次计费的成功任务保持预扣；失败任务由调用方全额退款。
 	if bc := task.PrivateData.BillingContext; bc != nil && bc.PerCallBilling {
@@ -917,8 +916,7 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 	}
 	// 优先让 adaptor 决定最终额度。
 	if actualQuota := adaptor.AdjustBillingOnComplete(task, taskResult); actualQuota > 0 {
-		RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("Adjusted by the channel adaptor"))
-		return true
+		return RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("Adjusted by the channel adaptor"))
 	}
 	// 回退到 token 重算。
 	tokens := taskResult.TotalTokens
@@ -926,7 +924,7 @@ func settleTaskBillingOnComplete(ctx context.Context, adaptor TaskPollingAdaptor
 		tokens = taskResult.CompletionTokens
 	}
 	if tokens > 0 {
-		return RecalculateTaskQuotaByTokens(ctx, task, tokens)
+		return RecalculateTaskQuotaByTokens(ctx, task, tokens, taskResult.UsageFacts)
 	}
 	return false
 }

@@ -207,9 +207,16 @@ func SyncChannelCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing channels from database"))
-		if err := ReloadChannelCache(); err != nil {
-			common.SysError(common.LogText("periodic channel cache refresh failed: %v", err))
-		}
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					common.SysError(common.LogText("periodic channel cache refresh panicked: %v", recovered))
+				}
+			}()
+			if err := ReloadChannelCache(); err != nil {
+				common.SysError(common.LogText("periodic channel cache refresh failed: %v", err))
+			}
+		}()
 	}
 }
 

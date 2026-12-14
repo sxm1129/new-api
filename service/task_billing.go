@@ -406,7 +406,7 @@ func finishTaskBilling(ctx context.Context, task *model.Task, quotaChanged bool)
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
-func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
+func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int, completionFacts map[string]any) bool {
 	if totalTokens <= 0 {
 		return false
 	}
@@ -463,11 +463,22 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	applyTaskSettlement(ctx, task, taskQuotaAdjustment{
+	var completion *billingexpr.BillingSnapshot
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.TieredSnapshot != nil && len(completionFacts) > 0 {
+		snap := *bc.TieredSnapshot
+		if len(snap.UsageFacts) > 0 {
+			snap.UsageFacts = maps.Clone(snap.UsageFacts)
+		} else {
+			snap.UsageFacts = make(map[string]any)
+		}
+		maps.Copy(snap.UsageFacts, completionFacts)
+		completion = &snap
+	}
+	return applyTaskSettlement(ctx, task, taskQuotaAdjustment{
 		target: actualQuota, reason: reason, clamps: []*common.QuotaClamp{clamp},
 		ratioSource: source, modelRatio: modelRatio, groupRatio: finalGroupRatio,
+		completion: completion,
 	})
-	return true
 }
 
 // EvaluateTaskCompletionUsage evaluates actual facts against the frozen task
