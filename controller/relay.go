@@ -984,7 +984,12 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	if settleErr := service.SettleTaskSubmission(c, relayInfo, task); settleErr != nil {
+	// An inline result has no retrieval path. A confirmed charge still
+	// entitles the caller to that result if only the receipt write failed.
+	settleErr := service.SettleTaskSubmission(c, relayInfo, task)
+	deliverInline := task.PrivateData.ResultDiscarded && task.Status == model.TaskStatusSuccess &&
+		errors.Is(settleErr, service.ErrTaskSubmitBillingWrite)
+	if settleErr != nil && !deliverInline {
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
 		diagnostics.failed("settle", "billing_error", taskErr, true)
 		return nil, taskErr

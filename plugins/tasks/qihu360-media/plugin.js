@@ -1985,42 +1985,33 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   const payload = plainObject(body) || {};
   const modelName = trimmed(task && (task.upstreamModel || task.model));
   const dataObj = plainObject(payload.data);
+  const wan3 = isWan3Model(task && task.model, modelName);
+  const minimax = resolveMinimaxContract(task && task.model, modelName);
+  // Both image and video queries can return data.url. Only infer the
+  // protocol from the payload for legacy tasks without a known model.
   const hasImageData = Array.isArray(payload.data) || Boolean(dataObj && (trimmed(dataObj.url) || trimmed(dataObj.b64_json)));
-  if (isImageModel(task && task.model, modelName) || hasImageData) {
+  if (isImageModel(task && task.model, modelName) || (!wan3 && !minimax && hasImageData)) {
     const delivered = countDeliveredImages(payload);
     if (delivered <= 0 || delivered > MAX_IMAGES) return {};
     return { image_count: delivered };
   }
 
-  const data = plainObject(payload.data) || payload;
-  const extraData = parseExtraData(data.extra_data != null ? data.extra_data : payload.extra_data) || {};
-  const usage = plainObject(payload.usage) || plainObject(data.usage) || {};
+  const data = dataObj || payload;
+  const nestedExtra = dataObj && parseExtraData(dataObj.extra_data);
+  const rootExtra = parseExtraData(payload.extra_data);
+  const extraData = nestedExtra || rootExtra || {};
+  const rootUsage = plainObject(payload.usage);
+  const nestedUsage = dataObj && plainObject(dataObj.usage);
   const facts = {};
-  const wan3 = isWan3Model(task && task.model, modelName);
 
   if (wan3) {
-    const rawInput =
-      extraData.input_video_duration != null
-        ? extraData.input_video_duration
-        : data.input_video_duration != null
-          ? data.input_video_duration
-          : usage.input_video_duration != null
-            ? usage.input_video_duration
-            : payload.input_video_duration;
-    const rawOutput =
-      extraData.output_video_duration != null
-        ? extraData.output_video_duration
-        : data.output_video_duration != null
-          ? data.output_video_duration
-          : usage.output_video_duration != null
-            ? usage.output_video_duration
-            : data.duration != null
-              ? data.duration
-              : extraData.duration != null
-                ? extraData.duration
-                : usage.duration != null
-                  ? usage.duration
-                  : payload.duration;
+    const sources = [nestedExtra, rootExtra, dataObj, rootUsage, nestedUsage, payload].filter(Boolean);
+    const input = sources.find((source) => source.input_video_duration != null);
+    const output = sources.find((source) => source.output_video_duration != null);
+    const rawInput = input && input.input_video_duration;
+    const durationSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload]
+      .find((source) => source && source.duration != null);
+    const rawOutput = output ? output.output_video_duration : durationSource && durationSource.duration;
     // Match alibaba/plugin.js wan3.0-video: both input and output video durations are
     // required to establish total billable seconds; partial statistics keep the reservation.
     if (rawInput != null && rawOutput != null) {
@@ -2044,10 +2035,10 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   }
   // A reservation is an estimate, not an instruction to change a vendor's
   // output. Override it only with consistent, model-supported measurements.
-  const minimax = resolveMinimaxContract(task && task.model, modelName);
   const supported = wan3 ? WAN3_RESOLUTIONS : minimax ? minimax.resolutions : VIDEO_RESOLUTIONS;
   let measured;
-  for (const source of [data, payload, extraData, usage]) {
+  for (const source of [dataObj, payload, nestedExtra, rootExtra, nestedUsage, rootUsage]) {
+    if (!source) continue;
     for (const key of ["resolution", "SR", "sr"]) {
       const value = source[key];
       if (value == null || value === "") continue;

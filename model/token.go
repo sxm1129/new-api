@@ -290,7 +290,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Don't return error - fall through to DB
 	}
 	token = &Token{}
-	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
+	if err = DB.Where(map[string]any{"key": key}).First(token).Error; err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
@@ -382,20 +382,20 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	return applyTokenQuotaDelta(tokenId, key, quota)
+	return DefaultQuotaWrites.ApplyTokenQuotaDelta(tokenId, key, quota)
 }
 
 func DecreaseTokenQuota(id int, key string, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	return applyTokenQuotaDelta(id, key, -quota)
+	return DefaultQuotaWrites.ApplyTokenQuotaDelta(id, key, -quota)
 }
 
 // A failed database write must not change the cached balance. The batch
 // path remains an enqueue, not a confirmation of a committed balance.
-func applyTokenQuotaDelta(id int, key string, delta int) error {
-	if err := persistTokenQuotaDelta(id, delta); err != nil {
+func (mode QuotaWriteMode) ApplyTokenQuotaDelta(id int, key string, delta int) error {
+	if err := mode.persistTokenQuotaDelta(id, delta); err != nil {
 		return err
 	}
 	if common.RedisEnabled {

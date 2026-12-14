@@ -190,34 +190,23 @@ export type CodexCredentialRefreshResponse = {
 // ============================================================================
 
 /**
- * Get paginated list of channels
+ * React Query owns request deduplication for these snapshots. A post-save
+ * refetch must never join an older request still running in the HTTP client.
  */
 export async function getChannels(
   params: GetChannelsParams = {}
 ): Promise<GetChannelsResponse> {
-  const res = await api.get('/api/channel', { params })
+  const res = await api.get('/api/channel', { params, disableDuplicate: true })
   return res.data
-}
-
-// Replace cached results on revocation. Other errors stay rejected so
-// the last successful snapshot can still be shown read-only.
-export async function channelSnapshot<T>(
-  request: Promise<T>
-): Promise<T | null> {
-  try {
-    return requireServerSuccess(await request)
-  } catch (error) {
-    const status = getServerErrorStatus(error)
-    if (status === 401 || status === 403) return null
-    throw error
-  }
 }
 
 async function channelSearch<T>(
   url: string,
   { keyword, ...params }: SearchChannelsParams | GetModelRoutingParams
 ): Promise<T> {
-  if (!keyword) return (await api.get<T>(url, { params })).data
+  if (!keyword) {
+    return (await api.get<T>(url, { params, disableDuplicate: true })).data
+  }
   try {
     return (await api.post<T>(url, { keyword }, { params })).data
   } catch (error) {
@@ -248,7 +237,7 @@ export async function getChannelModelRouting(
  * Get single channel by ID
  */
 export async function getChannel(id: number): Promise<GetChannelResponse> {
-  const res = await api.get(`/api/channel/${id}`)
+  const res = await api.get(`/api/channel/${id}`, { disableDuplicate: true })
   return res.data
 }
 

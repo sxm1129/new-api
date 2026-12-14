@@ -28,8 +28,10 @@ import React, {
   useEffect,
 } from 'react'
 
+import { getServerErrorStatus } from '@/lib/server-error-message'
+
 import { useChannelUpstreamUpdates } from '../hooks/use-channel-upstream-updates'
-import { channelsQueryKeys } from '../lib'
+import { channelsQueryKeys, discardChannelFieldWrites } from '../lib'
 import type { Channel } from '../types'
 
 // ============================================================================
@@ -166,6 +168,39 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
     await queryClient.invalidateQueries({ queryKey: channelsQueryKeys.all })
   }, [queryClient])
   const upstream = useChannelUpstreamUpdates(refreshChannels)
+  const closeUpstreamModal = upstream.closeModal
+
+  // A denied ChannelRead invalidates every filter and view, including queries
+  // that are still fresh. Cancel first so a late response cannot restore rows.
+  useEffect(
+    () =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (event.type !== 'updated' || event.action.type !== 'error') return
+        if (!event.query.meta?.channelRead) return
+        const status = getServerErrorStatus(event.action.error)
+        if (status !== 401 && status !== 403) return
+
+        discardChannelFieldWrites(queryClient)
+        setOpen(null)
+        setCurrentRow(null)
+        setCurrentTag(null)
+        setBatchMode(false)
+        closeUpstreamModal()
+        void queryClient.cancelQueries({ queryKey: channelsQueryKeys.all })
+        queryClient.setQueriesData(
+          { queryKey: channelsQueryKeys.lists() },
+          null
+        )
+        queryClient.setQueriesData(
+          { queryKey: channelsQueryKeys.modelRoutings() },
+          null
+        )
+        queryClient.removeQueries({ queryKey: channelsQueryKeys.details() })
+        void queryClient.cancelQueries({ queryKey: ['channel-ops'] })
+        queryClient.setQueriesData({ queryKey: ['channel-ops'] }, null)
+      }),
+    [queryClient, closeUpstreamModal]
+  )
 
   const value = useMemo<ChannelsContextType>(
     () => ({

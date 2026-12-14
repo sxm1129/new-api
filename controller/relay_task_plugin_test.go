@@ -15,13 +15,16 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -716,8 +719,16 @@ func reservedTaskSubmission(t *testing.T, db *gorm.DB, name string) (*gin.Contex
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "test-" + name, RemainQuota: 1000}
 	require.NoError(t, db.Create(&token).Error)
-	ch := model.Channel{Name: "test provider", Type: constant.ChannelTypeTaskPlugin}
+	ch := model.Channel{Name: "test provider", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled}
 	require.NoError(t, db.Create(&ch).Error)
+	if common.RedisEnabled {
+		// The optional external Redis instance is reserved for this suite.
+		keys := []string{fmt.Sprintf("user:%d", user.Id), "token:" + common.GenerateHMAC(token.Key)}
+		count, err := common.RDB.Exists(t.Context(), keys...).Result()
+		require.NoError(t, err)
+		require.Zero(t, count, "expected isolated task cache keys")
+		t.Cleanup(func() { require.NoError(t, common.RDB.Del(context.Background(), keys...).Err()) })
+	}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(nil)
 	info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
@@ -841,23 +852,15 @@ func TestExecuteTaskSubmissionBatchAccounting(t *testing.T) {
 	db := setupTaskSettlementDatabase(t)
 	common.BatchUpdateEnabled = true
 	for _, tc := range []struct {
-		name           string
-		target, stored int
-		confirmed      *int
-		immediate      *relaycommon.TaskInfo
+		name      string
+		target    int
+		immediate *relaycommon.TaskInfo
 	}{
-		{"reserved", 100, 100, new(100), nil},
-		{"partial", 60, 60, nil, nil},
-		{"failed", 0, 100, nil, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}},
+		{"extra", 130, nil},
+		{"partial", 60, nil},
+		{"failed", 0, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			previousHook := model.BatchRecordHook
-			queued := make(map[int]int)
-			model.BatchRecordHook = func(category, id, value int) bool {
-				queued[category] += value
-				return true
-			}
-			t.Cleanup(func() { model.BatchRecordHook = previousHook })
 			c, info := reservedTaskSubmission(t, db, tc.name)
 			info.PriceData.Quota = tc.target
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
@@ -867,19 +870,220 @@ func TestExecuteTaskSubmissionBatchAccounting(t *testing.T) {
 			require.NotNil(t, outcome)
 			var stored model.Task
 			require.NoError(t, db.First(&stored, outcome.Task.ID).Error)
-			assert.Equal(t, tc.stored, stored.Quota)
-			assert.False(t, stored.SubmitBillingPending())
+			assert.Equal(t, tc.target, stored.Quota)
 			submit := stored.PrivateData.SubmitBilling
 			require.NotNil(t, submit)
-			assert.Equal(t, model.TaskSubmitQueued, submit.State)
-			assert.Equal(t, 100, submit.PreConsumedQuota)
-			assert.Equal(t, tc.target, submit.TargetQuota)
-			assert.Equal(t, tc.confirmed, submit.ConfirmedQuota)
-			assert.Equal(t, 100-tc.target, queued[model.BatchUpdateTypeUserQuota])
-			assert.Equal(t, 100-tc.target, queued[model.BatchUpdateTypeTokenQuota])
-			var user model.User
-			require.NoError(t, db.First(&user, info.UserId).Error)
-			assert.Equal(t, 900, user.Quota)
+			assert.Equal(t, model.TaskSubmitSettled, submit.State)
+			assert.Equal(t, max(tc.target, 100), submit.PreConsumedQuota)
+			assert.Equal(t, new(tc.target), submit.ConfirmedQuota)
+			assertTaskBalances(t, db, info, tc.target)
+			model.FlushBatchUpdate()
+			assertTaskBalances(t, db, info, tc.target)
+		})
+	}
+}
+
+func assertTaskBalances(t *testing.T, db *gorm.DB, info *relaycommon.RelayInfo, charged int) {
+	t.Helper()
+	var user model.User
+	require.NoError(t, db.First(&user, info.UserId).Error)
+	assert.Equal(t, 1000-charged, user.Quota)
+	assert.Equal(t, charged, user.UsedQuota)
+	assert.Equal(t, 1, user.RequestCount)
+	var token model.Token
+	require.NoError(t, db.First(&token, info.TokenId).Error)
+	assert.Equal(t, 1000-charged, token.RemainQuota)
+	assert.Equal(t, charged, token.UsedQuota)
+	var channel model.Channel
+	require.NoError(t, db.First(&channel, info.ChannelId).Error)
+	assert.EqualValues(t, charged, channel.UsedQuota)
+	if common.RedisEnabled {
+		cached, err := model.GetUserQuota(info.UserId, false)
+		require.NoError(t, err)
+		assert.Equal(t, user.Quota, cached)
+		cachedToken, err := model.GetTokenByKey(info.TokenKey, false)
+		require.NoError(t, err)
+		assert.Equal(t, token.RemainQuota, cachedToken.RemainQuota)
+		assert.Equal(t, token.UsedQuota, cachedToken.UsedQuota)
+	}
+}
+
+type taskUsagePoll struct {
+	terminalSettlementPollingAdaptor
+	result relaycommon.TaskInfo
+}
+
+func (p *taskUsagePoll) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
+	return &p.result, nil
+}
+
+func TestExecuteTaskSubmissionRedisBatchSettlement(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	options := &redis.Options{Addr: os.Getenv("TEST_TASK_REDIS_ADDR")}
+	if options.Addr == "" {
+		options.Addr = miniredis.RunT(t).Addr()
+	} else if strings.HasPrefix(options.Addr, "/") {
+		options.Network = "unix"
+	}
+	oldRDB, oldAdaptor := common.RDB, service.GetTaskAdaptorFunc
+	common.RDB = redis.NewClient(options)
+	common.RedisEnabled, common.BatchUpdateEnabled = true, true
+	t.Cleanup(func() {
+		require.NoError(t, common.RDB.Close())
+		common.RDB, service.GetTaskAdaptorFunc = oldRDB, oldAdaptor
+	})
+	t.Run("mixed batch and failed retry reserve", func(t *testing.T) {
+		c, info := reservedTaskSubmission(t, db, "mixed")
+		// An ordinary relay has reserved 40 in Redis but has not flushed.
+		reserved, err := model.TryReserveUserQuota(info.UserId, 40)
+		require.NoError(t, err)
+		require.True(t, reserved)
+		t.Cleanup(model.FlushBatchUpdate)
+		require.NotNil(t, service.PreConsumeBilling(c, 970, info), "the stale DB balance must not authorize another 870")
+
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:retry-token", func(tx *gorm.DB) {
+			if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "Token" {
+				tx.AddError(errors.New("token reservation failed"))
+			}
+		}))
+		require.NotNil(t, service.PreConsumeBilling(c, 120, info))
+		require.NoError(t, db.Callback().Update().Remove("test:retry-token"))
+		assert.Equal(t, 100, info.Billing.GetPreConsumedQuota())
+		cached, err := model.GetUserQuota(info.UserId, false)
+		require.NoError(t, err)
+		assert.Equal(t, 860, cached)
+		token, err := model.GetTokenByKey(info.TokenKey, false)
+		require.NoError(t, err)
+		assert.Equal(t, 900, token.RemainQuota)
+		stored, err := model.GetUserQuota(info.UserId, true)
+		require.NoError(t, err)
+		assert.Equal(t, 900, stored, "a task must not flush unrelated writes")
+		model.FlushBatchUpdate()
+		stored, err = model.GetUserQuota(info.UserId, true)
+		require.NoError(t, err)
+		assert.Equal(t, 860, stored)
+	})
+	const expr = `tier("usage", u("seconds"))`
+	for _, tc := range []struct {
+		name, status     string
+		submitted, final int
+	}{
+		{"supplement", model.TaskStatusSuccess, 100, 140},
+		{"reduction", model.TaskStatusSuccess, 130, 70},
+		{"zero_delta", model.TaskStatusSuccess, 60, 60},
+		{"refund", model.TaskStatusFailure, 100, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, info := reservedTaskSubmission(t, db, tc.name)
+			info.PriceData.Quota = tc.submitted
+			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+				ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1,
+				GroupRatio: 1, QuotaPerUnit: 1, TaskUsageBilling: true, UsageFacts: map[string]any{"seconds": float64(tc.submitted)},
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{Platform: "plugin", Quota: tc.submitted, UpstreamTaskID: "job"}, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			var submitted model.Task
+			require.NoError(t, db.First(&submitted, outcome.Task.ID).Error)
+			require.NotNil(t, submitted.PrivateData.SubmitBilling)
+			assert.Equal(t, new(tc.submitted), submitted.PrivateData.SubmitBilling.ConfirmedQuota)
+			assert.Equal(t, model.TaskSubmitSettled, submitted.PrivateData.SubmitBilling.State)
+			assertTaskBalances(t, db, info, tc.submitted)
+			model.FlushBatchUpdate()
+			service.GetTaskAdaptorFunc = func(constant.TaskPlatform) service.TaskPollingAdaptor {
+				return &taskUsagePoll{result: relaycommon.TaskInfo{
+					Status: tc.status, Reason: "failed", UsageFacts: map[string]any{"seconds": float64(tc.final)},
+				}}
+			}
+			var stale model.Task
+			require.NoError(t, db.First(&stale, submitted.ID).Error)
+			for _, task := range []*model.Task{&submitted, &stale} {
+				require.NoError(t, service.UpdateVideoTasks(t.Context(), task.Platform, map[int][]string{task.ChannelId: {"job"}}, map[string]*model.Task{"job": task}))
+			}
+			var settled model.Task
+			require.NoError(t, db.First(&settled, submitted.ID).Error)
+			assert.EqualValues(t, tc.status, settled.Status)
+			assert.Equal(t, tc.final, settled.Quota)
+			require.NotNil(t, settled.PrivateData.FinalBilling)
+			assert.Equal(t, "settled", settled.PrivateData.FinalBilling.State)
+			if tc.status == model.TaskStatusSuccess {
+				assert.Equal(t, "usage", settled.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+			}
+			assertTaskBalances(t, db, info, tc.final)
+			model.FlushBatchUpdate()
+			assertTaskBalances(t, db, info, tc.final)
+			var logs []model.Log
+			require.NoError(t, db.Where("user_id = ?", info.UserId).Order("id").Find(&logs).Error)
+			if tc.submitted == tc.final {
+				require.Len(t, logs, 1)
+			} else {
+				require.Len(t, logs, 2)
+				if tc.final > tc.submitted {
+					assert.Equal(t, model.LogTypeConsume, logs[1].Type)
+					assert.Equal(t, tc.final-tc.submitted, logs[1].Quota)
+				} else {
+					assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+					assert.Equal(t, tc.submitted-tc.final, logs[1].Quota)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteTaskSubmissionInlineResultAfterWriteFailure(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	common.BatchUpdateEnabled = true
+	for _, tc := range []struct {
+		name, alsoFail string
+		wallet         int
+	}{
+		{"write only", "", 940},
+		{"funding failed", "User", 900},
+		{"token failed", "Token", 940},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, info := reservedTaskSubmission(t, db, tc.name)
+			info.PriceData.Quota = 60
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:submission-write", func(tx *gorm.DB) {
+				if tx.Statement.Schema != nil && (tx.Statement.Schema.Name == "Task" || tx.Statement.Schema.Name == tc.alsoFail) {
+					tx.AddError(errors.New("submission write failed"))
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove("test:submission-write")) })
+			pinned := imageProtocolTestEndpoint(t)
+			c, recorder := newImageProtocolTestContext("")
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pinned)
+			deps := pluginProtocolTestDeps()
+			deps.submit = func(c *gin.Context, _ *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
+				return executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+					return &relay.TaskSubmitResult{
+						Platform: "image-bridge", Quota: 60, TaskData: []byte(`{"images":["https://cdn.example/inline.png"]}`),
+						Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess},
+					}, nil
+				})
+			}
+			serveTaskPluginImageProtocol(c, pinned, deps)
+			var stored model.Task
+			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
+			assert.True(t, stored.PrivateData.ResultDiscarded)
+			assert.Empty(t, stored.Data)
+			require.NotNil(t, stored.PrivateData.SubmitBilling)
+			assert.Equal(t, model.TaskSubmitPending, stored.PrivateData.SubmitBilling.State)
+			assert.Error(t, service.SettleTaskSubmission(c, info, &stored))
+			if tc.alsoFail == "" {
+				assert.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), "https://cdn.example/inline.png")
+				assertTaskBalances(t, db, info, 60)
+				return
+			}
+			assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), "task_billing_settlement_failed")
+			assert.NotContains(t, recorder.Body.String(), "inline.png")
+			wallet, err := model.GetUserQuota(info.UserId, true)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wallet, wallet)
 		})
 	}
 }

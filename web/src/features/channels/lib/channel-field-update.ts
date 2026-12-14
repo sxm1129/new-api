@@ -17,6 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+import type { QueryClient } from '@tanstack/react-query'
+
+import { hasPermission } from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
+
 export const CHANNEL_FIELD_UPDATE_DELAY_MS = 800
 
 interface ChannelFieldUpdateTimers {
@@ -68,68 +73,110 @@ export function createChannelFieldUpdateScheduler(
   }
 }
 
-// One editor per channel and field. Serialize writes so a slower request cannot
-// overwrite a later value on the server. Only the newest edit controls display.
+type FieldSave = () => Promise<boolean>
+type FieldWrites = Map<string, Promise<boolean>>
+
+const pendingWrites = new WeakMap<QueryClient, FieldWrites>()
+
+export function discardChannelFieldWrites(client: QueryClient) {
+  pendingWrites.delete(client)
+}
+
+// Only committed writes join the queue. A remounted row shares the same
+// queue until its session changes or the channel permission is revoked.
+export function channelFieldWriter(
+  client: QueryClient,
+  id: number,
+  field: 'priority' | 'weight'
+) {
+  const { user, session } = useAuthStore.getState().auth
+  const key = `${id}:${field}`
+
+  const authorized = () => {
+    const auth = useAuthStore.getState().auth
+    return (
+      auth.session?.sid === session?.sid &&
+      auth.user?.id === user?.id &&
+      hasPermission(auth.user, 'channel', 'write')
+    )
+  }
+
+  return (save: FieldSave) => {
+    if (!authorized()) return Promise.resolve(false)
+    let writes = pendingWrites.get(client)
+    if (!writes) {
+      writes = new Map()
+      pendingWrites.set(client, writes)
+    }
+    // Even a temporary loss of access invalidates an already queued edit.
+    const unsubscribe = useAuthStore.subscribe(() => {
+      if (pendingWrites.get(client) === writes && !authorized()) {
+        discardChannelFieldWrites(client)
+      }
+    })
+    const request = enqueueFieldWrite(writes, key, () => {
+      if (writes !== pendingWrites.get(client)) return Promise.resolve(false)
+      return save()
+    })
+    void request.then(unsubscribe)
+    return request
+  }
+}
+
+function enqueueFieldWrite(writes: FieldWrites, key: string, save: FieldSave) {
+  const previous = writes.get(key)
+  const request = (previous ? previous.then(save) : save()).catch(() => false)
+  writes.set(key, request)
+  void request.then(() => {
+    if (writes.get(key) === request) writes.delete(key)
+  })
+  return request
+}
+
 export function createChannelFieldEditor(
   initial: number,
   save: (value: number) => Promise<boolean>,
   display: (value: number) => void,
-  timers: ChannelFieldUpdateTimers = browserTimers
+  timers: ChannelFieldUpdateTimers = browserTimers,
+  write = enqueueFieldWrite.bind(null, new Map(), 'field')
 ) {
   let confirmed = initial
   let revision = 0
-  let pending = false
-  let inFlight: number | undefined
-  let latest: number | undefined
-  let queued: number | undefined
+  let pending: number | undefined
+  let committed = 0
   const scheduler = createChannelFieldUpdateScheduler(commit, timers)
 
   async function commit(value: number) {
-    if (inFlight !== undefined) {
-      queued = value
-      return
-    }
     const version = revision
-    if (value !== confirmed) {
-      inFlight = value
-      const success = await save(value).catch(() => false)
-      inFlight = undefined
+    if (committed || value !== confirmed) {
+      committed++
+      const success = await write(() => save(value))
+      committed--
       if (success) confirmed = value
     }
-    if (version === revision || (pending && latest === value)) {
-      queued = undefined
-      scheduler.cancel()
-      pending = false
-      display(confirmed)
-    }
-    if (queued !== undefined) {
-      const next = queued
-      queued = undefined
-      void commit(next)
-    }
+    if (version !== revision) return
+    pending = undefined
+    display(confirmed)
   }
 
   return {
     schedule(value: number) {
-      if (pending && latest === value) return
-      latest = value
+      if (pending === value) return
+      pending = value
       revision++
-      pending = true
-      queued = undefined
       display(value)
       scheduler.schedule(value)
     },
     flush: scheduler.flush,
     sync(value: number) {
-      if (!pending) {
-        confirmed = value
-        display(value)
-      }
+      // A preceding editor may have saved since this row mounted. Keep the
+      // fresh rollback value without replacing the user's pending edit.
+      confirmed = value
+      if (pending === undefined) display(value)
     },
     cancel() {
       revision++
-      queued = undefined
-      pending = false
+      pending = undefined
       scheduler.cancel()
     },
   }

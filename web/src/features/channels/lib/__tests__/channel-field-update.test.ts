@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 
 import {
   CHANNEL_FIELD_UPDATE_DELAY_MS,
@@ -139,18 +139,36 @@ test('serializes edits and restores the newest confirmed value on failure', asyn
   editor.sync(10)
   expect(requests).toEqual([11])
   replies[0](true)
-  await Promise.resolve()
-  await Promise.resolve()
+  await vi.waitFor(() => expect(requests).toEqual([11, 12]))
   expect(shown).toBe(12)
-  expect(requests).toEqual([11, 12])
   editor.schedule(12)
   editor.flush()
   replies[1](false)
-  await Promise.resolve()
-  await Promise.resolve()
-  expect(shown).toBe(11)
+  await vi.waitFor(() => expect(shown).toBe(11))
   editor.schedule(13)
   editor.cancel()
   fake.fireAll()
   expect(requests).toEqual([11, 12])
+})
+
+test('a remounted editor rolls back to the latest server snapshot if its own save fails', async () => {
+  const fake = createFakeTimers()
+  const display = vi.fn()
+  let rejectSave!: (success: boolean) => void
+  const editor = createChannelFieldEditor(
+    10,
+    () =>
+      new Promise<boolean>((resolve) => {
+        rejectSave = resolve
+      }),
+    display,
+    fake.timers
+  )
+  editor.schedule(14)
+  editor.flush()
+  // The preceding editor's write is acknowledged while 14 is in flight.
+  editor.sync(12)
+  expect(display).toHaveBeenLastCalledWith(14)
+  rejectSave(false)
+  await vi.waitFor(() => expect(display).toHaveBeenLastCalledWith(12))
 })

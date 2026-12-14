@@ -318,6 +318,12 @@ func TestTaskPollingKeyPreservesSubmittingIdentity(t *testing.T) {
 	}{
 		{"single key", Channel{Type: constant.ChannelTypeGemini, Key: "current"}, "current", "current"},
 		{"rotated", Channel{Type: constant.ChannelTypeGemini, Key: "current"}, "expired", ""},
+		{"legacy gateway token", Channel{Type: constant.ChannelTypeNewAPI, Key: "token"}, "", "token"},
+		{"legacy gateway token list", Channel{Type: constant.ChannelTypeNewAPI, Key: "one\ntwo", ChannelInfo: ChannelInfo{IsMultiKey: true}}, "", ""},
+		{"legacy gateway disabled token", Channel{Type: constant.ChannelTypeNewAPI, Key: "one", ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled}}}, "", ""},
+		{"legacy gateway unmarked token list", Channel{Type: constant.ChannelTypeNewAPI, Key: "one\ntwo"}, "", ""},
+		{"legacy gateway array", Channel{Type: constant.ChannelTypeNewAPI, Key: `["one","two"]`}, "", ""},
+		{"legacy gateway missing token", Channel{Type: constant.ChannelTypeNewAPI}, "", ""},
 		{"vertex account", Channel{Type: constant.ChannelTypeVertexAi, Key: `[{"id":1},{"id":2}]`, ChannelInfo: ChannelInfo{IsMultiKey: true}}, `{"id":2}`, `{"id":2}`},
 		{"plugin selects its account", Channel{Type: constant.ChannelTypeTaskPlugin, Key: "accounts"}, "", "accounts"},
 	} {
@@ -326,13 +332,41 @@ func TestTaskPollingKeyPreservesSubmittingIdentity(t *testing.T) {
 			got, err := tc.channel.TaskPollingKey(&Task{PrivateData: TaskPrivateData{Key: tc.stored}})
 			if tc.want == "" {
 				require.ErrorIs(t, err, ErrPollingKeyRevoked)
-				assert.NotContains(t, err.Error(), tc.stored)
+				if tc.stored != "" {
+					assert.NotContains(t, err.Error(), tc.stored)
+				}
 			} else {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tc.want, got)
 		})
 	}
+	t.Run("plugin account status", func(t *testing.T) {
+		first, err := (jsplugin.Credential{Plugin: "vendor", AccountID: "a"}).Line()
+		require.NoError(t, err)
+		second, err := (jsplugin.Credential{Plugin: "vendor", AccountID: "b"}).Line()
+		require.NoError(t, err)
+		channel := Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Key: first + "\n" + second,
+			ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled}}}
+		channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "vendor"})
+		for _, account := range []string{"", "a", "missing"} {
+			key, err := channel.TaskPollingKey(&Task{PrivateData: TaskPrivateData{CredentialAccount: account}})
+			assert.ErrorIs(t, err, ErrPollingKeyRevoked)
+			assert.Empty(t, key)
+		}
+		task := &Task{PrivateData: TaskPrivateData{CredentialAccount: "b"}}
+		key, err := channel.TaskPollingKey(task)
+		require.NoError(t, err)
+		assert.Equal(t, channel.Key, key)
+		channel.Key = "replacement-static"
+		key, err = channel.TaskPollingKey(task)
+		assert.ErrorIs(t, err, ErrPollingKeyRevoked)
+		assert.Empty(t, key)
+		channel.Type = constant.ChannelTypeNewAPI
+		key, err = channel.TaskPollingKey(task)
+		assert.ErrorIs(t, err, ErrPollingKeyRevoked)
+		assert.Empty(t, key)
+	})
 }
 
 func TestChannelCacheReloadRacesWithDisableAndRotation(t *testing.T) {
@@ -937,5 +971,152 @@ func TestUpdateChannelStatusAutoRecoveryRefreshesGroupModelCacheAndSearchEscapes
 		require.NoError(t, err)
 		require.Len(t, found, 1, term)
 		assert.Equal(t, ch.Id, found[0].Id)
+	}
+}
+
+func TestChannelSelectionAfterRevocation(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	for _, cache := range []bool{false, true} {
+		for _, mode := range []constant.MultiKeyMode{constant.MultiKeyModePolling, constant.MultiKeyModeRandom} {
+			t.Run(fmt.Sprintf("cache=%t/mode=%s", cache, mode), func(t *testing.T) {
+				common.MemoryCacheEnabled = cache
+				ch := Channel{Key: "a\nb\nc", Name: "multi", Models: "chat", Group: "default",
+					ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: mode,
+						MultiKeyStatusList: map[int]int{2: common.ChannelStatusManuallyDisabled}}}
+				require.NoError(t, ch.Insert())
+				require.NoError(t, ReloadChannelCache())
+				old, err := CacheGetChannel(ch.Id)
+				require.NoError(t, err)
+				require.True(t, UpdateChannelStatus(ch.Id, "a", common.ChannelStatusAutoDisabled, "revoked"))
+				key, index, keyErr := old.GetNextEnabledKey()
+				require.Nil(t, keyErr)
+				assert.Equal(t, "b", key)
+				assert.Equal(t, 1, index)
+				stored, err := GetChannelById(ch.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[0])
+				assert.Equal(t, "revoked", stored.ChannelInfo.MultiKeyDisabledReason[0])
+				live, err := CacheGetChannel(ch.Id)
+				require.NoError(t, err)
+				if mode == constant.MultiKeyModePolling {
+					assert.Equal(t, 2, live.ChannelInfo.MultiKeyPollingIndex)
+				}
+				require.True(t, UpdateChannelStatus(ch.Id, "b", common.ChannelStatusAutoDisabled, "revoked"))
+				key, _, keyErr = old.GetNextEnabledKey()
+				require.NotNil(t, keyErr)
+				assert.Empty(t, key)
+			})
+		}
+	}
+}
+
+func TestChannelCacheFailedReloadRejectsRemoteRevocations(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	ch := Channel{Name: "channel", Key: "first", Models: "chat", Group: "default"}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, ReloadChannelCache())
+	old, err := CacheGetChannel(ch.Id)
+	require.NoError(t, err)
+	var fail bool
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:remote_failure", func(tx *gorm.DB) {
+		if fail || strings.HasSuffix(tx.Statement.Table, "abilities") {
+			tx.AddError(errors.New("unavailable"))
+		}
+	}))
+	require.NoError(t, DB.Model(&ch).Update("key", "second").Error)
+	require.Error(t, ReloadChannelCache())
+	for _, mode := range []string{"rotated", "disabled", "deleted", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			switch mode {
+			case "disabled":
+				require.NoError(t, DB.Model(&ch).Updates(map[string]any{"key": "first", "status": common.ChannelStatusManuallyDisabled}).Error)
+			case "deleted":
+				require.NoError(t, DB.Delete(&ch).Error)
+			case "unavailable":
+				fail = true
+			}
+			candidates, err := GetCandidateChannels("default", "chat", 0, nil, nil)
+			if fail {
+				assert.Error(t, err)
+			}
+			assert.Empty(t, candidates)
+			key, _, keyErr := old.GetNextEnabledKey()
+			assert.NotNil(t, keyErr)
+			assert.Empty(t, key)
+		})
+	}
+	fail = false
+	require.NoError(t, DB.Callback().Query().Remove("test:remote_failure"))
+	ch.Key, ch.Status = "restored", common.ChannelStatusEnabled
+	require.NoError(t, DB.Create(&ch).Error)
+	require.NoError(t, ReloadChannelCache())
+	current, err := GetRandomSatisfiedChannel("default", "chat", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	key, _, keyErr := current.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "restored", key)
+	key, _, keyErr = old.GetNextEnabledKey()
+	assert.NotNil(t, keyErr)
+	assert.Empty(t, key)
+}
+
+func TestChannelStatusWritesRollBackOnAbilityFailure(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	for _, kind := range []string{"managed", "login", "scheduled", "tag-disable", "tag-enable"} {
+		t.Run(kind, func(t *testing.T) {
+			tag := "test-" + kind
+			ch := Channel{Type: constant.ChannelTypeTaskPlugin, Name: kind, Key: "before", Group: "default", Models: kind, Tag: &tag, Status: common.ChannelStatusEnabled}
+			if kind == "tag-enable" {
+				ch.Status = common.ChannelStatusManuallyDisabled
+			}
+			require.NoError(t, ch.Insert())
+			require.NoError(t, ReloadChannelCache())
+			before := channelsRevision(t)
+			fail := true
+			require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:reject_status", func(tx *gorm.DB) {
+				if fail && strings.HasSuffix(tx.Statement.Table, "abilities") {
+					tx.AddError(gorm.ErrInvalidTransaction)
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, DB.Callback().Update().Remove("test:reject_status")) })
+			change := func(stored *Channel) error {
+				stored.Status = common.ChannelStatusManuallyDisabled
+				stored.Key = "after"
+				return nil
+			}
+			write := func() error {
+				switch kind {
+				case "tag-disable":
+					return DisableChannelByTag(tag)
+				case "tag-enable":
+					return EnableChannelByTag(tag)
+				case "login":
+					return UpdateTaskPluginChannelLocked(ch.Id, func(row *Channel, _ []*Channel) error { return change(row) })
+				case "scheduled":
+					_, err := UpdateScheduledChannelLocked(t.Context(), ch.Id, change)
+					return err
+				default:
+					_, err := UpdateChannelLocked(ch.Id, change)
+					return err
+				}
+			}
+			require.ErrorIs(t, write(), gorm.ErrInvalidTransaction)
+			assert.Equal(t, before, channelsRevision(t))
+			stored, err := GetChannelById(ch.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, ch.Status, stored.Status)
+			assert.Equal(t, ch.Key, stored.Key)
+			cached, err := CacheGetChannel(ch.Id)
+			require.NoError(t, err)
+			assert.Equal(t, ch.Status, cached.Status)
+			assert.Equal(t, ch.Key, cached.Key)
+			fail = false
+			require.NoError(t, write())
+			var ability Ability
+			require.NoError(t, DB.Where("channel_id = ?", ch.Id).First(&ability).Error)
+			assert.Equal(t, kind == "tag-enable", ability.Enabled)
+			assert.NotEqual(t, before, channelsRevision(t))
+		})
 	}
 }

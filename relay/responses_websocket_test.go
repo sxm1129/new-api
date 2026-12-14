@@ -785,3 +785,37 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesWSRejectsStaleCredentialsAfterReloadFailure(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	common.MemoryCacheEnabled = true
+	require.NoError(t, database.AutoMigrate(&model.Ability{}))
+	channel := model.Channel{Name: "pinned", Models: "chat", Group: "default", Key: "initial", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, database.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(database))
+	require.NoError(t, model.ReloadChannelCache())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken})
+	session := &responsesWSSession{lockedChannelID: channel.Id, lockedModel: "chat", lockedKey: channel.Key,
+		lockedContext: map[constant.ContextKey]any{constant.ContextKeyChannelBaseUrl: channel.GetBaseURL(), constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride()}}
+	require.Nil(t, session.restoreConnectionContext(c, "chat"))
+	require.NoError(t, channel.DeleteAbilities())
+	require.NoError(t, database.Model(&channel).Update("key", "rotated").Error)
+	require.Error(t, model.ReloadChannelCache())
+	retry := &service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: "chat"}
+	selected, _, selectionErr := service.SelectChannelForRequest(c, "chat", retry)
+	assert.Nil(t, selected)
+	assert.NotNil(t, selectionErr)
+	apiErr := session.restoreConnectionContext(c, "chat")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	require.NoError(t, channel.AddAbilities(database))
+	require.NoError(t, model.ReloadChannelCache())
+	selected, _, selectionErr = service.SelectChannelForRequest(c, "chat", retry)
+	require.Nil(t, selectionErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, "rotated", selected.Key)
+	assert.NotNil(t, session.restoreConnectionContext(c, "chat"))
+}

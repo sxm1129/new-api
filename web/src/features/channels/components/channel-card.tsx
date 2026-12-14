@@ -49,6 +49,7 @@ function ChannelCardComponent(props: {
   row: Row<Channel>
   isSelected: boolean
   reorderEnabled?: boolean
+  readOnly?: boolean
   onModelClick?: (modelName: string) => void
 }) {
   const { t } = useTranslation()
@@ -80,7 +81,7 @@ function ChannelCardComponent(props: {
   const selectCell = renderCell('select')
   const nameCell = renderCell('name')
   const statusCell = renderCell('status')
-  const actionsCell = renderCell('actions')
+  const actionsCell = props.readOnly ? null : renderCell('actions')
   const priorityCell = renderCell('priority')
   const weightCell = renderCell('weight')
   const balanceCell = renderCell('balance')

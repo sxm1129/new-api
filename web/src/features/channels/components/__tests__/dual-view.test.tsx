@@ -2821,3 +2821,87 @@ test('weight spinner supports keyboard commit, cancellation and failed writes', 
   expect(screen.queryByRole('button', { name: 'Increment Weight' })).toBeNull()
   client.clear()
 })
+
+test.each([
+  'same session',
+  'new session',
+  'lost permission',
+  'permission restored',
+  'denied write',
+] as const)(
+  'serializes confirmed edits across remounts and discards drafts with %s',
+  async (scope) => {
+    const client = new QueryClient()
+    const user = userEvent.setup()
+    const requests: number[] = []
+    let release!: () => void
+    const first = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(api, 'put').mockImplementation(async (_url, body) => {
+      const weight = (body as { weight: number }).weight
+      requests.push(weight)
+      if (weight === 11) {
+        await first
+        if (scope === 'denied write') throw { response: { status: 403 } }
+      }
+      return { data: { success: true } }
+    })
+    const mount = () =>
+      render(
+        <QueryClientProvider client={client}>
+          <WeightCell channel={makeChannel({ id: 17, weight: 10 })} />
+        </QueryClientProvider>
+      )
+    const edit = async (value: number, next: number) => {
+      await user.click(screen.getByRole('button', { name: `Weight ${value}` }))
+      await user.clear(screen.getByRole('textbox', { name: 'Weight' }))
+      await user.keyboard(`${next}{Enter}`)
+    }
+    const view = mount()
+    await edit(10, 11)
+    await edit(11, 12)
+    await user.click(screen.getByRole('button', { name: 'Increment Weight' }))
+    view.unmount()
+
+    if (scope === 'new session') {
+      useAuthStore.setState(({ auth }) => ({
+        auth: {
+          ...auth,
+          session: {
+            sid: 'new',
+            current: true,
+            login_method: 'test',
+            ip: '',
+            user_agent: '',
+            created_at: 0,
+            last_active_at: 0,
+            expires_at: 0,
+          },
+        },
+      }))
+    } else if (scope === 'lost permission' || scope === 'permission restored') {
+      useAuthStore
+        .getState()
+        .auth.setUser({ id: 1, username: 'reader', role: 10 })
+      if (scope === 'permission restored') {
+        useAuthStore
+          .getState()
+          .auth.setUser({ id: 1, username: 'root', role: 100 })
+      }
+    } else if (scope === 'same session') {
+      mount()
+      await edit(10, 14)
+    }
+
+    const before = [...requests]
+    await act(async () => {
+      release()
+      await first
+    })
+    expect(before).toEqual([11])
+    expect(requests).toEqual(scope === 'same session' ? [11, 12, 14] : [11])
+    client.clear()
+    useAuthStore.getState().auth.reset()
+  }
+)

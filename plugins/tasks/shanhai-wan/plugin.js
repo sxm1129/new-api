@@ -762,7 +762,8 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   }
 
   let measured;
-  for (const source of [usage, obj, data, metaObj]) {
+  for (const source of [obj, data, plainObject(obj.usage), plainObject(data.usage), plainObject(obj.metadata), plainObject(data.metadata)]) {
+    if (!source) continue;
     for (const key of ["resolution", "SR", "sr"]) {
       const value = source[key];
       if (value == null || value === "") continue;

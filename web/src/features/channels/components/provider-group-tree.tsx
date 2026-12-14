@@ -93,6 +93,7 @@ export interface ProviderGroupTreeProps {
   onToggleSelectMany?: (channelIds: number[], checked: boolean) => void
   onModelClick?: (modelName: string) => void
   batchMode: boolean
+  readOnly?: boolean
 }
 
 function formatSupplierBalanceValue(
@@ -195,6 +196,7 @@ function SupplierBalanceSummaryBadge(props: {
 function SupplierChannelRow(props: {
   channel: Channel
   batchMode: boolean
+  readOnly?: boolean
   isSelected: boolean
   onToggleSelect: (channelId: number, checked: boolean) => void
   onModelClick?: (modelName: string) => void
@@ -339,7 +341,7 @@ function SupplierChannelRow(props: {
                     </TooltipContent>
                   </Tooltip>
                 )}
-                <UpstreamUpdateTags channel={channel} />
+                {!props.readOnly && <UpstreamUpdateTags channel={channel} />}
               </div>
 
               {/* Models preview + friendly visibility groups + remark */}
@@ -391,16 +393,16 @@ function SupplierChannelRow(props: {
               <span className='text-muted-foreground text-[11px]'>
                 {t('Priority')}
               </span>
-              <PriorityCell channel={channel} />
+              <PriorityCell channel={channel} readOnly={props.readOnly} />
             </div>
             <div className='flex items-center gap-1'>
               <span className='text-muted-foreground text-[11px]'>
                 {t('Weight')}
               </span>
-              <WeightCell channel={channel} />
+              <WeightCell channel={channel} readOnly={props.readOnly} />
             </div>
             <div className='min-w-[96px]'>
-              <BalanceCell channel={channel} />
+              <BalanceCell channel={channel} readOnly={props.readOnly} />
             </div>
             <StatusBadge
               label={formatResponseTime(channel.response_time, t)}
@@ -409,7 +411,9 @@ function SupplierChannelRow(props: {
               copyable={false}
               showDot={false}
             />
-            <DataTableRowActions row={{ original: channel }} />
+            {!props.readOnly && (
+              <DataTableRowActions row={{ original: channel }} />
+            )}
           </div>
         </div>
       </div>
@@ -749,16 +753,18 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
                       summary={summary}
                       sensitiveVisible={sensitiveVisible}
                     />
-                    {!summary.isUntagged && summary.channels[0] && (
-                      <DataTableTagRowActions
-                        row={{
-                          original: {
-                            ...summary.channels[0],
-                            tag: summary.tag,
-                          },
-                        }}
-                      />
-                    )}
+                    {!props.readOnly &&
+                      !summary.isUntagged &&
+                      summary.channels[0] && (
+                        <DataTableTagRowActions
+                          row={{
+                            original: {
+                              ...summary.channels[0],
+                              tag: summary.tag,
+                            },
+                          }}
+                        />
+                      )}
                   </div>
                 </div>
 
@@ -770,6 +776,7 @@ export function ProviderGroupTree(props: ProviderGroupTreeProps) {
                         key={ch.id}
                         channel={ch}
                         batchMode={props.batchMode}
+                        readOnly={props.readOnly}
                         isSelected={props.selectedIds.has(ch.id)}
                         onToggleSelect={props.onToggleSelect}
                         onModelClick={props.onModelClick}

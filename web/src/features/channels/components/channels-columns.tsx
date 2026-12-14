@@ -88,6 +88,7 @@ import {
   handleUpdateChannelField,
   handleUpdateTagField,
   createChannelFieldEditor,
+  channelFieldWriter,
   isTagAggregateRow,
   type TagRow,
 } from '../lib'
@@ -196,13 +197,18 @@ export function UpstreamUpdateTags({ channel }: { channel: Channel }) {
   )
 }
 
+type ChannelCellProps = {
+  channel: Channel
+  readOnly?: boolean
+}
+
 /**
  * Priority cell component with inline editing
  */
-export function PriorityCell({ channel }: { channel: Channel }) {
+export function PriorityCell({ channel, readOnly }: ChannelCellProps) {
   const { i18n } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
-  if (!hasPermission(user, 'channel', 'write')) {
+  if (readOnly || !hasPermission(user, 'channel', 'write')) {
     return channel.priority == null ? (
       <span>–</span>
     ) : (
@@ -306,7 +312,9 @@ function ChannelFieldCell({
     createChannelFieldEditor(
       value ?? 0,
       (next) => handleUpdateChannelField(channelId, field, next, queryClient),
-      setDisplay
+      setDisplay,
+      undefined,
+      channelFieldWriter(queryClient, channelId, field)
     )
   )
   useEffect(() => {
@@ -329,10 +337,10 @@ function ChannelFieldCell({
 /**
  * Weight cell component with inline editing
  */
-export function WeightCell({ channel }: { channel: Channel }) {
+export function WeightCell({ channel, readOnly }: ChannelCellProps) {
   const { i18n } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
-  if (!hasPermission(user, 'channel', 'write')) {
+  if (readOnly || !hasPermission(user, 'channel', 'write')) {
     return channel.weight == null ? (
       <span>–</span>
     ) : (
@@ -458,7 +466,7 @@ export function syncChannelStatusFilterStorage(status?: string | null): void {
 /**
  * Balance cell component with click to update
  */
-export function BalanceCell({ channel }: { channel: Channel }) {
+export function BalanceCell({ channel, readOnly }: ChannelCellProps) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
   const layout = useContext(ChannelRowActionsLayoutContext)
@@ -654,7 +662,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   let remainingTooltipLabel = remainingLabel
   if (!sensitiveVisible) {
     remainingTooltipLabel = maskedRemainingLabel
-  } else if (channel.type === 57) {
+  } else if (!readOnly && channel.type === 57) {
     remainingTooltipLabel = t('Click to view Codex usage')
   } else if (isInferenceChannel) {
     remainingTooltipLabel = inferenceStatusLabel
@@ -674,7 +682,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     if (usedPercent >= 90) remainingBadgeVariant = 'danger'
   }
   const balanceClickable =
-    sensitiveVisible && !isInferenceChannel && balanceQueryable
+    !readOnly && sensitiveVisible && !isInferenceChannel && balanceQueryable
   const remainingBadge = (
     <StatusBadge
       label={remainingBadgeLabel}
@@ -712,7 +720,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         <Tooltip>
           <TooltipTrigger
             render={
-              isInferenceChannel ? (
+              !readOnly && isInferenceChannel ? (
                 <Button
                   variant='ghost'
                   size='sm'
@@ -741,7 +749,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       </div>
 
       <CodexUsageDialog
-        open={codexUsageOpen}
+        open={!readOnly && codexUsageOpen}
         onOpenChange={setCodexUsageOpen}
         channelName={channel.name}
         channelId={channel.id}
@@ -767,7 +775,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         }}
         isRefreshing={isUpdating}
       />
-      {rawBalanceResponse !== null && (
+      {!readOnly && rawBalanceResponse !== null && (
         <BalanceQueryDialog
           initialRawResponse={rawBalanceResponse}
           open
@@ -788,12 +796,14 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    readOnly?: boolean
     onModelClick?: (modelName: string) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const readOnly = options.readOnly
   const onModelClick = options.onModelClick
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
@@ -944,7 +954,7 @@ export function useChannelsColumns(
                       </Tooltip>
                     </TooltipProvider>
                   )}
-                  <UpstreamUpdateTags channel={channel} />
+                  {!readOnly && <UpstreamUpdateTags channel={channel} />}
                 </div>
                 {channel.remark &&
                   (sensitiveVisible ? (
@@ -1362,7 +1372,9 @@ export function useChannelsColumns(
         accessorKey: 'priority',
         header: t('Priority'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <PriorityCell channel={row.original} />,
+        cell: ({ row }) => (
+          <PriorityCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 100,
       },
 
@@ -1371,7 +1383,9 @@ export function useChannelsColumns(
         accessorKey: 'weight',
         header: t('Weight'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <WeightCell channel={row.original} />,
+        cell: ({ row }) => (
+          <WeightCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 90,
         enableSorting: false,
       },
@@ -1380,7 +1394,9 @@ export function useChannelsColumns(
       {
         accessorKey: 'balance',
         header: t('Used / Remaining'),
-        cell: ({ row }) => <BalanceCell channel={row.original} />,
+        cell: ({ row }) => (
+          <BalanceCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 180,
       },
 
@@ -1453,10 +1469,8 @@ export function useChannelsColumns(
         id: 'actions',
         header: () => t('Actions'),
         cell: ({ row }) => {
-          // Check if this is a tag row (has children)
-          const isTagRow = isTagAggregateRow(row.original)
-
-          if (isTagRow) {
+          if (readOnly) return null
+          if (isTagAggregateRow(row.original)) {
             return (
               <DataTableTagRowActions
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1472,6 +1486,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, onModelClick, t, locale, sensitiveVisible]
+    [enableSelection, readOnly, onModelClick, t, locale, sensitiveVisible]
   )
 }

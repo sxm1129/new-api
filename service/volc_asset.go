@@ -159,6 +159,7 @@ type VolcAssetCredentialTestResult struct {
 }
 
 type volcAssetResponseEnvelope struct {
+	httpStatus       int
 	ResponseMetadata struct {
 		RequestId string `json:"RequestId"`
 		Action    string `json:"Action"`
@@ -1103,7 +1104,7 @@ func listAuthorizedVolcAssetBindings(
 
 	var allowedChannelIDs []int
 	if pin, found, _ := GetChannelConstraints(c).ResolvedPin(); found && pin.Source == taskdto.PinSourceToken {
-		ch, chErr := model.CacheGetChannel(pin.ChannelId)
+		ch, chErr := model.ChannelForRelay(pin.ChannelId)
 		if chErr != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
 			return nil, 0, pageNumber, pageSize, newVolcAssetError(http.StatusForbidden, "asset_channel_forbidden", "pinned asset channel is unavailable")
 		}
@@ -1124,7 +1125,7 @@ func listAuthorizedVolcAssetBindings(
 		}
 		allowedChannelIDs = make([]int, 0, len(candidateChannelIDs))
 		for _, chID := range candidateChannelIDs {
-			ch, chErr := model.CacheGetChannel(chID)
+			ch, chErr := model.ChannelForRelay(chID)
 			if chErr == nil && ch != nil && isChannelAllowedForUserGroups(c, ch, modelName) {
 				allowedChannelIDs = append(allowedChannelIDs, chID)
 			}
@@ -1421,7 +1422,7 @@ func selectVolcAssetChannel(c *gin.Context, modelName string, requiredDefaultGro
 		if requiredDefaultGroup != "" && strings.TrimSpace(cred.DefaultGroup) != requiredDefaultGroup {
 			continue
 		}
-		ch, chErr := model.CacheGetChannel(cred.ChannelId)
+		ch, chErr := model.ChannelForRelay(cred.ChannelId)
 		if chErr != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
 			continue
 		}
@@ -1477,7 +1478,7 @@ func selectVolcAssetChannel(c *gin.Context, modelName string, requiredDefaultGro
 }
 
 func resolveBoundVolcAssetChannel(channelId int) (*model.Channel, *model.VolcAssetCredential, *VolcAssetError) {
-	ch, err := model.CacheGetChannel(channelId)
+	ch, err := model.ChannelForRelay(channelId)
 	if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
 		return nil, nil, newVolcAssetError(http.StatusBadRequest, "asset_channel_unavailable", "asset channel is unavailable")
 	}
@@ -1547,18 +1548,61 @@ func checkOrphanVolcAssetDeleteAllowed(c *gin.Context, binding *model.VolcAssetB
 	return nil
 }
 
-func isVolcAssetNotFoundError(err *VolcAssetError) bool {
-	if err == nil {
+// A gateway error, an unmatched API route or a successful HTTP response
+// containing a login page says nothing about whether the asset still exists.
+func (r *volcAssetResponseEnvelope) confirmsDeletion(action, id string) bool {
+	if r == nil {
 		return false
 	}
-	if err.StatusCode == http.StatusNotFound {
-		return true
+	meta := r.ResponseMetadata
+	if (meta.Action != "" && meta.Action != action) || (meta.Version != "" && meta.Version != VolcAssetAPIVersion) || (r.Id != "" && r.Id != id) {
+		return false
 	}
-	lowerCode := strings.ToLower(err.Code)
-	lowerMsg := strings.ToLower(err.Message)
-	return strings.Contains(lowerCode, "notfound") ||
-		strings.Contains(lowerCode, "not_found") ||
-		strings.Contains(lowerMsg, "not found")
+	if resultID, ok := r.Result["Id"]; ok && resultID != id {
+		return false
+	}
+	if meta.Error != nil {
+		switch r.httpStatus {
+		case http.StatusOK, http.StatusBadRequest, http.StatusNotFound:
+		default:
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(meta.Error.Code)) {
+		case "resourcenotfound", "resource_not_found":
+			return true
+		case "assetnotfound", "asset_not_found", "resourcenotfound.asset":
+			return action == "DeleteAsset"
+		case "assetgroupnotfound", "asset_group_not_found", "resourcenotfound.assetgroup":
+			return action == "DeleteAssetGroup"
+		}
+		return false
+	}
+	if r.httpStatus != http.StatusOK || strings.TrimSpace(meta.RequestId) == "" || r.Result == nil {
+		return false
+	}
+	// Ark returns an empty result. Compatible proxies can instead confirm
+	// the deletion explicitly, including when they omit Action.
+	if len(r.Result) == 0 {
+		return meta.Action == action
+	}
+	return r.Result["Deleted"] == true
+}
+
+func deleteBoundVolcAsset(c *gin.Context, cred *model.VolcAssetCredential, action string, body map[string]any, binding *model.VolcAssetBinding) ([]byte, *VolcAssetError) {
+	data, envelope, upErr := callVolcAssetUpstream(c.Request.Context(), cred, action, VolcAssetAPIVersion, body)
+	if !envelope.confirmsDeletion(action, binding.ResourceId) {
+		if upErr != nil {
+			return nil, upErr
+		}
+		return nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_invalid_response", "upstream did not confirm asset deletion")
+	}
+	if err := cleanupVolcAsset(c, binding, nil); err != nil {
+		return nil, err
+	}
+	if upErr != nil {
+		return nil, upErr
+	}
+	return data, nil
 }
 
 func callVolcAssetUpstream(
@@ -1632,7 +1676,11 @@ func callVolcAssetUpstream(
 	}
 
 	var envelope volcAssetResponseEnvelope
-	_ = common.Unmarshal(respBytes, &envelope)
+	if err := common.Unmarshal(respBytes, &envelope); err == nil {
+		envelope.httpStatus = resp.StatusCode
+	} else if action == "DeleteAsset" || action == "DeleteAssetGroup" {
+		return nil, nil, newVolcAssetError(http.StatusBadGateway, "upstream_asset_invalid_response", "invalid upstream asset deletion response")
+	}
 
 	if envelope.ResponseMetadata.Error != nil {
 		upErr := envelope.ResponseMetadata.Error
@@ -2001,16 +2049,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 			return respBytes, nil
 		}
 
-		respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
-		if upErr == nil || isVolcAssetNotFoundError(upErr) {
-			if cleanupErr := cleanupVolcAsset(c, binding, nil); cleanupErr != nil {
-				return nil, cleanupErr
-			}
-		}
-		if upErr != nil {
-			return nil, upErr
-		}
-		return respBytes, nil
+		return deleteBoundVolcAsset(c, cred, action, body, binding)
 
 	case "CreateAsset":
 		mediaURL := stringFromBody(body, "URL")
@@ -2183,16 +2222,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 
 		if action == "DeleteAsset" {
-			respBytes, _, upErr := callVolcAssetUpstream(ctx, cred, action, version, body)
-			if upErr == nil || isVolcAssetNotFoundError(upErr) {
-				if cleanupErr := cleanupVolcAsset(c, binding, nil); cleanupErr != nil {
-					return nil, cleanupErr
-				}
-			}
-			if upErr != nil {
-				return nil, upErr
-			}
-			return respBytes, nil
+			return deleteBoundVolcAsset(c, cred, action, body, binding)
 		}
 
 		// GetAsset

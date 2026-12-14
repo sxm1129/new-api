@@ -2267,8 +2267,8 @@ def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None
         upstream_models=0, origin_model="video", log_model_name="video", upstream_model=None,
         log_upstream_model=None, upstream_id=None, log_upstream_id=None, sources=0, log_source=None,
         task_source=None, submit_time=10, finish_time=19, first_ts=10, submits=1, submitted=100,
-        submit_state="settled", confirmed=100, final_state="settled", final_pre=100, final_target=100,
-        final_ts=20, task_quota=100, net_quota=100, last_type=2, reason=None, pre_quota=None,
+        submit_state="settled", submit_errors=0, confirmed=100, final_state="settled", final_pre=100, final_target=100,
+        submit_ts=15, final_ts=20, task_quota=100, net_quota=100, last_type=2, reason=None, pre_quota=None,
         actual_quota=None, last_quota=100, consume_log_rows=1, refund_log_rows=0, submit_id=1, last_id=1,
         task_facts=completed, task_tier="high", log_facts=submitted, log_tier="low",
     )
@@ -2288,8 +2288,16 @@ def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None
             ({"final_state": None}, "unverified_submit", None, None),
             ({"task_facts": "{}"}, "unverified_submit", None, None),
             ({"task_pk": None}, "identity_unknown", None, None),
-            ({"submit_state": "queued"}, "missing_evidence", None, None),
+            ({"submit_state": "queued"}, "submit_queued", None, None),
+            ({"submit_state": "pending"}, "submit_pending", None, None),
+            ({"submit_errors": 1}, "accounting_error", None, None),
+            ({"final_state": "retained"}, "retained", None, None),
+            ({"final_state": "queued"}, "final_queued", None, None),
+            ({"final_state": "pending"}, "final_pending", None, None),
+            ({"final_state": "funding_error"}, "funding_error", None, None),
+            ({"final_state": "log_error"}, "accounting_error", None, None),
             ({"final_ts": 30}, "outside_window", None, None),
+            ({"submit_ts": 30, "submit_state": "queued"}, "outside_window", None, None),
             (plus, "supplement", completed, "high"),
             (minus, "reduction", completed, "high"),
             (dict(minus, task_status="FAILURE", task_quota=0, net_quota=0, last_quota=100,
@@ -2441,7 +2449,94 @@ def test_snapshot_zero_delta_needs_confirmation_and_isolates_malformed_logs():
     task["final_billing"] = dict(state="settled", target_quota=100, pre_consumed_quota=100, updated_at=80)
     assert reconcile(data, 60, 90, 100)["facts_counts"] == {"zero_delta": 1}
     task["final_billing"]["updated_at"] = 100
-    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"write_conflict": 1}
+    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"outside_window": 1}
     task["final_billing"]["updated_at"] = 80
+    task["final_billing"]["target_quota"] = 90
+    assert reconcile(data, 60, 90, 100)["facts_counts"] == {"write_conflict": 1}
+    task["final_billing"]["target_quota"] = 100
     task["usage_facts"] = dict(image_count=2, images_up_to_1_5k=2)
     assert reconcile(data, 60, 90, 100)["facts_counts"] == {"ambiguous_images": 1}
+
+
+def test_snapshot_damaged_refund_blocks_margin_and_counts_unassigned():
+    from audit_snapshot import reconcile
+
+    dims = dict(provider="p", model="m", tier="HD", unit="second", action="video")
+    event = dict(id=1, type=2, quota=100, created_at=70, user_id=1, channel_id=2,
+                 model_name="m", other=dict(is_task=True, task_id="t", billing_source="wallet"))
+    task = dict(id=7, task_id="t", user_id=1, channel_id=2, submit_time=70, finish_time=80,
+                status="SUCCESS", action="video", matched_tier="HD", quota=100, usage_facts=dict(seconds=5),
+                final_billing=dict(state="settled", target_quota=100, pre_consumed_quota=100, updated_at=80))
+    data = dict(tasks=[task], logs=[event], complete_from=0, complete_until=100, quota_per_unit=100,
+                meters=[dict(dims, kind="task", row_id=7, at=80, quantity=5)],
+                rates=[dict(dims, start=1, end=100, currency="USD", price="0.1")])
+    assert reconcile(data, 60, 90, 100)["tasks"][0]["exact_gross_margin_usd"] == "0.5"
+    damaged = dict(event, id=2, type=6, created_at=82, other=dict(event["other"], reason="refund", root_info=[]))
+    data["logs"].append(damaged)
+    report = reconcile(data, 60, 90, 100)
+    row = report["tasks"][0]
+    assert row["facts_source"] == "invalid_evidence"
+    assert row["lifecycle_net_quota"] == report["visible_net_quota"] == 0
+    assert row["log_ids"] == [1, 2]
+    assert row["exact_cost_usd"] is None and row["exact_gross_margin_usd"] is None
+    assert report["invalid_json"] == 1
+    assert report["cost_coverage"] == dict(covered=0, total=1)
+    assert report["visible_abs_quota_coverage"] == dict(covered=0, total=200)
+    assert reconcile(data, 60, 81, 100)["tasks"][0]["exact_gross_margin_usd"] is None
+    assert reconcile(data, 60, 81, 81)["tasks"][0]["exact_gross_margin_usd"] == "0.5"
+
+    data["logs"] = [event, dict(event, id=3, quota=900, other="{broken"),
+                    dict(event, id=4, quota=300, other=dict(is_task=True))]
+    report = reconcile(data, 60, 90, 100)
+    assert report["visible_net_quota"] == 1300 and report["unassigned_net_quota"] == 1200
+    assert report["cost_coverage"] == dict(covered=1, total=3)
+    assert report["visible_log_coverage"] == dict(covered=1, total=3)
+    assert report["visible_abs_quota_coverage"] == dict(covered=100, total=1300)
+    assert report["cost_reasons"] == dict(invalid_evidence=1, missing_task_id=1)
+    assert report["margin_coverage"] == dict(covered=1, total=3)
+    assert "{broken" not in json.dumps(report)
+
+
+def test_snapshot_review_states_do_not_imply_conflicting_writes():
+    from audit_snapshot import reconcile
+
+    event = dict(id=1, type=2, quota=100, created_at=70, user_id=1, channel_id=2,
+                 model_name="m", other=dict(is_task=True, task_id="t"))
+    task = dict(id=7, task_id="t", user_id=1, channel_id=2, submit_time=70, finish_time=80,
+                status="SUCCESS", quota=100, matched_tier="HD", usage_facts=dict(seconds=5))
+    for key, state, expected in [
+        ("submit_billing", "queued", "submit_queued"),
+        ("submit_billing", "pending", "submit_pending"),
+        ("submit_billing", "funding_error", "submit_funding_error"),
+        ("submit_billing", "token_error", "submit_token_error"),
+        ("final_billing", "queued", "final_queued"),
+        ("final_billing", "pending", "final_pending"),
+        ("final_billing", "funding_error", "funding_error"),
+        ("final_billing", "retained", "retained"),
+        ("final_billing", "unconfirmed_submit_error", "unconfirmed_submit_error"),
+        ("final_billing", "token+log_error", "accounting_error"),
+    ]:
+        data = dict(tasks=[dict(task, **{key: dict(state=state, updated_at=80)})], logs=[event],
+                    complete_from=0, complete_until=100)
+        row = reconcile(data, 60, 90, 100)["tasks"][0]
+        assert row["facts_source"] == row["cost_reason"] == expected
+        assert row["exact_cost_usd"] is None and row["exact_gross_margin_usd"] is None
+        data["tasks"][0][key]["updated_at"] = 100
+        assert reconcile(data, 60, 90, 100)["facts_counts"] == {"outside_window": 1}
+
+
+def test_snapshot_invalid_billing_markers_never_confirm_cost():
+    from audit_snapshot import reconcile
+
+    task = dict(id=7, task_id="t", user_id=1, channel_id=2, submit_time=70, finish_time=80,
+                status="SUCCESS", quota=1, matched_tier="HD", usage_facts=dict(seconds=5))
+    event = dict(id=1, type=2, quota=1, created_at=70, user_id=1, channel_id=2,
+                 model_name="m", other=dict(is_task=True, task_id="t"))
+    final = dict(state="settled", target_quota=1, pre_consumed_quota=1, updated_at=80)
+    for submit, marker in [
+        ([], final), (None, dict(final, target_quota=True)), (None, dict(final, updated_at="80")),
+        (dict(state="settled", confirmed_quota=True), final), (None, dict(final, state=[])),
+    ]:
+        data = dict(tasks=[dict(task, submit_billing=submit, final_billing=marker)], logs=[event],
+                    complete_from=0, complete_until=100)
+        assert reconcile(data, 60, 90, 100)["facts_counts"] == {"invalid_evidence": 1}

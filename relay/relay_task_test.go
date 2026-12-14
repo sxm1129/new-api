@@ -94,7 +94,7 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 	require.NoError(t, database.Delete(&duplicate).Error)
 	task.PrivateData.PollRetry = nil
 	task.Status = model.TaskStatusFailure
-	assert.Nil(t, tryRealtimeFetch(task, false))
+	assert.Contains(t, string(tryRealtimeFetch(task, false)), `"status":"failed"`)
 	require.Empty(t, requests, "an already refunded task cannot deliver a late upstream result")
 	task.Status = model.TaskStatusSuccess
 	task.PrivateData.ResultURL = "https://cdn.example.com/confirmed"
@@ -104,6 +104,47 @@ func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {
 	require.NoError(t, database.Model(channel).Update("key", "channel-key").Error)
 	tryRealtimeFetch(task, true)
 	assert.Empty(t, requests, "the removed key must never be used")
+}
+
+func TestRealtimeVideoTerminalResponseContract(t *testing.T) {
+	db := setupRelayChannelDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Task{}))
+	for _, kind := range []int{constant.ChannelTypeGemini, constant.ChannelTypeVertexAi} {
+		channel := model.Channel{Name: "video", Type: kind, Status: common.ChannelStatusEnabled}
+		require.NoError(t, db.Create(&channel).Error)
+		task := model.Task{Platform: constant.TaskPlatform(strconv.Itoa(kind)), TaskID: "v" + strconv.Itoa(kind), ChannelId: channel.Id, UserId: 8,
+			Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{ResultURL: "https://example.test/v.mp4", FinalBilling: &model.TaskFinalBilling{State: "settled"}}}
+		require.NoError(t, db.Create(&task).Error)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("id", task.UserId)
+		c.Set("task_id", task.TaskID)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/video/generations/"+task.TaskID, nil)
+		for _, want := range []string{"succeeded", "failed", "processing"} {
+			url := task.PrivateData.ResultURL
+			if want == "failed" {
+				task.Status, task.FailReason, task.PrivateData.ResultURL, url = model.TaskStatusFailure, "render failed", "", ""
+				task.PrivateData.FinalBilling = nil
+				require.NoError(t, db.Save(&task).Error)
+			}
+			if want == "processing" {
+				require.NoError(t, db.Delete(&channel).Error)
+				task.Status = model.TaskStatusInProgress
+				require.NoError(t, db.Save(&task).Error)
+			}
+			for range 2 {
+				body, taskErr := videoFetchByIDRespBodyBuilder(c)
+				require.Nil(t, taskErr)
+				var response struct {
+					Data map[string]any `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(body, &response))
+				assert.Equal(t, want, response.Data["status"])
+				assert.Equal(t, url, response.Data["url"])
+				assert.Equal(t, "mp4", response.Data["format"])
+				assert.NotContains(t, response.Data, "result_url")
+			}
+		}
+	}
 }
 
 func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {

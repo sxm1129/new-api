@@ -81,15 +81,12 @@ import {
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import {
-  channelSnapshot,
-  getChannel,
-  getChannelModelRouting,
-  getGroups,
-} from '../api'
+import { getChannel, getChannelModelRouting, getGroups } from '../api'
 import { CHANNEL_STATUS } from '../constants'
 import {
   channelsQueryKeys,
+  channelSnapshotMeta,
+  channelFieldWriter,
   formatResponseTime,
   getChannelGroupFilterOptionLabel,
   getChannelTypeLabel,
@@ -100,6 +97,8 @@ import {
   parseGroupsList,
 } from '../lib'
 import type {
+  GetChannelResponse,
+  GetModelRoutingResponse,
   ModelRoutingChannel,
   ModelRoutingItem,
   ModelRoutingStrategy,
@@ -290,15 +289,16 @@ function RoutingChannelNode(props: {
       return
     }
     await props.onRunAction(node.id, 'priority', async () => {
-      await handleUpdateChannelField(
-        node.id,
-        'priority',
-        parsedPriority,
-        queryClient,
-        () => {
-          setPriorityOpen(false)
-        }
+      const write = channelFieldWriter(queryClient, node.id, 'priority')
+      const saved = await write(() =>
+        handleUpdateChannelField(
+          node.id,
+          'priority',
+          parsedPriority,
+          queryClient
+        )
       )
+      if (saved) setPriorityOpen(false)
     })
   }
 
@@ -311,15 +311,11 @@ function RoutingChannelNode(props: {
       return
     }
     await props.onRunAction(node.id, 'weight', async () => {
-      await handleUpdateChannelField(
-        node.id,
-        'weight',
-        parsedWeight,
-        queryClient,
-        () => {
-          setWeightOpen(false)
-        }
+      const write = channelFieldWriter(queryClient, node.id, 'weight')
+      const saved = await write(() =>
+        handleUpdateChannelField(node.id, 'weight', parsedWeight, queryClient)
       )
+      if (saved) setWeightOpen(false)
     })
   }
 
@@ -739,6 +735,7 @@ export function ModelRoutingView() {
     setOpen,
   } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const queryClient = useQueryClient()
 
   const canWrite = hasPermission(
     currentUser,
@@ -803,22 +800,30 @@ export function ModelRoutingView() {
 
   const rawGroup = search.group?.[0]?.trim() ?? ''
   const groupFilter = rawGroup && rawGroup !== 'all' ? rawGroup : 'all'
+  const disabledOnly = Boolean(search.disabledOnly)
+  const singlePointOnly = !disabledOnly && Boolean(search.singlePointOnly)
   const rawStatus =
     search.status !== undefined
       ? search.status[0]
       : readStoredChannelStatusFilter()
-  const statusFilter =
-    rawStatus === 'enabled' || rawStatus === 'disabled' ? rawStatus : 'all'
+  // History can restore a model-only filter after the supplier view has
+  // persisted a conflicting status. Let the explicit health filter win.
+  let statusFilter = 'all'
+  if (
+    !disabledOnly &&
+    (rawStatus === 'enabled' || (rawStatus === 'disabled' && !singlePointOnly))
+  ) {
+    statusFilter = rawStatus
+  }
   const rawType = search.type?.[0]
   const parsedType = rawType && rawType !== 'all' ? Number(rawType) : Number.NaN
   const typeFilter =
     Number.isInteger(parsedType) && parsedType > 0 ? parsedType : undefined
   const selectedVendor = search.vendor ?? ''
-  const singlePointOnly = Boolean(search.singlePointOnly)
-  const disabledOnly = Boolean(search.disabledOnly)
 
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
+    meta: { redirectOnServerError: false },
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
 
@@ -841,21 +846,31 @@ export function ModelRoutingView() {
     ]
   )
 
-  const { data, isLoading, isFetching, isError, refetch } = useQuery({
-    queryKey: channelsQueryKeys.modelRouting({
-      ...queryParams,
-      searchId: debouncedKeyword.id,
-    }),
-    gcTime: debouncedKeyword.keyword ? 0 : undefined,
-    queryFn: async () =>
-      channelSnapshot(
-        getChannelModelRouting({
-          ...queryParams,
-          keyword: debouncedKeyword.keyword,
-        })
-      ),
-    placeholderData: (prev) => prev,
-  })
+  const { data, isLoading, isFetching, isError, isPlaceholderData, refetch } =
+    useQuery<GetModelRoutingResponse | null>({
+      queryKey: channelsQueryKeys.modelRouting({
+        ...queryParams,
+        searchId: debouncedKeyword.id,
+      }),
+      gcTime: debouncedKeyword.keyword ? 0 : undefined,
+      meta: channelSnapshotMeta,
+      queryFn: async () =>
+        requireServerSuccess(
+          await getChannelModelRouting({
+            ...queryParams,
+            keyword: debouncedKeyword.keyword,
+          })
+        ),
+      placeholderData: (prev) => prev,
+    })
+
+  const readOnlySnapshot = isError || isPlaceholderData || data === null
+  useEffect(() => {
+    if (readOnlySnapshot) {
+      editRequestSeqRef.current++
+      setEditingChannelId(null)
+    }
+  }, [readOnlySnapshot])
 
   const summary = data?.data?.summary
   const strategyInfo = getStrategyBadgeInfo(data?.data?.strategy, t)
@@ -900,12 +915,22 @@ export function ModelRoutingView() {
     const requestSeq = ++editRequestSeqRef.current
     setEditingChannelId(channelId)
     try {
-      const res = requireServerSuccess(await getChannel(channelId))
+      const queryKey = channelsQueryKeys.detail(channelId)
+      await queryClient.fetchQuery({
+        queryKey,
+        queryFn: async () => requireServerSuccess(await getChannel(channelId)),
+        staleTime: 0,
+        retry: false,
+        meta: channelSnapshotMeta,
+      })
       if (!isMountedRef.current || requestSeq !== editRequestSeqRef.current) {
         return
       }
-      if (res.data) {
-        setCurrentRow(res.data)
+      // A cancelled background detail read can resolve to its old data.
+      // Revocation evicts that entry even before the view rerenders.
+      const detail = queryClient.getQueryData<GetChannelResponse>(queryKey)
+      if (detail?.data) {
+        setCurrentRow(detail.data)
         setOpen('update-channel')
       }
     } catch (error) {
@@ -1050,8 +1075,8 @@ export function ModelRoutingView() {
               modelName={modelName}
               node={node}
               sensitiveVisible={sensitiveVisible}
-              canWrite={canWrite && !isError}
-              canOperate={canOperate && !isError}
+              canWrite={canWrite && !readOnlySnapshot}
+              canOperate={canOperate && !readOnlySnapshot}
               isEditing={editingChannelId === node.id}
               busyAction={busyChannelActions[node.id] ?? null}
               onRunAction={runChannelAction}
@@ -1086,8 +1111,8 @@ export function ModelRoutingView() {
             modelName={modelName}
             node={node}
             sensitiveVisible={sensitiveVisible}
-            canWrite={canWrite && !isError}
-            canOperate={canOperate && !isError}
+            canWrite={canWrite && !readOnlySnapshot}
+            canOperate={canOperate && !readOnlySnapshot}
             isEditing={editingChannelId === node.id}
             busyAction={busyChannelActions[node.id] ?? null}
             onRunAction={runChannelAction}

@@ -96,10 +96,10 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	}); err != nil {
 		failed = append(failed, "log")
 	}
-	if err := model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota); err != nil {
+	if err := model.DirectQuotaWrites.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota); err != nil {
 		failed = append(failed, "user_usage")
 	}
-	if err := model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota); err != nil {
+	if err := model.DirectQuotaWrites.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota); err != nil {
 		failed = append(failed, "channel_usage")
 	}
 	return failed
@@ -131,10 +131,7 @@ func taskAdjustFunding(task *model.Task, delta int) error {
 	if task.PrivateData.BillingSource != "" && task.PrivateData.BillingSource != BillingSourceWallet {
 		return fmt.Errorf("unknown funding source for task %d", task.ID)
 	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
-	}
-	return model.IncreaseUserQuota(task.UserId, -delta, false)
+	return model.DirectQuotaWrites.ApplyUserQuotaDelta(task.UserId, -delta)
 }
 
 // taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
@@ -147,10 +144,7 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) erro
 	if tokenKey == "" {
 		return fmt.Errorf("task token %d is unavailable", task.PrivateData.TokenId)
 	}
-	if delta > 0 {
-		return model.DecreaseTokenQuota(task.PrivateData.TokenId, tokenKey, delta)
-	}
-	return model.IncreaseTokenQuota(task.PrivateData.TokenId, tokenKey, -delta)
+	return model.DirectQuotaWrites.ApplyTokenQuotaDelta(task.PrivateData.TokenId, tokenKey, -delta)
 }
 
 // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
@@ -340,10 +334,10 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 		failed = append(failed, "token")
 	}
 	// A missing initial usage entry cannot safely be adjusted by a delta.
-	if slices.Contains(initialErrors, "user_usage") || model.UpdateUserUsedQuota(task.UserId, delta) != nil {
+	if slices.Contains(initialErrors, "user_usage") || model.DirectQuotaWrites.UpdateUserUsedQuota(task.UserId, delta) != nil {
 		failed = append(failed, "user_usage")
 	}
-	if slices.Contains(initialErrors, "channel_usage") || model.UpdateChannelUsedQuota(task.ChannelId, delta) != nil {
+	if slices.Contains(initialErrors, "channel_usage") || model.DirectQuotaWrites.UpdateChannelUsedQuota(task.ChannelId, delta) != nil {
 		failed = append(failed, "channel_usage")
 	}
 	other := taskBillingOther(task)
@@ -378,9 +372,7 @@ func applyTaskSettlement(ctx context.Context, task *model.Task, adjustment taskQ
 	switch {
 	case len(failed) != 0:
 		outcome.State = strings.Join(failed, "+") + "_error"
-	case common.BatchUpdateEnabled:
-		outcome.State = "queued"
-	case adjustment.completion != nil && task.ID != 0:
+	case task.ID != 0 && (adjustment.completion != nil || submit != nil):
 		outcome.State = "settled"
 	}
 	finishTaskBilling(ctx, task, true)

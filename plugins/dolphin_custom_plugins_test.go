@@ -238,6 +238,28 @@ func TestDolphinVideoResolutionContracts(t *testing.T) {
 				assert.NotContains(t, facts, "resolution")
 			}
 			if tc.model == "wan3.0-video" {
+				sources := []string{"usage"}
+				if tc.key == "shanhai-wan" {
+					sources = append(sources, "metadata")
+				} else {
+					sources = append(sources, "extra_data")
+				}
+				for _, source := range sources {
+					for _, nested := range []int{480, 720} {
+						payload := map[string]any{
+							source:                 map[string]any{"resolution": "480P"},
+							"data":                 map[string]any{source: map[string]any{"SR": nested}},
+							"input_video_duration": 0, "output_video_duration": 5,
+						}
+						facts := callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, payload)
+						assert.Equal(t, float64(5), facts["seconds"])
+						if nested == 480 {
+							assert.Equal(t, "480P", facts["resolution"], source)
+						} else {
+							assert.NotContains(t, facts, "resolution", source)
+						}
+					}
+				}
 				request["parameters"] = map[string]any{"resolution": "1080P"}
 				for _, hook := range []string{"buildSubmitRequest", "extractUsage"} {
 					_, err := plugin.Engine.Call(t.Context(), hook, ctx)
@@ -496,6 +518,34 @@ func TestVisionularPluginImageLifecycle(t *testing.T) {
 	imgSchema, _ := plugin.Meta.UsageForModel("gemini-3-pro-image-preview")
 	assert.Contains(t, imgSchema, "image_count")
 	assert.NotContains(t, imgSchema, "seconds")
+}
+
+func TestQihu360VideoCompletionBilling(t *testing.T) {
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("qihu360-media")
+	require.True(t, found)
+	task := map[string]any{
+		"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "harbor", "duration": -1},
+	}
+	reserve := callPluginMap(t, plugin, "extractUsage", task)
+	require.Equal(t, float64(30), reserve["seconds"])
+	expr := `u("resolution") == "720P" ? tier("720P",u("seconds")*0.1) : tier("1080P",u("seconds")*0.2)`
+	snapshot := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1, QuotaPerUnit: 100, GroupRatio: 1, TaskUsageBilling: true}
+	for _, field := range []string{"url", "video_url"} {
+		body := map[string]any{"data": map[string]any{
+			"status": "succeeded", field: "https://example.test/out.mp4",
+			"extra_data": map[string]any{"input_video_duration": 0, "output_video_duration": 5, "SR": 720},
+		}}
+		status := callPluginMap(t, plugin, "parseTaskResult", task, body)
+		require.Equal(t, "SUCCESS", status["status"])
+		facts := callPluginMap(t, plugin, "extractUsageOnComplete", task, status, body)
+		assert.Equal(t, map[string]any{"seconds": float64(5), "resolution": "720P"}, facts, field)
+		usage := maps.Clone(reserve)
+		maps.Copy(usage, facts)
+		price, err := billingexpr.ComputeTieredQuotaWithRequest(snapshot, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: usage})
+		require.NoError(t, err)
+		assert.Equal(t, 50, price.ActualQuotaAfterGroup, field)
+	}
 }
 
 func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {

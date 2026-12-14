@@ -1415,6 +1415,31 @@ func DeltaUpdateUserQuota(id int, delta int) (err error) {
 	}
 }
 
+// ApplyUserQuotaDelta commits task adjustments and updates the live balance
+// before the next reservation. Cache failures cannot undo a committed write.
+func (mode QuotaWriteMode) ApplyUserQuotaDelta(id, delta int) error {
+	if mode == DefaultQuotaWrites || delta == 0 {
+		return DeltaUpdateUserQuota(id, delta)
+	}
+	if delta > 0 {
+		if err := common.ValidateWalletQuota(delta); err != nil {
+			return err
+		}
+		if err := increaseUserQuota(id, delta); err != nil {
+			return err
+		}
+		syncCreditUserQuotaCache(id, delta, "task")
+		return nil
+	}
+	if err := mode.persistUserQuotaDelta(id, delta); err != nil {
+		return err
+	}
+	if err := cacheIncrUserQuota(id, int64(delta)); err != nil {
+		common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
+	}
+	return nil
+}
+
 //func GetRootUserEmail() (email string) {
 //	DB.Model(&User{}).Where("role = ?", common.RoleRootUser).Select("email").Find(&email)
 //	return email
@@ -1427,7 +1452,11 @@ func UpdateUserLastLoginAt(id int) {
 }
 
 func UpdateUserUsedQuotaAndRequestCount(id int, quota int) error {
-	if common.BatchUpdateEnabled {
+	return DefaultQuotaWrites.UpdateUserUsedQuotaAndRequestCount(id, quota)
+}
+
+func (mode QuotaWriteMode) UpdateUserUsedQuotaAndRequestCount(id int, quota int) error {
+	if mode.batched() {
 		addNewRecord(BatchUpdateTypeUsedQuota, id, quota)
 		addNewRecord(BatchUpdateTypeRequestCount, id, 1)
 		return nil
@@ -1448,7 +1477,11 @@ func UpdateUserUsedQuotaAndRequestCount(id int, quota int) error {
 
 // UpdateUserUsedQuota adjusts accumulated usage without changing request count.
 func UpdateUserUsedQuota(id int, quota int) error {
-	if common.BatchUpdateEnabled {
+	return DefaultQuotaWrites.UpdateUserUsedQuota(id, quota)
+}
+
+func (mode QuotaWriteMode) UpdateUserUsedQuota(id int, quota int) error {
+	if mode.batched() {
 		addNewRecord(BatchUpdateTypeUsedQuota, id, quota)
 		return nil
 	}

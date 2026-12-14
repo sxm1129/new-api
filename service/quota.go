@@ -411,6 +411,15 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	relayInfo.PerformanceOutputTokens = int64(usage.CompletionTokens)
 }
 
+// RelayTaskSubmit forces reservation before the first paid attempt. Its
+// receipt must survive an immediate poll, even when other relays batch.
+func billingQuotaWrites(info *relaycommon.RelayInfo) model.QuotaWriteMode {
+	if info.ForcePreConsume {
+		return model.DirectQuotaWrites
+	}
+	return model.DefaultQuotaWrites
+}
+
 func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
@@ -419,7 +428,7 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 		return nil
 	}
 	// 原子预扣：检查与扣减在同一操作中完成，并发请求不可能同时通过检查后超扣。
-	reserved, err := model.TryReserveTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota, relayInfo.TokenUnlimited)
+	reserved, err := billingQuotaWrites(relayInfo).TryReserveTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota, relayInfo.TokenUnlimited)
 	if err != nil {
 		return err
 	}
@@ -458,12 +467,7 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 			relayInfo.SubscriptionPostDelta += delta
 		}
 	} else {
-		// Wallet
-		if quota > 0 {
-			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
-		} else {
-			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)
-		}
+		err = billingQuotaWrites(relayInfo).ApplyUserQuotaDelta(relayInfo.UserId, -quota)
 		if err != nil {
 			return result, err
 		}
@@ -471,11 +475,7 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 	result.FundingApplied = true
 
 	if !relayInfo.IsPlayground {
-		if quota > 0 {
-			err = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota)
-		} else {
-			err = model.IncreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, -quota)
-		}
+		err = billingQuotaWrites(relayInfo).ApplyTokenQuotaDelta(relayInfo.TokenId, relayInfo.TokenKey, -quota)
 		if err != nil {
 			return result, err
 		}

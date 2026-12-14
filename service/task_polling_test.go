@@ -44,11 +44,13 @@ type batchPollingAdaptor struct {
 	taskPollingFetchAdaptor
 	batchCalls int
 	batchIDs   []string
+	batchKeys  []string
 	results    map[string]*BatchTaskResult
 }
 
 func (a *batchPollingAdaptor) FetchMode() string { return "batch" }
-func (a *batchPollingAdaptor) FetchBatchTasks(_ string, _ string, tasks []*model.Task, _ string) (*http.Response, error) {
+func (a *batchPollingAdaptor) FetchBatchTasks(_ string, key string, tasks []*model.Task, _ string) (*http.Response, error) {
+	a.batchKeys = append(a.batchKeys, key)
 	if a.onFetch != nil {
 		a.onFetch()
 	}
@@ -847,6 +849,17 @@ func TestRunTaskPollingOnceLocalFailures(t *testing.T) {
 	assert.Equal(t, []int64{missing.ID}, reports)
 }
 
+func seedAccountPollingChannel(t *testing.T, id int) {
+	t.Helper()
+	ch := model.Channel{Id: id, Type: constant.ChannelTypeTaskPlugin, Name: "account polling", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
+		Key: `{"type":"plugin_credential","plugin":"fixture","account_id":"first"}
+{"type":"plugin_credential","plugin":"fixture","account_id":"second"}`}
+	ch.SetSetting(dto.ChannelSettings{TaskPluginKey: "fixture"})
+	ch.SetOtherSettings(dto.ChannelOtherSettings{DisableTaskPollingSleep: true})
+	require.NoError(t, model.DB.Create(&ch).Error)
+}
+
 func TestRunTaskPollingOnceScopesUpstreamIDs(t *testing.T) {
 	useTaskPollingDatabase(t)
 	previousFactory, previousLimit, previousTimeout := GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes
@@ -854,8 +867,8 @@ func TestRunTaskPollingOnceScopesUpstreamIDs(t *testing.T) {
 	t.Cleanup(func() {
 		GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes = previousFactory, previousLimit, previousTimeout
 	})
-	seedTaskPollingChannel(t, 81, true)
-	seedTaskPollingChannel(t, 82, true)
+	seedAccountPollingChannel(t, 81)
+	seedAccountPollingChannel(t, 82)
 	batch := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
 		"shared":   {TaskInfo: relaycommon.TaskInfo{Status: model.TaskStatusSuccess}},
 		"conflict": {TaskInfo: relaycommon.TaskInfo{Status: model.TaskStatusSuccess}},
@@ -889,6 +902,74 @@ func TestRunTaskPollingOnceScopesUpstreamIDs(t *testing.T) {
 			assert.EqualValues(t, model.TaskStatusInProgress, task.Status, task.TaskID)
 		}
 	}
+}
+
+func TestTaskPollingPinnedBatchIdentities(t *testing.T) {
+	db := useTaskPollingDatabase(t)
+	ch := model.Channel{Type: constant.ChannelTypeNewAPI, Name: "gateway", Key: "first\nsecond", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2}}
+	require.NoError(t, db.Create(&ch).Error)
+	first := seedPollingTask(t, ch.Id, "task-a", "shared")
+	second := seedPollingTask(t, ch.Id, "task-b", "shared")
+	first.PrivateData.Key, second.PrivateData.Key = "first", "second"
+	require.NoError(t, first.UpdatePrivateData())
+	require.NoError(t, second.UpdatePrivateData())
+	adapter := &batchPollingAdaptor{}
+	require.NoError(t, updateBatchTasks(t.Context(), adapter, ch.Id, []string{"a", "b"}, map[string]*model.Task{"a": first, "b": second}))
+	assert.Equal(t, []string{"first", "second"}, adapter.batchKeys)
+	assert.True(t, CanPollTaskNow(t.Context(), first))
+	assert.True(t, CanPollTaskNow(t.Context(), second))
+
+	// A legacy row without a saved token can resolve to the same single
+	// credential as a new task. It is not an independent identity.
+	single := model.Channel{Type: constant.ChannelTypeNewAPI, Name: "single", Key: "current", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&single).Error)
+	pinned := seedPollingTask(t, single.Id, "pinned", "reused")
+	pinned.PrivateData.Key = single.Key
+	require.NoError(t, pinned.UpdatePrivateData())
+	legacy := seedPollingTask(t, single.Id, "legacy", "reused")
+	assert.False(t, CanPollTaskNow(t.Context(), pinned))
+	assert.False(t, CanPollTaskNow(t.Context(), legacy))
+}
+
+func TestTaskPollingIdentityConflictSurvivesTimeout(t *testing.T) {
+	db := useTaskPollingDatabase(t)
+	oldTimeout, oldFactory, oldLimit := constant.TaskTimeoutMinutes, GetTaskAdaptorFunc, constant.TaskQueryLimit
+	t.Cleanup(func() {
+		constant.TaskTimeoutMinutes, GetTaskAdaptorFunc, constant.TaskQueryLimit = oldTimeout, oldFactory, oldLimit
+	})
+	constant.TaskTimeoutMinutes, constant.TaskQueryLimit = 60, 1
+	adapter := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
+		"reused": {TaskInfo: relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Url: "https://example.test/other"}},
+	}}
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adapter }
+	seedTaskPollingChannel(t, 88, true)
+	older := seedPollingTask(t, 88, "older", "reused")
+	newer := seedPollingTask(t, 88, "newer", "reused")
+	require.NoError(t, db.Model(older).Update("submit_time", common.GetTimestamp()-7200).Error)
+	require.NoError(t, db.Model(newer).Updates(map[string]any{"submit_time": common.GetTimestamp(), "user_id": 2}).Error)
+	RunTaskPollingOnce(t.Context(), nil)
+	RunTaskPollingOnce(t.Context(), nil)
+	var expired, remaining model.Task
+	require.NoError(t, db.First(&expired, older.ID).Error)
+	require.NoError(t, db.First(&remaining, newer.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, expired.Status)
+	assert.EqualValues(t, model.TaskStatusInProgress, remaining.Status)
+	assert.False(t, CanPollTaskNow(t.Context(), &remaining))
+	assert.Zero(t, adapter.batchCalls)
+	// A worker started before the conflict was discovered cannot publish a stale result.
+	newer.Status = model.TaskStatusSuccess
+	won, err := newer.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.False(t, model.HasUnfinishedSyncTasks(), "an isolated task must not trigger repeated upstream polls")
+	require.NoError(t, db.Model(newer).Update("submit_time", common.GetTimestamp()-7200).Error)
+	require.True(t, model.HasUnfinishedSyncTasks(), "the scheduler must still wake up to expire the last isolated task")
+	RunTaskPollingOnce(t.Context(), nil)
+	require.NoError(t, db.First(&remaining, newer.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, remaining.Status)
+	assert.False(t, model.HasUnfinishedSyncTasks())
+	assert.Zero(t, adapter.batchCalls)
 }
 
 func TestUpdateBatchTasksPreservesFailedSettlementForReview(t *testing.T) {
@@ -993,9 +1074,11 @@ func TestTaskPollingRevocationBetweenRequests(t *testing.T) {
 	for i, mode := range []string{"batch", "single"} {
 		t.Run(mode, func(t *testing.T) {
 			channelID := 90 + i
-			seedTaskPollingChannel(t, channelID, true)
+			seedAccountPollingChannel(t, channelID)
 			first := seedPollingTask(t, channelID, mode+"_a", "a")
 			second := seedPollingTask(t, channelID, mode+"_b", "b")
+			first.PrivateData.CredentialAccount = "first"
+			require.NoError(t, first.UpdatePrivateData())
 			second.PrivateData.CredentialAccount = "second"
 			require.NoError(t, second.UpdatePrivateData())
 			// The retry writer must preserve plugin state updated by a different worker.
@@ -1071,28 +1154,36 @@ func TestTaskPollingConcurrentTerminalClaims(t *testing.T) {
 	adaptor := &batchPollingAdaptor{results: map[string]*BatchTaskResult{
 		task.TaskID: {TaskInfo: relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "upstream failure"}},
 	}}
-	// Both pollers reach their conditional update before either can win.
-	// SQLite's in-memory fixture shares one connection, so synchronize it
-	// just outside the transaction. Other engines hold two real connections.
-	hook := "gorm:update"
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		hook = "gorm:begin_transaction"
-	}
+	// Both contenders start with the same stale snapshot. Synchronize before
+	// the row lock (SQLite shares one connection, so gate outside the transaction).
 	var ready sync.WaitGroup
 	ready.Add(2)
-	var updates atomic.Int32
-	require.NoError(t, db.Callback().Update().Before(hook).Register("test:parallel_terminal", func(tx *gorm.DB) {
-		if _, ok := tx.Statement.Model.(*model.Task); ok && updates.Add(1) <= 2 {
-			ready.Done()
-			ready.Wait()
-		}
-	}))
+	sqlite := common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	if !sqlite {
+		var reads atomic.Int32
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:parallel_terminal", func(tx *gorm.DB) {
+			if _, ok := tx.Statement.Model.(*model.Task); ok && reads.Add(1) <= 2 {
+				ready.Done()
+				ready.Wait()
+			}
+		}))
+	}
 	var wg sync.WaitGroup
 	var batchErr error
 	wg.Go(func() {
+		if sqlite {
+			ready.Done()
+			ready.Wait()
+		}
 		batchErr = updateBatchTasks(context.Background(), adaptor, 76, []string{task.TaskID}, map[string]*model.Task{task.TaskID: &batch})
 	})
-	wg.Go(func() { failUnpollableTask(context.Background(), &timeout, "Task timed out", false) })
+	wg.Go(func() {
+		if sqlite {
+			ready.Done()
+			ready.Wait()
+		}
+		failUnpollableTask(context.Background(), &timeout, "Task timed out", false)
+	})
 	wg.Wait()
 	require.NoError(t, batchErr)
 	var stored model.Task

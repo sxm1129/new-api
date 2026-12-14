@@ -18,8 +18,10 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 )
 
@@ -222,6 +224,65 @@ func GetCandidateChannels(
 		return GetCandidateChannelsDB(group, modelName, retry, filters, excludeChannelIDs)
 	}
 
+	candidates, err := cachedChannelCandidates(group, modelName, filters)
+	if err != nil || len(candidates) == 0 {
+		return nil, err
+	}
+	// On a failed refresh the old routing table can still serve unaffected
+	// channels. Verify them against the primary before choosing a priority tier.
+	if channelCacheFailures.Load() > 0 {
+		ids := make([]int, len(candidates))
+		for i, ch := range candidates {
+			ids[i] = ch.Id
+		}
+		var stored []*Channel
+		if err := DB.Where("id IN ? AND status = ?", ids, common.ChannelStatusEnabled).Find(&stored).Error; err != nil {
+			return nil, errChannelAuthorizationUnavailable
+		}
+		byID := make(map[int]*Channel, len(stored))
+		for _, ch := range stored {
+			byID[ch.Id] = ch
+		}
+		candidates = slices.DeleteFunc(candidates, func(ch *Channel) bool { return !ch.sameRelayAuthorization(byID[ch.Id]) })
+		if len(candidates) == 0 {
+			return nil, nil
+		}
+	}
+
+	excluding := false
+	if len(excludeChannelIDs) > 0 {
+		filtered := make([]*Channel, 0, len(candidates))
+		for _, channel := range candidates {
+			if _, excluded := excludeChannelIDs[channel.Id]; !excluded {
+				filtered = append(filtered, channel)
+			}
+		}
+		if len(filtered) > 0 {
+			candidates = filtered
+			excluding = true
+		}
+	}
+
+	if len(candidates) == 1 {
+		return candidates, nil
+	}
+	priorities := make([]int64, 0, len(candidates))
+	for _, channel := range candidates {
+		priorities = append(priorities, channel.GetPriority())
+	}
+	slices.SortFunc(priorities, func(a, b int64) int {
+		return cmp.Compare(b, a)
+	})
+	priorities = slices.Compact(priorities)
+	// When attempted channels are already excluded, use the highest remaining tier.
+	if excluding {
+		retry = 0
+	}
+	targetPriority := priorities[max(0, min(retry, len(priorities)-1))]
+	return slices.DeleteFunc(candidates, func(channel *Channel) bool { return channel.GetPriority() != targetPriority }), nil
+}
+
+func cachedChannelCandidates(group, modelName string, filters []dto.ChannelFilter) ([]*Channel, error) {
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
@@ -247,74 +308,22 @@ func GetCandidateChannels(
 		return nil, nil
 	}
 
-	excluding := false
-	if len(excludeChannelIDs) > 0 {
-		filtered := make([]int, 0, len(channels))
-		for _, channelID := range channels {
-			if _, excluded := excludeChannelIDs[channelID]; !excluded {
-				filtered = append(filtered, channelID)
-			}
-		}
-		if len(filtered) > 0 {
-			channels = filtered
-			excluding = true
-		}
-	}
-
-	if len(channels) == 1 {
-		if channel, ok := channelsIDM[channels[0]]; ok {
-			return []*Channel{channel}, nil
-		}
-		return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
-	}
-
-	uniquePriorities := make(map[int64]struct{})
-	for _, channelID := range channels {
-		channel, ok := channelsIDM[channelID]
-		if !ok {
-			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelID)
-		}
-		uniquePriorities[channel.GetPriority()] = struct{}{}
-	}
-	sortedUniquePriorities := make([]int64, 0, len(uniquePriorities))
-	for priority := range uniquePriorities {
-		sortedUniquePriorities = append(sortedUniquePriorities, priority)
-	}
-	slices.SortFunc(sortedUniquePriorities, func(a, b int64) int {
-		return cmp.Compare(b, a)
-	})
-
-	var targetPriority int64
-	if excluding {
-		// Previously attempted channels are already excluded (or may have been
-		// auto-disabled mid-retry), so always pick the highest remaining tier.
-		targetPriority = sortedUniquePriorities[0]
-	} else {
-		retry = max(0, min(retry, len(sortedUniquePriorities)-1))
-		targetPriority = sortedUniquePriorities[retry]
-	}
-
-	targetChannels := make([]*Channel, 0, len(channels))
-	seenIDs := make(map[int]struct{}, len(channels))
-	for _, channelID := range channels {
-		if _, ok := seenIDs[channelID]; ok {
+	candidates := make([]*Channel, 0, len(channels))
+	seen := make(map[int]struct{}, len(channels))
+	for _, id := range channels {
+		if _, ok := seen[id]; ok {
 			continue
 		}
-		channel, ok := channelsIDM[channelID]
-		if !ok {
-			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelID)
+		seen[id] = struct{}{}
+		ch := channelsIDM[id]
+		if ch == nil {
+			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", id)
 		}
-		if channel.GetPriority() == targetPriority {
-			seenIDs[channelID] = struct{}{}
-			targetChannels = append(targetChannels, channel)
+		if ch.Status == common.ChannelStatusEnabled {
+			candidates = append(candidates, ch)
 		}
 	}
-
-	if len(targetChannels) == 0 {
-		return nil, fmt.Errorf("no channel found, group: %s, model: %s, priority: %d", group, modelName, targetPriority)
-	}
-
-	return targetChannels, nil
+	return candidates, nil
 }
 
 func selectWeightedRandomChannel(targetChannels []*Channel) (*Channel, error) {
@@ -388,6 +397,47 @@ func CacheGetChannel(id int) (*Channel, error) {
 	return c, nil
 }
 
+var errChannelAuthorizationUnavailable = errors.New("channel authorization could not be verified")
+
+// ChannelForRelay returns a pinned or affinity channel, including for an
+// existing WebSocket. A stale routing generation must not supply a revoked
+// credential or send a replacement credential through old upstream settings.
+func ChannelForRelay(id int) (*Channel, error) {
+	channel, err := CacheGetChannel(id)
+	if err != nil || !common.MemoryCacheEnabled || channelCacheFailures.Load() == 0 {
+		return channel, err
+	}
+	stored, err := GetChannelById(id, true)
+	if err != nil || !channel.sameRelayAuthorization(stored) {
+		return nil, errChannelAuthorizationUnavailable
+	}
+	return channel, nil
+}
+
+func (channel *Channel) sameRelayRoute(other *Channel) bool {
+	if other == nil {
+		return false
+	}
+	if channel == other {
+		return true
+	}
+	return channel.Status == other.Status && channel.Type == other.Type &&
+		channel.ChannelInfo.IsMultiKey == other.ChannelInfo.IsMultiKey &&
+		channel.ChannelInfo.MultiKeyMode == other.ChannelInfo.MultiKeyMode &&
+		channel.Group == other.Group && channel.Models == other.Models &&
+		channel.Other == other.Other && channel.OtherSettings == other.OtherSettings &&
+		channel.GetBaseURL() == other.GetBaseURL() && channel.GetModelMapping() == other.GetModelMapping() &&
+		lo.FromPtr(channel.Setting) == lo.FromPtr(other.Setting) &&
+		lo.FromPtr(channel.HeaderOverride) == lo.FromPtr(other.HeaderOverride) &&
+		lo.FromPtr(channel.OpenAIOrganization) == lo.FromPtr(other.OpenAIOrganization) &&
+		lo.FromPtr(channel.ParamOverride) == lo.FromPtr(other.ParamOverride) &&
+		subtle.ConstantTimeCompare([]byte(channel.Key), []byte(other.Key)) == 1
+}
+
+func (channel *Channel) sameRelayAuthorization(other *Channel) bool {
+	return channel.sameRelayRoute(other) && maps.Equal(channel.ChannelInfo.MultiKeyStatusList, other.ChannelInfo.MultiKeyStatusList)
+}
+
 var (
 	ErrPollingChannelMissing     = errors.New("polling channel does not exist")
 	ErrPollingChannelDisabled    = errors.New("polling channel is disabled")
@@ -404,12 +454,12 @@ func ChannelForTaskPolling(id int) (*Channel, error) {
 		return nil, ErrPollingChannelDisabled
 	}
 	if common.MemoryCacheEnabled && (err != nil || channelCacheFailures.Load() > 0) {
-		fields := []string{"status"}
-		if channel != nil {
-			fields = append(fields, "type", "key", "channel_info", "base_url")
+		query := DB.Where("id = ?", id)
+		if channel == nil {
+			query = query.Select("status")
 		}
 		var current Channel
-		err = DB.Select(fields).Where("id = ?", id).Take(&current).Error
+		err = query.Take(&current).Error
 		if err == nil {
 			if current.Status != common.ChannelStatusEnabled {
 				return nil, ErrPollingChannelDisabled
@@ -417,7 +467,7 @@ func ChannelForTaskPolling(id int) (*Channel, error) {
 			if channel == nil {
 				return nil, ErrPollingChannelUnavailable
 			}
-			if !channel.samePollingCredentials(&current) {
+			if !channel.sameRelayAuthorization(&current) {
 				return nil, ErrPollingKeyRevoked
 			}
 		}
@@ -431,13 +481,6 @@ func ChannelForTaskPolling(id int) (*Channel, error) {
 	return channel, nil
 }
 
-func (channel *Channel) samePollingCredentials(other *Channel) bool {
-	return channel.Type == other.Type && channel.GetBaseURL() == other.GetBaseURL() &&
-		subtle.ConstantTimeCompare([]byte(channel.Key), []byte(other.Key)) == 1 &&
-		channel.ChannelInfo.IsMultiKey == other.ChannelInfo.IsMultiKey &&
-		maps.Equal(channel.ChannelInfo.MultiKeyStatusList, other.ChannelInfo.MultiKeyStatusList)
-}
-
 // RecheckPollingCredentials verifies that the adaptor initialized for an
 // earlier request may still use the same channel and credentials.
 func (channel *Channel) RecheckPollingCredentials() error {
@@ -445,7 +488,7 @@ func (channel *Channel) RecheckPollingCredentials() error {
 	if err != nil {
 		return err
 	}
-	if channel != current && !channel.samePollingCredentials(current) {
+	if channel != current && !channel.sameRelayAuthorization(current) {
 		return ErrPollingKeyRevoked
 	}
 	return nil
@@ -466,7 +509,39 @@ func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
 	}
 	pinned := task.PrivateData.Key
 	if pinned == "" {
-		// Account-based credentials are resolved by the adaptor.
+		account := task.PrivateData.CredentialAccount
+		if account != "" && channel.Type != constant.ChannelTypeTaskPlugin {
+			return "", ErrPollingKeyRevoked
+		}
+		if channel.Type == constant.ChannelTypeNewAPI {
+			// Older gateway tasks may lack the submitting token. Only a
+			// single-token channel has an unambiguous fallback. The adapter
+			// exposes the supplied value to hooks and uses it as a bearer token.
+			token := strings.TrimSpace(channel.Key)
+			if channel.ChannelInfo.IsMultiKey || token == "" || strings.ContainsAny(channel.Key, "\r\n") || strings.HasPrefix(token, "[") {
+				return "", ErrPollingKeyRevoked
+			}
+			return channel.Key, nil
+		}
+		if channel.Type == constant.ChannelTypeTaskPlugin && (account != "" || strings.Contains(channel.Key, jsplugin.CredentialType)) {
+			var settings kitdto.ChannelSettings
+			if channel.Setting == nil || common.UnmarshalJsonStr(*channel.Setting, &settings) != nil {
+				return "", ErrPollingKeyRevoked
+			}
+			// Match the adapter's account, or its first credential for older
+			// tasks. Preserve the full key so refresh keeps the original index.
+			for index, line := range strings.Split(strings.Trim(channel.Key, "\n"), "\n") {
+				credential, ok := jsplugin.ParseCredential(line)
+				if !ok || credential.Plugin != settings.TaskPluginKey || (account != "" && credential.AccountID != account) {
+					continue
+				}
+				if credential.NeedsLogin || !channel.keyEnabled(index) {
+					return "", ErrPollingKeyRevoked
+				}
+				return channel.Key, nil
+			}
+			return "", ErrPollingKeyRevoked
+		}
 		return channel.Key, nil
 	}
 	keys := []string{channel.Key}
@@ -477,7 +552,7 @@ func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
 		if subtle.ConstantTimeCompare([]byte(key), []byte(pinned)) != 1 {
 			continue
 		}
-		if status, ok := channel.ChannelInfo.MultiKeyStatusList[index]; channel.ChannelInfo.IsMultiKey && ok && status != common.ChannelStatusEnabled {
+		if !channel.keyEnabled(index) {
 			return "", ErrPollingKeyRevoked
 		}
 		return key, nil

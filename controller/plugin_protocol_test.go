@@ -2026,6 +2026,19 @@ func TestImageProtocolOverridesPreservePluginJSONOrder(t *testing.T) {
 	assert.Equal(t, `{"model":"image-model","prompt":"a cat","metadata":{"zeta":1,"alpha":2},"response_format":"b64_json"}`, string(raw))
 }
 
+func TestImagePollingRecoversAfterUncertainTerminalWrite(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	task := &model.Task{TaskID: "recover-image", UserId: 3, Status: model.TaskStatusInProgress}
+	require.NoError(t, db.Create(task).Error)
+	task.PrivateData.FinalBilling = &model.TaskFinalBilling{State: "pending"}
+	completed := model.Task{ID: task.ID, Status: model.TaskStatusSuccess}
+	completed.SetData(map[string]any{"images": []string{"result"}})
+	require.NoError(t, db.Model(&completed).Select("status", "data").Updates(&completed).Error)
+	require.NoError(t, pollTaskPluginImageTask(t.Context(), task))
+	assert.EqualValues(t, model.TaskStatusSuccess, task.Status)
+	assert.JSONEq(t, `{"images":["result"]}`, string(task.Data))
+}
+
 // An asynchronous vendor task is polled inside the request until it is
 // terminal; a failure and the protocol timeout become OpenAI error envelopes
 // while the durable task stays with the background poller.

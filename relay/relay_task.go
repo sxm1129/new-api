@@ -353,7 +353,7 @@ func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError
 	if !found || pin.RetryMode != dto.PinRetrySameChannel {
 		return nil
 	}
-	ch, err := model.CacheGetChannel(pin.ChannelId)
+	ch, err := model.ChannelForRelay(pin.ChannelId)
 	if err != nil {
 		if pin.Source == dto.PinSourceVolcAsset {
 			return service.TaskErrorWrapperLocal(err, "asset_channel_unavailable", http.StatusBadRequest)
@@ -774,27 +774,36 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	return
 }
 
-// tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
-// 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
-// 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
+// tryRealtimeFetch keeps the Gemini/Vertex response format even when the
+// task is terminal, the channel is unavailable, or the refresh fails.
 func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
-	if task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil || task.Status == model.TaskStatusFailure {
+	terminal := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
+	if isOpenAIVideoAPI && (terminal || task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil) {
 		return nil
 	}
-	channelModel, err := model.ChannelForTaskPolling(task.ChannelId)
-	if err != nil {
-		return nil
-	}
-	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
-		return nil
-	}
-	if task.Status == model.TaskStatusSuccess && !isOpenAIVideoAPI {
+	kind, _ := strconv.Atoi(string(task.Platform))
+	native := kind == constant.ChannelTypeGemini || kind == constant.ChannelTypeVertexAi
+	if terminal && native {
 		return realtimeVideoResponse(task, task.Data)
 	}
-	if !service.CanPollTaskNow(context.Background(), task) {
+	channelModel, err := model.ChannelForTaskPolling(task.ChannelId)
+	live := err == nil && (channelModel.Type == constant.ChannelTypeVertexAi || channelModel.Type == constant.ChannelTypeGemini)
+	if !native && !live {
 		return nil
 	}
+	body := task.Data
+	if live && service.CanPollTaskNow(context.Background(), task) {
+		if fresh := refreshRealtimeVideoTask(task, channelModel); len(fresh) > 0 {
+			body = fresh
+		}
+	}
+	if isOpenAIVideoAPI {
+		return nil
+	}
+	return realtimeVideoResponse(task, body)
+}
 
+func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) []byte {
 	key, err := channelModel.TaskPollingKey(task)
 	if err != nil {
 		return nil
@@ -858,21 +867,18 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		}
 	}
 
-	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
-	if isOpenAIVideoAPI {
-		return nil
-	}
-
-	return realtimeVideoResponse(task, body)
+	return body
 }
 
 func realtimeVideoResponse(task *model.Task, body []byte) []byte {
 	format := detectVideoFormat(body)
-	url := task.GetResultURL()
-	if task.Status == model.TaskStatusSuccess && url == "" {
-		url = taskcommon.BuildProxyURL(task.TaskID)
-	}
-	if task.Status == model.TaskStatusFailure {
+	url := task.PrivateData.ResultURL
+	if task.Status == model.TaskStatusSuccess {
+		url = task.GetResultURL()
+		if url == "" {
+			url = taskcommon.BuildProxyURL(task.TaskID)
+		}
+	} else if task.Status == model.TaskStatusFailure {
 		url = ""
 	}
 	out := map[string]any{

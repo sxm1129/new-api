@@ -1042,7 +1042,7 @@ func filterEligibleTaskPluginCandidates(
 	var pinnedChannel *model.Channel
 	pin, hasPin, _ := constraints.ResolvedPin()
 	if hasPin {
-		ch, err := model.CacheGetChannel(pin.ChannelId)
+		ch, err := model.ChannelForRelay(pin.ChannelId)
 		if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
 			return nil
 		}
@@ -1056,28 +1056,7 @@ func filterEligibleTaskPluginCandidates(
 
 	hasEligibleChannelInGroup := func(g string, filters []dto.ChannelFilter) bool {
 		chans, err := model.GetCandidateChannels(g, modelName, 0, filters, nil)
-		if err == nil && len(chans) > 0 {
-			return true
-		}
-		if !common.MemoryCacheEnabled && model.DB != nil {
-			var dbChans []*model.Channel
-			if err := model.ApplyChannelGroupFilter(
-				model.DB.Where("status = ?", common.ChannelStatusEnabled),
-				g,
-			).Find(&dbChans).Error; err == nil {
-				for _, ch := range dbChans {
-					if !slices.ContainsFunc(ch.GetModels(), func(m string) bool {
-						return strings.EqualFold(m, modelName)
-					}) {
-						continue
-					}
-					if ok, _ := model.ChannelSatisfiesFilters(ch, modelName, filters); ok {
-						return true
-					}
-				}
-			}
-		}
-		return false
+		return err == nil && len(chans) > 0
 	}
 
 	var groups []string
@@ -1551,7 +1530,7 @@ func applyOriginTaskIntent(c *gin.Context, intent map[string]any, meta pluginrun
 		tasks = append(tasks, task)
 	}
 
-	channel, err := model.CacheGetChannel(channelID)
+	channel, err := model.ChannelForRelay(channelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
 		return &originTaskIntentError{Code: "origin_task_channel_disabled", Message: "origin task channel is disabled", StatusCode: http.StatusBadRequest}
 	}

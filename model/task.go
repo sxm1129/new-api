@@ -3,10 +3,12 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -452,20 +454,23 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 }
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
-	return pollableTasks(DB, &cutoffUnix, limit)
+	return pollableTasks(DB, &cutoffUnix, limit, false)
 }
 
 func GetAllUnFinishSyncTasks(limit int) []*Task {
-	return pollableTasks(DB, nil, limit)
+	return pollableTasks(DB, nil, limit, false)
 }
 
 func HasUnfinishedSyncTasks() bool {
-	return len(pollableTasks(DB.Select("id", "private_data").Session(&gorm.Session{}), nil, 1)) > 0
+	// The same scheduler runs both polling and expiry. A deferred or
+	// quarantined task must still wake it when the task itself expires.
+	db := DB.Select("id", "private_data", "submit_time").Session(&gorm.Session{})
+	return len(pollableTasks(db, nil, 1, true)) > 0
 }
 
 // Pending submissions must not consume the polling limit or expire while the
 // submitter is still settling. Page past them without dialect-specific JSON SQL.
-func pollableTasks(db *gorm.DB, cutoff *int64, limit int) []*Task {
+func pollableTasks(db *gorm.DB, cutoff *int64, limit int, includeExpired bool) []*Task {
 	var tasks []*Task
 	var last *Task
 	now := common.GetTimestamp()
@@ -489,7 +494,8 @@ func pollableTasks(db *gorm.DB, cutoff *int64, limit int) []*Task {
 			return nil
 		}
 		for _, task := range page {
-			if retry := task.PrivateData.PollRetry; cutoff == nil && retry != nil && retry.NextAt > now {
+			expired := includeExpired && constant.TaskTimeoutMinutes > 0 && task.SubmitTime < now-int64(constant.TaskTimeoutMinutes)*60
+			if retry := task.PrivateData.PollRetry; cutoff == nil && !expired && retry != nil && (task.PollingQuarantined() || retry.NextAt > now) {
 				continue
 			}
 			if !task.SubmitBillingPending() {
@@ -507,30 +513,52 @@ func pollableTasks(db *gorm.DB, cutoff *int64, limit int) []*Task {
 	return tasks
 }
 
-// AmbiguousTaskIDs also checks unfinished rows outside the polling limit.
-// An upstream ID is only meaningful within its platform, channel and account.
-func AmbiguousTaskIDs(ctx context.Context, tasks []*Task) (map[int64]bool, error) {
-	type identity struct {
-		platform          constant.TaskPlatform
-		channel           int
-		account, upstream string
+// PollingCredential is the per-channel identity used to scope both upstream
+// task IDs and batch requests. Never store the fingerprint in task data or logs.
+type PollingCredential struct {
+	account string
+	key     [sha256.Size]byte
+}
+
+func (t *Task) PollingCredential() PollingCredential {
+	credential := PollingCredential{account: t.PrivateData.CredentialAccount}
+	if t.PrivateData.Key != "" {
+		credential.key = sha256.Sum256([]byte(t.PrivateData.Key))
 	}
-	candidates := make(map[identity]int64, len(tasks))
+	return credential
+}
+
+const ambiguousPollingID = "ambiguous_id"
+
+func (t *Task) PollingQuarantined() bool {
+	return t.PrivateData.PollRetry != nil && t.PrivateData.PollRetry.Class == ambiguousPollingID
+}
+
+// QuarantineAmbiguousTasks checks beyond the polling page. Persist the
+// conflict on BOTH rows before either can time out. A peer disappearing
+// does not prove ownership of a previously ambiguous upstream result.
+func QuarantineAmbiguousTasks(ctx context.Context, tasks []*Task) error {
+	type operation struct {
+		platform constant.TaskPlatform
+		channel  int
+		upstream string
+	}
+	candidates := make(map[operation]map[int64]PollingCredential, len(tasks))
 	conflicts := make(map[int64]bool)
 	channels := make(map[int]bool)
 	for _, task := range tasks {
 		if task.GetUpstreamTaskID() == "" {
 			continue
 		}
-		key := identity{task.Platform, task.ChannelId, task.PrivateData.CredentialAccount, task.GetUpstreamTaskID()}
-		if id, ok := candidates[key]; ok && id != task.ID {
-			conflicts[id], conflicts[task.ID] = true, true
+		key := operation{task.Platform, task.ChannelId, task.GetUpstreamTaskID()}
+		if candidates[key] == nil {
+			candidates[key] = make(map[int64]PollingCredential)
 		}
-		candidates[key] = task.ID
+		candidates[key][task.ID] = task.PollingCredential()
 		channels[task.ChannelId] = true
 	}
 	if len(channels) == 0 {
-		return conflicts, nil
+		return nil
 	}
 	ids := make([]int, 0, len(channels))
 	for id := range channels {
@@ -544,14 +572,76 @@ func AmbiguousTaskIDs(ctx context.Context, tasks []*Task) (map[int64]bool, error
 	}
 	err := query.FindInBatches(&rows, 128, func(_ *gorm.DB, _ int) error {
 		for _, row := range rows {
-			key := identity{row.Platform, row.ChannelId, row.PrivateData.CredentialAccount, row.GetUpstreamTaskID()}
-			if id, ok := candidates[key]; ok && id != row.ID {
-				conflicts[id] = true
+			key := operation{row.Platform, row.ChannelId, row.GetUpstreamTaskID()}
+			if peers := candidates[key]; peers != nil {
+				peers[row.ID] = row.PollingCredential()
+				if row.PollingQuarantined() {
+					conflicts[row.ID] = true
+				}
 			}
 		}
 		return nil
 	}).Error
-	return conflicts, err
+	if err != nil {
+		return err
+	}
+	for _, peers := range candidates {
+		if len(peers) < 2 {
+			continue
+		}
+		seen := make(map[PollingCredential]int64, len(peers))
+		for id, credential := range peers {
+			// A missing legacy binding can resolve to any of the other
+			// credentials. Only distinct, explicit bindings prove separation.
+			if credential == (PollingCredential{}) {
+				for peer := range peers {
+					conflicts[peer] = true
+				}
+				break
+			}
+			if prior, ok := seen[credential]; ok {
+				conflicts[prior], conflicts[id] = true, true
+			}
+			seen[credential] = id
+		}
+	}
+	if len(conflicts) == 0 {
+		return nil
+	}
+	lockedIDs := make([]int64, 0, len(conflicts))
+	for id := range conflicts {
+		lockedIDs = append(lockedIDs, id)
+	}
+	slices.Sort(lockedIDs)
+	newlyQuarantined := 0
+	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, id := range lockedIDs {
+			var current Task
+			if err := lockForUpdate(tx).Select("status", "private_data").First(&current, id).Error; err != nil {
+				return err
+			}
+			if current.PollingQuarantined() || current.Status == TaskStatusFailure || current.Status == TaskStatusSuccess {
+				continue
+			}
+			current.PrivateData.PollRetry = &TaskPollRetry{Class: ambiguousPollingID, Count: 1}
+			if err := tx.Model(&Task{}).Where("id = ?", id).Update("private_data", current.PrivateData).Error; err != nil {
+				return err
+			}
+			newlyQuarantined++
+		}
+		return nil
+	})
+	if err == nil {
+		if newlyQuarantined > 0 {
+			common.SysError(common.LogText("Suspended polling for %d tasks with ambiguous upstream IDs", newlyQuarantined))
+		}
+		for _, task := range tasks {
+			if conflicts[task.ID] {
+				task.PrivateData.PollRetry = &TaskPollRetry{Class: ambiguousPollingID, Count: 1}
+			}
+		}
+	}
+	return err
 }
 
 // DeferPolling only adds local retry information. A parallel poll of the
@@ -565,7 +655,7 @@ func (t *Task) DeferPolling(ctx context.Context, retry *TaskPollRetry) error {
 		if err := lockForUpdate(tx).Select("status", "private_data").First(&current, t.ID).Error; err != nil {
 			return err
 		}
-		if current.Status != t.Status || current.SubmitBillingPending() {
+		if current.Status != t.Status || current.SubmitBillingPending() || current.PollingQuarantined() {
 			return nil
 		}
 		current.PrivateData.PollRetry = retry
@@ -841,11 +931,27 @@ func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
 	if t.ID <= 0 {
 		return false, errors.New("cannot transition a task without a primary key")
 	}
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	// A quarantine does not change public task status. Serialize the check
+	// with the write, so a response already in flight cannot clear it. The
+	// timeout sweeper keeps the marker when failing an isolated task.
+	var won bool
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current Task
+		err := lockForUpdate(tx).Select("private_data").Where("status = ?", fromStatus).First(&current, t.ID).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.PollingQuarantined() && (!t.PollingQuarantined() || t.Status != TaskStatusFailure) {
+			return nil
+		}
+		result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+		won = result.RowsAffected > 0
+		return result.Error
+	})
+	return won && err == nil, err
 }
 
 // TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.

@@ -3,9 +3,6 @@ package model
 import (
 	"context"
 	"errors"
-	"slices"
-	"sort"
-	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -96,12 +93,21 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			return nil, err
 		}
 		if len(updates) > 0 {
-			result := DB.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
-			if result.Error != nil {
-				return nil, result.Error
-			}
-			if result.RowsAffected != 1 {
-				return nil, ErrChannelKeyChanged
+			err = DB.Transaction(func(tx *gorm.DB) error {
+				result := tx.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != 1 {
+					return ErrChannelKeyChanged
+				}
+				if statusChanged {
+					return updateAbilityStatus(tx, channelID, channel.Status == common.ChannelStatusEnabled)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
 			}
 			written = true
 		}
@@ -115,7 +121,13 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 				return err
 			}
 			written = true
-			return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
+			if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
+				return err
+			}
+			if statusChanged {
+				return updateAbilityStatus(tx, channelID, channel.Status == common.ChannelStatusEnabled)
+			}
+			return nil
 		})
 		if err != nil {
 			return nil, err
@@ -126,11 +138,6 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 	}
 	if keyChanged || infoChanged || statusChanged {
 		cacheUpdateChannelStatusInMemory(channelID, channel.Status, &channel)
-	}
-	if statusChanged {
-		if err := UpdateAbilityStatus(channelID, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return nil, err
-		}
 	}
 	return &channel, nil
 }
@@ -152,7 +159,6 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		keyLock.Lock()
 		defer keyLock.Unlock()
 	}
-	var statusChanged bool
 	var target *Channel
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var channels []*Channel
@@ -174,7 +180,7 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 		if err := update(target, others); err != nil {
 			return err
 		}
-		statusChanged = target.Status != status
+		statusChanged := target.Status != status
 		target.Keys = nil
 		updates := map[string]any{
 			"key":          target.Key,
@@ -182,16 +188,19 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 			"other_info":   target.OtherInfo,
 			"channel_info": target.ChannelInfo,
 		}
-		return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
+		if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if statusChanged {
+			return updateAbilityStatus(tx, channelID, target.Status == common.ChannelStatusEnabled)
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	cacheUpdateChannelStatusInMemory(channelID, target.Status, target)
-	if statusChanged {
-		return UpdateAbilityStatus(channelID, target.Status == common.ChannelStatusEnabled)
-	}
 	return nil
 }
 
@@ -248,7 +257,7 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		defer keyLock.Unlock()
 	}
 	var channel Channel
-	var keyChanged, statusChanged, infoChanged, otherChanged, written bool
+	var statusChanged, written bool
 	// Failed SQL must not include a credential, including in debug mode.
 	db := DB.WithContext(ctx).Session(&gorm.Session{Logger: logger.Discard})
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -266,24 +275,30 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		channel.Keys = nil
 		updates := map[string]any{}
 		if channel.Key != key {
-			updates["key"], keyChanged = channel.Key, true
+			updates["key"] = channel.Key
 		}
 		if channel.Status != status {
 			updates["status"], statusChanged = channel.Status, true
 		}
 		if channel.OtherInfo != otherInfo {
-			updates["other_info"], otherChanged = channel.OtherInfo, true
+			updates["other_info"] = channel.OtherInfo
 		}
 		if next, err := common.Marshal(channel.ChannelInfo); err != nil {
 			return err
 		} else if string(next) != string(info) {
-			updates["channel_info"], infoChanged = channel.ChannelInfo, true
+			updates["channel_info"] = channel.ChannelInfo
 		}
 		if len(updates) == 0 {
 			return nil
 		}
 		written = true
-		return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
+		if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
+			return err
+		}
+		if statusChanged {
+			return updateAbilityStatus(tx, channelID, channel.Status == common.ChannelStatusEnabled)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -292,54 +307,8 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 		return &channel, nil
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	if keyChanged {
-		CacheUpdateChannelKey(channelID, channel.Key)
-	}
-	if common.MemoryCacheEnabled && (statusChanged || infoChanged || otherChanged) {
-		channelSyncLock.Lock()
-		if cached, ok := channelsIDM[channelID]; ok {
-			updated := *cached
-			updated.Key, updated.Keys = channel.Key, nil
-			updated.ChannelInfo = channel.ChannelInfo
-			updated.ChannelInfo.MultiKeyPollingIndex = cached.ChannelInfo.MultiKeyPollingIndex
-			updated.OtherInfo = channel.OtherInfo
-			updated.Keys = updated.GetKeys()
-			channelsIDM[channelID] = &updated
-		}
-		channelSyncLock.Unlock()
-		CacheUpdateChannelStatus(channelID, channel.Status)
-		if channel.Status == common.ChannelStatusEnabled {
-			// The existing cache status path removes disabled channels. Restore
-			// this scheduled result to selection immediately when it enables one.
-			channelSyncLock.Lock()
-			if cached, ok := channelsIDM[channelID]; ok {
-				if group2model2channels == nil {
-					group2model2channels = make(map[string]map[string][]int)
-				}
-				for group := range strings.SplitSeq(cached.Group, ",") {
-					if group2model2channels[group] == nil {
-						group2model2channels[group] = make(map[string][]int)
-					}
-					for _, model := range cached.GetModels() {
-						ids := group2model2channels[group][model]
-						if slices.Contains(ids, channelID) {
-							continue
-						}
-						ids = append(ids, channelID)
-						sort.Slice(ids, func(i, j int) bool {
-							return channelsIDM[ids[i]].GetPriority() > channelsIDM[ids[j]].GetPriority()
-						})
-						group2model2channels[group][model] = ids
-					}
-				}
-			}
-			channelSyncLock.Unlock()
-		}
-	}
-	if statusChanged {
-		if err := UpdateAbilityStatus(channelID, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return nil, err
-		}
+	if cacheUpdateChannelStatusInMemory(channelID, channel.Status, &channel) {
+		InitChannelCache()
 	}
 	return &channel, nil
 }

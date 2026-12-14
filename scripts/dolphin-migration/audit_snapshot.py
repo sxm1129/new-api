@@ -22,6 +22,10 @@ leaves exact fields null. Margin uses wallet quota-equivalent revenue only,
 not cash received. Subscription coverage and cross-day ownership are undecided.
 Rows are lifecycle diagnostics, never daily accruals. window_delta_quota shows
 what the visible-log window omits relative to the full lifecycle as of cutoff.
+Version 3 cost/margin coverage includes every scoped task, visible relay and
+unassigned visible row. Visible log coverage counts individual events with
+known supplier cost. Its amount counterpart uses absolute quota so refunds
+cannot cancel charges in the denominator. Unassigned IDs carry no raw data.
 """
 import argparse
 import json
@@ -132,11 +136,34 @@ def funding(sources):
 
 
 def completion(task, events, net, cutoff):
-    if not task or not events:
+    if not task:
+        return "missing_evidence", None, None
+    for marker in (task.get("submit_billing"), task.get("final_billing")):
+        if marker is None:
+            continue
+        if (not isinstance(marker, dict) or not isinstance(marker.get("state"), str)
+                or any(marker.get(k) is not None and type(marker[k]) is not int
+                       for k in ("updated_at", "target_quota", "pre_consumed_quota", "confirmed_quota"))):
+            return "invalid_evidence", None, None
+        if (marker.get("updated_at") or 0) >= cutoff:
+            return "outside_window", None, None
+    submit = task.get("submit_billing") or {}
+    final = task.get("final_billing") or {}
+    if submit.get("state") in ("pending", "queued", "funding_error", "token_error"):
+        return "submit_" + submit["state"], None, None
+    if submit.get("accounting_errors"):
+        return "accounting_error", None, None
+    state = final.get("state")
+    if state in ("pending", "queued"):
+        return "final_" + state, None, None
+    if state in ("retained", "funding_error", "unconfirmed_submit_error"):
+        return state, None, None
+    if isinstance(state, str) and state.endswith("_error"):
+        return "accounting_error", None, None
+    if not events:
         return "missing_evidence", None, None
     first, last = events[0], events[-1]
     meta = last["other"]
-    submit = task.get("submit_billing") or {}
     if (first["type"] != 2 or any(k in first["other"] for k in ("reason", "pre_consumed_quota", "actual_quota"))
             or (submit and (submit.get("state") != "settled" or submit.get("confirmed_quota") != first["quota"]))):
         return "missing_evidence", None, None
@@ -146,7 +173,6 @@ def completion(task, events, net, cutoff):
         return "unresolved", None, None
     if len(events) > 1 and first["id"] >= last["id"]:
         return "missing_evidence", None, None
-    final = task.get("final_billing") or {}
     if final and (final.get("state") != "settled" or final.get("target_quota") != net
                   or final.get("pre_consumed_quota") != first["quota"] or task["quota"] != net
                   or not submitted <= (final.get("updated_at") or 0) < cutoff):
@@ -192,7 +218,9 @@ def reconcile(data, start, end, as_of):
         raise ValueError("invalid UTC interval")
     tasks, events, meters = defaultdict(list), defaultdict(list), defaultdict(list)
     scoped, seen, totals = set(), {}, Counter()
-    relay, rows = [], []
+    relay, rows, unassigned = [], [], []
+    damaged = set()
+    visible_amounts = {}
     duplicates = invalid = missing_id = 0
     for meter in data.get("meters", []):
         meters[meter["kind"], meter["row_id"]].append(meter)
@@ -236,6 +264,8 @@ def reconcile(data, start, end, as_of):
             raise ValueError("invalid unsigned quota")
         visible = start <= log["created_at"] < end
         signed = log["quota"] if log["type"] == 2 else -log["quota"]
+        if visible:
+            visible_amounts[log["id"]] = log["quota"]
         meta = log.get("other")
         if isinstance(meta, str):
             try:
@@ -247,18 +277,31 @@ def reconcile(data, start, end, as_of):
                 or (root is not None and not isinstance(root, dict))
                 or (root and not isinstance(root.get("upstream_task_id", ""), (str, type(None))))
                 or any(meta.get(k) is not None and not isinstance(meta[k], str)
-                       for k in ("task_id", "billing_source", "upstream_model_name", "matched_tier", "action"))
+                       for k in ("task_id", "billing_source", "upstream_model_name", "matched_tier", "action", "reason"))
+                or any(meta.get(k) is not None and type(meta[k]) is not int
+                       for k in ("pre_consumed_quota", "actual_quota"))
                 or ("is_task" in meta and type(meta["is_task"]) is not bool)):
             invalid += 1
-            if visible:
+            # Keep the minimal identity even when another field is corrupt.
+            # An unreadable adjustment cannot prove a zero-delta settlement.
+            task_id = meta.get("task_id") if isinstance(meta, dict) else None
+            if isinstance(task_id, str) and task_id.strip():
+                key = log["user_id"], log["channel_id"], task_id
+                damaged.add(key)
+                if visible:
+                    scoped.add(key)
+                events[key].append(dict(log, other={}, signed=signed, visible=visible))
+            elif visible:
                 totals["unknown"] += signed
+                unassigned.append(dict(log_id=log["id"], visible_net_quota=signed, cost_reason="invalid_evidence"))
             continue
         if meta.get("is_task") is True or meta.get("task_id"):
             key = log["user_id"], log["channel_id"], meta.get("task_id")
-            if not key[2]:
+            if not key[2] or not key[2].strip():
                 missing_id += 1
                 if visible:
                     totals["unknown"] += signed
+                    unassigned.append(dict(log_id=log["id"], visible_net_quota=signed, cost_reason="missing_task_id"))
                 continue
             if visible:
                 scoped.add(key)
@@ -286,6 +329,9 @@ def reconcile(data, start, end, as_of):
                 or any(len(values - {None, ""}) > 1 for values in (models, upstream, ids))):
             facts, usage, tier = "identity_unknown", None, None
             source = "unknown"
+        elif key in damaged:
+            facts, usage, tier = "invalid_evidence", None, None
+            source = "unknown"
         elif not origin or not complete or lower < begin or (group and group[0]["created_at"] < lower):
             facts, usage, tier = "incomplete", None, None
         else:
@@ -301,14 +347,22 @@ def reconcile(data, start, end, as_of):
                          billing_source=source,
                          facts_source=facts, usage_facts=usage, matched_tier=tier,
                          **price("task", task.get("id"), model, task.get("action"), tier, source, net, reason)))
-    return dict(version=2, start=start, end=end, as_of=as_of, snapshot="latest_restatement",
+    priced = rows + relay
+    total = len(priced) + len(unassigned)
+    covered = [r for r in priced if r["exact_cost_usd"] is not None]
+    covered_ids = {i for r in covered for i in (r["window_log_ids"] if "window_log_ids" in r else [r["log_id"]])}
+    return dict(version=3, start=start, end=end, as_of=as_of, snapshot="latest_restatement",
                 visible_net_quota=sum(totals.values()), funding_quota=dict(totals), tasks=rows, relay=relay,
+                unassigned=unassigned, unassigned_net_quota=sum(r["visible_net_quota"] for r in unassigned),
                 duplicates=duplicates, invalid_json=invalid, missing_task_id=missing_id,
                 facts_counts=dict(Counter(t["facts_source"] for t in rows)),
-                funding_counts=dict(Counter(r["billing_source"] for r in rows + relay)),
-                cost_reasons=dict(Counter(r["cost_reason"] for r in rows + relay if r["cost_reason"])),
-                cost_coverage=dict(covered=sum(r["exact_cost_usd"] is not None for r in rows + relay),
-                                   total=len(rows) + len(relay)))
+                funding_counts=dict(Counter(r.get("billing_source", "unknown") for r in priced + unassigned)),
+                cost_reasons=dict(Counter(r["cost_reason"] for r in priced + unassigned if r["cost_reason"])),
+                cost_coverage=dict(covered=len(covered), total=total),
+                margin_coverage=dict(covered=sum(r["exact_gross_margin_usd"] is not None for r in priced), total=total),
+                visible_log_coverage=dict(covered=len(covered_ids), total=len(visible_amounts)),
+                visible_abs_quota_coverage=dict(covered=sum(visible_amounts[i] for i in covered_ids),
+                                                total=sum(visible_amounts.values())))
 
 
 if __name__ == "__main__":

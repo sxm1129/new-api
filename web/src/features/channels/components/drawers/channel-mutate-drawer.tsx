@@ -177,6 +177,7 @@ import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
   channelsQueryKeys,
+  channelSnapshotMeta,
   getAdvancedCustomStats,
   invalidateChannelQueries,
   parseCostMultiplierInput,
@@ -603,7 +604,7 @@ export function ChannelMutateDrawer({
     queryKey: channelsQueryKeys.detail(channelId || 0),
     queryFn: async () => requireServerSuccess(await getChannel(channelId || 0)),
     enabled: open && isEditing && Boolean(channelId),
-    meta: { errorToast: false },
+    meta: channelSnapshotMeta,
   })
 
   // Fetch available groups

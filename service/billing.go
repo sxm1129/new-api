@@ -148,6 +148,10 @@ func NewTaskSubmitBilling(info *relaycommon.RelayInfo, target int) *model.TaskSu
 	return submit
 }
 
+// ErrTaskSubmitBillingWrite means settlement succeeded and only the
+// publication of its confirmed result failed.
+var ErrTaskSubmitBillingWrite = errors.New("failed to persist confirmed task submission billing")
+
 // SettleTaskSubmission owns the one submission attempt. A failed write leaves
 // the pending marker for manual reconciliation; it does not retry money moves.
 func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *model.Task) error {
@@ -156,29 +160,21 @@ func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *m
 	}
 	submit := task.PrivateData.SubmitBilling
 	funded, settleErr := settleBilling(ctx, info, submit.TargetQuota)
-	if funded {
-		// With Redis disabled the initial wallet reservation is a direct
-		// conditional UPDATE even in batch mode. A later reserve or adjustment
-		// can still be queued. Subscription funding always commits directly.
-		_, hasSession := info.Billing.(*BillingSession)
-		noAdjustment := submit.PreConsumedQuota == submit.TargetQuota
-		directReservation := hasSession && info.BillingSource == BillingSourceWallet && !common.RedisEnabled && submit.ExtraReserved == 0
-		if !common.BatchUpdateEnabled || info.BillingSource == BillingSourceSubscription ||
-			(noAdjustment && (submit.PreConsumedQuota == 0 || directReservation)) {
-			submit.ConfirmedQuota = new(submit.TargetQuota)
-		}
-		// A queued full refund has no receipt. Keep the reservation visible
-		// until reconciled, including when the provider failed immediately.
-		if submit.TargetQuota != 0 || submit.ConfirmedQuota != nil {
-			task.Quota = submit.TargetQuota
-		}
+	// Never infer a receipt for an unrelated batch session. All paid task
+	// sessions use direct writes from reservation through settlement.
+	session, ok := info.Billing.(*BillingSession)
+	confirmed := !common.BatchUpdateEnabled || (ok && session.writes == model.DirectQuotaWrites) ||
+		(submit.PreConsumedQuota == 0 && submit.TargetQuota == 0)
+	if funded && confirmed {
+		submit.ConfirmedQuota = new(submit.TargetQuota)
+		task.Quota = submit.TargetQuota
 	}
 	switch {
 	case settleErr != nil && funded:
 		submit.State = model.TaskSubmitTokenError
 	case settleErr != nil:
 		submit.State = model.TaskSubmitFundingError
-	case common.BatchUpdateEnabled:
+	case !confirmed:
 		submit.State = model.TaskSubmitQueued
 	default:
 		submit.State = model.TaskSubmitSettled
@@ -193,6 +189,9 @@ func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *m
 	if settleErr != nil || writeErr != nil || len(submit.AccountingErrors) != 0 {
 		logger.LogError(ctx, common.LogText("task submission needs review (id=%d, source=%s, reserved=%d, target=%d, state=%s, accounting_errors=%v, write_failed=%t)",
 			task.ID, task.PrivateData.BillingSource, submit.PreConsumedQuota, submit.TargetQuota, submit.State, submit.AccountingErrors, writeErr != nil))
+	}
+	if settleErr == nil && writeErr != nil && submit.ConfirmedQuota != nil {
+		return fmt.Errorf("%w: %w", ErrTaskSubmitBillingWrite, writeErr)
 	}
 	return errors.Join(settleErr, writeErr)
 }

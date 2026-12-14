@@ -311,7 +311,10 @@ func TestBatchPollsGroupTasksByAccount(t *testing.T) {
 	var orphan model.Task
 	require.NoError(t, model.DB.Where("task_id = ?", "task_up-4").First(&orphan).Error)
 	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), orphan.Status)
-	assert.Equal(t, 1, orphan.PrivateData.PollFailures, "a task whose account left counts a failed poll")
+	assert.Zero(t, orphan.PrivateData.PollFailures, "a local account revocation must not exhaust upstream retries")
+	require.NotNil(t, orphan.PrivateData.PollRetry)
+	assert.Equal(t, "credential_revoked", orphan.PrivateData.PollRetry.Class)
+	assert.Positive(t, orphan.PrivateData.PollRetry.NextAt)
 }
 
 // TestTaskOnlyPluginLoginServesTasks logs in on a channel of a plugin with

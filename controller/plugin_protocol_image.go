@@ -224,6 +224,16 @@ func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtoc
 // same code path as the scheduled task poller, including status CAS and
 // completion settlement.
 func pollTaskPluginImageTask(ctx context.Context, task *model.Task) error {
+	// A failed terminal CAS and failed immediate read-back leave the local
+	// copy uncertain. Observe the durable row before trying the upstream
+	// again. This also observes work completed by the background poller.
+	if task.ID > 0 {
+		var current model.Task
+		if err := model.DB.WithContext(ctx).Where("user_id = ? AND task_id = ?", task.UserId, task.TaskID).First(&current, task.ID).Error; err != nil {
+			return err
+		}
+		*task = current
+	}
 	upstreamID := task.GetUpstreamTaskID()
 	if upstreamID == "" {
 		return errors.New("task has no upstream id")

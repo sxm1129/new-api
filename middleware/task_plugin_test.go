@@ -2876,6 +2876,20 @@ func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.
 	require.Len(t, filteredNoRetry, 1)
 	assert.Equal(t, "scope-beta", filteredNoRetry[0].Plugin.Meta.Key)
 
+	t.Run("database routing uses the same eligible group as preselection", func(t *testing.T) {
+		common.MemoryCacheEnabled = false
+		t.Cleanup(func() { common.MemoryCacheEnabled = true })
+		// SQLite does not match the upper-case ability in vip. The first
+		// routable group is default, which serves both plugin identities.
+		scoped := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+		require.Len(t, scoped, 2)
+		assert.Equal(t, "scope-alpha", scoped[0].Plugin.Meta.Key)
+		selected, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: cAutoNoRetry, TokenGroup: "auto", ModelName: "shared-scope-image", RequestPath: "/v1/images/generations"})
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, "default", group)
+	})
+
 	cAutoRetry, _ := gin.CreateTestContext(httptest.NewRecorder())
 	cAutoRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	common.SetContextKey(cAutoRetry, constant.ContextKeyUsingGroup, "auto")

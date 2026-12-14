@@ -21,7 +21,10 @@ import i18next from 'i18next'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
-import { getServerMessage } from '@/lib/server-error-message'
+import {
+  getServerMessage,
+  getServerErrorStatus,
+} from '@/lib/server-error-message'
 
 import {
   copyChannel,
@@ -44,10 +47,18 @@ import {
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import type { ChannelTestResponse, CopyChannelParams } from '../types'
+import { discardChannelFieldWrites } from './channel-field-update'
 
 // ============================================================================
 // Query Keys
 // ============================================================================
+
+// ChannelRead failures clear the whole view. Other failures have an inline retry.
+export const channelSnapshotMeta = {
+  channelRead: true,
+  redirectOnServerError: false,
+  errorToast: false,
+} as const
 
 export const channelsQueryKeys = {
   all: ['channels'] as const,
@@ -76,6 +87,12 @@ export function invalidateChannelQueries(
   if (!queryClient) {
     return Promise.resolve()
   }
+  // A remounted view may still be making its first read. Invalidation
+  // alone lets that in-flight request become the post-save snapshot.
+  void queryClient.cancelQueries({ queryKey: channelsQueryKeys.lists() })
+  void queryClient.cancelQueries({
+    queryKey: channelsQueryKeys.modelRoutings(),
+  })
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() }),
     queryClient.invalidateQueries({
@@ -256,6 +273,10 @@ export async function handleUpdateChannelField(
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
+    const status = getServerErrorStatus(error)
+    if (queryClient && (status === 401 || status === 403)) {
+      discardChannelFieldWrites(queryClient)
+    }
     handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
   return false

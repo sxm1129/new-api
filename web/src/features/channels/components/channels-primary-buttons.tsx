@@ -135,6 +135,8 @@ export function ChannelsPrimaryButtons() {
       search: (previous) => ({
         ...previous,
         view: nextView,
+        singlePointOnly: undefined,
+        disabledOnly: undefined,
         model: undefined,
         ...restore,
         page: undefined,

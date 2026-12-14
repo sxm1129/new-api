@@ -2117,3 +2117,82 @@ func TestVolcAssetOrphanCleanupAtomic(t *testing.T) {
 	require.NoError(t, db.Model(legacy).Update("token_id", nil).Error)
 	require.NoError(t, model.DeleteOwnedVolcAsset(legacy, true))
 }
+
+func TestVolcAssetDeleteRequiresUpstreamConfirmation(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+	type reply struct {
+		status int
+		body   string
+	}
+	var pending atomic.Pointer[reply]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		response := pending.Swap(nil)
+		if response == nil {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(response.status)
+		_, _ = io.WriteString(w, strings.ReplaceAll(response.body, "$action", r.URL.Query().Get("Action")))
+	}))
+	t.Cleanup(srv.Close)
+	volcAssetTestHTTPClient = srv.Client()
+	volcAssetSkipBaseURLSSRFForTest = true
+	seedVolcAssetChannel(t, db, 999, "default", "doubao-seedance-2.5", 100, &model.VolcAssetCredential{BaseURL: srv.URL, AccessKeyID: "test-id", SecretKey: "test-secret"})
+	for _, action := range []string{"DeleteAsset", "DeleteAssetGroup"} {
+		for i, tc := range []struct {
+			name     string
+			response reply
+			deleted  bool
+		}{
+			{"html", reply{200, "<html>ok</html>"}, false},
+			{"missing envelope", reply{200, "{}"}, false},
+			{"gateway 404", reply{404, "route not found"}, false},
+			{"gateway 502", reply{502, "endpoint not found"}, false},
+			{"service missing", reply{404, `{"ResponseMetadata":{"Error":{"Code":"ServiceNotFound"}}}`}, false},
+			{"conflicting HTTP failure", reply{502, `{"ResponseMetadata":{"Error":{"Code":"ResourceNotFound"}}}`}, false},
+			{"wrong action", reply{200, `{"ResponseMetadata":{"Action":"GetAsset","RequestId":"r"},"Result":{}}`}, false},
+			{"rejected", reply{200, `{"ResponseMetadata":{"Action":"$action","RequestId":"r"},"Result":{"Deleted":false}}`}, false},
+			{"wrong id", reply{200, `{"ResponseMetadata":{"Action":"$action","RequestId":"r"},"Result":{"Id":"different","Deleted":true}}`}, false},
+			{"empty result", reply{200, `{"ResponseMetadata":{"Action":"$action","RequestId":"r"},"Result":{}}`}, true},
+			{"confirmed", reply{200, `{"ResponseMetadata":{"RequestId":"r"},"Result":{"Deleted":true}}`}, true},
+			{"missing resource", reply{404, `{"ResponseMetadata":{"Error":{"Code":"ResourceNotFound"}}}`}, true},
+		} {
+			t.Run(action+"/"+tc.name, func(t *testing.T) {
+				id := fmt.Sprintf("%s-%d", action, i)
+				resource := model.VolcAssetResourceTypeAsset
+				if action == "DeleteAssetGroup" {
+					resource = model.VolcAssetResourceTypeGroup
+				}
+				binding := &model.VolcAssetBinding{ResourceType: resource, ResourceId: id, ChannelId: 999, UserId: 1, TokenId: 22, Status: "Active"}
+				_, err := model.CreateVolcAssetBinding(binding)
+				require.NoError(t, err)
+				if resource == model.VolcAssetResourceTypeGroup {
+					_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: id + "-child", ParentGroupId: id, ChannelId: 999, UserId: 1, TokenId: 22, Status: "Active"})
+					require.NoError(t, err)
+				}
+				pending.Store(&tc.response)
+				_, upErr := ProxyVolcAssetArkAction(newVolcAssetGinContext(1, 22, "default", "default"), VolcAssetProxyRequest{Action: action, Version: VolcAssetAPIVersion, Body: map[string]any{"Id": id}})
+				require.Nil(t, pending.Load(), "expected an upstream delete attempt")
+				if tc.deleted && tc.response.status == 200 {
+					require.Nil(t, upErr)
+				} else {
+					require.NotNil(t, upErr)
+				}
+				_, err = model.GetVolcAssetBinding(resource, id)
+				if tc.deleted {
+					assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+				} else {
+					assert.NoError(t, err)
+				}
+				if resource == model.VolcAssetResourceTypeGroup {
+					_, err = model.GetVolcAssetBinding(model.VolcAssetResourceTypeAsset, id+"-child")
+					if tc.deleted {
+						assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+					} else {
+						assert.NoError(t, err)
+					}
+				}
+			})
+		}
+	}
+}

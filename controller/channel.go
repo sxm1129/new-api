@@ -1628,7 +1628,7 @@ type fetchModelsRequest struct {
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
-	var channel *model.Channel
+	var channel, source *model.Channel
 	if req.ChannelID > 0 {
 		savedChannel, err := model.GetChannelById(req.ChannelID, true)
 		if err != nil {
@@ -1637,7 +1637,9 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 		if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
 			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
 		}
-		channel = savedChannel
+		source = savedChannel
+		preview := *savedChannel
+		channel = &preview
 	} else {
 		key := strings.TrimSpace(req.Key)
 		if key != "" {
@@ -1691,6 +1693,15 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 
 	if err := validateChannel(channel, false); err != nil {
 		return nil, err
+	}
+	if source != nil {
+		// Select from the stored channel before using the administrator's
+		// unsaved preview settings. The preview has no cursor of its own.
+		key, _, keyErr := source.GetNextEnabledKey()
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		channel.Id, channel.Key, channel.Keys, channel.ChannelInfo = 0, key, nil, model.ChannelInfo{}
 	}
 	return channel, nil
 }

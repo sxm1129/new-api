@@ -85,7 +85,9 @@ func claimTerminalTask(task *model.Task, from model.TaskStatus) (bool, error) {
 	if from == model.TaskStatusSuccess || from == model.TaskStatusFailure || task.SubmitBillingPending() {
 		return false, nil
 	}
-	task.PrivateData.PollRetry = nil
+	if !task.PollingQuarantined() {
+		task.PrivateData.PollRetry = nil
+	}
 	task.PrivateData.FinalBilling = &model.TaskFinalBilling{
 		State: "pending", PreConsumedQuota: task.Quota, UpdatedAt: common.GetTimestamp(),
 	}
@@ -148,6 +150,10 @@ func sweepTimedOutTasks(ctx context.Context) {
 		return
 	}
 
+	if err := model.QuarantineAmbiguousTasks(ctx, tasks); err != nil {
+		logger.LogError(ctx, common.LogText("failed to check task polling identities: %v", err))
+		return
+	}
 	reason := "Task timed out"
 	legacyReason := "Task timed out (a task left by the old system is not refunded; contact the administrator)"
 	timedOutCount := 0
@@ -192,8 +198,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 	sweepTimedOutTasks(ctx)
 	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
 	summary.UnfinishedTasks = len(allTasks)
-	conflicts, err := model.AmbiguousTaskIDs(ctx, allTasks)
-	if err != nil {
+	if err := model.QuarantineAmbiguousTasks(ctx, allTasks); err != nil {
 		logger.LogError(ctx, common.LogText("failed to check task polling identities: %v", err))
 		return summary
 	}
@@ -230,8 +235,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 				}
 				continue
 			}
-			if conflicts[task.ID] {
-				deferLocalPoll(ctx, task, "ambiguous_id")
+			if task.PollingQuarantined() {
 				continue
 			}
 			rowID := strconv.FormatInt(task.ID, 10)
@@ -254,7 +258,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 // Back off local faults independently of upstream failures. The scheduler
 // normally runs every 15 seconds; cap retries at one attempt per four minutes.
 func deferLocalPoll(ctx context.Context, task *model.Task, class string) {
-	if task == nil || task.SubmitBillingPending() || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+	if task == nil || task.PollingQuarantined() || task.SubmitBillingPending() || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
 		return
 	}
 	count := 1
@@ -273,22 +277,17 @@ func deferLocalPoll(ctx context.Context, task *model.Task, class string) {
 // CanPollTaskNow applies the scheduler's identity and retry checks to a
 // single task requested by a synchronous image or video client.
 func CanPollTaskNow(ctx context.Context, task *model.Task) bool {
-	if task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure || task.GetUpstreamTaskID() == "" {
+	if task.PollingQuarantined() || task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure || task.GetUpstreamTaskID() == "" {
 		return false
 	}
 	if retry := task.PrivateData.PollRetry; retry != nil && retry.NextAt > common.GetTimestamp() {
 		return false
 	}
-	conflicts, err := model.AmbiguousTaskIDs(ctx, []*model.Task{task})
-	if err != nil {
+	if err := model.QuarantineAmbiguousTasks(ctx, []*model.Task{task}); err != nil {
 		logger.LogError(ctx, common.LogText("failed to check task polling identities: %v", err))
 		return false
 	}
-	if conflicts[task.ID] {
-		deferLocalPoll(ctx, task, "ambiguous_id")
-		return false
-	}
-	return true
+	return !task.PollingQuarantined()
 }
 
 func pollingChannelError(err error) string {
@@ -358,56 +357,53 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(ch.Type)
 	}
-	tasks := make([]*model.Task, 0, len(taskIds))
-	for _, upstreamID := range taskIds {
-		if task := taskM[upstreamID]; task != nil && !task.SubmitBillingPending() && task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure {
-			if _, err := ch.TaskPollingKey(task); err != nil {
-				deferLocalPoll(ctx, task, pollingChannelError(err))
-				continue
-			}
-			tasks = append(tasks, task)
-		}
+	// A batch uses the single credential selected for its submitting identity.
+	// Account-based adaptors still need the channel's lines to locate the account.
+	type pollBatch struct {
+		key   string
+		tasks []*model.Task
 	}
-	// The channel type tells plugin adaptors whether the upstream is another
-	// New API gateway, the same signal submission derives from the request.
-	info := &relaycommon.RelayInfo{}
-	info.ChannelMeta = &relaycommon.ChannelMeta{
-		ChannelType:     ch.Type,
-		ChannelId:       ch.Id,
-		ChannelBaseUrl:  baseURL,
-		ChannelSetting:  ch.GetSetting(),
-		HeadersOverride: ch.GetHeaderOverride(),
-	}
-	info.ApiKey = ch.Key
-	adaptor.Init(info)
-	// A batch query carries one credential, so it holds only the tasks one
-	// credential account submitted: another account's answer could report a
-	// finished task missing and refund it.
-	var accounts []string
-	batches := make(map[string][]*model.Task)
-	for _, task := range tasks {
-		account := task.PrivateData.CredentialAccount
-		if _, ok := batches[account]; !ok {
-			accounts = append(accounts, account)
+	var batches []*pollBatch
+	byCredential := make(map[model.PollingCredential]*pollBatch)
+	for _, id := range taskIds {
+		task := taskM[id]
+		if task == nil || task.PollingQuarantined() || task.SubmitBillingPending() || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+			continue
 		}
-		batches[account] = append(batches[account], task)
+		key, err := ch.TaskPollingKey(task)
+		if err != nil {
+			deferLocalPoll(ctx, task, pollingChannelError(err))
+			continue
+		}
+		credential := task.PollingCredential()
+		batch := byCredential[credential]
+		if batch == nil {
+			batch = &pollBatch{key: key}
+			byCredential[credential] = batch
+			batches = append(batches, batch)
+		}
+		batch.tasks = append(batch.tasks, task)
 	}
 	var errs []error
-	for i, account := range accounts {
+	for i, batch := range batches {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if i > 0 {
 			if err := ch.RecheckPollingCredentials(); err != nil {
-				for _, remaining := range accounts[i:] {
-					for _, task := range batches[remaining] {
+				for _, remaining := range batches[i:] {
+					for _, task := range remaining.tasks {
 						deferLocalPoll(ctx, task, pollingChannelError(err))
 					}
 				}
 				return errors.Join(append(errs, err)...)
 			}
 		}
-		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, ch.Key, proxy, batches[account]); err != nil {
+		adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType: ch.Type, ChannelId: ch.Id, ChannelBaseUrl: baseURL,
+			ChannelSetting: ch.GetSetting(), HeadersOverride: ch.GetHeaderOverride(), ApiKey: batch.key,
+		}})
+		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, batch.key, proxy, batch.tasks); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -641,7 +637,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		logger.LogError(ctx, common.LogText("Task %s not found in taskM", taskId))
 		return fmt.Errorf("task %s not found", taskId)
 	}
-	if task.SubmitBillingPending() || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+	if task.PollingQuarantined() || task.SubmitBillingPending() || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
 		return nil
 	}
 	key, err := ch.TaskPollingKey(task)

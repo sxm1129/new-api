@@ -17,7 +17,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -225,97 +224,104 @@ func (channel *Channel) GetKeys() []string {
 }
 
 func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
-	// If not in multi-key mode, return the original key string directly.
+	// An unsaved preview or a keyless placeholder has no shared cursor.
+	if channel.Id <= 0 || (channel.Status == common.ChannelStatusUnknown && channel.Key == "") {
+		return channel.nextEnabledKey()
+	}
+	if channel.ChannelInfo.IsMultiKey {
+		lock := GetChannelPollingLock(channel.Id)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+
+	if !common.MemoryCacheEnabled && channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			lock := sqliteChannelKeyLock(channel.Id)
+			lock.Lock()
+			defer lock.Unlock()
+		}
+		var key string
+		var index int
+		var keyErr *types.NewAPIError
+		// The cursor shares a JSON column with disabled key state. Read and
+		// advance the current row under the same lock as status writers.
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var current Channel
+			if err := lockForUpdate(tx).Where("id = ?", channel.Id).First(&current).Error; err != nil {
+				return err
+			}
+			if !channel.sameRelayRoute(&current) {
+				return ErrChannelKeyChanged
+			}
+			current.Keys = current.GetKeys()
+			key, index, keyErr = current.nextEnabledKey()
+			if keyErr != nil {
+				return nil
+			}
+			current.ChannelInfo.MultiKeyPollingIndex = (index + 1) % len(current.Keys)
+			return tx.Model(&current).Update("channel_info", current.ChannelInfo).Error
+		})
+		if err != nil {
+			return "", 0, types.NewError(errors.New("channel key selection failed"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+		return key, index, keyErr
+	}
+
+	current, err := ChannelForRelay(channel.Id)
+	if err != nil || !channel.sameRelayRoute(current) {
+		return "", 0, types.NewError(errors.New("channel authorization changed"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	}
+	key, index, keyErr := current.nextEnabledKey()
+	if keyErr != nil || !current.ChannelInfo.IsMultiKey || current.ChannelInfo.MultiKeyMode != constant.MultiKeyModePolling {
+		return key, index, keyErr
+	}
+	// Publish an immutable snapshot, without treating a cursor movement as
+	// a routing change. A full reload preserves this cursor under the same lock.
+	channelSyncLock.RWMutex.Lock()
+	defer channelSyncLock.RWMutex.Unlock()
+	live := channelsIDM[channel.Id]
+	if !current.sameRelayAuthorization(live) {
+		return "", 0, types.NewError(errors.New("channel authorization changed"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	}
+	updated := *live
+	updated.ChannelInfo.MultiKeyPollingIndex = (index + 1) % len(current.GetKeys())
+	channelsIDM[channel.Id] = &updated
+	return key, index, nil
+}
+
+func (channel *Channel) keyEnabled(index int) bool {
+	status, ok := channel.ChannelInfo.MultiKeyStatusList[index]
+	return !channel.ChannelInfo.IsMultiKey || !ok || status == common.ChannelStatusEnabled
+}
+
+func (channel *Channel) nextEnabledKey() (string, int, *types.NewAPIError) {
 	if !channel.ChannelInfo.IsMultiKey {
 		return channel.Key, 0, nil
 	}
-
-	// Obtain all keys (split by \n)
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
-		// No keys available, return error, should disable the channel
 		return "", 0, types.NewError(errors.New("no keys available"), types.ErrorCodeChannelNoAvailableKey)
 	}
-
-	lock := GetChannelPollingLock(channel.Id)
-	lock.Lock()
-	defer lock.Unlock()
-
-	statusList := channel.ChannelInfo.MultiKeyStatusList
-	// helper to get key status, default to enabled when missing
-	getStatus := func(idx int) int {
-		if statusList == nil {
-			return common.ChannelStatusEnabled
-		}
-		if status, ok := statusList[idx]; ok {
-			return status
-		}
-		return common.ChannelStatusEnabled
+	start := 0
+	if channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling && channel.ChannelInfo.MultiKeyPollingIndex >= 0 && channel.ChannelInfo.MultiKeyPollingIndex < len(keys) {
+		start = channel.ChannelInfo.MultiKeyPollingIndex
 	}
-
-	// Collect indexes of enabled keys
-	enabledIdx := make([]int, 0, len(keys))
+	var enabled []int
 	for i := range keys {
-		if getStatus(i) == common.ChannelStatusEnabled {
-			enabledIdx = append(enabledIdx, i)
+		index := (start + i) % len(keys)
+		if !channel.keyEnabled(index) {
+			continue
 		}
+		if channel.ChannelInfo.MultiKeyMode != constant.MultiKeyModeRandom {
+			return keys[index], index, nil
+		}
+		enabled = append(enabled, index)
 	}
-	// If no specific status list or none enabled, return an explicit error so caller can
-	// properly handle a channel with no available keys (e.g. mark channel disabled).
-	// Returning the first key here caused requests to keep using an already-disabled key.
-	if len(enabledIdx) == 0 {
+	if len(enabled) == 0 {
 		return "", 0, types.NewError(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey)
 	}
-
-	switch channel.ChannelInfo.MultiKeyMode {
-	case constant.MultiKeyModeRandom:
-		// Randomly pick one enabled key
-		selectedIdx := enabledIdx[rand.Intn(len(enabledIdx))]
-		return keys[selectedIdx], selectedIdx, nil
-	case constant.MultiKeyModePolling:
-		// Use channel-specific lock to ensure thread-safe polling
-
-		channelInfo, err := CacheGetChannelInfo(channel.Id)
-		if err != nil {
-			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-		}
-		defer func() {
-			if common.DebugEnabled {
-				logger.LogDebug(nil, "channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex)
-			}
-			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
-			} else {
-				// CacheUpdateChannel(channel)
-			}
-		}()
-		// Start from the saved polling index and look for the next enabled key
-		start := channelInfo.MultiKeyPollingIndex
-		if start < 0 || start >= len(keys) {
-			start = 0
-		}
-		for i := range keys {
-			idx := (start + i) % len(keys)
-			if getStatus(idx) == common.ChannelStatusEnabled {
-				// The per-channel lock serializes cursor writers. Prevent a
-				// full cache publication from copying the cursor mid-write
-				// without advancing the routing revision on every request.
-				channelSyncLock.RLock()
-				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
-				channelSyncLock.RUnlock()
-				return keys[idx], idx, nil
-			}
-		}
-		// Fallback – should not happen, but return first enabled key
-		return keys[enabledIdx[0]], enabledIdx[0], nil
-	default:
-		// Unknown mode, default to first enabled key (or original key string)
-		return keys[enabledIdx[0]], enabledIdx[0], nil
-	}
-}
-
-func (channel *Channel) SaveChannelInfo() error {
-	return DB.Model(channel).Update("channel_info", channel.ChannelInfo).Error
+	index := enabled[rand.Intn(len(enabled))]
+	return keys[index], index, nil
 }
 
 func (channel *Channel) GetModels() []string {
@@ -422,7 +428,7 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 					return result.Error
 				}
 				written = true
-				return tx.Model(&Ability{}).Where("channel_id = ?", channelID).Update("enabled", status == common.ChannelStatusEnabled).Error
+				return updateAbilityStatus(tx, channelID, status == common.ChannelStatusEnabled)
 			})
 			if err != nil || written {
 				return err == nil && written, err
@@ -1111,7 +1117,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 				return uErr
 			}
 			if beforeStatus != stored.Status {
-				if err := tx.Model(&Ability{}).Where("channel_id = ?", channelId).Update("enabled", stored.Status == common.ChannelStatusEnabled).Error; err != nil {
+				if err := updateAbilityStatus(tx, channelId, stored.Status == common.ChannelStatusEnabled); err != nil {
 					return err
 				}
 			}
@@ -1156,52 +1162,63 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 }
 
 func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
-	if err != nil {
-		return err
-	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
-	return err
+	return setChannelStatusByTag(tag, common.ChannelStatusEnabled)
 }
 
 func DisableChannelByTag(tag string) error {
-	// Explicit tag-level disable also cancels automatic restoration for
-	// channels that were already disabled because all keys were unavailable.
-	var channels []Channel
-	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
-		return err
-	}
-	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
-			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
-				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
+	return setChannelStatusByTag(tag, common.ChannelStatusManuallyDisabled)
+}
+
+func setChannelStatusByTag(tag string, status int) error {
+	var ids []int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := lockForUpdate(tx).Select("id", "channel_info", "other_info").Where("tag = ?", tag).Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for _, channel := range channels {
+			ids = append(ids, channel.Id)
+			// A manual disable cancels automatic restoration on key recovery.
+			if status != common.ChannelStatusManuallyDisabled || !channel.ChannelInfo.IsMultiKey {
+				continue
+			}
+			info := channel.GetOtherInfo()
+			if info["status_reason"] != ChannelStatusReasonAllKeysDisabled {
+				continue
+			}
+			info["status_reason"], info["status_time"] = "manual tag operation", common.GetTimestamp()
+			channel.SetOtherInfo(info)
+			if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("other_info", channel.OtherInfo).Error; err != nil {
+				return err
 			}
 		}
-	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
-	if err != nil {
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("status", status).Error; err != nil {
+			return err
+		}
+		return tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("enabled", status == common.ChannelStatusEnabled).Error
+	})
+	if err != nil || len(ids) == 0 {
 		return err
 	}
-	if common.MemoryCacheEnabled {
-		disabled := make(map[int]struct{}, len(channels))
-		for _, channel := range channels {
-			disabled[channel.Id] = struct{}{}
-		}
+	if common.MemoryCacheEnabled && status != common.ChannelStatusEnabled {
+		disabled := make(map[int]struct{}, len(ids))
 		channelSyncLock.Lock()
-		for id := range disabled {
+		for _, id := range ids {
+			disabled[id] = struct{}{}
 			if cached := channelsIDM[id]; cached != nil {
 				updated := *cached
-				updated.Status = common.ChannelStatusManuallyDisabled
+				updated.Status = status
 				channelsIDM[id] = &updated
 			}
 		}
 		removeCachedRoutesLocked(disabled)
 		channelSyncLock.Unlock()
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, false)
-	return err
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
@@ -1262,7 +1279,11 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 }
 
 func UpdateChannelUsedQuota(id int, quota int) error {
-	if common.BatchUpdateEnabled {
+	return DefaultQuotaWrites.UpdateChannelUsedQuota(id, quota)
+}
+
+func (mode QuotaWriteMode) UpdateChannelUsedQuota(id int, quota int) error {
+	if mode.batched() {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return nil
 	}

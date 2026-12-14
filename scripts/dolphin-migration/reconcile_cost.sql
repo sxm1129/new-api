@@ -388,6 +388,9 @@ evidence AS (
     CASE WHEN jsonb_typeof(snapshot #> '{final_billing,target_quota}') = 'number' THEN (snapshot #>> '{final_billing,target_quota}')::numeric END AS final_target,
     CASE WHEN jsonb_typeof(snapshot #> '{final_billing,updated_at}') = 'number' THEN (snapshot #>> '{final_billing,updated_at}')::numeric END AS final_ts,
     snapshot #>> '{submit_billing,state}' AS submit_state,
+    CASE WHEN jsonb_typeof(snapshot #> '{submit_billing,updated_at}') = 'number' THEN (snapshot #>> '{submit_billing,updated_at}')::numeric END AS submit_ts,
+    CASE WHEN jsonb_typeof(snapshot #> '{submit_billing,accounting_errors}') = 'array'
+      THEN jsonb_array_length(snapshot #> '{submit_billing,accounting_errors}') ELSE 0 END AS submit_errors,
     CASE WHEN jsonb_typeof(snapshot #> '{submit_billing,confirmed_quota}') = 'number' THEN (snapshot #>> '{submit_billing,confirmed_quota}')::numeric END AS confirmed
   FROM task_matches m
 ),
@@ -399,17 +402,26 @@ classified AS (
       WHEN task_pk IS NULL OR models <> 1 OR upstream_ids > 1 OR upstream_models > 1
         OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
         THEN 'identity_unknown'
-      WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      WHEN submit_state = 'pending' THEN 'submit_pending'
+      WHEN submit_state = 'queued' THEN 'submit_queued'
+      WHEN submit_state = 'funding_error' THEN 'submit_funding_error'
+      WHEN submit_state = 'token_error' THEN 'submit_token_error'
+      WHEN submit_errors > 0 THEN 'accounting_error'
+      WHEN final_state = 'pending' THEN 'final_pending'
+      WHEN final_state = 'queued' THEN 'final_queued'
+      WHEN final_state IN ('retained', 'funding_error', 'unconfirmed_submit_error') THEN final_state
+      WHEN final_state LIKE '%_error' THEN 'accounting_error'
       WHEN submit_time IS NULL OR first_ts < submit_time - 60 OR submits <> 1 OR submitted IS NULL OR submitted < 0
         OR (submit_state IS NOT NULL AND (submit_state <> 'settled' OR confirmed IS NULL OR confirmed <> submitted))
         THEN 'missing_evidence'
+      WHEN final_state IS NOT NULL AND (final_state <> 'settled' OR final_ts IS NULL OR final_ts < submit_time
+        OR final_pre IS NULL OR final_pre <> submitted OR final_target IS NULL OR final_target <> net_quota
+        OR task_quota <> net_quota) THEN 'write_conflict'
       WHEN task_status = 'FAILURE' AND task_quota = 0 AND net_quota = 0 AND last_type = 6
         AND reason IS NOT NULL AND submit_id < last_id AND pre_quota IS NULL AND actual_quota IS NULL AND last_quota = submitted
         AND consume_log_rows = 1 AND refund_log_rows = 1 THEN 'failed_refunded'
       WHEN task_status <> 'SUCCESS' OR finish_time IS NULL OR finish_time < submit_time THEN 'unresolved'
-      WHEN final_state IS NOT NULL AND (final_state <> 'settled' OR final_ts IS NULL OR final_ts < submit_time
-        OR final_pre IS NULL OR final_pre <> submitted OR final_target IS NULL OR final_target <> net_quota
-        OR task_quota <> net_quota) THEN 'write_conflict'
       WHEN consume_log_rows = 1 AND refund_log_rows = 0 THEN
         CASE WHEN final_state = 'settled' AND task_quota = submitted AND task_facts IS NOT NULL AND NOT (task_facts = '{}'::jsonb)
                AND task_tier IS NOT NULL THEN 'zero_delta'
@@ -1061,6 +1073,9 @@ evidence AS (
     CASE WHEN JSON_TYPE(JSON_EXTRACT(snapshot, '$.final_billing.target_quota')) = 'INTEGER' THEN CAST(JSON_EXTRACT(snapshot, '$.final_billing.target_quota') AS DECIMAL(20,0)) END AS final_target,
     CASE WHEN JSON_TYPE(JSON_EXTRACT(snapshot, '$.final_billing.updated_at')) = 'INTEGER' THEN CAST(JSON_EXTRACT(snapshot, '$.final_billing.updated_at') AS DECIMAL(20,0)) END AS final_ts,
     NULLIF(JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.submit_billing.state')), 'null') AS submit_state,
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(snapshot, '$.submit_billing.updated_at')) = 'INTEGER' THEN CAST(JSON_EXTRACT(snapshot, '$.submit_billing.updated_at') AS DECIMAL(20,0)) END AS submit_ts,
+    CASE WHEN JSON_TYPE(JSON_EXTRACT(snapshot, '$.submit_billing.accounting_errors')) = 'ARRAY'
+      THEN JSON_LENGTH(JSON_EXTRACT(snapshot, '$.submit_billing.accounting_errors')) ELSE 0 END AS submit_errors,
     CASE WHEN JSON_TYPE(JSON_EXTRACT(snapshot, '$.submit_billing.confirmed_quota')) = 'INTEGER' THEN CAST(JSON_EXTRACT(snapshot, '$.submit_billing.confirmed_quota') AS DECIMAL(20,0)) END AS confirmed
   FROM task_matches m
 ),
@@ -1072,17 +1087,26 @@ classified AS (
       WHEN task_pk IS NULL OR models <> 1 OR upstream_ids > 1 OR upstream_models > 1
         OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
         THEN 'identity_unknown'
-      WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      WHEN submit_state = 'pending' THEN 'submit_pending'
+      WHEN submit_state = 'queued' THEN 'submit_queued'
+      WHEN submit_state = 'funding_error' THEN 'submit_funding_error'
+      WHEN submit_state = 'token_error' THEN 'submit_token_error'
+      WHEN submit_errors > 0 THEN 'accounting_error'
+      WHEN final_state = 'pending' THEN 'final_pending'
+      WHEN final_state = 'queued' THEN 'final_queued'
+      WHEN final_state IN ('retained', 'funding_error', 'unconfirmed_submit_error') THEN final_state
+      WHEN final_state LIKE '%_error' THEN 'accounting_error'
       WHEN submit_time IS NULL OR first_ts < submit_time - 60 OR submits <> 1 OR submitted IS NULL OR submitted < 0
         OR (submit_state IS NOT NULL AND (submit_state <> 'settled' OR confirmed IS NULL OR confirmed <> submitted))
         THEN 'missing_evidence'
+      WHEN final_state IS NOT NULL AND (final_state <> 'settled' OR final_ts IS NULL OR final_ts < submit_time
+        OR final_pre IS NULL OR final_pre <> submitted OR final_target IS NULL OR final_target <> net_quota
+        OR task_quota <> net_quota) THEN 'write_conflict'
       WHEN task_status = 'FAILURE' AND task_quota = 0 AND net_quota = 0 AND last_type = 6
         AND reason IS NOT NULL AND submit_id < last_id AND pre_quota IS NULL AND actual_quota IS NULL AND last_quota = submitted
         AND consume_log_rows = 1 AND refund_log_rows = 1 THEN 'failed_refunded'
       WHEN task_status <> 'SUCCESS' OR finish_time IS NULL OR finish_time < submit_time THEN 'unresolved'
-      WHEN final_state IS NOT NULL AND (final_state <> 'settled' OR final_ts IS NULL OR final_ts < submit_time
-        OR final_pre IS NULL OR final_pre <> submitted OR final_target IS NULL OR final_target <> net_quota
-        OR task_quota <> net_quota) THEN 'write_conflict'
       WHEN consume_log_rows = 1 AND refund_log_rows = 0 THEN
         CASE WHEN final_state = 'settled' AND task_quota = submitted AND task_facts IS NOT NULL AND NOT (JSON_LENGTH(task_facts) = 0)
                AND task_tier IS NOT NULL THEN 'zero_delta'
