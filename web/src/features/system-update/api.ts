@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { SystemRelease } from './releases'
+import { selectLatestRelease, type SystemRelease } from './releases'
+
+// Private deployments must opt in at build time before contacting GitHub.
+export function systemUpdateChecksEnabled(): boolean {
+  return import.meta.env.PUBLIC_ENABLE_SYSTEM_UPDATE_CHECKS === 'true'
+}
 
 export type UpdateCheckErrorCode =
   | 'network'
@@ -32,8 +37,43 @@ export class UpdateCheckError extends Error {
 }
 
 export async function fetchLatestSystemRelease(
-  _signal?: AbortSignal
+  signal?: AbortSignal
 ): Promise<SystemRelease | null> {
-  // Update check call disabled for private deployment
-  return null
+  if (!systemUpdateChecksEnabled()) return null
+  signal?.throwIfAborted()
+  const timeout = new AbortController()
+  const requestSignal = signal
+    ? AbortSignal.any([signal, timeout.signal])
+    : timeout.signal
+  const timer = setTimeout(() => timeout.abort(), 10_000)
+
+  try {
+    const response = await fetch(
+      'https://api.github.com/repos/QuantumNous/new-api/releases?per_page=100',
+      {
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        headers: { Accept: 'application/vnd.github+json' },
+        signal: requestSignal,
+      }
+    )
+    if (response.status === 403 || response.status === 429) {
+      throw new UpdateCheckError('rate-limit')
+    }
+    if (!response.ok) throw new UpdateCheckError('network')
+
+    const body = await response.text()
+    try {
+      return selectLatestRelease(JSON.parse(body))
+    } catch {
+      throw new UpdateCheckError('payload')
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (timeout.signal.aborted) throw new UpdateCheckError('timeout')
+    if (error instanceof UpdateCheckError) throw error
+    throw new UpdateCheckError('network')
+  } finally {
+    clearTimeout(timer)
+  }
 }

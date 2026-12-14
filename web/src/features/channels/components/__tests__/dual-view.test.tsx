@@ -45,7 +45,7 @@ import {
   handleTestChannel,
   handleUpdateChannelField,
 } from '../../lib'
-import type { Channel } from '../../types'
+import type { Channel, GetModelRoutingParams } from '../../types'
 import { SupplierCostRangeBadge } from '../channel-cost-badge'
 import { ChannelGroupBadge } from '../channel-group-badge'
 import { ChannelModelsPreview } from '../channel-models-preview'
@@ -1985,7 +1985,8 @@ describe('ModelRoutingView', () => {
         return { data: { success: true, data: ['default'] } }
       }
       if (url === '/api/channel/model-routing') {
-        const disabled = config?.params?.status === 'disabled'
+        const params = config?.params as GetModelRoutingParams | undefined
+        const disabled = params?.status === 'disabled'
         return {
           data: {
             success: true,

@@ -29,6 +29,8 @@ import { toast } from 'sonner'
 
 import { AutoGroupOrderItem } from '@/components/auto-group-order-item'
 import { Dialog } from '@/components/dialog'
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import {
@@ -103,7 +105,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
-  const optionsQuery = useSystemOptions()
+  const optionsQuery = useSystemOptions(props.open)
   const [draft, setDraft] = useState<OrderOptions | null>(null)
 
   const saved = getOptionValue(optionsQuery.data?.data, DEFAULT_ORDER)
@@ -118,7 +120,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
   const usageQuery = useQuery({
     queryKey: modelsQueryKeys.squareUsage(days),
     queryFn: async () => requireServerSuccess(await getModelSquareUsage(days)),
-    enabled: props.open,
+    enabled: props.open && optionsQuery.isSuccess,
     placeholderData: keepPreviousData,
   })
   const squareModels = useMemo(
@@ -177,6 +179,30 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
       queryClient.invalidateQueries({ queryKey: ['system-options'] }),
   })
 
+  const dialogProps = {
+    open: props.open,
+    onOpenChange: handleOpenChange,
+    title: t('Model square order'),
+    description: t(
+      'Choose the default order of the model square. Users can still pick another sort.'
+    ),
+    contentClassName: 'sm:max-w-xl',
+  }
+  if (!optionsQuery.isSuccess) {
+    return (
+      <Dialog {...dialogProps}>
+        {optionsQuery.isError ? (
+          <ErrorState
+            title={t('Failed to load settings')}
+            onRetry={() => void optionsQuery.refetch()}
+          />
+        ) : (
+          <LoadingState message={t('Loading settings...')} />
+        )}
+      </Dialog>
+    )
+  }
+
   const handleSave = () => {
     const keys = Object.keys(order) as (keyof OrderOptions)[]
     saveOrder.mutate(
@@ -220,13 +246,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
 
   return (
     <Dialog
-      open={props.open}
-      onOpenChange={handleOpenChange}
-      title={t('Model square order')}
-      description={t(
-        'Choose the default order of the model square. Users can still pick another sort.'
-      )}
-      contentClassName='sm:max-w-xl'
+      {...dialogProps}
       footer={
         <>
           <Button variant='outline' onClick={() => handleOpenChange(false)}>
@@ -234,9 +254,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
           </Button>
           <Button
             onClick={handleSave}
-            disabled={
-              draft === null || !optionsQuery.isSuccess || saveOrder.isPending
-            }
+            disabled={draft === null || saveOrder.isPending}
           >
             {t('Save')}
           </Button>

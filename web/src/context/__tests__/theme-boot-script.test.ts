@@ -29,10 +29,17 @@ const html = readFileSync(
   resolve(import.meta.dirname, '../../../index.html'),
   'utf8'
 )
-const bootScript = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
+const head = new DOMParser().parseFromString(html, 'text/html').head
+const classicTypes = new Set(['', 'text/javascript', 'application/javascript'])
+const originalLocation = window.location.href
+const originalState = window.history.state
 
-function runBootScript() {
-  new Function(bootScript)()
+function runBootScripts() {
+  // Run the inline classic scripts in document order, including URL cleanup.
+  for (const script of head.querySelectorAll('script')) {
+    if (script.src || !classicTypes.has(script.type)) continue
+    new Function(script.text)()
+  }
 }
 
 function mockSystemDarkMode(dark: boolean) {
@@ -51,16 +58,34 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  window.history.replaceState(originalState, '', originalLocation)
   localStorage.clear()
   document.documentElement.classList.remove('light', 'dark')
 })
 
 describe('index.html theme boot script', () => {
+  it('applies the saved theme while clearing free text from a legacy channel link', () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/console/channel?filter=old&keyword=old&model=gpt#list'
+    )
+    mockSystemDarkMode(false)
+    localStorage.setItem(THEME_STORAGE_KEYS.mode, 'dark')
+
+    runBootScripts()
+
+    expect(window.location.href).toBe(
+      `${window.location.origin}/console/channel?model=gpt#list`
+    )
+    expect(document.documentElement).toHaveClass('dark')
+  })
+
   it('applies the saved dark preference to html before React mounts', () => {
     mockSystemDarkMode(false)
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'dark')
 
-    runBootScript()
+    runBootScripts()
 
     expect(document.documentElement).toHaveClass('dark')
     expect(document.documentElement).not.toHaveClass('light')
@@ -70,7 +95,7 @@ describe('index.html theme boot script', () => {
     mockSystemDarkMode(true)
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'light')
 
-    runBootScript()
+    runBootScripts()
 
     expect(document.documentElement).toHaveClass('light')
     expect(document.documentElement).not.toHaveClass('dark')
@@ -79,7 +104,7 @@ describe('index.html theme boot script', () => {
   it('follows the system dark mode when no preference is saved', () => {
     mockSystemDarkMode(true)
 
-    runBootScript()
+    runBootScripts()
 
     expect(document.documentElement).toHaveClass('dark')
   })
@@ -88,7 +113,7 @@ describe('index.html theme boot script', () => {
     mockSystemDarkMode(false)
     localStorage.setItem(THEME_STORAGE_KEYS.mode, 'sepia')
 
-    runBootScript()
+    runBootScripts()
 
     expect(document.documentElement).toHaveClass('light')
   })

@@ -17,14 +17,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { ModelSquareOrderDialog } from '../components/dialogs/model-square-order-dialog'
+import { ModelsDialogs } from '../components/models-dialogs'
+import { ModelsPrimaryButtons } from '../components/models-primary-buttons'
+import { ModelsProvider } from '../components/models-provider'
 
 function mockApi(
   saved: Record<string, string>,
@@ -48,7 +53,7 @@ function mockApi(
       }))
       return { data: { success: true, data } }
     }
-    return { data: { success: true, data: {} } }
+    throw new Error(`Unexpected GET ${url}`)
   })
   return vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 }
@@ -73,10 +78,82 @@ function renderDialog(onOpenChange = vi.fn()) {
 }
 
 afterEach(() => {
+  useAuthStore.getState().auth.reset()
   vi.restoreAllMocks()
 })
 
 describe('model square order dialog', () => {
+  it('loads the saved period only when opened and hides cached settings after losing root access', async () => {
+    const auth = useAuthStore.getState().auth
+    auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+    mockApi({
+      'model_square_setting.sort_mode': 'usage',
+      'model_square_setting.sort_days': '30',
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelsProvider>
+          <ModelsPrimaryButtons />
+          <ModelsDialogs />
+        </ModelsProvider>
+      </QueryClientProvider>
+    )
+    const name = 'Model square order'
+    const trigger = screen.getByRole('button', { name })
+    expect(api.get).not.toHaveBeenCalled()
+    await userEvent.click(trigger)
+    expect(await screen.findByText('Last 30 days')).toBeVisible()
+    expect(vi.mocked(api.get).mock.calls).toEqual([
+      ['/api/option/'],
+      ['/api/models/square_usage', { params: { days: 30 } }],
+    ])
+
+    act(() => auth.setUser({ id: 1, username: 'admin', role: ROLE.ADMIN }))
+    expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog', { name })).not.toBeInTheDocument()
+    client.clear()
+  })
+
+  it.each([
+    {
+      reason: 'rejected',
+      response: { success: false, message: 'Unavailable' },
+    },
+    { reason: 'paginated', response: { success: true, data: { items: [] } } },
+    {
+      reason: 'malformed',
+      response: {
+        success: true,
+        data: [{ key: 'model_square_setting.sort_days', value: null }],
+      },
+    },
+  ])(
+    'blocks editing after a $reason settings response until retry succeeds',
+    async ({ response }) => {
+      const put = mockApi({ 'model_square_setting.sort_models': '["beta"]' })
+      vi.mocked(api.get).mockResolvedValueOnce({ data: response })
+      renderDialog()
+      expect(screen.getByText('Loading settings...')).toBeVisible()
+      expect(
+        screen.queryByRole('button', { name: 'Most used' })
+      ).not.toBeInTheDocument()
+      expect(await screen.findByText('Failed to load settings')).toBeVisible()
+      expect(
+        screen.queryByRole('button', { name: 'Save' })
+      ).not.toBeInTheDocument()
+      expect(vi.mocked(api.get).mock.calls).toEqual([['/api/option/']])
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      expect(
+        await screen.findByRole('button', { name: 'Remove beta' })
+      ).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+      expect(put).not.toHaveBeenCalled()
+    }
+  )
+
   it('keeps list edits as a draft and saves only the changed setting', async () => {
     const put = mockApi({
       'model_square_setting.sort_mode': 'manual',

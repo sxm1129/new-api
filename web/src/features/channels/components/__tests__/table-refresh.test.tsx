@@ -48,7 +48,11 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { Channels } from '../..'
 import { channelGroupOptions, channelsQueryKeys } from '../../lib'
-import type { Channel } from '../../types'
+import type {
+  Channel,
+  GetChannelsParams,
+  GetModelRoutingParams,
+} from '../../types'
 import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
@@ -462,7 +466,8 @@ it.each(['provider', 'model-routing'] as const)(
       if (!url.startsWith('/api/channel')) {
         return { data: { success: true, data: [] } }
       }
-      if (config?.params?.group) await pending.promise
+      const params = config?.params as GetChannelsParams | undefined
+      if (params?.group) await pending.promise
       if (failed) throw { response: { status: 503 } }
       return {
         data: {
@@ -495,7 +500,10 @@ it.each(['provider', 'model-routing'] as const)(
       })
       await waitFor(() =>
         expect(
-          get.mock.calls.some(([, config]) => config?.params?.group === 'vip')
+          get.mock.calls.some(([, config]) => {
+            const params = config?.params as GetChannelsParams | undefined
+            return params?.group === 'vip'
+          })
         ).toBe(true)
       )
       expect(screen.queryByRole('button', { name: test })).toBeNull()
@@ -603,11 +611,12 @@ it('removes all channel snapshots and the current dialog on 403, including late 
 })
 
 it('keeps unavailable and enabled filters exclusive across view changes, history and storage', async () => {
-  const requests: Array<Record<string, unknown>> = []
+  const requests: GetModelRoutingParams[] = []
   localStorage.setItem('channel-status-filter', 'enabled')
   vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
     if (url.endsWith('model-routing')) {
-      requests.push(config?.params)
+      expect(config?.params).toBeDefined()
+      requests.push(config?.params as GetModelRoutingParams)
       return { data: { success: true, data: routing } }
     }
     return { data: { success: true, data: [] } }
