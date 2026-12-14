@@ -74,12 +74,23 @@ export function createChannelFieldUpdateScheduler(
 }
 
 type FieldSave = () => Promise<boolean>
-type FieldWrites = Map<string, Promise<boolean>>
+type FieldWrite = { value: number; request: Promise<boolean> }
+type FieldWrites = Map<string, FieldWrite>
+type FieldWriter = {
+  (value: number, save: FieldSave): Promise<boolean>
+  pending?: () => FieldWrite | undefined
+}
 
 const pendingWrites = new WeakMap<QueryClient, FieldWrites>()
 
 export function discardChannelFieldWrites(client: QueryClient) {
   pendingWrites.delete(client)
+}
+
+// A response from a discarded queue must never patch the next session's cache.
+export function channelFieldWriteGuard(client?: QueryClient) {
+  const queue = client && pendingWrites.get(client)
+  return () => !client || !queue || pendingWrites.get(client) === queue
 }
 
 // Only committed writes join the queue. A remounted row shares the same
@@ -97,11 +108,12 @@ export function channelFieldWriter(
     return (
       auth.session?.sid === session?.sid &&
       auth.user?.id === user?.id &&
+      hasPermission(auth.user, 'channel', 'read') &&
       hasPermission(auth.user, 'channel', 'write')
     )
   }
 
-  return (save: FieldSave) => {
+  const write = (value: number, save: FieldSave) => {
     if (!authorized()) return Promise.resolve(false)
     let writes = pendingWrites.get(client)
     if (!writes) {
@@ -114,21 +126,32 @@ export function channelFieldWriter(
         discardChannelFieldWrites(client)
       }
     })
-    const request = enqueueFieldWrite(writes, key, () => {
+    const request = enqueueFieldWrite(writes, key, value, () => {
       if (writes !== pendingWrites.get(client)) return Promise.resolve(false)
       return save()
     })
     void request.then(unsubscribe)
     return request
   }
+  write.pending = () => pendingWrites.get(client)?.get(key)
+  return write
 }
 
-function enqueueFieldWrite(writes: FieldWrites, key: string, save: FieldSave) {
+function enqueueFieldWrite(
+  writes: FieldWrites,
+  key: string,
+  value: number,
+  save: FieldSave
+) {
   const previous = writes.get(key)
-  const request = (previous ? previous.then(save) : save()).catch(() => false)
-  writes.set(key, request)
+  // Only adjacent identical writes are redundant. 11 -> 12 -> 11 is an undo.
+  if (previous?.value === value) return previous.request
+  const request = (previous ? previous.request.then(save) : save()).catch(
+    () => false
+  )
+  writes.set(key, { value, request })
   void request.then(() => {
-    if (writes.get(key) === request) writes.delete(key)
+    if (writes.get(key)?.request === request) writes.delete(key)
   })
   return request
 }
@@ -138,7 +161,7 @@ export function createChannelFieldEditor(
   save: (value: number) => Promise<boolean>,
   display: (value: number) => void,
   timers: ChannelFieldUpdateTimers = browserTimers,
-  write = enqueueFieldWrite.bind(null, new Map(), 'field')
+  write: FieldWriter = enqueueFieldWrite.bind(null, new Map(), 'field')
 ) {
   let confirmed = initial
   let revision = 0
@@ -148,9 +171,9 @@ export function createChannelFieldEditor(
 
   async function commit(value: number) {
     const version = revision
-    if (committed || value !== confirmed) {
+    if (committed || write.pending?.() || value !== confirmed) {
       committed++
-      const success = await write(() => save(value))
+      const success = await write(value, () => save(value))
       committed--
       if (success) confirmed = value
     }
@@ -172,7 +195,19 @@ export function createChannelFieldEditor(
       // A preceding editor may have saved since this row mounted. Keep the
       // fresh rollback value without replacing the user's pending edit.
       confirmed = value
-      if (pending === undefined) display(value)
+      if (pending !== undefined) return
+      const tail = write.pending?.()
+      if (!tail) {
+        display(value)
+        return
+      }
+      const version = ++revision
+      display(tail.value)
+      void tail.request.then((success) => {
+        if (version !== revision) return
+        if (success) confirmed = tail.value
+        display(confirmed)
+      })
     },
     cancel() {
       revision++

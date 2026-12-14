@@ -2914,70 +2914,37 @@
       }
     },
     "/api/channel/search": {
+      "parameters": [
+        { "name": "group", "in": "query", "schema": { "type": "string" } },
+        { "name": "model", "in": "query", "description": "在渠道模型列表中按子串筛选", "schema": { "type": "string" } },
+        { "name": "status", "in": "query", "description": "enabled 或 1 为启用，disabled 或 0 含手动和自动停用，默认全部", "schema": { "type": "string" } },
+        { "name": "type", "in": "query", "description": "渠道类型，负数表示全部", "schema": { "type": "integer" } },
+        { "name": "p", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
+        { "name": "page_size", "in": "query", "description": "兼容 ps 和 size，最大 100", "schema": { "type": "integer", "minimum": 1, "maximum": 100 } },
+        { "name": "tag_mode", "in": "query", "description": "按标签分页，返回所选标签下的所有渠道", "schema": { "type": "boolean" } },
+        { "name": "include_untagged", "in": "query", "description": "按标签分页时包含无标签渠道", "schema": { "type": "boolean" } },
+        { "name": "id_sort", "in": "query", "description": "未指定有效排序字段时按 ID 倒序", "schema": { "type": "boolean" } },
+        { "name": "sort_by", "in": "query", "schema": { "type": "string", "enum": ["id", "name", "priority", "balance", "response_time", "test_time"] } },
+        { "name": "sort_order", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"], "default": "desc" } }
+      ],
       "get": {
         "summary": "搜索渠道",
-        "deprecated": false,
         "description": "需要管理员身份及渠道读取权限。兼容旧客户端，新的自由文本搜索请用 POST。普通搜索不匹配渠道密钥。",
-        "tags": [
-          "渠道管理"
-        ],
-        "parameters": [
-          {
-            "name": "keyword",
-            "in": "query",
-            "description": "",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "group",
-            "in": "query",
-            "description": "",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "model",
-            "in": "query",
-            "description": "",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "tags": ["渠道管理"],
+        "parameters": [{ "name": "keyword", "in": "query", "deprecated": true, "schema": { "type": "string" } }],
         "responses": {
-          "200": {
-            "description": "成功",
-            "headers": {}
-          }
+          "200": { "$ref": "#/components/responses/ChannelSearch" },
+          "403": { "description": "无权限" }
         },
-        "security": [
-          {
-            "Combination343": []
-          },
-          {
-            "Combination1243": []
-          }
-        ]
+        "security": [{ "Combination343": [] }, { "Combination1243": [] }]
       },
       "post": {
         "summary": "按关键字搜索渠道",
-        "description": "需要管理员身份及渠道读取权限。分页和结构化筛选与 GET 一致。关键字只放在请求体中，不匹配渠道密钥。",
+        "description": "需要管理员身份及渠道读取权限。关键字只放在请求体中，不匹配渠道密钥。",
         "tags": ["渠道管理"],
-        "parameters": [
-          { "name": "group", "in": "query", "schema": { "type": "string" } },
-          { "name": "model", "in": "query", "schema": { "type": "string" } },
-          { "name": "p", "in": "query", "schema": { "type": "integer" } },
-          { "name": "page_size", "in": "query", "schema": { "type": "integer" } }
-        ],
         "requestBody": { "$ref": "#/components/requestBodies/ChannelSearch" },
         "responses": {
-          "200": { "description": "与 GET 搜索响应一致" },
+          "200": { "$ref": "#/components/responses/ChannelSearch" },
           "400": { "description": "关键字为空、请求格式错误或 URL 包含自由文本参数" },
           "403": { "description": "跨站请求或无权限" }
         },
@@ -2985,21 +2952,32 @@
       }
     },
     "/api/channel/model-routing": {
+      "parameters": [
+        { "name": "group", "in": "query", "schema": { "type": "string" } },
+        { "name": "model", "in": "query", "description": "按完整模型名称筛选，忽略大小写", "schema": { "type": "string" } },
+        { "name": "status", "in": "query", "description": "enabled 或 1 为启用，disabled 或 0 为停用。只过滤展示的渠道，不重算模型统计", "schema": { "type": "string" } },
+        { "name": "type", "in": "query", "schema": { "type": "integer" } },
+        { "name": "single_point_only", "in": "query", "schema": { "type": "boolean" } },
+        { "name": "disabled_only", "in": "query", "schema": { "type": "boolean" } }
+      ],
+      "get": {
+        "summary": "查看模型路由",
+        "description": "需要管理员身份及渠道读取权限。兼容旧客户端，新的自由文本搜索请用 POST。",
+        "tags": ["渠道管理"],
+        "parameters": [{ "name": "keyword", "in": "query", "deprecated": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/ModelRouting" },
+          "403": { "description": "无权限" }
+        },
+        "security": [{ "Combination343": [] }, { "Combination1243": [] }]
+      },
       "post": {
         "summary": "按关键字搜索模型路由",
-        "description": "需要管理员身份及渠道读取权限。关键字只放在请求体中，model 按完整模型名称筛选。",
+        "description": "需要管理员身份及渠道读取权限。关键字只放在请求体中。",
         "tags": ["渠道管理"],
-        "parameters": [
-          { "name": "group", "in": "query", "schema": { "type": "string" } },
-          { "name": "model", "in": "query", "schema": { "type": "string" } },
-          { "name": "status", "in": "query", "schema": { "type": "string" } },
-          { "name": "type", "in": "query", "schema": { "type": "integer" } },
-          { "name": "single_point_only", "in": "query", "schema": { "type": "boolean" } },
-          { "name": "disabled_only", "in": "query", "schema": { "type": "boolean" } }
-        ],
         "requestBody": { "$ref": "#/components/requestBodies/ChannelSearch" },
         "responses": {
-          "200": { "description": "与 GET 模型路由响应一致" },
+          "200": { "$ref": "#/components/responses/ModelRouting" },
           "400": { "description": "关键字为空、请求格式错误或 URL 包含自由文本参数" },
           "403": { "description": "跨站请求或无权限" }
         },
@@ -5541,6 +5519,45 @@
           }
         }
       },
+      "ModelRoutingItem": {
+        "type": "object",
+        "properties": {
+          "model": { "type": "string" },
+          "enabled_count": { "type": "integer" },
+          "total_count": { "type": "integer" },
+          "min_cost_multiplier": { "type": "number", "description": "启用渠道中的最低有效成本倍率，无启用渠道时为 0" },
+          "single_point": { "type": "boolean" },
+          "single_point_groups": { "type": "array", "items": { "type": "string" } },
+          "unavailable_groups": { "type": "array", "items": { "type": "string" } },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "channels": { "type": "array", "items": { "$ref": "#/components/schemas/ModelRoutingChannel" } }
+        }
+      },
+      "ModelRoutingChannel": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string" },
+          "tag": { "type": "string" },
+          "type": { "type": "integer" },
+          "task_plugin_key": { "type": "string" },
+          "status": { "type": "integer" },
+          "status_reason": { "type": "string" },
+          "priority": { "type": "integer", "format": "int64" },
+          "weight": { "type": "integer" },
+          "weight_defaulted": { "type": "boolean", "default": false, "description": "仅在原始权重为空时返回 true。显式权重 0 不属于缺省值。" },
+          "cost_multiplier": { "type": "number" },
+          "group": { "type": "string" },
+          "response_time": { "type": "integer" },
+          "test_time": { "type": "integer", "format": "int64" },
+          "upstream_model": { "type": "string" },
+          "tier_rank": { "type": "integer" },
+          "tier_role": { "type": "string" },
+          "estimated_share": { "type": "number", "description": "同池同优先级内的静态估算份额" },
+          "pool_id": { "type": "integer" },
+          "pool_group": { "type": "string" }
+        }
+      },
       "Channel": {
         "type": "object",
         "properties": {
@@ -5559,20 +5576,24 @@
           "models": {
             "type": "string"
           },
-          "groups": {
+          "group": {
             "type": "string"
           },
           "priority": {
-            "type": "integer"
+            "type": "integer",
+            "nullable": true
           },
           "weight": {
-            "type": "integer"
+            "type": "integer",
+            "nullable": true
           },
           "base_url": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "tag": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -5633,6 +5654,61 @@
       }
     },
     "responses": {
+      "ChannelSearch": {
+        "description": "success 为 true 时返回分页结果。total 按分页单位计数，type_counts 在按类型筛选前统计。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "success": { "type": "boolean" },
+                "message": { "type": "string" },
+                "data": {
+                  "type": "object",
+                  "properties": {
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } },
+                    "total": { "type": "integer" },
+                    "page": { "type": "integer" },
+                    "page_size": { "type": "integer" },
+                    "type_counts": { "type": "object", "additionalProperties": { "type": "integer" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ModelRouting": {
+        "description": "success 为 true 时返回模型路由。summary 在单点、全部停用和渠道状态筛选前统计。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "success": { "type": "boolean" },
+                "message": { "type": "string" },
+                "data": {
+                  "type": "object",
+                  "properties": {
+                    "strategy": { "type": "string" },
+                    "summary": {
+                      "type": "object",
+                      "properties": {
+                        "total_models": { "type": "integer" },
+                        "active_models": { "type": "integer" },
+                        "single_point_models": { "type": "integer" },
+                        "partial_outage_models": { "type": "integer" },
+                        "disabled_only_models": { "type": "integer" }
+                      }
+                    },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/ModelRoutingItem" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "AuthSessionLimit": {
         "description": "该用户的活跃登录 Session 已达上限",
         "content": {

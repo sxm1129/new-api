@@ -149,17 +149,21 @@ def completion(task, events, net, cutoff):
             return "outside_window", None, None
     submit = task.get("submit_billing") or {}
     final = task.get("final_billing") or {}
+    state = final.get("state")
+    # Terminal failures need operator review even if an earlier submission
+    # was queued. Keep the original submission state separately in the row.
+    if state in ("funding_error", "unconfirmed_submit_error"):
+        return state, None, None
+    if isinstance(state, str) and state.endswith("_error"):
+        return "accounting_error", None, None
     if submit.get("state") in ("pending", "queued", "funding_error", "token_error"):
         return "submit_" + submit["state"], None, None
     if submit.get("accounting_errors"):
         return "accounting_error", None, None
-    state = final.get("state")
     if state in ("pending", "queued"):
         return "final_" + state, None, None
-    if state in ("retained", "funding_error", "unconfirmed_submit_error"):
+    if state == "retained":
         return state, None, None
-    if isinstance(state, str) and state.endswith("_error"):
-        return "accounting_error", None, None
     if not events:
         return "missing_evidence", None, None
     first, last = events[0], events[-1]
@@ -200,7 +204,8 @@ def completion(task, events, net, cutoff):
         return "missing_evidence", None, None
     # Limit output to quantities, never emit arbitrary plugin fields or request data.
     usage = {}
-    for key in ("seconds", "tokens", "count", "image_count", "images_up_to_1_5k", "images_above_1_5k"):
+    for key in ("seconds", "tokens", "input_tokens", "output_tokens", "video_tokens",
+                "count", "image_count", "images_up_to_1_5k", "images_above_1_5k"):
         if key in facts:
             value = facts[key]
             if type(value) not in (int, float) or amount(value) is None:
@@ -225,12 +230,37 @@ def reconcile(data, start, end, as_of):
     for meter in data.get("meters", []):
         meters[meter["kind"], meter["row_id"]].append(meter)
     public_ids = Counter()
-    primary_ids = Counter(t["id"] for t in data["tasks"])
+    primary_ids = Counter()
     for task in data["tasks"]:
+        if not isinstance(task, dict):
+            invalid += 1
+            continue
         if "private_data" in task:
             raise ValueError("project task fields before export")
-        key = task["user_id"], task["channel_id"], task.get("task_id") or ""
-        public_ids[key[2]] += 1
+        # Count every usable identifier before discarding invalid rows. A
+        # malformed duplicate must not make the other task look unique.
+        pk, tid = task.get("id"), task.get("task_id")
+        if type(pk) is int:
+            primary_ids[pk] += 1
+        if isinstance(tid, str):
+            public_ids[tid] += 1
+        if (not isinstance(tid, str) or type(task.get("user_id")) is not int
+                or type(task.get("channel_id")) is not int):
+            invalid += 1
+            continue
+        key = task["user_id"], task["channel_id"], tid
+        if (type(pk) is not int or type(task.get("quota")) is not int or task["quota"] < 0
+                or not isinstance(task.get("status"), str)
+                or any(task.get(k) is not None and type(task[k]) is not int
+                       for k in ("submit_time", "created_at", "finish_time"))
+                or any(task.get(k) is not None and not isinstance(task[k], str)
+                       for k in ("billing_source", "origin_model_name", "upstream_model_name",
+                                 "upstream_task_id", "action", "matched_tier"))):
+            invalid += 1
+            damaged.add(key)
+            # Preserve only safe identifiers and timestamps for attribution.
+            # Associated ledger entries must still count toward visible net.
+            task = {k: task[k] for k in ("id", "submit_time", "created_at") if type(task.get(k)) is int}
         tasks[key].append(task)
         if start <= (task.get("submit_time") or task.get("created_at") or 0) < end:
             scoped.add(key)
@@ -273,7 +303,7 @@ def reconcile(data, start, end, as_of):
             except (ValueError, RecursionError):
                 meta = None
         root = meta.get("root_info") if isinstance(meta, dict) else None
-        if (not isinstance(meta, dict)
+        if (not isinstance(meta, dict) or not isinstance(log.get("model_name"), str)
                 or (root is not None and not isinstance(root, dict))
                 or (root and not isinstance(root.get("upstream_task_id", ""), (str, type(None))))
                 or any(meta.get(k) is not None and not isinstance(meta[k], str)
@@ -290,7 +320,7 @@ def reconcile(data, start, end, as_of):
                 damaged.add(key)
                 if visible:
                     scoped.add(key)
-                events[key].append(dict(log, other={}, signed=signed, visible=visible))
+                events[key].append(dict(log, other={}, model_name=None, signed=signed, visible=visible))
             elif visible:
                 totals["unknown"] += signed
                 unassigned.append(dict(log_id=log["id"], visible_net_quota=signed, cost_reason="invalid_evidence"))
@@ -325,7 +355,7 @@ def reconcile(data, start, end, as_of):
         models = {e["model_name"] for e in group} | {task.get("origin_model_name")}
         upstream = {e["other"].get("upstream_model_name") for e in group} | {task.get("upstream_model_name")}
         ids = {(e["other"].get("root_info") or {}).get("upstream_task_id") for e in group} | {task.get("upstream_task_id")}
-        if (not task or primary_ids[task["id"]] != 1
+        if (not task or primary_ids[task.get("id")] != 1
                 or any(len(values - {None, ""}) > 1 for values in (models, upstream, ids))):
             facts, usage, tier = "identity_unknown", None, None
             source = "unknown"
@@ -339,7 +369,15 @@ def reconcile(data, start, end, as_of):
         totals[source] += visible
         model = next(iter(upstream - {None, ""} or models - {None, ""}), None)
         reason = None if facts in ("zero_delta", "reduction", "supplement", "failed_refunded") else facts
+        submit = task.get("submit_billing")
+        submit_state = None
+        if (facts not in ("outside_window", "identity_unknown")
+                and isinstance(submit, dict) and type(submit.get("updated_at", 0)) is int
+                and submit.get("updated_at", 0) < as_of
+                and submit.get("state") in ("settled", "queued", "pending", "funding_error", "token_error")):
+            submit_state = submit["state"]
         rows.append(dict(task_pk=task.get("id"), log_ids=[e["id"] for e in group], lifecycle_from=lower,
+                         submit_state=submit_state,
                          submitted_in_window=bool(origin and start <= origin < end),
                          window_log_ids=[e["id"] for e in group if e["visible"]],
                          adjusted_after_window=any(e["created_at"] >= end for e in group),

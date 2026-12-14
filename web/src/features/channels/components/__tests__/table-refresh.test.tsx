@@ -26,7 +26,14 @@ import {
   redirect,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
@@ -39,7 +46,8 @@ import { createAppQueryClient } from '@/lib/query-client'
 import { Route as ChannelsRoute } from '@/routes/_authenticated/channels'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { channelsQueryKeys } from '../../lib'
+import { Channels } from '../..'
+import { channelGroupOptions, channelsQueryKeys } from '../../lib'
 import type { Channel } from '../../types'
 import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
@@ -144,7 +152,7 @@ function DialogTarget() {
 async function mountPage(
   client: QueryClient,
   initialEntry: string,
-  dualView = false
+  mode: 'table' | 'dual' | 'full' = 'table'
 ) {
   clients.push(client)
   const route = getRouteApi('/_authenticated/channels/')
@@ -161,10 +169,17 @@ async function mountPage(
     validateSearch: ChannelsRoute.options.validateSearch,
     component: function ChannelsPage() {
       const search = route.useSearch()
+      if (mode === 'full') {
+        return (
+          <TooltipProvider>
+            <Channels />
+          </TooltipProvider>
+        )
+      }
       return (
         <TooltipProvider>
           <ChannelsProvider>
-            {dualView && <ChannelsPrimaryButtons />}
+            {mode === 'dual' && <ChannelsPrimaryButtons />}
             {search.view === 'model-routing' ? (
               <ModelRoutingView />
             ) : (
@@ -176,8 +191,13 @@ async function mountPage(
       )
     },
   })
+  const other = createRoute({
+    getParentRoute: () => auth,
+    path: '403',
+    component: () => null,
+  })
   const router = createRouter({
-    routeTree: root.addChildren([auth.addChildren([channelsRoute])]),
+    routeTree: root.addChildren([auth.addChildren([channelsRoute, other])]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   })
   await router.load()
@@ -595,7 +615,7 @@ it('keeps unavailable and enabled filters exclusive across view changes, history
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  const router = await mountPage(client, '/channels/?view=provider', true)
+  const router = await mountPage(client, '/channels/?view=provider', 'dual')
   const user = userEvent.setup()
   await user.click(await screen.findByText('By Model Routing'))
   await user.click(await screen.findByRole('button', { name: /Unavailable/ }))
@@ -644,3 +664,251 @@ it('opens unchanged channel details after revalidation and closes the editor whe
   expect(screen.queryByText('update-channel/route A')).toBeNull()
   expect(client.getQueryData(key)).toBeUndefined()
 })
+
+function pageData(url: string) {
+  if (url === '/api/channel') return { items: [channel('prod')], total: 1 }
+  if (url === '/api/channel/model-routing') return routing
+  if (url === '/api/channel/ops') return { retry_times: 6 }
+  if (url === '/api/channel/3') return channel('prod')
+  if (url === '/api/channel/models') return [{ id: 'gpt-4o' }]
+  return []
+}
+
+it('removes rendered channel data and active dialogs on same-session read revocation', async () => {
+  localStorage.setItem('channels:provider-layout:v2', 'table')
+  const client = createAppQueryClient()
+  const setAccess = (read: boolean) =>
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'admin',
+      role: 10,
+      permissions: { admin_permissions: { channel: { read, write: true } } },
+    })
+  setAccess(true)
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: { success: true, data: pageData(url) },
+  }))
+  await mountPage(client, '/channels/', 'full')
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+  await screen.findByDisplayValue('prod')
+  await act(async () => setAccess(false))
+  expect(screen.queryByText('prod')).toBeNull()
+  expect(screen.queryByDisplayValue('prod')).toBeNull()
+  expect(screen.queryByText(/Max Retries/)).toBeNull()
+  expect(client.getQueryData(channelsQueryKeys.detail(3))).toBeFalsy()
+  expect(client.getQueryData(['channel-ops'])).toBeFalsy()
+})
+
+it('clears a pending upstream preview on denial and ignores the late apply result', async () => {
+  const client = createAppQueryClient()
+  clients.push(client)
+  const gate = pendingRead()
+  vi.spyOn(api, 'post').mockImplementation(async () => {
+    await gate.promise
+    return { data: { success: true, data: { added_models: ['gpt-new'] } } }
+  })
+  const { result } = renderHook(useChannels, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>{children}</ChannelsProvider>
+      </QueryClientProvider>
+    ),
+  })
+  act(() => result.current.upstream.openModal(channel('prod'), ['gpt-new']))
+  let apply!: Promise<void>
+  act(() => {
+    apply = result.current.upstream.applyUpdates({ addModels: ['gpt-new'] })
+  })
+  expect(result.current.upstream.applyLoading).toBe(true)
+  await act(async () => {
+    await expect(
+      client.fetchQuery({
+        queryKey: channelsQueryKeys.detail(3),
+        meta: { channelRead: true },
+        queryFn: async () => {
+          throw { response: { status: 403 } }
+        },
+      })
+    ).rejects.toBeDefined()
+  })
+  try {
+    expect(result.current.upstream.channel).toBeNull()
+    expect(result.current.upstream.showModal).toBe(false)
+  } finally {
+    gate.release()
+    await act(async () => {
+      await apply
+    })
+  }
+  expect(result.current.upstream.result).toBeNull()
+})
+
+it('evicts hidden model and retry data when a provider refresh is denied after navigation', async () => {
+  localStorage.setItem('channels:provider-layout:v2', 'table')
+  const client = createAppQueryClient()
+  const gate = pendingRead()
+  let forbidden = false
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (forbidden && url.startsWith('/api/channel')) {
+      await gate.promise
+      throw { response: { status: 403 } }
+    }
+    return { data: { success: true, data: pageData(url) } }
+  })
+  const router = await mountPage(
+    client,
+    '/channels/?view=model-routing',
+    'full'
+  )
+  await screen.findByText('route A')
+  await act(async () => {
+    await router.navigate({ to: '/channels', search: { view: 'provider' } })
+  })
+  await screen.findByText('prod')
+  forbidden = true
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(client.isFetching()).toBeGreaterThan(0)
+  await act(async () => {
+    await router.navigate({ to: '/403' })
+  })
+  gate.release()
+  await waitFor(() => expect(client.isFetching()).toBe(0))
+  await act(async () => {
+    await router.navigate({
+      to: '/channels',
+      search: { view: 'model-routing' },
+    })
+  })
+  expect(screen.queryByText('route A')).toBeNull()
+  expect(screen.queryByText(/Max Retries/)).toBeNull()
+})
+
+it.each(['/api/channel/models', '/api/channel/default_base_urls'])(
+  'closes the drawer and evicts snapshots on denied %s',
+  async (endpoint) => {
+    localStorage.setItem('channels:provider-layout:v2', 'table')
+    const client = createAppQueryClient()
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === endpoint) throw { response: { status: 403 } }
+      return { data: { success: true, data: pageData(url) } }
+    })
+    await mountPage(client, '/channels/', 'full')
+    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    await screen.findByText(
+      'You do not have permission to perform this action.'
+    )
+    expect(screen.queryByText('prod')).toBeNull()
+    expect(screen.queryByDisplayValue('prod')).toBeNull()
+    expect(screen.queryByText(/Max Retries/)).toBeNull()
+  }
+)
+
+it.each(['provider', 'model-routing'])(
+  'keeps the full %s page available after a group query returns 500',
+  async (view) => {
+    localStorage.setItem('channels:provider-layout:v2', 'table')
+    const navigate = vi.fn()
+    const client = createAppQueryClient(navigate)
+    client.setDefaultOptions({ queries: { retry: false } })
+    let groups = 0
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/group/' && ++groups === 1) {
+        throw { response: { status: 500 } }
+      }
+      return { data: { success: true, data: pageData(url) } }
+    })
+    await mountPage(client, `/channels/?view=${view}`, 'full')
+    await screen.findByText(view === 'provider' ? 'prod' : 'route A')
+    await waitFor(() =>
+      expect(client.getQueryState(channelGroupOptions.queryKey)?.status).toBe(
+        'error'
+      )
+    )
+    expect(navigate).not.toHaveBeenCalled()
+    expect(groups).toBe(1)
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(groups).toBe(2))
+  }
+)
+
+it('keeps the last list read-only after a connection test triggers a failed refresh', async () => {
+  localStorage.setItem('channels:provider-layout:v2', 'card')
+  const client = createAppQueryClient()
+  const user = userEvent.setup()
+  let tested = false
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url.startsWith('/api/channel/test/')) {
+      tested = true
+      return { data: { success: true, time: 0.12 } }
+    }
+    if (tested && url === '/api/channel') throw { response: { status: 503 } }
+    return { data: { success: true, data: pageData(url) } }
+  })
+  await mountPage(client, '/channels/', 'full')
+  await user.click(
+    await screen.findByRole('button', { name: 'Test Channel Connection' })
+  )
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+  await waitFor(() => expect(tested).toBe(true))
+  await waitFor(() => expect(client.isFetching()).toBe(0))
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(
+    await screen.findByText(
+      'Refresh failed. Showing the last successful snapshot.'
+    )
+  ).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Increment Weight' })).toBeNull()
+})
+
+it.each(['save', 'refresh'])(
+  'increments from the committed weight after switching to card view during %s',
+  async (phase) => {
+    localStorage.setItem('channels:provider-layout:v2', 'table')
+    const client = createAppQueryClient()
+    const user = userEvent.setup()
+    const gate = pendingRead()
+    let weight = 10
+    const sent: number[] = []
+    let refreshing = false
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      const data =
+        url === '/api/channel'
+          ? { items: [{ ...channel('prod'), weight }], total: 1 }
+          : pageData(url)
+      if (phase === 'refresh' && url === '/api/channel' && weight === 11) {
+        refreshing = true
+        await gate.promise
+      }
+      return { data: { success: true, data } }
+    })
+    vi.spyOn(api, 'put').mockImplementation(async (_url, data) => {
+      const next = (data as { weight: number }).weight
+      sent.push(next)
+      if (phase === 'save') await gate.promise
+      weight = next
+      return { data: { success: true } }
+    })
+    await mountPage(client, '/channels/', 'full')
+    await user.click(
+      await screen.findByRole('button', { name: 'Increment Weight' })
+    )
+    await user.tab()
+    try {
+      await waitFor(() => expect(sent).toEqual([11]))
+      if (phase === 'refresh') {
+        await waitFor(() => expect(refreshing).toBe(true))
+      }
+      await user.click(screen.getByRole('button', { name: 'Card view' }))
+      await screen.findByRole('button', { name: 'Weight 11' })
+      await user.click(screen.getByRole('button', { name: 'Increment Weight' }))
+      await user.tab()
+      if (phase === 'save') expect(sent).toEqual([11])
+    } finally {
+      gate.release()
+    }
+    await waitFor(() => expect(sent).toEqual([11, 12]))
+    await waitFor(() => expect(client.isFetching()).toBe(0))
+    expect(screen.getByRole('button', { name: 'Weight 12' })).toBeVisible()
+  }
+)

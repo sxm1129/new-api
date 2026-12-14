@@ -28,6 +28,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ForbiddenError } from '@/features/errors/forbidden'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
@@ -42,6 +44,13 @@ import { ModelRoutingView } from './components/model-routing-view'
 const route = getRouteApi('/_authenticated/channels/')
 
 export function Channels() {
+  const canRead = useAuthStore((state) =>
+    hasPermission(state.auth.user, 'channel', 'read')
+  )
+  return canRead ? <ChannelWorkspace /> : <ForbiddenError />
+}
+
+function ChannelWorkspace() {
   const { t } = useTranslation()
   const search = route.useSearch()
   const activeView = search.view ?? 'provider'

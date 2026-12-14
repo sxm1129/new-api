@@ -147,6 +147,10 @@ type TaskPrivateData struct {
 	// CredentialAccount is the account of the plugin credential that
 	// submitted the task, which polls the task and fetches its content.
 	CredentialAccount string `json:"credential_account,omitempty"`
+	// StaticKeyRef pins the submitting key without persisting its bearer value.
+	StaticKeyRef string `json:"static_key_ref,omitempty"`
+	// A named task plugin can serve several channel types with different wire formats.
+	SubmissionChannelType int `json:"submission_channel_type,omitempty"`
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
@@ -299,7 +303,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil && p.SubmitBilling == nil && p.FinalBilling == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		p.PollRetry == nil && p.CredentialAccount == "" && !p.ResultDiscarded && p.RequestPlugins == nil {
+		p.PollRetry == nil && p.CredentialAccount == "" && p.StaticKeyRef == "" && p.SubmissionChannelType == 0 && !p.ResultDiscarded && p.RequestPlugins == nil {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -327,6 +331,7 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 	properties := Properties{}
 	privateData := TaskPrivateData{}
 	if relayInfo != nil && relayInfo.ChannelMeta != nil {
+		privateData.SubmissionChannelType = relayInfo.ChannelType
 		// A New API channel may rotate between several gateway tokens, so the
 		// task keeps the key that submitted it and polls with the same identity.
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
@@ -337,6 +342,8 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
 			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
 				privateData.CredentialAccount = credential.AccountID
+			} else if relayInfo.ApiKey != "" {
+				privateData.StaticKeyRef = staticTaskKeyRef(relayInfo.ApiKey)
 			}
 		}
 		if relayInfo.UpstreamModelName != "" {
@@ -513,6 +520,12 @@ func pollableTasks(db *gorm.DB, cutoff *int64, limit int, includeExpired bool) [
 	return tasks
 }
 
+// Keep the same identity across replicas and process restarts, even on
+// installations without an explicitly configured session secret.
+func staticTaskKeyRef(key string) string {
+	return common.HmacSha256("new-api/task/static-credential", key)
+}
+
 // PollingCredential is the per-channel identity used to scope both upstream
 // task IDs and batch requests. Never store the fingerprint in task data or logs.
 type PollingCredential struct {
@@ -524,6 +537,8 @@ func (t *Task) PollingCredential() PollingCredential {
 	credential := PollingCredential{account: t.PrivateData.CredentialAccount}
 	if t.PrivateData.Key != "" {
 		credential.key = sha256.Sum256([]byte(t.PrivateData.Key))
+	} else if t.PrivateData.StaticKeyRef != "" {
+		credential.key = sha256.Sum256([]byte(t.PrivateData.StaticKeyRef))
 	}
 	return credential
 }
@@ -538,6 +553,10 @@ func (t *Task) PollingQuarantined() bool {
 // conflict on BOTH rows before either can time out. A peer disappearing
 // does not prove ownership of a previously ambiguous upstream result.
 func QuarantineAmbiguousTasks(ctx context.Context, tasks []*Task) error {
+	return quarantineAmbiguousTasks(DB.WithContext(ctx), tasks)
+}
+
+func quarantineAmbiguousTasks(db *gorm.DB, tasks []*Task) error {
 	type operation struct {
 		platform constant.TaskPlatform
 		channel  int
@@ -554,7 +573,6 @@ func QuarantineAmbiguousTasks(ctx context.Context, tasks []*Task) error {
 		if candidates[key] == nil {
 			candidates[key] = make(map[int64]PollingCredential)
 		}
-		candidates[key][task.ID] = task.PollingCredential()
 		channels[task.ChannelId] = true
 	}
 	if len(channels) == 0 {
@@ -565,7 +583,7 @@ func QuarantineAmbiguousTasks(ctx context.Context, tasks []*Task) error {
 		ids = append(ids, id)
 	}
 	var rows []*Task
-	query := DB.WithContext(ctx).Select("id", "platform", "channel_id", "task_id", "private_data").
+	query := db.Select("id", "platform", "channel_id", "task_id", "private_data").
 		Where("channel_id IN ? AND status NOT IN ?", ids, []string{TaskStatusFailure, TaskStatusSuccess})
 	if len(tasks) == 1 {
 		query = query.Where("platform = ?", tasks[0].Platform)
@@ -614,7 +632,7 @@ func QuarantineAmbiguousTasks(ctx context.Context, tasks []*Task) error {
 	}
 	slices.Sort(lockedIDs)
 	newlyQuarantined := 0
-	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = db.Transaction(func(tx *gorm.DB) error {
 		for _, id := range lockedIDs {
 			var current Task
 			if err := lockForUpdate(tx).Select("status", "private_data").First(&current, id).Error; err != nil {
@@ -746,22 +764,52 @@ func (Task *Task) Insert() error {
 	return Task.InsertWithContext(context.Background())
 }
 
+// Legacy pollable tasks used the public ID before a separate upstream ID
+// was persisted. They share the same identity namespace as newer submissions.
+func (t *Task) hasPollingIdentity() bool {
+	return t.PrivateData.UpstreamTaskID != "" || (t.Platform != "" && t.TaskID != "")
+}
+
+// Async registrations and terminal decisions use the same channel lock.
+// The task row alone cannot prevent a new peer from appearing during the
+// identity check. SQLite serializes writers and rejects stale write snapshots.
+func (t *Task) lockPollingChannel(tx *gorm.DB) error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+	// A channel deleted after submission must not prevent a durable receipt.
+	return lockForUpdate(tx).Select("id").Where("id = ?", t.ChannelId).Find(&Channel{}).Error
+}
+
 // InsertWithContext creates the row. omitColumns are left out of the INSERT
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
-func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
-	tx := DB.WithContext(ctx)
-	if len(omitColumns) > 0 {
-		tx = tx.Omit(omitColumns...)
+func (t *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		active := t.hasPollingIdentity() && t.Status != TaskStatusSuccess && t.Status != TaskStatusFailure
+		if active {
+			if err := t.lockPollingChannel(tx); err != nil {
+				return err
+			}
+		}
+		result := tx.Omit(omitColumns...).Create(t)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 || t.ID == 0 {
+			return errors.New("task insert did not persist a task")
+		}
+		if active {
+			// Fence in-flight progress updates too. They may contain private
+			// preview data, so a peer must never be visible without the marker.
+			return quarantineAmbiguousTasks(tx, []*Task{t})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	result := tx.Create(Task)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 || Task.ID == 0 {
-		return errors.New("task insert did not persist a task")
-	}
-	if submit := Task.PrivateData.SubmitBilling; submit != nil && submit.State == TaskSubmitPending {
+	if submit := t.PrivateData.SubmitBilling; submit != nil && submit.State == TaskSubmitPending {
 		submit.fresh = true
 	}
 	return nil
@@ -936,6 +984,19 @@ func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
 	// timeout sweeper keeps the marker when failing an isolated task.
 	var won bool
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// The pre-poll scan can become stale while the provider is answering.
+		// Check active rows again before publishing a terminal result or refund.
+		if (t.Status == TaskStatusSuccess || t.Status == TaskStatusFailure) && !t.PollingQuarantined() && t.hasPollingIdentity() {
+			if err := t.lockPollingChannel(tx); err != nil {
+				return err
+			}
+			if err := quarantineAmbiguousTasks(tx, []*Task{t}); err != nil {
+				return err
+			}
+			if t.PollingQuarantined() {
+				return nil
+			}
+		}
 		var current Task
 		err := lockForUpdate(tx).Select("private_data").Where("status = ?", fromStatus).First(&current, t.ID).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -678,11 +678,26 @@ function parseNonNegativeNumber(value) {
   return null;
 }
 
+// A response may split metering across root and nested objects. Conflicting
+// measurements cannot safely replace the submitted estimate.
+function measuredDuration(sources, fields) {
+  let measured;
+  for (const source of sources) {
+    for (const field of fields) {
+      const raw = source[field];
+      if (raw == null || raw === "") continue;
+      const value = parseNonNegativeNumber(raw);
+      if (value === null || (measured !== undefined && measured !== value)) return null;
+      measured = value;
+    }
+  }
+  return measured;
+}
+
 export function extractUsageOnComplete(task, _taskResult, body) {
   const obj = plainObject(body) || {};
   const data = plainObject(obj.data) || {};
-  const usage = plainObject(obj.usage) || plainObject(data.usage) || {};
-  const metaObj = plainObject(obj.metadata) || plainObject(data.metadata) || {};
+  const sources = [obj, data, plainObject(obj.usage), plainObject(data.usage), plainObject(obj.metadata), plainObject(data.metadata)].filter(Boolean);
   const taskState = plainObject(task && task.state) || {};
   const taskReqBody = plainObject(task && task.requestBody);
   const hasRefVideo =
@@ -690,80 +705,19 @@ export function extractUsageOnComplete(task, _taskResult, body) {
     Boolean(taskReqBody && hasReferenceVideos(taskReqBody));
   const facts = {};
 
-  const rawInput = pickFirstDefined([
-    usage.input_video_duration,
-    obj.input_video_duration,
-    data.input_video_duration,
-    metaObj.input_video_duration,
-  ]);
-  const rawOutput = pickFirstDefined([
-    usage.output_video_duration,
-    obj.output_video_duration,
-    data.output_video_duration,
-    metaObj.output_video_duration,
-    usage.duration,
-    usage.duration_seconds,
-    obj.duration,
-    obj.duration_seconds,
-    data.duration,
-    data.duration_seconds,
-    metaObj.duration,
-    metaObj.duration_seconds,
-  ]);
-
-  if (hasRefVideo) {
-    // Reference-video tasks reserve MAX_VIDEO_SECONDS (30s) upfront because upstream bills
-    // input + output video duration. When upstream omits input_video_duration (or output
-    // duration is missing/invalid), retain the full reservation rather than underbilling.
-    if (rawInput === undefined) {
-      return {};
-    }
-    const inputSec = parseNonNegativeNumber(rawInput);
-    const outputSec = parseNonNegativeNumber(rawOutput);
-    if (inputSec === null || outputSec === null) {
-      return {};
-    }
-    const total = inputSec + outputSec;
-    if (total <= 0 || total > MAX_SETTLE_VIDEO_SECONDS) {
-      return {};
-    }
-    facts.seconds = total;
-  } else if (rawInput !== undefined) {
-    const inputSec = parseNonNegativeNumber(rawInput);
-    const outputSec = parseNonNegativeNumber(rawOutput);
-    if (inputSec !== null && outputSec !== null) {
-      const total = inputSec + outputSec;
-      if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) {
-        facts.seconds = total;
-      }
-    }
-  } else {
-    const durCandidates = [
-      usage.output_video_duration,
-      usage.duration,
-      usage.duration_seconds,
-      obj.output_video_duration,
-      obj.duration,
-      obj.duration_seconds,
-      data.output_video_duration,
-      data.duration,
-      data.duration_seconds,
-      metaObj.output_video_duration,
-      metaObj.duration,
-      metaObj.duration_seconds,
-    ];
-    for (const cand of durCandidates) {
-      const n = parsePositiveNumber(cand);
-      if (n !== null && n <= MAX_SETTLE_VIDEO_SECONDS) {
-        facts.seconds = n;
-        break;
-      }
-    }
+  const input = measuredDuration(sources, ["input_video_duration"]);
+  let output = measuredDuration(sources, ["output_video_duration"]);
+  if (output === undefined) output = measuredDuration(sources, ["duration", "duration_seconds"]);
+  // Reference video billing requires both durations. Missing or inconsistent
+  // metering retains the full reservation, including its resolution.
+  if (input !== null && output != null && (input !== undefined || !hasRefVideo)) {
+    const total = (input || 0) + output;
+    if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = total;
   }
+  if (hasRefVideo && facts.seconds === undefined) return {};
 
   let measured;
-  for (const source of [obj, data, plainObject(obj.usage), plainObject(data.usage), plainObject(obj.metadata), plainObject(data.metadata)]) {
-    if (!source) continue;
+  for (const source of sources) {
     for (const key of ["resolution", "SR", "sr"]) {
       const value = source[key];
       if (value == null || value === "") continue;

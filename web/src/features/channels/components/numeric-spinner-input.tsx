@@ -46,9 +46,11 @@ export function NumericSpinnerInput({
   fieldLabel,
 }: NumericSpinnerInputProps) {
   const { t } = useTranslation()
-  const [draft, setDraft] = useState<string | null>(null)
+  // null closes the editor. Until the user types, show the latest value
+  // supplied by the row, including a refresh or a failed save rollback.
+  const [draft, setDraft] = useState<{ text?: string } | null>(null)
   const editing = draft !== null
-  const localValue = draft ?? String(value ?? 0)
+  const localValue = draft?.text ?? String(value ?? 0)
   const inputRef = useRef<HTMLInputElement>(null)
 
   const clamp = (v: number) => {
@@ -74,22 +76,18 @@ export function NumericSpinnerInput({
 
   const handleStartEdit = () => {
     if (disabled) return
-    setDraft(String(value ?? 0))
+    setDraft({})
     requestAnimationFrame(() => inputRef.current?.select())
   }
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value
-    if (raw === '' || raw === '-') {
-      setDraft(raw)
-      return
-    }
-    if (!/^-?\d+$/.test(raw)) return
-    setDraft(raw)
+    if (/^-?\d*$/.test(raw)) setDraft({ text: raw })
   }
 
   const commitValue = () => {
     setDraft(null)
+    if (disabled || draft?.text === undefined) return
     const num = Number(localValue)
     if (!Number.isSafeInteger(num) || localValue === '' || localValue === '-') {
       return

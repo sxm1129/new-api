@@ -2216,6 +2216,20 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	assert.Equal(t, float64(22), refComplete["seconds"])
 	assert.Equal(t, "720P", refComplete["resolution"])
 
+	for _, source := range []string{"usage", "metadata"} {
+		nested := map[string]any{"input_video_duration": 2, "output_video_duration": 3, "SR": 720}
+		root := map[string]any{"SR": 720}
+		body := map[string]any{source: root, "data": map[string]any{source: nested}}
+		task := map[string]any{"model": "wan3.0-video", "state": refState}
+		expected := map[string]any{"seconds": float64(5), "resolution": "720P"}
+		assert.Equal(t, expected, callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, body))
+		root["input_video_duration"] = "2"
+		delete(nested, "input_video_duration")
+		assert.Equal(t, expected, callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, body))
+		nested["input_video_duration"] = 1
+		assert.Empty(t, callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, body))
+	}
+
 	// [P1-2 plugin leg] shanhai-wan rejects non-empty or non-object extra_body with 400 in decodeRequest and buildSubmitRequest.
 	for _, spoofExtra := range []any{
 		map[string]any{"duration": 30},

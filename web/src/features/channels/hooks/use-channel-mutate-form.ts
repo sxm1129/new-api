@@ -42,6 +42,7 @@ type UseChannelMutateFormParams = {
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
+  routingDefaults?: Pick<ChannelFormValues, 'weight' | 'priority'>
   onSuccess: () => void
 }
 
@@ -75,6 +76,13 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
           data,
           props.currentRow.id
         )
+        // A separate editor may have saved new routing values since the
+        // drawer opened. Preserve explicit edits, including a new zero.
+        for (const field of ['weight', 'priority'] as const) {
+          if (data[field] === props.routingDefaults?.[field]) {
+            delete payload[field]
+          }
+        }
         if (!data.key?.trim()) {
           delete payload.key
         }

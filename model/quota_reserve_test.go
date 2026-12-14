@@ -113,7 +113,7 @@ func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
 	reserved, err := TryReserveUserQuota(user.Id, 8)
 	require.NoError(t, err)
 	assert.True(t, reserved)
-	assert.Equal(t, 10, getUserQuotaFromDB(t, user.Id), "batch delta is not flushed yet")
+	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id), "spendable balances are durable before flushing statistics")
 
 	reserved, err = TryReserveUserQuota(user.Id, 3)
 	require.NoError(t, err)
@@ -129,7 +129,7 @@ func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
 	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 3, false)
 	require.NoError(t, err)
 	assert.False(t, reserved)
-	assert.Equal(t, 9, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, 2, getTokenFromDB(t, token.Id).RemainQuota)
 
 	batchUpdate()
 	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
@@ -191,7 +191,7 @@ func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
 	assert.Equal(t, 15, getUserQuotaFromDB(t, user.Id))
 }
 
-func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
+func TestFailedReserveDoesNotRestoreDeletedAccountsFromCache(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
 	useUserCacheMiniRedis(t)
@@ -203,9 +203,8 @@ func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
 	reserved, err := TryReserveUserQuota(user.Id, 6)
 	assert.False(t, reserved)
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	cached, cacheErr := cacheGetUserBase(user.Id)
-	require.NoError(t, cacheErr)
-	assert.Equal(t, 10, cached.Quota)
+	_, cacheErr := GetUserCache(user.Id)
+	assert.ErrorIs(t, cacheErr, gorm.ErrRecordNotFound)
 
 	token := createReserveTestToken(t, 12)
 	_, err = GetTokenByKey(token.Key, true)
@@ -214,10 +213,8 @@ func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {
 	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 7, false)
 	assert.False(t, reserved)
 	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	cachedToken, cacheErr := cacheGetTokenByKey(token.Key)
-	require.NoError(t, cacheErr)
-	assert.Equal(t, 12, cachedToken.RemainQuota)
-	assert.Zero(t, cachedToken.UsedQuota)
+	_, cacheErr = GetTokenByKey(token.Key, false)
+	assert.ErrorIs(t, cacheErr, gorm.ErrRecordNotFound)
 }
 
 func TestTokenQuotaChangesVisibleToNextRequest(t *testing.T) {
@@ -238,11 +235,7 @@ func TestTokenQuotaChangesVisibleToNextRequest(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 5, current.RemainQuota)
 			assert.Equal(t, 15, current.UsedQuota)
-			if batch {
-				assert.Equal(t, 20, getTokenFromDB(t, token.Id).RemainQuota)
-			} else {
-				assert.Equal(t, 5, getTokenFromDB(t, token.Id).RemainQuota)
-			}
+			assert.Equal(t, 5, getTokenFromDB(t, token.Id).RemainQuota)
 		})
 	}
 }
@@ -257,7 +250,9 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	require.NoError(t, err)
 	stale := *loaded
 
-	result, err := cacheApplyTokenQuotaDelta(token.Id, token.Key, -70)
+	// This gateway must also preserve a pre-upgrade peer's pending debit.
+	require.NoError(t, common.RDB.HDel(t.Context(), getTokenCacheKey(token.Key), "QuotaSnapshot").Err())
+	result, err := cacheTryReserveTokenQuota(token.Id, token.Key, 70)
 	require.NoError(t, err)
 	require.Equal(t, cacheQuotaOK, result)
 

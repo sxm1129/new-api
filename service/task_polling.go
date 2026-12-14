@@ -645,16 +645,15 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		deferLocalPoll(ctx, task, pollingChannelError(err))
 		return err
 	}
-	snap := task.Snapshot()
-	task.PrivateData.PollRetry = nil
+	from := task.Status
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, 0, err.Error())
+		return recordPollFailure(ctx, adaptor, task, from, pollClassTransport, 0, err.Error())
 	}
 	defer resp.Body.Close()
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransport, resp.StatusCode, err.Error())
+		return recordPollFailure(ctx, adaptor, task, from, pollClassTransport, resp.StatusCode, err.Error())
 	}
 
 	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
@@ -662,117 +661,164 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	switch classifyPollHTTP(resp.StatusCode) {
 	case pollClassNotFound:
 		logger.LogWarn(ctx, common.LogText("task %s poll %s (failures=%d, http=%d): %s", task.TaskID, pollClassNotFound, task.PrivateData.PollFailures, resp.StatusCode, unrecognizedPollDetail("", responseBody)))
-		return failTaskFromPoll(ctx, adaptor, task, snap.Status, "Upstream task not found")
+		return failTaskFromPoll(ctx, adaptor, task, from, "Upstream task not found")
 	case pollClassAuth:
 		logger.LogWarn(ctx, common.LogText("task poll auth failure channel_id=%d task=%s http=%d", ch.Id, task.TaskID, resp.StatusCode))
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassAuth, resp.StatusCode, "")
+		return recordPollFailure(ctx, adaptor, task, from, pollClassAuth, resp.StatusCode, "")
 	case pollClassTransient:
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassTransient, resp.StatusCode, "")
+		return recordPollFailure(ctx, adaptor, task, from, pollClassTransient, resp.StatusCode, "")
 	}
 
-	taskResult := &relaycommon.TaskInfo{}
-	// try parse as New API response format
-	var responseItems taskdto.TaskResponse[model.Task]
-	if err = common.Unmarshal(responseBody, &responseItems); err == nil && responseItems.IsSuccess() {
-		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
-		t := responseItems.Data
-		taskResult.TaskID = t.TaskID
-		taskResult.Status = string(t.Status)
-		taskResult.Url = t.GetResultURL()
-		taskResult.Progress = t.Progress
-		taskResult.Reason = t.FailReason
-		task.Data = t.Data
+	// Only a downstream New API channel can return a gateway TaskDto.
+	// A vendor's code:"success" still requires its plugin parser and usage hook.
+	var envelope taskdto.TaskResponse[taskdto.TaskDto]
+	var taskResult *relaycommon.TaskInfo
+	if ch.Type == constant.ChannelTypeNewAPI && common.Unmarshal(responseBody, &envelope) == nil &&
+		envelope.IsSuccess() && envelope.Data.TaskID != "" &&
+		knownPollStatus(model.TaskStatus(envelope.Data.Status)) {
+		dto := envelope.Data
+		if dto.TaskID != task.GetUpstreamTaskID() {
+			return recordPollFailure(ctx, adaptor, task, from, pollClassUnrecognized, resp.StatusCode, "upstream task id mismatch")
+		}
+		taskResult = &relaycommon.TaskInfo{TaskID: dto.TaskID, Status: dto.Status, Url: dto.ResultURL, Progress: dto.Progress, Reason: dto.FailReason}
+		// A gateway may wrap the vendor payload. Older responses omit the
+		// numeric row ID, platform or nested data. Use the validated plugin
+		// measurements, preserving the gateway's public result when available.
+		if dto.Status == model.TaskStatusSuccess {
+			payload := dto.Data
+			if len(payload) == 0 || string(payload) == "null" {
+				payload = responseBody
+			}
+			if parsed, parseErr := adaptor.ParseTaskResult(task, resp, payload); parseErr == nil && parsed != nil && parsed.Status == dto.Status {
+				taskResult.UsageFacts = parsed.UsageFacts
+				taskResult.TotalTokens, taskResult.CompletionTokens = parsed.TotalTokens, parsed.CompletionTokens
+				if taskResult.Url == "" {
+					taskResult.Url = parsed.Url
+				}
+			}
+			if taskResult.Url == "" && (strings.HasPrefix(dto.FailReason, "https://") || strings.HasPrefix(dto.FailReason, "http://")) {
+				taskResult.Url = dto.FailReason
+			}
+		}
 	} else if taskResult, err = adaptor.ParseTaskResult(task, resp, responseBody); err != nil {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassHookError, resp.StatusCode, err.Error())
+		return recordPollFailure(ctx, adaptor, task, from, pollClassHookError, resp.StatusCode, err.Error())
 	}
-
-	logger.LogDebug(ctx, "updateVideoSingleTask taskResult: %+v", taskResult)
+	if taskResult == nil {
+		return recordPollFailure(ctx, adaptor, task, from, pollClassUnrecognized, resp.StatusCode, "empty task result")
+	}
 
 	parsedStatus := model.TaskStatus(taskResult.Status)
 	if parsedStatus == model.TaskStatusUnknown || parsedStatus == "" || !knownPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+		return recordPollFailure(ctx, adaptor, task, from, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
-		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
+		return recordPollFailure(ctx, adaptor, task, from, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
 
-	task.Data = redactVideoResponseBody(responseBody)
+	return ApplyVideoTaskResult(ctx, adaptor, task, taskResult, responseBody)
+}
+
+// ApplyVideoTaskResult persists one parsed upstream observation. Realtime
+// refresh and scheduled polling share the same terminal CAS and settlement.
+func ApplyVideoTaskResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo, responseBody []byte) error {
+	if task.PollingQuarantined() || task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil || task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+		return nil
+	}
+	if taskResult == nil {
+		return errors.New("missing video task result")
+	}
+	parsedStatus := model.TaskStatus(taskResult.Status)
+	if !knownPollStatus(parsedStatus) {
+		return errors.New("unknown video task status")
+	}
+	// A synchronous caller may immediately render this task. Build a separate
+	// candidate and expose only a committed result or the winner of a lost CAS.
+	snap := task.Snapshot()
+	next := *task
+	next.PrivateData.PollRetry = nil
+	next.Data = redactVideoResponseBody(responseBody)
 	if len(taskResult.PluginState) > 0 {
-		task.PrivateData.PluginState = taskResult.PluginState
+		next.PrivateData.PluginState = taskResult.PluginState
 	}
 	if isNonTerminalPollStatus(parsedStatus) {
-		task.PrivateData.PollFailures = 0
+		next.PrivateData.PollFailures = 0
 	}
 
 	now := time.Now().Unix()
 	shouldFinalizeBilling := false
 
-	task.Status = parsedStatus
+	next.Status = parsedStatus
 	switch parsedStatus {
 	case model.TaskStatusSubmitted:
-		task.Progress = taskcommon.ProgressSubmitted
+		next.Progress = taskcommon.ProgressSubmitted
 	case model.TaskStatusQueued:
-		task.Progress = taskcommon.ProgressQueued
+		next.Progress = taskcommon.ProgressQueued
 	case model.TaskStatusInProgress:
-		task.Progress = taskcommon.ProgressInProgress
-		if task.StartTime == 0 {
-			task.StartTime = now
+		next.Progress = taskcommon.ProgressInProgress
+		if next.StartTime == 0 {
+			next.StartTime = now
 		}
 	case model.TaskStatusSuccess:
-		task.Progress = taskcommon.ProgressComplete
-		if task.FinishTime == 0 {
-			task.FinishTime = now
+		next.Progress = taskcommon.ProgressComplete
+		if next.FinishTime == 0 {
+			next.FinishTime = now
 		}
 		if strings.HasPrefix(taskResult.Url, "data:") {
 			// data: URI (e.g. Vertex base64 encoded video) — keep in Data, not in ResultURL
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+			next.PrivateData.ResultURL = taskcommon.BuildProxyURL(next.TaskID)
 		} else if taskResult.Url != "" {
 			// Direct upstream URL (e.g. Kling, Ali, Doubao, etc.)
-			task.PrivateData.ResultURL = taskResult.Url
+			next.PrivateData.ResultURL = taskResult.Url
 		} else {
 			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+			next.PrivateData.ResultURL = taskcommon.BuildProxyURL(next.TaskID)
 		}
 		shouldFinalizeBilling = true
 	case model.TaskStatusFailure:
-		logger.LogJson(ctx, common.LogText("Task %s failed", taskId), task)
-		task.Status = model.TaskStatusFailure
-		task.Progress = taskcommon.ProgressComplete
-		if task.FinishTime == 0 {
-			task.FinishTime = now
+		next.Status = model.TaskStatusFailure
+		next.Progress = taskcommon.ProgressComplete
+		if next.FinishTime == 0 {
+			next.FinishTime = now
 		}
-		task.FailReason = taskResult.Reason
-		logger.LogInfo(ctx, common.LogText("Task %s failed: %s", task.TaskID, task.FailReason))
+		next.FailReason = taskResult.Reason
+		logger.LogInfo(ctx, common.LogText("Task %s failed: %s", next.TaskID, next.FailReason))
 		taskResult.Progress = taskcommon.ProgressComplete
 		shouldFinalizeBilling = true
 	}
 	if taskResult.Progress != "" {
-		task.Progress = taskResult.Progress
-	}
-
-	isDone := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
-	if isDone && snap.Status != task.Status {
-		won, err := claimTerminalTask(task, snap.Status)
-		if err != nil {
-			logger.LogError(ctx, common.LogText("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
-			shouldFinalizeBilling = false
-		} else if !won {
-			logger.LogWarn(ctx, common.LogText("Task %s CAS lost or no-op update, skip billing", task.TaskID))
-			shouldFinalizeBilling = false
-		}
-	} else if !snap.Equal(task.Snapshot()) {
-		if _, err := task.UpdateWithStatus(snap.Status); err != nil {
-			logger.LogError(ctx, common.LogText("Failed to update task %s: %s", task.TaskID, err.Error()))
-		}
-	} else {
-		// No changes, skip update
-		logger.LogDebug(ctx, "No update needed for task %s", task.TaskID)
+		next.Progress = taskResult.Progress
 	}
 
 	if shouldFinalizeBilling {
-		finalizeTerminalTask(ctx, adaptor, task, taskResult)
+		won, err := claimTerminalTask(&next, snap.Status)
+		if err != nil {
+			return err
+		}
+		// claimTerminalTask reloads the winning row after a lost CAS.
+		*task = next
+		if won {
+			finalizeTerminalTask(ctx, adaptor, task, taskResult)
+		}
+		return nil
 	}
-
+	if snap.Equal(next.Snapshot()) {
+		return nil
+	}
+	won, err := next.UpdateWithStatus(snap.Status)
+	if err != nil {
+		return err
+	}
+	if !won {
+		// A terminal writer or an identity quarantine may have won while
+		// this in-progress response was in flight. Never echo stale fields.
+		var current model.Task
+		if err := model.DB.First(&current, task.ID).Error; err != nil {
+			return err
+		}
+		*task = current
+		return nil
+	}
+	*task = next
 	return nil
 }
 

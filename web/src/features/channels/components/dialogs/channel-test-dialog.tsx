@@ -89,12 +89,9 @@ import {
   formatResponseTime,
   handleTestChannel,
   parseChannelSettings,
+  patchChannelListItem,
 } from '../../lib'
-import type {
-  Channel,
-  GetChannelsResponse,
-  SearchChannelsResponse,
-} from '../../types'
+import type { Channel } from '../../types'
 import { useChannels } from '../channels-provider'
 
 type ChannelTestDialogProps = {
@@ -136,8 +133,6 @@ type LatestChannelTestCachePatch = {
   patch: ChannelTestCachePatch
   completedAt: number
 }
-
-type ChannelListCache = GetChannelsResponse | SearchChannelsResponse
 
 function createChannelTestCachePatch(
   responseTime?: number,
@@ -531,35 +526,10 @@ function ChannelTestDialogContent({
     (patch?: ChannelTestCachePatch) => {
       if (!patch) return
 
-      queryClient.setQueriesData<ChannelListCache>(
-        { queryKey: channelsQueryKeys.lists() },
-        (oldData) => {
-          const data = oldData?.data
-          if (!oldData || !data?.items.length) return oldData
-
-          let changed = false
-          const nextItems = data.items.map((channel) => {
-            if (channel.id !== currentChannelId) return channel
-
-            changed = true
-            return {
-              ...channel,
-              response_time: patch.responseTime,
-              test_time: patch.testTime,
-            }
-          })
-
-          if (!changed) return oldData
-
-          return {
-            ...oldData,
-            data: {
-              ...data,
-              items: nextItems,
-            },
-          }
-        }
-      )
+      patchChannelListItem(queryClient, currentChannelId, {
+        response_time: patch.responseTime,
+        test_time: patch.testTime,
+      })
     },
     [currentChannelId, queryClient]
   )

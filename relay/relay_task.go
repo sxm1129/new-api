@@ -781,32 +781,58 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	if isOpenAIVideoAPI && (terminal || task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil) {
 		return nil
 	}
-	kind, _ := strconv.Atoi(string(task.Platform))
-	native := kind == constant.ChannelTypeGemini || kind == constant.ChannelTypeVertexAi
-	if terminal && native {
-		return realtimeVideoResponse(task, task.Data)
+	kind := task.PrivateData.SubmissionChannelType
+	if kind == 0 && task.PrivateData.RequestPlugins != nil {
+		kind = task.PrivateData.RequestPlugins.ChannelType
+	}
+	if kind == 0 {
+		kind, _ = strconv.Atoi(string(task.Platform))
+	}
+	if kind != 0 {
+		if kind != constant.ChannelTypeGemini && kind != constant.ChannelTypeVertexAi {
+			return nil
+		}
+		if terminal {
+			return realtimeVideoResponse(task, task.Data)
+		}
 	}
 	channelModel, err := model.ChannelForTaskPolling(task.ChannelId)
-	live := err == nil && (channelModel.Type == constant.ChannelTypeVertexAi || channelModel.Type == constant.ChannelTypeGemini)
-	if !native && !live {
+	if kind == 0 {
+		// Legacy pinned endpoints stored only the plugin name. Prefer a live
+		// channel's type because a plugin can also run on a type-61 channel.
+		if err == nil {
+			kind = channelModel.Type
+		} else if errors.Is(err, model.ErrPollingChannelDisabled) {
+			// Read the format only. Never poll with a disabled credential.
+			if saved, readErr := model.GetChannelById(task.ChannelId, false); readErr == nil {
+				kind = saved.Type
+			}
+		}
+		if kind == 0 {
+			for _, candidate := range []int{constant.ChannelTypeGemini, constant.ChannelTypeVertexAi} {
+				if taskPluginKeys[constant.TaskPlatform(strconv.Itoa(candidate))] == string(task.Platform) {
+					kind = candidate
+					break
+				}
+			}
+		}
+	}
+	if kind != constant.ChannelTypeGemini && kind != constant.ChannelTypeVertexAi {
 		return nil
 	}
-	body := task.Data
-	if live && service.CanPollTaskNow(context.Background(), task) {
-		if fresh := refreshRealtimeVideoTask(task, channelModel); len(fresh) > 0 {
-			body = fresh
-		}
+	if err == nil && channelModel.Type == kind && service.CanPollTaskNow(context.Background(), task) {
+		refreshRealtimeVideoTask(task, channelModel)
 	}
 	if isOpenAIVideoAPI {
 		return nil
 	}
-	return realtimeVideoResponse(task, body)
+	return realtimeVideoResponse(task, task.Data)
 }
 
-func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) []byte {
+func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) {
 	key, err := channelModel.TaskPollingKey(task)
 	if err != nil {
-		return nil
+		return
 	}
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
 	if channelModel.GetBaseURL() != "" {
@@ -815,7 +841,7 @@ func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) []b
 	proxy := channelModel.GetSetting().Proxy
 	adaptor := GetTaskAdaptor(constant.TaskPlatform(strconv.Itoa(channelModel.Type)))
 	if adaptor == nil {
-		return nil
+		return
 	}
 	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
 		ChannelType:     channelModel.Type,
@@ -828,46 +854,26 @@ func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) []b
 
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil || resp == nil {
-		return nil
+		return
 	}
 	defer resp.Body.Close()
+	// Client refreshes do not consume the scheduler's failure budget.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil
+		return
 	}
 
 	ti, err := adaptor.ParseTaskResult(task, resp, body)
 	if err != nil || ti == nil {
-		return nil
+		return
 	}
 
-	snap := task.Snapshot()
-	status := model.TaskStatus(ti.Status)
-	finished := status == model.TaskStatusSuccess || status == model.TaskStatusFailure
-	if finished {
-		// Finishing a task settles or refunds it. Let the poller record the
-		// final status, as it does for every other task, so that happens once.
-		upstreamID := task.GetUpstreamTaskID()
-		_ = service.UpdateVideoTasks(context.Background(), task.Platform,
-			map[int][]string{task.ChannelId: {upstreamID}}, map[string]*model.Task{upstreamID: task})
-	} else {
-		// 将上游最新状态更新到 task
-		if ti.Status != "" {
-			task.Status = status
-		}
-		if ti.Progress != "" {
-			task.Progress = ti.Progress
-		}
-		if ti.Url != "" && !strings.HasPrefix(ti.Url, "data:") {
-			task.PrivateData.ResultURL = ti.Url
-		}
-
-		if !snap.Equal(task.Snapshot()) {
-			_, _ = task.UpdateWithStatus(snap.Status)
-		}
+	if err := service.ApplyVideoTaskResult(context.Background(), adaptor, task, ti, body); err != nil {
+		logger.LogError(context.Background(), common.LogText("Failed to update video task %s: %s", task.TaskID, err.Error()))
 	}
-
-	return body
 }
 
 func realtimeVideoResponse(task *model.Task, body []byte) []byte {

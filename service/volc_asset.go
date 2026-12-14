@@ -1588,7 +1588,9 @@ func (r *volcAssetResponseEnvelope) confirmsDeletion(action, id string) bool {
 	return r.Result["Deleted"] == true
 }
 
-func deleteBoundVolcAsset(c *gin.Context, cred *model.VolcAssetCredential, action string, body map[string]any, binding *model.VolcAssetBinding) ([]byte, *VolcAssetError) {
+func deleteBoundVolcAsset(c *gin.Context, cred *model.VolcAssetCredential, action string, binding *model.VolcAssetBinding) ([]byte, *VolcAssetError) {
+	// Sign exactly the ID authorized locally. A not-found response need not echo it.
+	body := map[string]any{"Id": binding.ResourceId}
 	data, envelope, upErr := callVolcAssetUpstream(c.Request.Context(), cred, action, VolcAssetAPIVersion, body)
 	if !envelope.confirmsDeletion(action, binding.ResourceId) {
 		if upErr != nil {
@@ -2049,7 +2051,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 			return respBytes, nil
 		}
 
-		return deleteBoundVolcAsset(c, cred, action, body, binding)
+		return deleteBoundVolcAsset(c, cred, action, binding)
 
 	case "CreateAsset":
 		mediaURL := stringFromBody(body, "URL")
@@ -2222,7 +2224,7 @@ func ProxyVolcAssetArkAction(c *gin.Context, req VolcAssetProxyRequest) ([]byte,
 		}
 
 		if action == "DeleteAsset" {
-			return deleteBoundVolcAsset(c, cred, action, body, binding)
+			return deleteBoundVolcAsset(c, cred, action, binding)
 		}
 
 		// GetAsset

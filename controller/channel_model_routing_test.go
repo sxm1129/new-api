@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -86,6 +88,39 @@ func TestChannelSearchBodyKeepsStructuredFiltersAndRejectsUnsafeRequests(t *test
 			assert.Contains(t, response.Body.String(), tc.want)
 		}
 	}
+}
+
+func TestChannelSearchOpenAPIContracts(t *testing.T) {
+	spec, err := os.ReadFile("../docs/openapi/api.json")
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(spec))
+	for path, fields := range map[string][]string{
+		"search":        {"p", "page_size", "group", "model", "status", "type", "tag_mode", "include_untagged", "id_sort", "sort_by", "sort_order"},
+		"model-routing": {"group", "model", "status", "type", "single_point_only", "disabled_only"},
+	} {
+		endpoint := gjson.GetBytes(spec, "paths./api/channel/"+path)
+		for _, method := range []string{"get", "post"} {
+			op := endpoint.Get(method)
+			require.True(t, op.Exists(), "%s %s", method, path)
+			params := append(endpoint.Get("parameters").Array(), op.Get("parameters").Array()...)
+			var names []string
+			for _, param := range params {
+				names = append(names, param.Get("name").String())
+			}
+			for _, field := range fields {
+				assert.Contains(t, names, field)
+			}
+			if method == "post" {
+				assert.NotContains(t, names, "keyword")
+				assert.Equal(t, "#/components/requestBodies/ChannelSearch", op.Get("requestBody.$ref").String())
+			}
+			ref := op.Get("responses.200.$ref").String()
+			require.NotEmpty(t, ref)
+			response := gjson.GetBytes(spec, strings.ReplaceAll(strings.TrimPrefix(ref, "#/"), "/", "."))
+			assert.True(t, response.Get("content.application/json.schema.properties.data.properties.items").Exists())
+		}
+	}
+	assert.Equal(t, "boolean", gjson.GetBytes(spec, "components.schemas.ModelRoutingChannel.properties.weight_defaulted.type").String())
 }
 
 func TestChannelTagModeUntaggedAndSearchPagination(t *testing.T) {

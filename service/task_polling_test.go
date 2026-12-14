@@ -932,6 +932,98 @@ func TestTaskPollingPinnedBatchIdentities(t *testing.T) {
 	assert.False(t, CanPollTaskNow(t.Context(), legacy))
 }
 
+func TestTaskPollingLateIdentityConflict(t *testing.T) {
+	db := useTaskPollingDatabase(t)
+	seedTaskPollingChannel(t, 89, true)
+	first := seedPollingTask(t, 89, "first", "reused")
+	require.True(t, CanPollTaskNow(t.Context(), first))
+	// A second submission arrives while the first query awaits its upstream.
+	peer := *first
+	peer.ID, peer.UserId, peer.TaskID = 0, 2, "second"
+	require.NoError(t, peer.InsertWithContext(t.Context()))
+	stale := *first
+	progress := &relaycommon.TaskInfo{Status: model.TaskStatusInProgress, Progress: "90%"}
+	require.NoError(t, ApplyVideoTaskResult(t.Context(), &scriptedPollingAdaptor{}, &stale, progress, []byte(`{"preview":"private"}`)))
+	assert.True(t, stale.PollingQuarantined())
+	assert.Empty(t, stale.Data)
+	result := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Url: "https://example.test/private.mp4"}
+	require.NoError(t, ApplyVideoTaskResult(t.Context(), &scriptedPollingAdaptor{}, first, result, []byte(`{"status":"SUCCESS"}`)))
+	assert.True(t, first.PollingQuarantined())
+	assert.Empty(t, first.GetResultURL())
+	for _, id := range []int64{first.ID, peer.ID} {
+		var stored model.Task
+		require.NoError(t, db.First(&stored, id).Error)
+		assert.True(t, stored.PollingQuarantined())
+		assert.EqualValues(t, model.TaskStatusInProgress, stored.Status)
+		assert.Empty(t, stored.GetResultURL())
+		assert.Empty(t, stored.Data)
+		assert.Nil(t, stored.PrivateData.FinalBilling)
+		assert.False(t, CanPollTaskNow(t.Context(), &stored))
+	}
+}
+
+func TestTaskPollingStaticPluginKeyIdentity(t *testing.T) {
+	db := useTaskPollingDatabase(t)
+	ch := model.Channel{Type: constant.ChannelTypeTaskPlugin, Name: "static", Key: "one\ntwo", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2}}
+	require.NoError(t, db.Create(&ch).Error)
+	var tasks []*model.Task
+	for _, key := range []string{"one", "two"} {
+		task := model.InitTask("vendor", &relaycommon.RelayInfo{UserId: 1, ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType: ch.Type, ChannelId: ch.Id, ApiKey: key,
+		}})
+		task.PrivateData.UpstreamTaskID = "shared"
+		require.NoError(t, task.InsertWithContext(t.Context()))
+		tasks = append(tasks, task)
+	}
+	// Reordering cannot change the selected identity or merge two distinct accounts.
+	require.NoError(t, db.Model(&ch).Update("key", "two\none").Error)
+	adapter := &batchPollingAdaptor{}
+	require.NoError(t, updateBatchTasks(t.Context(), adapter, ch.Id, []string{"a", "b"}, map[string]*model.Task{"a": tasks[0], "b": tasks[1]}))
+	assert.Equal(t, []string{"one", "two"}, adapter.batchKeys)
+	assert.True(t, CanPollTaskNow(t.Context(), tasks[0]))
+	assert.True(t, CanPollTaskNow(t.Context(), tasks[1]))
+
+	pinned := tasks[0]
+	for _, keys := range []string{"two\none", "two\nthree", "one\none"} {
+		ch.Key = keys
+		ch.ChannelInfo.MultiKeyStatusList = map[int]int{1: common.ChannelStatusManuallyDisabled}
+		if keys == "one\none" {
+			ch.ChannelInfo.MultiKeyStatusList = nil
+		}
+		key, err := ch.TaskPollingKey(pinned)
+		require.ErrorIs(t, err, model.ErrPollingKeyRevoked)
+		assert.Empty(t, key)
+	}
+
+	legacy := seedPollingTask(t, ch.Id, "unbound", "legacy")
+	require.NoError(t, updateBatchTasks(t.Context(), adapter, ch.Id, []string{"legacy"}, map[string]*model.Task{"legacy": legacy}))
+	assert.Equal(t, 2, adapter.batchCalls)
+	require.NoError(t, db.First(legacy, legacy.ID).Error)
+	require.NotNil(t, legacy.PrivateData.PollRetry)
+	assert.Equal(t, "credential_revoked", legacy.PrivateData.PollRetry.Class)
+	assert.Zero(t, legacy.PrivateData.PollFailures)
+	assert.EqualValues(t, model.TaskStatusInProgress, legacy.Status)
+}
+
+func TestTaskPollingGatewayResponseIdentity(t *testing.T) {
+	db := useTaskPollingDatabase(t)
+	ch := model.Channel{Type: constant.ChannelTypeNewAPI, Name: "gateway", Key: "current", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&ch).Error)
+	task := seedPollingTask(t, ch.Id, "public", "upstream")
+	tasks := map[string]*model.Task{"upstream": task}
+	adaptor := &scriptedPollingAdaptor{body: []byte(`{"code":"success","data":{"id":1,"platform":"kling","task_id":"other","status":"SUCCESS","result_url":"https://example.test/other"}}`)}
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, &ch, "upstream", tasks))
+	assert.EqualValues(t, model.TaskStatusInProgress, task.Status)
+	assert.Empty(t, task.GetResultURL())
+	assert.Equal(t, 1, task.PrivateData.PollFailures)
+	// A legacy gateway can omit its internal row ID, platform and result_url.
+	adaptor.body = []byte(`{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","fail_reason":"https://example.test/video"}}`)
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, &ch, "upstream", tasks))
+	assert.EqualValues(t, model.TaskStatusSuccess, task.Status)
+	assert.Equal(t, "https://example.test/video", task.GetResultURL())
+}
+
 func TestTaskPollingIdentityConflictSurvivesTimeout(t *testing.T) {
 	db := useTaskPollingDatabase(t)
 	oldTimeout, oldFactory, oldLimit := constant.TaskTimeoutMinutes, GetTaskAdaptorFunc, constant.TaskQueryLimit

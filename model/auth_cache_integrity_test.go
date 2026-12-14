@@ -110,6 +110,8 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 			t.Cleanup(func() { assert.NoError(t, db.Unscoped().Delete(&token).Error) })
 			_, err = GetTokenByKey(token.Key, false)
 			require.NoError(t, err)
+			// Simulate an in-flight reservation on an older gateway.
+			require.NoError(t, common.RDB.HDel(t.Context(), getTokenCacheKey(token.Key), "QuotaSnapshot").Err())
 			quotaResult, err = cacheTryReserveTokenQuota(token.Id, token.Key, 70)
 			require.NoError(t, err)
 			require.Equal(t, cacheQuotaOK, quotaResult)

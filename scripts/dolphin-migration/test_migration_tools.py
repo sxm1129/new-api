@@ -2289,6 +2289,10 @@ def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None
             ({"task_facts": "{}"}, "unverified_submit", None, None),
             ({"task_pk": None}, "identity_unknown", None, None),
             ({"submit_state": "queued"}, "submit_queued", None, None),
+            ({"submit_state": "queued", "confirmed": None, "final_state": "unconfirmed_submit_error"},
+             "unconfirmed_submit_error", None, None),
+            ({"submit_state": "queued", "final_state": "unconfirmed_submit_error", "final_ts": 30},
+             "outside_window", None, None),
             ({"submit_state": "pending"}, "submit_pending", None, None),
             ({"submit_errors": 1}, "accounting_error", None, None),
             ({"final_state": "retained"}, "retained", None, None),
@@ -2540,3 +2544,62 @@ def test_snapshot_invalid_billing_markers_never_confirm_cost():
         data = dict(tasks=[dict(task, submit_billing=submit, final_billing=marker)], logs=[event],
                     complete_from=0, complete_until=100)
         assert reconcile(data, 60, 90, 100)["facts_counts"] == {"invalid_evidence": 1}
+
+
+def test_snapshot_queued_submission_does_not_mask_final_failure():
+    from audit_snapshot import reconcile
+
+    task = dict(id=7, task_id="t", user_id=1, channel_id=2, submit_time=70, finish_time=80,
+                status="SUCCESS", quota=1, submit_billing=dict(state="queued", updated_at=70),
+                final_billing=dict(state="unconfirmed_submit_error", updated_at=80))
+    data = dict(tasks=[task], logs=[], complete_from=0, complete_until=100)
+    row = reconcile(data, 60, 90, 100)["tasks"][0]
+    assert row["facts_source"] == row["cost_reason"] == "unconfirmed_submit_error"
+    assert row["submit_state"] == "queued"
+    assert row["exact_cost_usd"] is None and row["exact_gross_margin_usd"] is None
+    outside = reconcile(data, 60, 80, 80)["tasks"][0]
+    assert outside["facts_source"] == "outside_window" and outside["submit_state"] is None
+
+
+def test_snapshot_token_quantities_and_damaged_task_isolation():
+    from audit_snapshot import reconcile
+
+    dims = dict(provider="p", model="m", tier="omni", action="video", unit="video_tokens")
+    facts = dict(input_tokens=20, output_tokens=0, video_tokens=1000)
+    task = dict(id=7, task_id="ok", user_id=1, channel_id=2, submit_time=70, finish_time=80,
+                status="SUCCESS", quota=100, action="video", matched_tier="omni",
+                usage_facts=dict(facts, ignored="private-marker"), billing_source="wallet",
+                final_billing=dict(state="settled", target_quota=100, pre_consumed_quota=100, updated_at=80))
+    event = dict(id=1, type=2, quota=100, created_at=70, user_id=1, channel_id=2,
+                 model_name="m", other=dict(is_task=True, task_id="ok"))
+    data = dict(tasks=[task], logs=[event], complete_from=0, complete_until=100, quota_per_unit=100,
+                meters=[dict(dims, kind="task", row_id=7, at=80, quantity=1000)],
+                rates=[dict(dims, start=1, end=100, currency="USD", price="0.0005")])
+    row = reconcile(data, 60, 90, 100)["tasks"][0]
+    assert row["facts_source"] == "zero_delta" and row["usage_facts"] == facts
+    assert Decimal(row["exact_cost_usd"]) == Decimal("0.5")
+    for bad in [True, -1, "20", None, float("inf")]:
+        broken = dict(task, usage_facts=dict(facts, input_tokens=bad))
+        result = reconcile(dict(data, tasks=[broken]), 60, 90, 100)
+        assert result["facts_counts"] == {"invalid_usage": 1}
+        assert result["cost_coverage"] == dict(covered=0, total=1)
+
+    broken_fields = [dict(billing_source=["private-marker"]), dict(origin_model_name={"key": "private-marker"}),
+                     dict(upstream_model_name=[]), dict(upstream_task_id={}), dict(submit_time="70"),
+                     dict(finish_time=False), dict(quota={}), dict(action=[]), dict(status={})]
+    for i, fields in enumerate(broken_fields, start=2):
+        tid = f"bad-{i}"
+        data["tasks"].append(dict(task, id=10+i, task_id=tid, **fields))
+        data["logs"].append(dict(event, id=i, other=dict(is_task=True, task_id=tid)))
+    report = reconcile(data, 60, 90, 100)
+    count = len(broken_fields)
+    assert report["invalid_json"] == count
+    assert report["facts_counts"] == {"zero_delta": 1, "invalid_evidence": count}
+    assert report["funding_quota"] == {"wallet": 100, "unknown": count * 100}
+    assert report["visible_net_quota"] == (count + 1) * 100
+    assert report["cost_coverage"] == dict(covered=1, total=count + 1)
+    assert "private-marker" not in json.dumps(report)
+    data["logs"][0] = dict(event, model_name={"bad": "private-marker"})
+    report = reconcile(data, 60, 90, 100)
+    assert report["facts_counts"] == {"invalid_evidence": count + 1}
+    assert report["visible_net_quota"] == (count + 1) * 100

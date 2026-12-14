@@ -33,15 +33,14 @@ import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { editTagChannels } from '../../api'
 import {
-  editTagChannels,
-  getTagModels,
-  getAllModels,
-  getGroups,
-} from '../../api'
-import { invalidateChannelQueries } from '../../lib'
+  channelGroupOptions,
+  channelModelOptions,
+  channelTagModelOptions,
+  invalidateChannelQueries,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 
@@ -65,25 +64,19 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   // Fetch tag models
   const { data: tagModelsData, isLoading: isLoadingTagModels } = useQuery({
-    queryKey: ['tag-models', currentTag],
-    queryFn: async () =>
-      requireServerSuccess(
-        await (currentTag ? getTagModels(currentTag) : null)
-      ),
+    ...channelTagModelOptions(currentTag ?? ''),
     enabled: open && !!currentTag,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['all-models'],
-    queryFn: async () => requireServerSuccess(await getAllModels()),
+    ...channelModelOptions,
     enabled: open,
   })
 
   // Fetch groups
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    ...channelGroupOptions,
     enabled: open,
   })
 

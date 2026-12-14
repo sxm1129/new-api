@@ -97,8 +97,8 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
     []
   )
 
-  const closeModal = useCallback(() => {
-    if (applyRef.current) return
+  // Access revocation must clear the preview even during a pending apply.
+  const discardPreview = useCallback(() => {
     previewRequestRef.current += 1
     setDetectLoading(false)
     setDetectError(null)
@@ -110,6 +110,10 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
     setRemoveModels([])
     setPreferredTab('add')
   }, [])
+
+  const closeModal = useCallback(() => {
+    if (!applyRef.current) discardPreview()
+  }, [discardPreview])
 
   const applyUpdates = useCallback(
     async ({
@@ -136,6 +140,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
         (model) => removeModels.includes(model)
       )
       if (!normSelectedAdd.length && !normSelectedRemove.length) return
+      const requestId = previewRequestRef.current
       applyRef.current = true
       setApplyLoading(true)
       try {
@@ -156,6 +161,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
           },
           upstreamUpdateRequestConfig
         )
+        if (requestId !== previewRequestRef.current) return
         if (!res.data?.success || !res.data.data) {
           throw createServerError(res.data, t('Operation failed'))
         }
@@ -169,6 +175,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
           ),
         })
       } catch (error: unknown) {
+        if (requestId !== previewRequestRef.current) return
         setApplyError(getServerErrorMessage(error, t('Operation failed')))
         handleServerError(error, t('Operation failed'))
       } finally {
@@ -320,6 +327,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
       applyAllLoading,
       openModal,
       closeModal,
+      discardPreview,
       applyUpdates,
       applyAllUpdates,
       detectChannelUpdates,
@@ -341,6 +349,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
       applyAllLoading,
       openModal,
       closeModal,
+      discardPreview,
       applyUpdates,
       applyAllUpdates,
       detectChannelUpdates,

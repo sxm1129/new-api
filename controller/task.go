@@ -225,7 +225,12 @@ func initTaskArtifactAdaptor(task *model.Task) (relaychannel.TaskAdaptor, error)
 		return nil, errTaskArtifactPluginUnavailable
 	}
 	pluginKey := task.PrivateData.Key
-	if pluginKey == "" {
+	if task.PrivateData.StaticKeyRef != "" || (channelModel.Type == constant.ChannelTypeTaskPlugin && channelModel.ChannelInfo.IsMultiKey) {
+		pluginKey, err = channelModel.TaskPollingKey(task)
+		if err != nil {
+			return nil, fmt.Errorf("%w: task credential unavailable", errTaskArtifactPluginUnavailable)
+		}
+	} else if pluginKey == "" {
 		pluginKey = channelModel.Key
 	}
 	baseURL := channelModel.GetBaseURL()

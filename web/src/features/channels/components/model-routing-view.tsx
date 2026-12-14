@@ -81,10 +81,11 @@ import {
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getChannel, getChannelModelRouting, getGroups } from '../api'
+import { getChannel, getChannelModelRouting } from '../api'
 import { CHANNEL_STATUS } from '../constants'
 import {
   channelsQueryKeys,
+  channelGroupOptions,
   channelSnapshotMeta,
   channelFieldWriter,
   formatResponseTime,
@@ -249,6 +250,8 @@ function RoutingChannelNode(props: {
   const weightSaving = busyAction === 'weight'
   const busy = busyAction !== null || props.isEditing
   const node = props.node
+  const writePriority = channelFieldWriter(queryClient, node.id, 'priority')
+  const writeWeight = channelFieldWriter(queryClient, node.id, 'weight')
   const isEnabled = node.status === CHANNEL_STATUS.ENABLED
   const roleBadge = getTierRoleBadgeConfig(
     node.tier_role,
@@ -284,13 +287,12 @@ function RoutingChannelNode(props: {
     if (!isPriorityDraftValid || busy) {
       return
     }
-    if (parsedPriority === node.priority) {
+    if (parsedPriority === (writePriority.pending()?.value ?? node.priority)) {
       setPriorityOpen(false)
       return
     }
     await props.onRunAction(node.id, 'priority', async () => {
-      const write = channelFieldWriter(queryClient, node.id, 'priority')
-      const saved = await write(() =>
+      const saved = await writePriority(parsedPriority, () =>
         handleUpdateChannelField(
           node.id,
           'priority',
@@ -306,13 +308,12 @@ function RoutingChannelNode(props: {
     if (!isWeightDraftValid || busy) {
       return
     }
-    if (parsedWeight === node.weight) {
+    if (parsedWeight === (writeWeight.pending()?.value ?? node.weight)) {
       setWeightOpen(false)
       return
     }
     await props.onRunAction(node.id, 'weight', async () => {
-      const write = channelFieldWriter(queryClient, node.id, 'weight')
-      const saved = await write(() =>
+      const saved = await writeWeight(parsedWeight, () =>
         handleUpdateChannelField(node.id, 'weight', parsedWeight, queryClient)
       )
       if (saved) setWeightOpen(false)
@@ -507,7 +508,9 @@ function RoutingChannelNode(props: {
             onOpenChange={(nextOpen) => {
               setPriorityOpen(nextOpen)
               if (nextOpen) {
-                setPriorityDraft(String(node.priority))
+                setPriorityDraft(
+                  String(writePriority.pending()?.value ?? node.priority)
+                )
               }
             }}
           >
@@ -593,7 +596,9 @@ function RoutingChannelNode(props: {
             onOpenChange={(nextOpen) => {
               setWeightOpen(nextOpen)
               if (nextOpen) {
-                setWeightDraft(String(node.weight))
+                setWeightDraft(
+                  String(writeWeight.pending()?.value ?? node.weight)
+                )
               }
             }}
           >
@@ -821,11 +826,8 @@ export function ModelRoutingView() {
     Number.isInteger(parsedType) && parsedType > 0 ? parsedType : undefined
   const selectedVendor = search.vendor ?? ''
 
-  const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    meta: { redirectOnServerError: false },
-    queryFn: async () => requireServerSuccess(await getGroups()),
-  })
+  const groupsQuery = useQuery(channelGroupOptions)
+  const groupsData = groupsQuery.data
 
   const queryParams = useMemo(
     () => ({
@@ -1770,7 +1772,10 @@ export function ModelRoutingView() {
                   variant='ghost'
                   size='icon'
                   className='text-muted-foreground hover:text-foreground size-8'
-                  onClick={() => void refetch()}
+                  onClick={() => {
+                    if (groupsQuery.isError) void groupsQuery.refetch()
+                    void refetch()
+                  }}
                   aria-label={t('Refresh')}
                   aria-busy={isFetching}
                 />

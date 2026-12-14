@@ -179,7 +179,11 @@ func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *m
 	default:
 		submit.State = model.TaskSubmitSettled
 	}
-	if settleErr == nil {
+	// The original authenticated request is the only delivery path for an
+	// inline result. A confirmed charge must be accounted even if the token
+	// was removed while the upstream request was in flight.
+	inlineFunded := submit.ConfirmedQuota != nil && task.PrivateData.ResultDiscarded && task.Status == model.TaskStatusSuccess
+	if settleErr == nil || inlineFunded {
 		// The poller may adjust usage as soon as the task is published. Record
 		// the initial usage first, without retrying successful funding on error.
 		submit.AccountingErrors = LogTaskConsumption(ctx, info, task)
@@ -192,6 +196,11 @@ func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *m
 	}
 	if settleErr == nil && writeErr != nil && submit.ConfirmedQuota != nil {
 		return fmt.Errorf("%w: %w", ErrTaskSubmitBillingWrite, writeErr)
+	}
+	if inlineFunded && submit.State == model.TaskSubmitTokenError {
+		// Keep the token error in the receipt and diagnostics. Neither a
+		// retry nor a refund is safe after the wallet has committed.
+		return nil
 	}
 	return errors.Join(settleErr, writeErr)
 }

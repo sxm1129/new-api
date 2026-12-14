@@ -26,6 +26,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestChannelTestFailureKeepsUpstreamDetailsPrivate(t *testing.T) {
@@ -568,4 +569,181 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+}
+
+func setupManagedChannel(t *testing.T) (*gorm.DB, *model.Channel) {
+	t.Helper()
+	db, _ := openTaskDialectDatabase(t, &model.Channel{}, &model.Ability{}, &model.User{}, &model.SystemTask{})
+	// The audit writer uses its own fixed table name, separate from the
+	// prefixed main-database fixture.
+	logDB, _ := newAuditTestDatabase(t, "sqlite", "")
+	conn, err := logDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}))
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	originalDB, originalLog := model.DB, model.LOG_DB
+	redis, memory := common.RedisEnabled, common.MemoryCacheEnabled
+	model.DB, model.LOG_DB = db, logDB
+	common.RedisEnabled, common.MemoryCacheEnabled = false, true
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = originalDB, originalLog
+		common.RedisEnabled, common.MemoryCacheEnabled = redis, memory
+		if memory && originalDB != nil {
+			model.InitChannelCache()
+		}
+	})
+	ch := &model.Channel{Name: "managed", Type: constant.ChannelTypeOpenAI, Key: "first\nsecond",
+		Status: common.ChannelStatusEnabled, Group: "default", Models: "chat",
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}}
+	require.NoError(t, ch.Insert())
+	require.NoError(t, model.ReloadChannelCache())
+	return db, ch
+}
+
+func TestChannelEditPreservesDisabledKey(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	disabled := false
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:disable_before_edit", func(tx *gorm.DB) {
+		if disabled || !strings.HasSuffix(tx.Statement.Table, "channels") {
+			return
+		}
+		disabled = true
+		require.True(t, model.UpdateChannelStatus(ch.Id, "first", common.ChannelStatusAutoDisabled, "failed"))
+	}))
+	for _, tc := range []struct {
+		fields       string
+		index, count int
+		mode         constant.MultiKeyMode
+	}{
+		{`"weight":42,"priority":7`, 0, 2, constant.MultiKeyModePolling},
+		{`"multi_key_mode":"random","key_mode":"append","key":"third"`, 0, 3, constant.MultiKeyModeRandom},
+		{`"key":"second\nfirst"`, 1, 2, constant.MultiKeyModeRandom},
+	} {
+		response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,%s}`, ch.Id, tc.fields))
+		require.True(t, response.Success, raw)
+		require.True(t, disabled)
+		stored, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, 42, stored.GetWeight())
+		assert.Equal(t, int64(7), stored.GetPriority())
+		assert.Equal(t, tc.mode, stored.ChannelInfo.MultiKeyMode)
+		assert.Equal(t, tc.count, stored.ChannelInfo.MultiKeySize)
+		assert.Equal(t, map[int]int{tc.index: common.ChannelStatusAutoDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+		assert.Equal(t, "failed", stored.ChannelInfo.MultiKeyDisabledReason[tc.index])
+		key, _, keyErr := stored.GetNextEnabledKey()
+		require.Nil(t, keyErr)
+		assert.NotEqual(t, "first", key)
+	}
+
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:reject_new_routes", func(tx *gorm.DB) {
+		if strings.HasSuffix(tx.Statement.Table, "abilities") {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"key":"new","weight":5}`, ch.Id))
+	require.False(t, response.Success, raw)
+	stored, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, 42, stored.GetWeight())
+	assert.Equal(t, "second\nfirst", stored.Key)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, stored.ChannelInfo.MultiKeyStatusList[1])
+
+	require.NoError(t, db.Callback().Create().Remove("test:reject_new_routes"))
+	response, raw = callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"weight":0,"priority":0}`, ch.Id))
+	require.True(t, response.Success, raw)
+	stored, err = model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Priority)
+	require.NotNil(t, stored.Weight)
+	assert.Zero(t, stored.GetPriority())
+	assert.Zero(t, stored.GetWeight())
+
+	// Removing the last usable key suspends routing. A replacement can
+	// recover exhaustion, but must respect a separate manual disable.
+	response, raw = callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"key":"first"}`, ch.Id))
+	require.True(t, response.Success, raw)
+	stored, err = model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, model.ChannelStatusReasonAllKeysDisabled, stored.GetOtherInfo()["status_reason"])
+	assert.False(t, model.IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	response, raw = callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"key_mode":"append","key":"usable"}`, ch.Id))
+	require.True(t, response.Success, raw)
+	assert.True(t, model.IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+	require.True(t, model.UpdateChannelStatus(ch.Id, "", common.ChannelStatusManuallyDisabled, "manual operation"))
+
+	// A combined route and key change must not expose the new credential
+	// through the old endpoint, even while a cache reload is failing.
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:reload_failure", func(tx *gorm.DB) {
+		if _, reloading := tx.Statement.Dest.(*[]*model.Channel); reloading {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	response, raw = callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"base_url":"https://updated.example","key":"replaced"}`, ch.Id))
+	require.True(t, response.Success, raw)
+	if cached, err := model.CacheGetChannel(ch.Id); err == nil {
+		assert.Equal(t, "https://updated.example", cached.GetBaseURL())
+		assert.Equal(t, "replaced", cached.Key)
+	}
+	require.NoError(t, db.Callback().Query().Remove("test:reload_failure"))
+	require.NoError(t, model.ReloadChannelCache())
+	cached, err := model.ChannelForRelay(ch.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "https://updated.example", cached.GetBaseURL())
+	assert.Equal(t, "replaced", cached.Key)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, cached.Status)
+	assert.False(t, model.IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+}
+
+func TestChannelStatusReportsRollback(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	reject := true
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:status_failure", func(tx *gorm.DB) {
+		if reject && strings.HasSuffix(tx.Statement.Table, "abilities") {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	for _, tc := range []struct {
+		code    int
+		changed bool
+	}{
+		{http.StatusServiceUnavailable, false},
+		{http.StatusOK, true},
+		{http.StatusOK, false},
+	} {
+		if tc.code == http.StatusOK && !tc.changed {
+			// The database already has the intended status, but this node
+			// may have missed a previous cache notification.
+			model.CacheUpdateChannel(ch)
+		}
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Params = gin.Params{idParam(ch.Id)}
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/channel/1/status", strings.NewReader(`{"status":2}`))
+		UpdateChannelStatus(c)
+		require.Equal(t, tc.code, recorder.Code)
+		var response struct {
+			Success bool `json:"success"`
+			Changed bool `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		assert.Equal(t, !reject, response.Success)
+		assert.Equal(t, tc.changed, response.Changed)
+		assert.NotContains(t, recorder.Body.String(), gorm.ErrInvalidTransaction.Error())
+		var event model.AuditLog
+		require.NoError(t, model.LOG_DB.Last(&event).Error)
+		assert.Equal(t, "channel.status_update", event.Action)
+		assert.Equal(t, tc.code, event.Status)
+		assert.Equal(t, !reject, event.Success)
+		stored, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, reject, stored.Status == common.ChannelStatusEnabled)
+		cached, err := model.CacheGetChannel(ch.Id)
+		require.NoError(t, err)
+		assert.Equal(t, stored.Status, cached.Status)
+		assert.Equal(t, reject, model.IsChannelEnabledForGroupModel("default", "chat", ch.Id))
+		reject = false
+	}
 }

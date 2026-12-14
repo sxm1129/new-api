@@ -48,6 +48,7 @@ import {
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_VLLM,
 } from '../../constants'
+import { channelsQueryKeys, handleUpdateChannelField } from '../../lib'
 import { channelSchema, type Channel } from '../../types'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelsProvider } from '../channels-provider'
@@ -3737,3 +3738,50 @@ test.each([true, false])(
     }
   }
 )
+
+test('renaming a channel after an inline save never restores a cached weight', async () => {
+  client = createAppQueryClient()
+  editingChannel = { ...editingChannel, weight: 10 }
+  client.setQueryData(channelsQueryKeys.detail(42), {
+    success: true,
+    data: editingChannel,
+  })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => {
+    editingChannel = { ...editingChannel, ...(data as Partial<Channel>) }
+    return { data: { success: true, data: editingChannel } }
+  })
+  expect(await handleUpdateChannelField(42, 'weight', 11, client)).toBe(true)
+  expect(client.getQueryData(channelsQueryKeys.detail(42))).toMatchObject({
+    data: { weight: 11 },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await user.type(
+    await screen.findByDisplayValue('Existing channel'),
+    ' updated'
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+  expect(put.mock.calls[1][1]).not.toHaveProperty('weight')
+  expect(put.mock.calls[1][1]).not.toHaveProperty('priority')
+  expect(editingChannel).toMatchObject({
+    name: 'Existing channel updated',
+    weight: 11,
+  })
+})
+
+test('editing routing can explicitly clear nonzero weight while leaving priority untouched', async () => {
+  editingChannel = { ...editingChannel, priority: 5, weight: 7 }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '0' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toMatchObject({ id: 42, weight: 0 })
+  expect(put.mock.calls[0][1]).not.toHaveProperty('priority')
+})

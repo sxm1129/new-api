@@ -225,6 +225,11 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		return nil, ErrTokenNotProvided
 	}
 	token, err = GetTokenByKey(key, false)
+	// A refund can commit while Redis is unavailable. Re-read the entire
+	// token, including status and expiry, before rejecting a cached zero.
+	if err == nil && common.RedisEnabled && !token.UnlimitedQuota && token.RemainQuota <= 0 {
+		token, err = GetTokenByKey(key, true)
+	}
 	if err == nil {
 		if token.Status == common.TokenStatusExhausted ||
 			token.Status == common.TokenStatusExpired ||
@@ -392,32 +397,27 @@ func DecreaseTokenQuota(id int, key string, quota int) error {
 	return DefaultQuotaWrites.ApplyTokenQuotaDelta(id, key, -quota)
 }
 
-// A failed database write must not change the cached balance. The batch
-// path remains an enqueue, not a confirmation of a committed balance.
-func (mode QuotaWriteMode) ApplyTokenQuotaDelta(id int, key string, delta int) error {
-	if err := mode.persistTokenQuotaDelta(id, delta); err != nil {
-		return err
+func (QuotaWriteMode) ApplyTokenQuotaDelta(id int, key string, delta int) error {
+	err := increaseTokenQuota(id, delta)
+	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+		invalidateQuotaSnapshot(getTokenCacheKey(key))
 	}
-	if common.RedisEnabled {
-		// A WebSocket client can send the next create as soon as settlement
-		// returns. Finish the cache delta before that request authenticates.
-		// A cache failure must not trigger a second persistent adjustment.
-		if _, err := cacheApplyTokenQuotaDelta(id, key, int64(delta)); err != nil {
-			common.SysLog(common.LogText("failed to apply token quota delta: %s", err.Error()))
-		}
-	}
-	return nil
+	return err
 }
 
-func increaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota - ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
+func increaseTokenQuota(id int, delta int) error {
+	result := DB.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{
+		"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+		"used_quota":    gorm.Expr("used_quota - ?", delta),
+		"accessed_time": common.GetTimestamp(),
+	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if delta != 0 && result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination

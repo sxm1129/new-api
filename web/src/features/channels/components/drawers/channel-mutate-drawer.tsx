@@ -134,10 +134,8 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
-  getAllModels,
   getChannel,
   getChannelDefaultBaseURLs,
-  getGroups,
   getPrefillGroups,
   getTaskPluginOptions,
   refreshCodexCredential,
@@ -177,6 +175,8 @@ import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
   channelsQueryKeys,
+  channelGroupOptions,
+  channelModelOptions,
   channelSnapshotMeta,
   getAdvancedCustomStats,
   invalidateChannelQueries,
@@ -587,8 +587,9 @@ export function ChannelMutateDrawer({
 
   const { data: defaultBaseURLs } = useQuery({
     queryKey: channelsQueryKeys.defaultBaseURLs(),
-    // Optional hints must not trigger the global error-page redirect.
-    queryFn: () => getChannelDefaultBaseURLs().catch(() => null),
+    queryFn: getChannelDefaultBaseURLs,
+    meta: channelSnapshotMeta,
+    retry: false,
     enabled: open,
     staleTime: 5 * 60 * 1000,
   })
@@ -609,15 +610,13 @@ export function ChannelMutateDrawer({
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    ...channelGroupOptions,
     enabled: open && !showProviderPicker,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['channel_models'],
-    queryFn: async () => requireServerSuccess(await getAllModels()),
+    ...channelModelOptions,
     enabled: open && !showProviderPicker,
   })
 
@@ -1821,6 +1820,7 @@ export function ChannelMutateDrawer({
     currentRow,
     isEditing,
     isMultiKeyChannel,
+    routingDefaults: form.formState.defaultValues,
     onSuccess: handleSuccess,
   })
 

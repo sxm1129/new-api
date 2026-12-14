@@ -16,17 +16,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { QueryClient } from '@tanstack/react-query'
+import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { hasPermission } from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   getServerMessage,
   getServerErrorStatus,
+  requireServerSuccess,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  getGroups,
+  getAllModels,
+  getTagModels,
   copyChannel,
   deleteChannel,
   testChannel,
@@ -46,8 +52,17 @@ import {
   type ChannelBalanceTask,
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
-import type { ChannelTestResponse, CopyChannelParams } from '../types'
-import { discardChannelFieldWrites } from './channel-field-update'
+import type {
+  Channel,
+  ChannelTestResponse,
+  CopyChannelParams,
+  GetChannelResponse,
+  SearchChannelsResponse,
+} from '../types'
+import {
+  channelFieldWriteGuard,
+  discardChannelFieldWrites,
+} from './channel-field-update'
 
 // ============================================================================
 // Query Keys
@@ -78,11 +93,140 @@ export const channelsQueryKeys = {
     [...channelsQueryKeys.detail(id), 'volc_asset'] as const,
 }
 
+// All observers, including closed dialogs, must share the same error policy.
+export const channelGroupOptions = queryOptions({
+  queryKey: ['groups', 'channels'],
+  queryFn: async () => requireServerSuccess(await getGroups()),
+  meta: { redirectOnServerError: false },
+})
+
+export const channelModelOptions = queryOptions({
+  queryKey: [...channelsQueryKeys.all, 'models'],
+  queryFn: async () => requireServerSuccess(await getAllModels()),
+  meta: channelSnapshotMeta,
+})
+
+export function channelTagModelOptions(tag: string) {
+  return queryOptions({
+    queryKey: [...channelsQueryKeys.all, 'tag-models', tag],
+    queryFn: async () => requireServerSuccess(await getTagModels(tag)),
+    meta: channelSnapshotMeta,
+  })
+}
+
+// Keep the guard while a channel query can finish or be reused, even if the
+// user has navigated away. Only the UI callbacks belong to a mounted page.
+const channelObservers = new WeakMap<
+  QueryClient,
+  ReturnType<typeof watchChannelAccess>
+>()
+
+function watchChannelAccess(client: QueryClient) {
+  const callbacks = new Set<() => void>()
+  const cache = client.getQueryCache()
+  const releaseIfIdle = () => {
+    if (
+      callbacks.size ||
+      cache
+        .getAll()
+        .some(
+          ({ queryKey }) =>
+            queryKey[0] === 'channels' || queryKey[0] === 'channel-ops'
+        )
+    ) {
+      return
+    }
+    stopAuth()
+    stopCache()
+    channelObservers.delete(client)
+  }
+  const stopAuth = useAuthStore.subscribe(({ auth }, previous) => {
+    if (
+      hasPermission(previous.auth.user, 'channel', 'read') &&
+      !hasPermission(auth.user, 'channel', 'read')
+    ) {
+      discardChannelFieldWrites(client)
+      for (const close of callbacks) close()
+      client.removeQueries({ queryKey: channelsQueryKeys.all })
+      client.removeQueries({ queryKey: ['channel-ops'] })
+    }
+  })
+  const stopCache = cache.subscribe((event) => {
+    if (event.type === 'removed') {
+      releaseIfIdle()
+      return
+    }
+    if (
+      event.type !== 'updated' ||
+      event.action.type !== 'error' ||
+      !event.query.meta?.channelRead
+    ) {
+      return
+    }
+    const status = getServerErrorStatus(event.action.error)
+    if (status !== 401 && status !== 403) return
+
+    discardChannelFieldWrites(client)
+    for (const close of callbacks) close()
+    // Cancel before clearing so that late responses cannot restore rows.
+    void client.cancelQueries({ queryKey: channelsQueryKeys.all })
+    void client.cancelQueries({ queryKey: ['channel-ops'] })
+    client.setQueriesData({ queryKey: channelsQueryKeys.lists() }, null)
+    client.setQueriesData({ queryKey: channelsQueryKeys.modelRoutings() }, null)
+    client.setQueriesData({ queryKey: ['channel-ops'] }, null)
+    client.removeQueries({
+      queryKey: channelsQueryKeys.all,
+      predicate: ({ queryKey }) =>
+        queryKey[1] !== 'list' && queryKey[1] !== 'model-routing',
+    })
+  })
+  return { callbacks, releaseIfIdle }
+}
+
+export function observeChannelAccess(
+  client: QueryClient,
+  onDenied: () => void
+) {
+  const observer = channelObservers.get(client) ?? watchChannelAccess(client)
+  channelObservers.set(client, observer)
+  observer.callbacks.add(onDenied)
+  return () => {
+    observer.callbacks.delete(onDenied)
+    observer.releaseIfIdle()
+  }
+}
+
+export function patchChannelListItem(
+  client: QueryClient,
+  id: number,
+  patch: Partial<
+    Pick<Channel, 'weight' | 'priority' | 'response_time' | 'test_time'>
+  >
+) {
+  client.setQueriesData<SearchChannelsResponse>(
+    {
+      queryKey: channelsQueryKeys.lists(),
+      // A cache write clears the query error and would unlock stale rows.
+      predicate: (query) => query.state.status === 'success',
+    },
+    (cached) => {
+      const data = cached?.data
+      if (!cached || !data?.items?.length) return undefined
+      const index = data.items.findIndex((item) => item.id === id)
+      if (index === -1) return undefined
+      const items = [...data.items]
+      items[index] = { ...items[index], ...patch }
+      return { ...cached, data: { ...data, items } }
+    }
+  )
+}
+
 /**
  * Invalidate both channel list and model-routing queries after channel mutations.
  */
 export function invalidateChannelQueries(
-  queryClient?: QueryClient
+  queryClient?: QueryClient,
+  saved?: { id: number; field: 'weight' | 'priority'; value: number }
 ): Promise<void> {
   if (!queryClient) {
     return Promise.resolve()
@@ -93,6 +237,10 @@ export function invalidateChannelQueries(
   void queryClient.cancelQueries({
     queryKey: channelsQueryKeys.modelRoutings(),
   })
+  // A remounted editor needs the acknowledged value while the next GET runs.
+  if (saved) {
+    patchChannelListItem(queryClient, saved.id, { [saved.field]: saved.value })
+  }
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() }),
     queryClient.invalidateQueries({
@@ -249,14 +397,27 @@ export async function handleDeleteChannel(
  */
 export async function handleUpdateChannelField(
   id: number,
-  fieldName: string,
+  fieldName: 'priority' | 'weight',
   value: number,
   queryClient?: QueryClient,
   onSuccess?: () => void
 ): Promise<boolean> {
+  const isCurrent = channelFieldWriteGuard(queryClient)
   try {
     const response = await updateChannel(id, { [fieldName]: value })
+    if (!isCurrent()) return false
     if (response.success) {
+      if (queryClient) {
+        // Do not let a late detail GET undo this acknowledged field.
+        const queryKey = channelsQueryKeys.detail(id)
+        void queryClient.cancelQueries({ queryKey, exact: true })
+        queryClient.setQueryData<GetChannelResponse>(queryKey, (cached) =>
+          cached?.data
+            ? { ...cached, data: { ...cached.data, [fieldName]: value } }
+            : undefined
+        )
+        void queryClient.invalidateQueries({ queryKey, exact: true })
+      }
       // Show success toast with field name
       const fieldLabel =
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
@@ -266,13 +427,18 @@ export async function handleUpdateChannelField(
           value,
         })
       )
-      void invalidateChannelQueries(queryClient)
+      void invalidateChannelQueries(queryClient, {
+        id,
+        field: fieldName,
+        value,
+      })
       onSuccess?.()
       return true
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
+    if (!isCurrent()) return false
     const status = getServerErrorStatus(error)
     if (queryClient && (status === 401 || status === 403)) {
       discardChannelFieldWrites(queryClient)

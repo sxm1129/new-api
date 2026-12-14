@@ -41,19 +41,24 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // or goroutine can: MySQL and PostgreSQL hold the channel row lock across
 // update, and SQLite holds a process lock. update must not wait on the
 // network, because every request of a multi-key channel waits on this lock.
-// Every write of a channel's key goes through here or through
-// UpdateTaskPluginChannelLocked, which takes the same locks; Channel.Update
-// never writes it. So the key update reads is the stored one, never a copy a
-// refresh has replaced since.
+// Channel.UpdateWithKeys uses the same implementation. Plugin login takes
+// the same locks in UpdateTaskPluginChannelLocked.
 // update receives the stored channel and may change its Key, Status,
 // OtherInfo and ChannelInfo; the changed ones are written together. The
 // stored channel afterwards is returned, a new key is published to this
 // node's channel cache, and a new status to the channel's abilities.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
+	return updateChannelLocked(channelID, update, nil)
+}
+
+func updateChannelLocked(channelID int, update func(*Channel) error, edit *Channel) (*Channel, error) {
 	var channel Channel
 	var keyChanged, infoChanged, statusChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
 	changes := func() (map[string]any, error) {
+		if update == nil {
+			return nil, nil
+		}
 		key, status, otherInfo := channel.Key, channel.Status, channel.OtherInfo
 		info, err := common.Marshal(channel.ChannelInfo)
 		if err != nil {
@@ -92,14 +97,19 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		if err != nil {
 			return nil, err
 		}
-		if len(updates) > 0 {
+		if len(updates) > 0 || edit != nil {
 			err = DB.Transaction(func(tx *gorm.DB) error {
-				result := tx.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
-				if result.Error != nil {
-					return result.Error
+				if len(updates) > 0 {
+					result := tx.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
+					if result.Error != nil {
+						return result.Error
+					}
+					if result.RowsAffected != 1 {
+						return ErrChannelKeyChanged
+					}
 				}
-				if result.RowsAffected != 1 {
-					return ErrChannelKeyChanged
+				if edit != nil {
+					return edit.updateRouting(tx, &channel)
 				}
 				if statusChanged {
 					return updateAbilityStatus(tx, channelID, channel.Status == common.ChannelStatusEnabled)
@@ -117,12 +127,17 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 				return err
 			}
 			updates, err := changes()
-			if err != nil || len(updates) == 0 {
+			if err != nil || (len(updates) == 0 && edit == nil) {
 				return err
 			}
 			written = true
-			if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
-				return err
+			if len(updates) > 0 {
+				if err := tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error; err != nil {
+					return err
+				}
+			}
+			if edit != nil {
+				return edit.updateRouting(tx, &channel)
 			}
 			if statusChanged {
 				return updateAbilityStatus(tx, channelID, channel.Status == common.ChannelStatusEnabled)
@@ -136,7 +151,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 	if written {
 		defer BumpSyncTopic(SyncTopicChannels)
 	}
-	if keyChanged || infoChanged || statusChanged {
+	if edit != nil && keyChanged {
+		// A routing edit can change the endpoint together with the key.
+		// Retire the old route until the complete generation is loaded.
+		evictDeletedChannels([]int{channelID})
+	} else if keyChanged || infoChanged || statusChanged {
 		cacheUpdateChannelStatusInMemory(channelID, channel.Status, &channel)
 	}
 	return &channel, nil

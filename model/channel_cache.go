@@ -494,8 +494,8 @@ func (channel *Channel) RecheckPollingCredentials() error {
 	return nil
 }
 
-// TaskPollingKey preserves the submitting identity for Gemini, Vertex AI
-// and New API. A revoked key must never fall back to another account.
+// TaskPollingKey preserves the submitting identity across key rotation.
+// A revoked key must never fall back to another account.
 func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
 	if channel.Status != common.ChannelStatusEnabled {
 		return "", ErrPollingChannelDisabled
@@ -506,6 +506,32 @@ func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
 		if err := channel.RecheckPollingCredentials(); err != nil {
 			return "", err
 		}
+	}
+	if original := task.PrivateData.SubmissionChannelType; original != 0 && original != channel.Type {
+		return "", ErrPollingKeyRevoked
+	}
+	if ref := task.PrivateData.StaticKeyRef; ref != "" {
+		if channel.Type != constant.ChannelTypeTaskPlugin {
+			return "", ErrPollingKeyRevoked
+		}
+		keys := []string{channel.Key}
+		if channel.ChannelInfo.IsMultiKey {
+			keys = channel.GetKeys()
+		}
+		var matched string
+		for index, key := range keys {
+			if subtle.ConstantTimeCompare([]byte(staticTaskKeyRef(key)), []byte(ref)) != 1 {
+				continue
+			}
+			if matched != "" || !channel.keyEnabled(index) {
+				return "", ErrPollingKeyRevoked
+			}
+			matched = key
+		}
+		if matched == "" {
+			return "", ErrPollingKeyRevoked
+		}
+		return matched, nil
 	}
 	pinned := task.PrivateData.Key
 	if pinned == "" {
@@ -540,6 +566,11 @@ func (channel *Channel) TaskPollingKey(task *Task) (string, error) {
 				}
 				return channel.Key, nil
 			}
+			return "", ErrPollingKeyRevoked
+		}
+		// A legacy static plugin task with several possible submitters has
+		// no trustworthy fallback. Keep it out of the upstream failure budget.
+		if channel.Type == constant.ChannelTypeTaskPlugin && (channel.ChannelInfo.IsMultiKey || strings.ContainsAny(channel.Key, "\r\n")) {
 			return "", ErrPollingKeyRevoked
 		}
 		return channel.Key, nil

@@ -40,6 +40,8 @@ import { useAuthStore } from '@/stores/auth-store'
 import { CHANNEL_STATUS } from '../../constants'
 import {
   channelsQueryKeys,
+  channelFieldWriter,
+  handleDisableChannel,
   handleTestChannel,
   handleUpdateChannelField,
 } from '../../lib'
@@ -2891,17 +2893,106 @@ test.each([
       }
     } else if (scope === 'same session') {
       mount()
-      await edit(10, 14)
+      await edit(12, 14)
     }
 
+    const listKey = channelsQueryKeys.list({})
+    client.setQueryData(listKey, {
+      success: true,
+      data: { items: [makeChannel({ id: 17, weight: 30 })] },
+    })
     const before = [...requests]
     await act(async () => {
       release()
       await first
     })
     expect(before).toEqual([11])
+    expect(client.getQueryData(listKey)).toMatchObject({
+      data: { items: [{ weight: scope === 'same session' ? 14 : 30 }] },
+    })
     expect(requests).toEqual(scope === 'same session' ? [11, 12, 14] : [11])
     client.clear()
     useAuthStore.getState().auth.reset()
   }
 )
+
+test.each(['refresh', 'failed save'])(
+  'unmodified weight follows %s without writing on blur',
+  async (change) => {
+    const user = userEvent.setup()
+    const client = new QueryClient()
+    let fail!: () => void
+    const response = new Promise<void>((resolve) => {
+      fail = resolve
+    })
+    const put = vi.spyOn(api, 'put').mockImplementation(async () => {
+      await response
+      return { data: { success: false, message: 'failed' } }
+    })
+    const cell = (weight: number) => (
+      <QueryClientProvider client={client}>
+        <WeightCell channel={makeChannel({ id: 17, weight })} />
+      </QueryClientProvider>
+    )
+    const view = render(cell(10))
+    if (change === 'failed save') {
+      await user.click(screen.getByRole('button', { name: 'Increment Weight' }))
+      await user.tab()
+    }
+    await user.click(
+      screen.getByRole('button', {
+        name: change === 'refresh' ? 'Weight 10' : 'Weight 11',
+      })
+    )
+    if (change === 'refresh') view.rerender(cell(20))
+    await act(async () => {
+      fail()
+      await response
+    })
+    expect(screen.getByRole('textbox', { name: 'Weight' })).toHaveValue(
+      change === 'refresh' ? '20' : '10'
+    )
+    await user.tab()
+    expect(put).toHaveBeenCalledTimes(change === 'refresh' ? 0 : 1)
+    client.clear()
+  }
+)
+
+test('failed channel disable does not announce success or invoke the success callback', async () => {
+  vi.spyOn(api, 'post').mockRejectedValue({
+    response: {
+      status: 503,
+      data: { success: false, message: 'Failed to update channel' },
+    },
+  })
+  const success = vi.spyOn(toast, 'success')
+  const error = vi.spyOn(toast, 'error')
+  const complete = vi.fn()
+  await handleDisableChannel(3, undefined, complete)
+  expect(success).not.toHaveBeenCalled()
+  expect(complete).not.toHaveBeenCalled()
+  expect(error).toHaveBeenCalledOnce()
+})
+
+test('duplicate weight submissions across editors share one result and preserve an explicit undo', async () => {
+  const client = new QueryClient()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const submit = async (value: number) => {
+    const write = channelFieldWriter(client, 3, 'weight')
+    return write(value, async () => {
+      sent.push(value)
+      await gate
+      return true
+    })
+  }
+  const sent: number[] = []
+  const responses = [submit(11), submit(11), submit(12), submit(11)]
+  expect(sent).toEqual([11])
+  release()
+  expect(await Promise.all(responses)).toEqual([true, true, true, true])
+  expect(sent).toEqual([11, 12, 11])
+  client.clear()
+})

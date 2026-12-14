@@ -62,7 +62,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getChannels, searchChannels, getGroups } from '../api'
+import { getChannels, searchChannels } from '../api'
 import {
   DEFAULT_PAGE_SIZE,
   CHANNEL_STATUS,
@@ -72,6 +72,7 @@ import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
 import {
   channelsQueryKeys,
+  channelGroupOptions,
   channelSnapshotMeta,
   getChannelGroupFilterOptionLabel,
   getChannelTableRowId,
@@ -258,11 +259,8 @@ export function ChannelsTable() {
   }
 
   // Fetch groups for filter
-  const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    meta: { redirectOnServerError: false },
-    queryFn: async () => requireServerSuccess(await getGroups()),
-  })
+  const groupsQuery = useQuery(channelGroupOptions)
+  const groupsData = groupsQuery.data
 
   const groupOptions = useMemo(
     () =>
@@ -715,7 +713,10 @@ export function ChannelsTable() {
                 <Button
                   variant='ghost'
                   size='icon'
-                  onClick={() => void refetch()}
+                  onClick={() => {
+                    if (groupsQuery.isError) void groupsQuery.refetch()
+                    void refetch()
+                  }}
                   aria-label={t('Refresh')}
                   aria-busy={isFetching}
                   className='text-muted-foreground hover:text-foreground size-8'

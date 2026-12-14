@@ -2124,13 +2124,25 @@ func TestVolcAssetDeleteRequiresUpstreamConfirmation(t *testing.T) {
 		status int
 		body   string
 	}
-	var pending atomic.Pointer[reply]
+	type attempt struct {
+		reply
+		id string
+	}
+	var pending atomic.Pointer[attempt]
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := pending.Swap(nil)
 		if response == nil {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
+		var request struct {
+			ID string `json:"Id"`
+		}
+		if !assert.NoError(t, common.DecodeJson(r.Body, &request)) || !assert.NotEmpty(t, request.ID) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		assert.Equal(t, response.id, request.ID, "deletion must target the authorized resource")
 		w.WriteHeader(response.status)
 		_, _ = io.WriteString(w, strings.ReplaceAll(response.body, "$action", r.URL.Query().Get("Action")))
 	}))
@@ -2170,8 +2182,8 @@ func TestVolcAssetDeleteRequiresUpstreamConfirmation(t *testing.T) {
 					_, err = model.CreateVolcAssetBinding(&model.VolcAssetBinding{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: id + "-child", ParentGroupId: id, ChannelId: 999, UserId: 1, TokenId: 22, Status: "Active"})
 					require.NoError(t, err)
 				}
-				pending.Store(&tc.response)
-				_, upErr := ProxyVolcAssetArkAction(newVolcAssetGinContext(1, 22, "default", "default"), VolcAssetProxyRequest{Action: action, Version: VolcAssetAPIVersion, Body: map[string]any{"Id": id}})
+				pending.Store(&attempt{tc.response, id})
+				_, upErr := ProxyVolcAssetArkAction(newVolcAssetGinContext(1, 22, "default", "default"), VolcAssetProxyRequest{Action: action, Version: VolcAssetAPIVersion, Body: map[string]any{"Id": " " + id + " "}})
 				require.Nil(t, pending.Load(), "expected an upstream delete attempt")
 				if tc.deleted && tc.response.status == 200 {
 					require.Nil(t, upErr)

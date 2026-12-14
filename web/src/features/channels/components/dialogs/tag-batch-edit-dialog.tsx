@@ -31,15 +31,13 @@ import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { editTagChannels } from '../../api'
 import {
-  getTagModels,
-  editTagChannels,
-  getAllModels,
-  getGroups,
-} from '../../api'
-import { invalidateChannelQueries } from '../../lib'
+  channelGroupOptions,
+  channelTagModelOptions,
+  invalidateChannelQueries,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 import { ModelMappingEditor } from '../model-mapping-editor'
@@ -67,8 +65,8 @@ export function TagBatchEditDialog({
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    ...channelGroupOptions,
+    enabled: open,
   })
 
   // Transform groups to multi-select options
@@ -94,16 +92,12 @@ export function TagBatchEditDialog({
     setIsLoading(true)
     try {
       // Fetch current tag models
-      const tagModelsResponse = await getTagModels(currentTag)
-      requireServerSuccess(tagModelsResponse)
+      const tagModelsResponse = await queryClient.fetchQuery({
+        ...channelTagModelOptions(currentTag),
+        staleTime: 0,
+      })
       if (tagModelsResponse.success && tagModelsResponse.data) {
         setModels(tagModelsResponse.data)
-      }
-
-      // Fetch all available models (for future use if needed)
-      const allModelsResponse = requireServerSuccess(await getAllModels())
-      if (allModelsResponse.success && allModelsResponse.data) {
-        // Available models could be used for autocomplete in the future
       }
 
       // Initialize new tag with current tag name

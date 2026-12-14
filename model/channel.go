@@ -672,52 +672,72 @@ func (channel *Channel) Insert() error {
 	return err
 }
 
-// Update writes an edited channel, all but its key: a key changes only through
-// UpdateChannelLocked, so an edit never writes back a key a refresh replaced
-// after the edit read it.
-func (channel *Channel) Update() error {
-	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
-	if channel.ChannelInfo.IsMultiKey {
-		var keyStr string
-		if existing, err := GetChannelById(channel.Id, true); err == nil {
-			keyStr = existing.Key
-		}
-		// Parse the key list (supports newline separation or JSON array)
-		keys := []string{}
-		if keyStr != "" {
-			trimmed := strings.TrimSpace(keyStr)
-			if strings.HasPrefix(trimmed, "[") {
-				var arr []json.RawMessage
-				if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
-					keys = make([]string, len(arr))
-					for i, v := range arr {
-						keys[i] = string(v)
-					}
-				}
-			}
-			if len(keys) == 0 { // fallback to newline split
-				keys = strings.Split(strings.Trim(keyStr, "\n"), "\n")
-			}
-		}
-		channel.ChannelInfo.MultiKeySize = len(keys)
-		// Clean up status data that exceeds the new key count to prevent index out of range
-		if channel.ChannelInfo.MultiKeyStatusList != nil {
-			for idx := range channel.ChannelInfo.MultiKeyStatusList {
-				if idx >= channel.ChannelInfo.MultiKeySize {
-					delete(channel.ChannelInfo.MultiKeyStatusList, idx)
-				}
-			}
+// ReplaceKeys carries the status of retained credentials across append,
+// removal and reordering. The caller holds the channel's credential lock.
+func (channel *Channel) ReplaceKeys(next string) {
+	previous := channel.GetKeys()
+	channel.Key, channel.Keys = next, nil
+	info := &channel.ChannelInfo
+	if !info.IsMultiKey {
+		return
+	}
+	disabled := make(map[string]int, len(info.MultiKeyStatusList))
+	for i, key := range previous {
+		if !channel.keyEnabled(i) {
+			disabled[strings.TrimSpace(key)] = i
 		}
 	}
-	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	keys := channel.GetKeys()
+	status := make(map[int]int)
+	reason := make(map[int]string)
+	since := make(map[int]int64)
+	for i, key := range keys {
+		old, ok := disabled[strings.TrimSpace(key)]
+		if !ok {
+			continue
+		}
+		status[i] = info.MultiKeyStatusList[old]
+		if v, ok := info.MultiKeyDisabledReason[old]; ok {
+			reason[i] = v
+		}
+		if v, ok := info.MultiKeyDisabledTime[old]; ok {
+			since[i] = v
+		}
+	}
+	info.MultiKeyStatusList, info.MultiKeyDisabledReason, info.MultiKeyDisabledTime = status, reason, since
+	info.MultiKeySize = len(keys)
+	if info.MultiKeyPollingIndex >= len(keys) {
+		info.MultiKeyPollingIndex = 0
+	}
+}
+
+// Update edits routing fields without writing back a stale key, key state or status.
+func (channel *Channel) Update() error {
+	return channel.UpdateWithKeys(nil)
+}
+
+// UpdateWithKeys merges an explicit credential edit into the locked row. Its
+// callback must only use local data, just like UpdateChannelLocked.
+func (channel *Channel) UpdateWithKeys(edit func(*Channel) error) error {
+	stored, err := updateChannelLocked(channel.Id, edit, channel)
 	if err != nil {
 		return err
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	err = channel.UpdateAbilities(nil)
-	return err
+	*channel = *stored
+	InitChannelCache()
+	return nil
+}
+
+// Routing fields, credential changes and the derived abilities commit together.
+func (channel *Channel) updateRouting(tx *gorm.DB, stored *Channel) error {
+	if err := tx.Model(channel).Omit("key", "channel_info", "status", "other_info").Updates(channel).Error; err != nil {
+		return err
+	}
+	*stored = Channel{}
+	if err := tx.First(stored, "id = ?", channel.Id).Error; err != nil {
+		return err
+	}
+	return stored.UpdateAbilities(tx)
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -977,7 +997,13 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 	return false
 }
 
-func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
+func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) bool {
+	changed, _ := UpdateChannelStatusWithError(channelId, usingKey, status, reason)
+	return changed
+}
+
+// UpdateChannelStatusWithError distinguishes an idempotent request from a failed write.
+func UpdateChannelStatusWithError(channelId int, usingKey string, status int, reason string) (changed bool, err error) {
 	// Notify other nodes only after a whole-channel change commits.
 	// A partial key disable only needs immediate sync for scheduled hooks.
 	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
@@ -1005,26 +1031,27 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	defer pollingLock.Unlock()
 
 	isKnownMultiKey := false
-	if common.MemoryCacheEnabled {
-		channelCache, _ := CacheGetChannel(channelId)
-		if channelCache == nil {
-			return false
+	// Only automatic changes may short-circuit on a cached status. An
+	// administrator needs confirmation from the database even for a no-op.
+	if common.MemoryCacheEnabled && (usingKey != "" || status == common.ChannelStatusAutoDisabled) {
+		channelCache, cacheErr := CacheGetChannel(channelId)
+		if cacheErr != nil {
+			return false, cacheErr
 		}
 		isKnownMultiKey = channelCache.ChannelInfo.IsMultiKey
 		if !isKnownMultiKey {
 			// A request failure must not replace an admin's manual disable;
 			// otherwise automatic recovery could re-enable the channel later.
 			if status == common.ChannelStatusAutoDisabled && channelCache.Status == common.ChannelStatusManuallyDisabled {
-				return false
+				return false, nil
 			}
 			if channelCache.Status == status {
-				return false
+				return false, nil
 			}
 		}
 	}
 
 	var written bool
-	var err error
 	if !isKnownMultiKey {
 		// Single-key channels update status and other_info via optimistic CAS so
 		// concurrent balance_detail writes in other_info retry cleanly without
@@ -1143,10 +1170,16 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 	}
 
+	// A repeated manual request confirms the primary state. Repair a missed
+	// cache notification even when this transaction needed no write.
+	if !written && err == nil && common.MemoryCacheEnabled && usingKey == "" && status != common.ChannelStatusAutoDisabled {
+		cached, cacheErr := CacheGetChannel(channelId)
+		shouldRefreshCache = cacheErr != nil || cached.Status != status
+	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
 	}
-	return written
+	return written, err
 }
 
 // channelPluginHasHook reports a task plugin channel whose plugin exports

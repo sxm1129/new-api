@@ -403,6 +403,9 @@ classified AS (
         OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
         THEN 'identity_unknown'
       WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      -- An unconfirmed queued submission can have a terminal failure.
+      WHEN final_state IN ('funding_error', 'unconfirmed_submit_error') THEN final_state
+      WHEN final_state LIKE '%!_error' ESCAPE '!' THEN 'accounting_error'
       WHEN submit_state = 'pending' THEN 'submit_pending'
       WHEN submit_state = 'queued' THEN 'submit_queued'
       WHEN submit_state = 'funding_error' THEN 'submit_funding_error'
@@ -410,8 +413,7 @@ classified AS (
       WHEN submit_errors > 0 THEN 'accounting_error'
       WHEN final_state = 'pending' THEN 'final_pending'
       WHEN final_state = 'queued' THEN 'final_queued'
-      WHEN final_state IN ('retained', 'funding_error', 'unconfirmed_submit_error') THEN final_state
-      WHEN final_state LIKE '%_error' THEN 'accounting_error'
+      WHEN final_state = 'retained' THEN final_state
       WHEN submit_time IS NULL OR first_ts < submit_time - 60 OR submits <> 1 OR submitted IS NULL OR submitted < 0
         OR (submit_state IS NOT NULL AND (submit_state <> 'settled' OR confirmed IS NULL OR confirmed <> submitted))
         THEN 'missing_evidence'
@@ -444,6 +446,9 @@ task_resolved AS (
     v.platform, v.task_status, COALESCE(v.origin_model, v.log_model_name) AS client_model_name,
     COALESCE(v.upstream_model, v.log_upstream_model, v.origin_model, v.log_model_name) AS effective_upstream_model,
     v.billing_source, v.net_quota, v.consume_log_rows, v.refund_log_rows, v.facts_source,
+    CASE WHEN v.facts_source NOT IN ('outside_window', 'identity_unknown')
+              AND v.submit_state IN ('settled', 'queued', 'pending', 'funding_error', 'token_error')
+         THEN v.submit_state END AS submit_state,
     CASE WHEN v.facts_source = 'zero_delta' THEN v.task_tier
          WHEN v.facts_source IN ('supplement','reduction','historical_conflict') THEN v.log_tier END AS matched_tier,
     CASE WHEN v.facts_source = 'zero_delta' THEN v.task_facts
@@ -459,7 +464,7 @@ SELECT
   tr.platform,
   tr.client_model_name,
   tr.effective_upstream_model,
-  tr.facts_source, tr.matched_tier,
+  tr.facts_source, tr.submit_state, tr.matched_tier,
   tr.billing_source,
   COUNT(*) FILTER (WHERE tr.consume_log_rows > 0)                               AS total_tasks,
   COUNT(*) FILTER (WHERE tr.consume_log_rows > 0 AND tr.task_status = 'SUCCESS') AS succeeded_tasks,
@@ -472,6 +477,18 @@ SELECT
   SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'tokens', '')::numeric, 0) ELSE 0 END)        AS total_seedance_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND jsonb_typeof(tr.terminal_usage_facts->'input_tokens') = 'number'
+                AND tr.terminal_usage_facts->'input_tokens' >= '0'::jsonb
+           THEN (tr.terminal_usage_facts->>'input_tokens')::numeric END) AS total_input_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND jsonb_typeof(tr.terminal_usage_facts->'output_tokens') = 'number'
+                AND tr.terminal_usage_facts->'output_tokens' >= '0'::jsonb
+           THEN (tr.terminal_usage_facts->>'output_tokens')::numeric END) AS total_output_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND jsonb_typeof(tr.terminal_usage_facts->'video_tokens') = 'number'
+                AND tr.terminal_usage_facts->'video_tokens' >= '0'::jsonb
+           THEN (tr.terminal_usage_facts->>'video_tokens')::numeric END) AS total_video_tokens,
   SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'image_count', '')::numeric, 0)
@@ -490,7 +507,8 @@ SELECT
   ROUND((SUM(tr.net_quota) / p.quota_per_unit) * (1.0 - tr.channel_cost_multiplier), 6) AS est_gross_margin_usd_by_k,
   -- Exact finance-close supplier cost & margin (non-NULL once `provider_model_unit_cost` is populated)
   CASE
-    WHEN pmuc.provider_tag IS NOT NULL AND tr.facts_source IN ('zero_delta','supplement','reduction') THEN ROUND(
+    WHEN pmuc.provider_tag IS NOT NULL AND tr.facts_source IN ('zero_delta','supplement','reduction')
+      AND COUNT(*) FILTER (WHERE tr.terminal_usage_facts ?| ARRAY['input_tokens','output_tokens','video_tokens']) = 0 THEN ROUND(
       SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
                THEN COALESCE(NULLIF(tr.terminal_usage_facts->>'seconds', '')::numeric, 0) ELSE 0 END) * COALESCE(pmuc.video_usd_per_sec, 0)
@@ -511,7 +529,8 @@ SELECT
     ELSE NULL
   END AS exact_cost_usd,
   CASE
-    WHEN pmuc.provider_tag IS NOT NULL AND tr.facts_source IN ('zero_delta','supplement','reduction') THEN ROUND(
+    WHEN pmuc.provider_tag IS NOT NULL AND tr.facts_source IN ('zero_delta','supplement','reduction')
+      AND COUNT(*) FILTER (WHERE tr.terminal_usage_facts ?| ARRAY['input_tokens','output_tokens','video_tokens']) = 0 THEN ROUND(
       (SUM(tr.net_quota) / p.quota_per_unit) - (
         SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
@@ -546,7 +565,7 @@ GROUP BY
   tr.platform,
   tr.client_model_name,
   tr.effective_upstream_model,
-  tr.facts_source, tr.matched_tier,
+  tr.facts_source, tr.submit_state, tr.matched_tier,
   tr.billing_source,
   p.quota_per_unit,
   p.fx_usd_cny,
@@ -1088,6 +1107,9 @@ classified AS (
         OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
         THEN 'identity_unknown'
       WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
+      -- An unconfirmed queued submission can have a terminal failure.
+      WHEN final_state IN ('funding_error', 'unconfirmed_submit_error') THEN final_state
+      WHEN final_state LIKE '%!_error' ESCAPE '!' THEN 'accounting_error'
       WHEN submit_state = 'pending' THEN 'submit_pending'
       WHEN submit_state = 'queued' THEN 'submit_queued'
       WHEN submit_state = 'funding_error' THEN 'submit_funding_error'
@@ -1095,8 +1117,7 @@ classified AS (
       WHEN submit_errors > 0 THEN 'accounting_error'
       WHEN final_state = 'pending' THEN 'final_pending'
       WHEN final_state = 'queued' THEN 'final_queued'
-      WHEN final_state IN ('retained', 'funding_error', 'unconfirmed_submit_error') THEN final_state
-      WHEN final_state LIKE '%_error' THEN 'accounting_error'
+      WHEN final_state = 'retained' THEN final_state
       WHEN submit_time IS NULL OR first_ts < submit_time - 60 OR submits <> 1 OR submitted IS NULL OR submitted < 0
         OR (submit_state IS NOT NULL AND (submit_state <> 'settled' OR confirmed IS NULL OR confirmed <> submitted))
         THEN 'missing_evidence'
@@ -1127,6 +1148,9 @@ task_resolved AS (
     v.platform, v.task_status, COALESCE(v.origin_model, v.log_model_name) AS client_model_name,
     COALESCE(v.upstream_model, v.log_upstream_model, v.origin_model, v.log_model_name) AS effective_upstream_model,
     v.billing_source, v.net_quota, v.consume_log_rows, v.refund_log_rows, v.facts_source,
+    CASE WHEN v.facts_source NOT IN ('outside_window', 'identity_unknown')
+              AND v.submit_state IN ('settled', 'queued', 'pending', 'funding_error', 'token_error')
+         THEN v.submit_state END AS submit_state,
     CASE WHEN v.facts_source = 'zero_delta' THEN v.task_tier
          WHEN v.facts_source IN ('supplement','reduction','historical_conflict') THEN v.log_tier END AS matched_tier,
     CASE WHEN v.facts_source = 'zero_delta' THEN v.task_facts
@@ -1137,7 +1161,7 @@ task_resolved AS (
 SELECT
   tr.channel_id,
   tr.effective_upstream_model,
-  tr.billing_source, tr.facts_source, tr.matched_tier,
+  tr.billing_source, tr.facts_source, tr.submit_state, tr.matched_tier,
   SUM(CASE WHEN tr.consume_log_rows > 0 THEN 1 ELSE 0 END) AS total_tasks,
   SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
@@ -1147,6 +1171,18 @@ SELECT
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.tokens')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.tokens')), NULL), '') AS DECIMAL(18,4)), 0)
            ELSE 0 END) AS total_seedance_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.input_tokens')) IN ('INTEGER','DOUBLE')
+                AND JSON_EXTRACT(tr.terminal_usage_facts, '$.input_tokens') >= 0
+           THEN CAST(JSON_EXTRACT(tr.terminal_usage_facts, '$.input_tokens') AS DECIMAL(24,4)) END) AS total_input_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.output_tokens')) IN ('INTEGER','DOUBLE')
+                AND JSON_EXTRACT(tr.terminal_usage_facts, '$.output_tokens') >= 0
+           THEN CAST(JSON_EXTRACT(tr.terminal_usage_facts, '$.output_tokens') AS DECIMAL(24,4)) END) AS total_output_tokens,
+  SUM(CASE WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
+                AND JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.video_tokens')) IN ('INTEGER','DOUBLE')
+                AND JSON_EXTRACT(tr.terminal_usage_facts, '$.video_tokens') >= 0
+           THEN CAST(JSON_EXTRACT(tr.terminal_usage_facts, '$.video_tokens') AS DECIMAL(24,4)) END) AS total_video_tokens,
   SUM(CASE WHEN tr.terminal_usage_facts IS NULL THEN NULL
            WHEN tr.consume_log_rows > 0 AND (tr.task_status <> 'FAILURE' OR tr.net_quota > 0)
            THEN COALESCE(CAST(NULLIF(IF(JSON_TYPE(JSON_EXTRACT(tr.terminal_usage_facts, '$.image_count')) <> 'NULL', JSON_UNQUOTE(JSON_EXTRACT(tr.terminal_usage_facts, '$.image_count')), NULL), '') AS DECIMAL(12,4)), 0)
@@ -1162,7 +1198,7 @@ SELECT
   ROUND((SUM(tr.net_quota) / p.quota_per_unit) * p.fx_usd_cny, 4) AS net_revenue_cny
 FROM task_resolved tr
 CROSS JOIN params p
-GROUP BY tr.channel_id, tr.billing_source, tr.facts_source, tr.matched_tier, tr.effective_upstream_model, p.quota_per_unit, p.fx_usd_cny
+GROUP BY tr.channel_id, tr.billing_source, tr.facts_source, tr.submit_state, tr.matched_tier, tr.effective_upstream_model, p.quota_per_unit, p.fx_usd_cny
 ORDER BY net_revenue_usd DESC;
 
 -- MySQL 8.0+ Section 3: Anomaly & Variance Buckets (all 7 buckets, full-lifecycle Buckets 6 & 7)

@@ -1302,7 +1302,8 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
+	// The original snapshot is for validation only. Apply edits to the
+	// current keys and status under the channel lock below.
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1329,25 +1330,17 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
-	channel.ChannelInfo = originChannel.ChannelInfo
-
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
 
-	// If the request explicitly specifies a new MultiKeyMode, apply it on top of the original info.
-	if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
-		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
-	}
-
 	// nextKey is the key the edit sets on a stored key: a submitted key replaces
 	// it, and an empty one keeps it.
 	nextKey := func(stored string) (string, error) { return channel.Key, nil }
 	// 处理多key模式下的密钥追加/覆盖逻辑
-	if channel.KeyMode != nil && *channel.KeyMode == "append" && channel.ChannelInfo.IsMultiKey {
+	if channel.KeyMode != nil && *channel.KeyMode == "append" && originChannel.ChannelInfo.IsMultiKey {
 		// 追加模式：将新密钥添加到现有密钥列表
 		nextKey = func(stored string) (string, error) {
 			if stored == "" {
@@ -1360,7 +1353,7 @@ func UpdateChannel(c *gin.Context) {
 			if strings.HasPrefix(strings.TrimSpace(stored), "[") {
 				// JSON数组格式
 				var arr []json.RawMessage
-				if err := json.Unmarshal([]byte(strings.TrimSpace(stored)), &arr); err == nil {
+				if err := common.UnmarshalJsonStr(strings.TrimSpace(stored), &arr); err == nil {
 					existingKeys = make([]string, len(arr))
 					for i, v := range arr {
 						existingKeys[i] = string(v)
@@ -1470,36 +1463,47 @@ func UpdateChannel(c *gin.Context) {
 	}
 	// A new key is made from the key stored when the channel's key lock is
 	// held, the lock a credential refresh also takes to write its result.
-	var keyBefore, keyAfter string
-	if keyChanged {
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
-			next, err := nextKey(stored.Key)
-			if err != nil {
-				return err
-			}
-			if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
-				return err
-			}
-			keyBefore, stored.Key = stored.Key, next
-			return nil
-		})
-		if err != nil {
-			common.ApiError(c, err)
-			return
+	var keyBefore string
+	var shouldCloseWebSocket bool
+	err = channel.UpdateWithKeys(func(stored *model.Channel) error {
+		if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" && stored.ChannelInfo.IsMultiKey {
+			stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
 		}
-		keyAfter = stored.Key
-	}
-	err = channel.Update()
+		if !keyChanged {
+			return nil
+		}
+		next, err := nextKey(stored.Key)
+		if err != nil {
+			return err
+		}
+		if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
+			return err
+		}
+		keyBefore = stored.Key
+		stored.ReplaceKeys(next)
+		shouldCloseWebSocket = disableMultiKeyChannelIfUnavailable(stored)
+		if stored.ChannelInfo.IsMultiKey && !shouldCloseWebSocket {
+			restoreMultiKeyChannelIfAvailable(stored)
+		}
+		return nil
+	})
 	if err != nil {
-		common.ApiError(c, err)
+		var message *common.Message
+		if errors.As(err, &message) {
+			common.ApiError(c, message)
+		} else {
+			common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Failed to update channel"))
+		}
 		return
 	}
-	model.InitChannelCache()
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}
 	if keyChanged {
-		service.RevokeRemovedChannelCredentials(originChannel, keyBefore, keyAfter)
+		service.RevokeRemovedChannelCredentials(originChannel, keyBefore, channel.Key)
+	}
+	if shouldCloseWebSocket {
+		closeActiveChannelWebSockets([]int{channel.Id})
 	}
 	// 记录变更的字段名（语言无关的字段标识），密钥仅记录"已更换"绝不记录内容。
 	changedFields := make([]string, 0)
@@ -1548,7 +1552,18 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	changed, err := model.UpdateChannelStatusWithError(id, "", req.Status, "manual operation")
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			status = http.StatusNotFound
+		}
+		common.ApiErrorStatus(c, status, common.NewMessage("Failed to update channel"))
+		recordManageAudit(c, "channel.status_update", map[string]any{
+			"id": id, "status": req.Status, "changed": false, "success": false,
+		})
+		return
+	}
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
