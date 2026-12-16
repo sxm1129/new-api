@@ -1422,6 +1422,30 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	return returnValue, nil
 }
 
+// MarkSubscriptionPreConsumeRefunded closes the pre-consume record without
+// changing the subscription balance. The caller has already released the
+// settled amount. A full subscription must not block that close.
+func MarkSubscriptionPreConsumeRefunded(requestId string) error {
+	if strings.TrimSpace(requestId) == "" {
+		return nil
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var record SubscriptionPreConsumeRecord
+		err := lockForUpdate(tx).Where("request_id = ?", requestId).First(&record).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if record.Status == "refunded" {
+			return nil
+		}
+		record.Status = "refunded"
+		return tx.Save(&record).Error
+	})
+}
+
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
 func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {

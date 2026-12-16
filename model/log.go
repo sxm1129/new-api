@@ -352,6 +352,15 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 }
 
+// DeleteConsumeLogsByRequestID removes the consume log written for a settlement
+// that was rolled back because the client never received the terminal frame.
+func DeleteConsumeLogsByRequestID(userID int, requestID string) error {
+	if LOG_DB == nil || userID <= 0 || requestID == "" {
+		return nil
+	}
+	return LOG_DB.Where("user_id = ? AND request_id = ? AND type = ?", userID, requestID, LogTypeConsume).Delete(&Log{}).Error
+}
+
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) error {
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.

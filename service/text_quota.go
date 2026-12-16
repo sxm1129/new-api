@@ -80,6 +80,47 @@ func (s *textQuotaSummary) hasBillableUsage() bool {
 		!s.ToolCallSurchargeQuota.IsZero()
 }
 
+// hasNonToolBillableUsage is the token and cache part of a charge.
+// A synthetic search fee is not enough to call an undelivered failure billable.
+func (s *textQuotaSummary) hasNonToolBillableUsage() bool {
+	return s.TotalTokens > 0 ||
+		(s.IsClaudeUsageSemantic && (s.CacheTokens > 0 || s.CacheCreationTokens > 0 ||
+			s.CacheCreationTokens5m > 0 || s.CacheCreationTokens1h > 0))
+}
+
+// dropInferredSearchPreview removes the one web search that chat search-preview
+// models add when the request itself did not report a search call.
+func (s *textQuotaSummary) dropInferredSearchPreview(relayInfo *relaycommon.RelayInfo) {
+	if relayInfo == nil || s == nil {
+		return
+	}
+	if relayInfo.RelayMode == relayconstant.RelayModeResponses || !strings.HasSuffix(s.ModelName, "search-preview") {
+		return
+	}
+	if relayInfo.ResponsesUsageInfo != nil {
+		if tool := relayInfo.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview]; tool != nil && tool.CallCount > 0 {
+			return
+		}
+	}
+	kept := make([]ToolSurchargeItem, 0, len(s.ToolSurchargeItems))
+	for _, item := range s.ToolSurchargeItems {
+		if item.Name == dto.BuildInToolWebSearchPreview {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	s.ToolSurchargeItems = kept
+	var surcharge decimal.Decimal
+	for _, item := range kept {
+		surcharge = surcharge.Add(decimal.NewFromFloat(item.Price).
+			Mul(decimal.NewFromInt(int64(item.Count))).
+			Div(decimal.NewFromInt(1000)).
+			Mul(decimal.NewFromFloat(s.GroupRatio)).
+			Mul(decimal.NewFromFloat(common.QuotaPerUnit)))
+	}
+	s.ToolCallSurchargeQuota = surcharge
+}
+
 func cacheWriteTokensTotal(summary textQuotaSummary) int {
 	if summary.CacheCreationTokens5m > 0 || summary.CacheCreationTokens1h > 0 {
 		splitCacheWriteTokens := summary.CacheCreationTokens5m + summary.CacheCreationTokens1h
@@ -415,6 +456,22 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
+	// fixed() ignores token counts. A failed stream that never reached the
+	// client keeps the zero quota and refunds the pre-consume. A terminal
+	// failure the client already received, including fixed() with no tokens,
+	// still settles once. A successful zero-usage request also pays the
+	// request price. A cutoff before any frame is not HasSendResponse.
+	// The inferred search-preview fee is not usage the client received.
+	undeliveredFailure := relayInfo.StreamStatus != nil &&
+		relayInfo.StreamStatus.ResponseFailed() &&
+		!relayInfo.HasSendResponse()
+	if undeliveredFailure && !summary.hasNonToolBillableUsage() {
+		summary.dropInferredSearchPreview(relayInfo)
+		if !summary.hasBillableUsage() {
+			summary.Quota = 0
+		}
+	}
+	failedWithoutDelivery := undeliveredFailure && !summary.hasBillableUsage()
 
 	var tieredResult *billingexpr.TieredResult
 	var tieredTokens billingexpr.TokenParams
@@ -423,10 +480,10 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	// Providers normally estimate missing usage before settlement. Preserve the
 	// same prompt estimate when a fixed-price expression reaches us without it;
 	// its conditions must still run and may select a token-priced fallback.
-	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
+	if !failedWithoutDelivery && billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
-	if billingUsage != nil {
+	if !failedWithoutDelivery && billingUsage != nil {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
@@ -461,17 +518,19 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
-	if !summary.hasBillableUsage() {
+	recordUsage := summary.hasBillableUsage()
+	if !recordUsage {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	postedQuota := postedSettleQuota(ctx, relayInfo, summary.Quota)
+	counted := recordUsage || postedQuota > 0
+	if counted {
+		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, postedQuota)
+		model.UpdateChannelUsedQuota(relayInfo.ChannelId, postedQuota)
 	}
+	rememberPostedUsage(relayInfo, ctx, postedQuota, counted)
 
 	logModel := summary.ModelName
 	if strings.HasPrefix(logModel, "gpt-4-gizmo") {
@@ -554,7 +613,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		CompletionTokens: summary.CompletionTokens,
 		ModelName:        logModel,
 		TokenName:        summary.TokenName,
-		Quota:            summary.Quota,
+		Quota:            postedQuota,
 		Content:          extraContent,
 		TokenId:          relayInfo.TokenId,
 		UseTimeSeconds:   int(summary.UseTimeSeconds),

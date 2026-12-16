@@ -38,6 +38,12 @@ type BillingSession struct {
 	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
 	settled          bool   // Settle 全部完成（资金 + 令牌）
 	refunded         bool   // Refund 已调用
+	reversed         bool   // 已结算后的终帧没有送达，额度已回滚
+	settledActual    int    // Settle 入账的最终额度
+	settledDelta     int    // Settle 相对预扣的差额
+	postedUsage      int    // 记入 used_quota 的额度
+	usageCounted     bool   // 这次结算增加了请求次数
+	requestID        string // 消费日志的请求号，回滚时删掉对应记录
 	lang             string // 请求声明的语言，为空表示未声明
 	mu               sync.Mutex
 }
@@ -52,6 +58,8 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		return nil
 	}
 	delta := actualQuota - s.preConsumedQuota
+	s.settledActual = actualQuota
+	s.settledDelta = delta
 	if delta == 0 {
 		s.settled = true
 		return nil
@@ -79,6 +87,119 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	}
 	s.settled = true
 	return tokenErr
+}
+
+func rememberPostedUsage(info *relaycommon.RelayInfo, c *gin.Context, posted int, counted bool) {
+	if info == nil {
+		return
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok {
+		return
+	}
+	session.RememberPostedUsage(c, posted, counted)
+}
+
+// RememberPostedUsage records the used-quota and request-count update that
+// followed Settle, so a later reversal can undo the same counters and log.
+func (s *BillingSession) RememberPostedUsage(c *gin.Context, posted int, counted bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if counted {
+		s.postedUsage = posted
+		s.usageCounted = true
+	}
+	// A zero-usage settlement still writes a consume log. Keep the request id
+	// so a later terminal-write failure can delete that log.
+	if c != nil && s.requestID == "" {
+		s.requestID = c.GetString(common.RequestIdKey)
+	}
+}
+
+// ReverseSettlement returns a completed settlement to the wallet or
+// subscription, the token, and the usage counters. Refund refuses a settled
+// session; this is the path for a terminal frame that was charged and then
+// failed to reach the client. It is idempotent and runs before the websocket
+// admits the next request.
+func (s *BillingSession) ReverseSettlement() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if !s.settled || s.reversed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.reversed = true
+	actual := s.settledActual
+	delta := s.settledDelta
+	posted := s.postedUsage
+	counted := s.usageCounted
+	requestID := s.requestID
+	tokenConsumed := s.tokenConsumed
+	playground := s.relayInfo != nil && s.relayInfo.IsPlayground
+	userID := 0
+	channelID := 0
+	tokenID := 0
+	tokenKey := ""
+	if s.relayInfo != nil {
+		userID = s.relayInfo.UserId
+		channelID = s.relayInfo.GetChannelID()
+		tokenID = s.relayInfo.TokenId
+		tokenKey = s.relayInfo.TokenKey
+		s.relayInfo.SubscriptionPostDelta -= int64(delta)
+	}
+	funding := s.funding
+	writes := s.writes
+	s.mu.Unlock()
+
+	switch source := funding.(type) {
+	case *WalletFunding:
+		if actual != 0 && userID > 0 {
+			if err := writes.ApplyUserQuotaDelta(userID, actual); err != nil {
+				return err
+			}
+		}
+	case *SubscriptionFunding:
+		// Release only the amount this request still holds. Replaying a
+		// negative settle delta would try to take quota back, and a full
+		// subscription would abort before the pre-consume record is closed.
+		if actual > 0 {
+			if err := model.PostConsumeUserSubscriptionDelta(source.subscriptionId, -int64(actual)); err != nil {
+				return err
+			}
+		}
+		if err := model.MarkSubscriptionPreConsumeRefunded(source.requestId); err != nil {
+			return err
+		}
+	}
+	if !playground && tokenID > 0 && tokenConsumed+delta != 0 {
+		if err := writes.ApplyTokenQuotaDelta(tokenID, tokenKey, tokenConsumed+delta); err != nil {
+			return err
+		}
+	}
+	if userID > 0 && posted != 0 {
+		if err := model.UpdateUserUsedQuota(userID, -posted); err != nil {
+			return err
+		}
+	}
+	if userID > 0 && counted {
+		if err := model.AddUserRequestCount(userID, -1); err != nil {
+			return err
+		}
+	}
+	if channelID > 0 && posted != 0 {
+		if err := model.UpdateChannelUsedQuota(channelID, -posted); err != nil {
+			return err
+		}
+	}
+	if err := model.DeleteConsumeLogsByRequestID(userID, requestID); err != nil {
+		common.SysError(common.LogText("failed to delete the rolled-back consume log (userId=%d, requestId=%s): %s", userID, requestID, err.Error()))
+	}
+	return nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。

@@ -175,6 +175,37 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 }
 
+// realtimeTieredTokenParams prices realtime usage with the same rule as text:
+// audio stays inside p/c unless the expression prices ai/ao on its own.
+// A detail count larger than the aggregate is folded in first, so an
+// audio-only report with input_tokens == 0 is not settled as zero.
+func realtimeTieredTokenParams(usage *dto.RealtimeUsage, usedVars map[string]bool) billingexpr.TokenParams {
+	if usage == nil {
+		return billingexpr.TokenParams{}
+	}
+	fullIn := usage.InputTokens
+	if detail := usage.InputTokenDetails.TextTokens + usage.InputTokenDetails.AudioTokens; detail > fullIn {
+		fullIn = detail
+	}
+	fullOut := usage.OutputTokens
+	if detail := usage.OutputTokenDetails.TextTokens + usage.OutputTokenDetails.AudioTokens; detail > fullOut {
+		fullOut = detail
+	}
+	mapped := &dto.Usage{
+		PromptTokens:     fullIn,
+		CompletionTokens: fullOut,
+		PromptTokensDetails: dto.InputTokenDetails{
+			TextTokens:  usage.InputTokenDetails.TextTokens,
+			AudioTokens: usage.InputTokenDetails.AudioTokens,
+		},
+		CompletionTokenDetails: dto.OutputTokenDetails{
+			TextTokens:  usage.OutputTokenDetails.TextTokens,
+			AudioTokens: usage.OutputTokenDetails.AudioTokens,
+		},
+	}
+	return BuildTieredTokenParams(mapped, false, usedVars)
+}
+
 func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.BillingSnapshot, error) {
 	if relayInfo == nil {
 		return nil, nil

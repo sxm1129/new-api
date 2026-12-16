@@ -786,6 +786,67 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 	}
 }
 
+func TestArmRollbackSkipsFrameAlreadySent(t *testing.T) {
+	info := &relaycommon.RelayInfo{}
+	info.StartTime = time.Now().Add(-time.Second)
+	info.FirstResponseTime = time.Now()
+	require.True(t, info.HasSendResponse())
+	state := &responsesWSCallState{}
+	session := &responsesWSSession{}
+	session.armUndeliveredTerminalRollback(state, info)
+	assert.Nil(t, state.rollbackUndelivered)
+}
+
+func TestUndeliveredTerminalRollbackHoldsNextRequest(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	accepted := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		require.NoError(t, err)
+		accepted <- conn
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	serverConn := <-accepted
+	require.NoError(t, serverConn.Close())
+	require.NoError(t, client.Close())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	session := &responsesWSSession{ctx: ctx, cancel: cancel, client: serverConn}
+	state := &responsesWSCallState{
+		done:     make(chan struct{}),
+		terminal: &responsesWSMessage{kind: websocket.TextMessage, body: []byte(`{"type":"response.failed"}`)},
+	}
+	session.current = state
+	started := make(chan struct{})
+	release := make(chan struct{})
+	state.rollbackUndelivered = func() {
+		close(started)
+		<-release
+	}
+	finished := make(chan struct{})
+	go func() {
+		session.finishRequest(state, state.terminal)
+		close(finished)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed terminal write did not roll the settlement back")
+	}
+	other := &responsesWSCallState{done: make(chan struct{})}
+	assert.False(t, session.tryReserveCurrent(other), "the next request must wait until the rollback finishes")
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not finish after the rollback")
+	}
+	assert.True(t, session.tryReserveCurrent(other))
+}
+
 func TestResponsesWSRejectsStaleCredentialsAfterReloadFailure(t *testing.T) {
 	database := setupRelayChannelDB(t)
 	common.MemoryCacheEnabled = true

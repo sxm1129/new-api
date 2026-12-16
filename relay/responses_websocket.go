@@ -88,6 +88,9 @@ type responsesWSCallState struct {
 	controls chan responsesWSControl
 	done     chan struct{}
 	terminal *responsesWSMessage
+	// rollbackUndelivered reverses a settlement when the terminal frame, and
+	// no earlier frame, fails to reach the client.
+	rollbackUndelivered func()
 	// A nonzero closeCode ends the connection after this request.
 	closeCode   int
 	closeReason string
@@ -206,22 +209,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 				outgoing = &responsesWSMessage{kind: websocket.TextMessage, body: body}
 			}
 		}
-		s.clientWriteMu.Lock()
-		s.stateMu.Lock()
-		if outgoing != nil {
-			if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(outgoing.body))); err != nil {
-				state.closeCode = websocket.CloseInternalServerErr
-			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
-				state.closeCode = websocket.CloseInternalServerErr
-			}
-		}
-		if state.closeCode != 0 {
-			s.shutdown(state.closeCode, state.closeReason)
-		}
-		s.current = nil
-		close(state.done)
-		s.stateMu.Unlock()
-		s.clientWriteMu.Unlock()
+		s.finishRequest(state, outgoing)
 	}()
 	request := s.request.Clone(s.ctx)
 	request.Body = io.NopCloser(bytes.NewReader(message))
@@ -359,6 +347,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if apiErr = service.PrepareTieredBillingForSelectedGroup(c, info); apiErr != nil {
 					return apiErr
 				}
+				if apiErr = ReserveSelectedGroupCompletion(c, info); apiErr != nil {
+					return apiErr
+				}
 			}
 			info.RetryIndex = retry.GetRetry()
 			policy.BeginAttempt(channel, info.UsingGroup)
@@ -430,7 +421,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
 		if err := s.writeClient(websocket.TextMessage, message); err != nil {
 			s.shutdown(websocket.CloseInternalServerErr, "")
+			return
 		}
+		info.SetFirstResponseTime()
 	})
 	// terminalOf is the event that ends the response for the client: the
 	// reply check reads the rest of the text first, and a response it
@@ -485,7 +478,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -496,6 +488,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
 					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 						s.shutdown(websocket.CloseInternalServerErr, "")
+					} else {
+						info.SetFirstResponseTime()
 					}
 					continue
 				}
@@ -521,6 +515,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 							s.shutdown(websocket.CloseInternalServerErr, "")
+						} else {
+							info.SetFirstResponseTime()
 						}
 						// Only a control error in this stream resolves its pending control.
 						if controlError {
@@ -539,7 +535,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 						s.lastResponseID = responseID
+						// Release buffered frames before deciding the refund.
+						// A frame written here is already on the client.
 						state.terminal = terminalOf(incoming)
+						s.armUndeliveredTerminalRollback(state, info)
+						info.SetFirstResponseTime()
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
 						}
@@ -576,6 +576,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
+				s.armUndeliveredTerminalRollback(state, info)
+				info.SetFirstResponseTime()
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
@@ -585,6 +587,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					stopErr = socket.Stopped()
 				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
+				} else {
+					info.SetFirstResponseTime()
 				}
 			}
 			if accepted && pendingControl != nil {
@@ -891,6 +895,62 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 		return err
 	}
 	return target.WriteMessage(kind, message)
+}
+
+// finishRequest publishes the terminal frame, rolls back a charge that never
+// reached the client, and only then lets the next request start.
+func (s *responsesWSSession) finishRequest(state *responsesWSCallState, outgoing *responsesWSMessage) {
+	writeFailed := false
+	s.clientWriteMu.Lock()
+	s.stateMu.Lock()
+	if outgoing != nil && s.client != nil {
+		if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(outgoing.body))); err != nil {
+			writeFailed = true
+			state.closeCode = websocket.CloseInternalServerErr
+		} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
+			writeFailed = true
+			state.closeCode = websocket.CloseInternalServerErr
+		}
+	}
+	rollback := state.rollbackUndelivered
+	s.stateMu.Unlock()
+	s.clientWriteMu.Unlock()
+	// Settlement already finished inside the request. Roll the charge back
+	// before releasing the connection, so the next create still waits until
+	// this request's quota is final.
+	if writeFailed && rollback != nil {
+		rollback()
+	}
+	s.clientWriteMu.Lock()
+	s.stateMu.Lock()
+	if state.closeCode != 0 {
+		s.shutdown(state.closeCode, state.closeReason)
+	}
+	if s.current == state {
+		s.current = nil
+	}
+	close(state.done)
+	s.stateMu.Unlock()
+	s.clientWriteMu.Unlock()
+}
+
+// armUndeliveredTerminalRollback registers a quota reversal for a terminal
+// that is the first frame. Earlier frames already reached the client, so a
+// later write failure keeps that settlement.
+func (s *responsesWSSession) armUndeliveredTerminalRollback(state *responsesWSCallState, info *relaycommon.RelayInfo) {
+	if state == nil || info == nil || info.HasSendResponse() || info.Billing == nil {
+		return
+	}
+	billing := info.Billing
+	state.rollbackUndelivered = func() {
+		reverser, ok := billing.(interface{ ReverseSettlement() error })
+		if !ok {
+			return
+		}
+		if err := reverser.ReverseSettlement(); err != nil {
+			common.SysError(common.LogText("failed to roll back an undelivered responses terminal: %s", err.Error()))
+		}
+	}
 }
 
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {

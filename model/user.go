@@ -1444,6 +1444,31 @@ func (mode QuotaWriteMode) UpdateUserUsedQuotaAndRequestCount(id int, quota int)
 	return err
 }
 
+// AddUserRequestCount changes the stored request count by delta.
+// A negative delta undoes one counted request after a rolled-back settlement.
+func AddUserRequestCount(id int, delta int) error {
+	return DefaultQuotaWrites.addUserRequestCount(id, delta)
+}
+
+func (mode QuotaWriteMode) addUserRequestCount(id int, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	if mode.batched() {
+		addNewRecord(BatchUpdateTypeRequestCount, id, delta)
+		return nil
+	}
+	result := DB.Model(&User{}).Where("id = ?", id).Update("request_count", gorm.Expr("request_count + ?", delta))
+	err := result.Error
+	if err == nil && result.RowsAffected != 1 {
+		err = gorm.ErrRecordNotFound
+	}
+	if err != nil {
+		common.SysLog(common.LogText("failed to adjust user request count: %s", err.Error()))
+	}
+	return err
+}
+
 // UpdateUserUsedQuota adjusts accumulated usage without changing request count.
 func UpdateUserUsedQuota(id int, quota int) error {
 	return DefaultQuotaWrites.UpdateUserUsedQuota(id, quota)
