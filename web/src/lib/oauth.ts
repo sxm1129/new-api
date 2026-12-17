@@ -54,9 +54,12 @@ export function buildDiscordOAuthUrl(clientId: string, state: string): string {
     `${window.location.origin}/oauth/discord`
   )
   url.searchParams.set('response_type', 'code')
-  url.searchParams.set('scope', 'identify+openid')
+  // Discord treats "+" as a literal. A space must stay "%20", not "%2B".
+  url.searchParams.set('scope', 'identify openid')
   url.searchParams.set('state', state)
-  return url.toString()
+  return url
+    .toString()
+    .replace('scope=identify+openid', 'scope=identify%20openid')
 }
 
 /**
@@ -79,8 +82,20 @@ export function buildOIDCOAuthUrl(
 /**
  * Build LinuxDO OAuth URL
  */
-export function buildLinuxDOOAuthUrl(clientId: string, state: string): string {
-  return `https://connect.linux.do/oauth2/authorize?response_type=code&client_id=${clientId}&state=${state}`
+export function buildLinuxDOOAuthUrl(
+  clientId: string,
+  state: string,
+  serverAddress: string
+): string {
+  const configured = serverAddress.trim().replace(/\/+$/, '')
+  const siteURL = /^https?:\/\//i.test(configured) ? configured : window.location.origin
+  const redirectURI = `${siteURL}/oauth/linuxdo`
+  const url = new URL('https://connect.linux.do/oauth2/authorize')
+  url.searchParams.set('response_type', 'code')
+  url.searchParams.set('client_id', clientId)
+  url.searchParams.set('redirect_uri', redirectURI)
+  url.searchParams.set('state', state)
+  return url.toString()
 }
 
 export function buildOAuthAuthorizationUrl(
@@ -108,11 +123,20 @@ export function buildOAuthAuthorizationUrl(
         )
       }
       break
-    case 'linuxdo':
-      if (status.linuxdo_client_id) {
-        return buildLinuxDOOAuthUrl(status.linuxdo_client_id, state)
+    case 'linuxdo': {
+      if (!status.linuxdo_client_id) break
+      let serverAddress = ''
+      if (typeof status.server_address === 'string') {
+        serverAddress = status.server_address
+      } else if (typeof status.data?.server_address === 'string') {
+        serverAddress = status.data.server_address
       }
-      break
+      return buildLinuxDOOAuthUrl(
+        status.linuxdo_client_id,
+        state,
+        serverAddress
+      )
+    }
     default: {
       const custom = status.custom_oauth_providers?.find(
         (candidate) => candidate.slug === provider

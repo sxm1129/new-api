@@ -29,6 +29,38 @@ import { consumeOAuthLoginRedirect } from './lib/oauth-callback-mode'
 
 afterEach(() => vi.restoreAllMocks())
 
+test('opens LinuxDO login with the configured server callback on an http page', async () => {
+  vi.spyOn(window, 'localStorage', 'get').mockReturnValue(window.sessionStorage)
+  vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/oauth/state') {
+      return {
+        data: { success: true, data: { flow_token: 'linuxdo-state' } },
+      }
+    }
+    if (url === '/api/user/auth/logout') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  const open = vi.spyOn(window, 'open').mockReturnValue(null)
+  const { result } = renderHook(() =>
+    useOAuthLogin(
+      {
+        linuxdo_client_id: 'linuxdo-client',
+        server_address: 'https://gateway.example.com',
+      },
+      '/console/personal'
+    )
+  )
+
+  await act(() => result.current.handleLinuxDOLogin())
+
+  expect(open).toHaveBeenCalledTimes(1)
+  const authorizationURL = String(open.mock.calls[0]?.[0])
+  expect(new URL(authorizationURL).searchParams.get('redirect_uri')).toBe(
+    'https://gateway.example.com/oauth/linuxdo'
+  )
+  expect(authorizationURL).not.toContain(window.location.origin)
+})
+
 test.each([true, false])(
   'starts Telegram OAuth only when configuration is ready: %s',
   async (configured) => {

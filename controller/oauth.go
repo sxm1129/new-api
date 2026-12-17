@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -21,6 +23,12 @@ import (
 
 const oauthAuthFlowTTL = 10 * time.Minute
 
+// oauthLoginStateCookie binds an OAuth login state to the browser that asked
+// for it. The callback is a cross-site top-level GET, so SameSite is Lax:
+// Strict cookies are omitted on that navigation and every legitimate login
+// would fail the comparison.
+const oauthLoginStateCookie = "oauth_login_state"
+
 type oauthStateRequest struct {
 	Provider string          `json:"provider"`
 	Intent   string          `json:"intent"`
@@ -40,6 +48,58 @@ type oauthFlowPayload struct {
 // providerParams returns the params of messages that name the OAuth provider.
 func providerParams(name string) map[string]any {
 	return map[string]any{"provider": name}
+}
+
+func oauthLoginStateCookieSecure(c *gin.Context) bool {
+	if common.SessionCookieSecure || (c.Request != nil && c.Request.TLS != nil) {
+		return true
+	}
+	if c.Request == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+}
+
+func setOAuthLoginStateCookie(c *gin.Context, state string, expiresAt time.Time) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthLoginStateCookie,
+		Value:    state,
+		Path:     "/api/oauth",
+		MaxAge:   max(int(time.Until(expiresAt).Seconds()), 1),
+		Expires:  expiresAt,
+		HttpOnly: true,
+		Secure:   oauthLoginStateCookieSecure(c),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearOAuthLoginStateCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oauthLoginStateCookie,
+		Value:    "",
+		Path:     "/api/oauth",
+		MaxAge:   -1,
+		Expires:  time.Unix(1, 0),
+		HttpOnly: true,
+		Secure:   oauthLoginStateCookieSecure(c),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func oauthLoginStateFromRequest(c *gin.Context) string {
+	state, err := c.Cookie(oauthLoginStateCookie)
+	if err != nil {
+		return ""
+	}
+	return state
+}
+
+// oauthLoginStateMatches compares the browser cookie with the callback query.
+// Both values are hashed first so a length mismatch cannot shorten the compare.
+func oauthLoginStateMatches(cookieState, queryState string) bool {
+	cookieHash := sha256.Sum256([]byte(cookieState))
+	queryHash := sha256.Sum256([]byte(queryState))
+	return subtle.ConstantTimeCompare(cookieHash[:], queryHash[:]) == 1
 }
 
 // GenerateOAuthCode generates a state code for OAuth CSRF protection
@@ -131,6 +191,9 @@ func GenerateOAuthCode(c *gin.Context) {
 		return
 	}
 	bindingStarted = request.Intent == model.AuthFlowIntentBind
+	if request.Intent == model.AuthFlowIntentLogin {
+		setOAuthLoginStateCookie(c, state, expiresAt)
+	}
 	data := gin.H{"flow_token": state, "expires_at": expiresAt.Unix()}
 	if flowPayload.Telegram != nil {
 		data["authorization_url"] = flowPayload.Telegram.AuthorizationURL(state)
@@ -202,6 +265,10 @@ func HandleOAuth(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	if pendingFlow.Intent == model.AuthFlowIntentLogin && !oauthLoginStateMatches(oauthLoginStateFromRequest(c), state) {
+		writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
+		return
+	}
 
 	// 3. Check if provider is enabled
 	var telegramPayload oauthFlowPayload
@@ -238,6 +305,9 @@ func HandleOAuth(c *gin.Context) {
 		if _, err := model.ConsumeAuthFlow(state, consumeMatch); err != nil {
 			writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
 			return
+		}
+		if pendingFlow.Intent == model.AuthFlowIntentLogin {
+			clearOAuthLoginStateCookie(c)
 		}
 		errorDescription := c.Query("error_description")
 		if errorDescription == "" {
@@ -279,6 +349,9 @@ func HandleOAuth(c *gin.Context) {
 	if err != nil {
 		writeAccountStatusError(c, http.StatusForbidden, "State parameter is empty or mismatched")
 		return
+	}
+	if flow.Intent == model.AuthFlowIntentLogin {
+		clearOAuthLoginStateCookie(c)
 	}
 
 	switch flow.Intent {
@@ -518,16 +591,14 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 	}
 	user.InviterId = inviterId
 
-	// Use transaction to ensure user creation and OAuth binding are atomic
+	// User, binding, and invitation reward commit together. Reward logs are written
+	// only after that transaction succeeds.
+	var inviteeQuota, inviterQuota int
 	if genericProvider, ok := provider.(*oauth.GenericOAuthProvider); ok {
-		// Custom provider: create user and binding in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
-			// Create user
 			if err := user.InsertWithTx(tx, inviterId); err != nil {
 				return err
 			}
-
-			// Create OAuth binding
 			binding := &model.UserOAuthBinding{
 				UserId:         user.Id,
 				ProviderId:     genericProvider.GetProviderId(),
@@ -536,24 +607,18 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 			if err := model.CreateUserOAuthBindingWithTx(tx, binding); err != nil {
 				return err
 			}
-
-			return nil
+			var err error
+			inviteeQuota, inviterQuota, err = model.ApplyInvitationReward(tx, user.Id, inviterId)
+			return err
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-
-		// Perform post-transaction tasks (logs, sidebar config, inviter rewards)
-		user.FinalizeOAuthUserCreation(inviterId)
 	} else {
-		// Built-in provider: create user and update provider ID in a transaction
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
-			// Create user
 			if err := user.InsertWithTx(tx, inviterId); err != nil {
 				return err
 			}
-
-			// Set the provider user ID on the user model and update
 			provider.SetProviderUserID(user, oauthUser.ProviderUserID)
 			if err := tx.Model(user).Updates(map[string]any{
 				"github_id":   user.GitHubId,
@@ -565,17 +630,17 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 			}).Error; err != nil {
 				return err
 			}
-
-			return nil
+			var err error
+			inviteeQuota, inviterQuota, err = model.ApplyInvitationReward(tx, user.Id, inviterId)
+			return err
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-
-		// Perform post-transaction tasks
-		user.FinalizeOAuthUserCreation(inviterId)
 	}
 
+	user.FinalizeOAuthUserCreation(inviterId)
+	model.RecordInvitationRewardLogs(user.Id, inviterId, inviteeQuota, inviterQuota)
 	return user, nil, nil
 }
 

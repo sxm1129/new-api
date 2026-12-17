@@ -396,6 +396,7 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&User{},
+		&UserInviteReward{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},

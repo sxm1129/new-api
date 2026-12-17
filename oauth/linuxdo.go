@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -31,6 +31,24 @@ type linuxdoUser struct {
 	Active     bool   `json:"active"`
 	TrustLevel int    `json:"trust_level"`
 	Silenced   bool   `json:"silenced"`
+}
+
+func linuxDORedirectURI(c *gin.Context) string {
+	configured := strings.TrimRight(strings.TrimSpace(system_setting.ServerAddress), "/")
+	if strings.HasPrefix(configured, "http://") || strings.HasPrefix(configured, "https://") {
+		return configured + "/oauth/linuxdo"
+	}
+	if c == nil || c.Request == nil || c.Request.Host == "" {
+		return ""
+	}
+	scheme := "http"
+	if c.Request.TLS != nil {
+		scheme = "https"
+	}
+	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]); forwarded != "" {
+		scheme = strings.ToLower(forwarded)
+	}
+	return scheme + "://" + c.Request.Host + "/oauth/linuxdo"
 }
 
 func (p *LinuxDOProvider) GetName() string {
@@ -51,12 +69,13 @@ func (p *LinuxDOProvider) ExchangeToken(ctx context.Context, code string, c *gin
 	credentials := common.LinuxDOClientId + ":" + common.LinuxDOClientSecret
 	basicAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 
-	// Get redirect URI from request
-	scheme := "http"
-	if c.Request.TLS != nil {
-		scheme = "https"
+	// A configured absolute address is kept even when a reverse proxy presents
+	// the inbound request as http. An empty address uses the request host so
+	// the token exchange matches the browser's absolute callback.
+	redirectURI := linuxDORedirectURI(c)
+	if redirectURI == "" {
+		return nil, NewOAuthError(common.NewMessage(msgConnectFailed, map[string]any{"provider": "Linux DO"}))
 	}
-	redirectURI := fmt.Sprintf("%s://%s/api/oauth/linuxdo", scheme, c.Request.Host)
 
 	logger.LogDebug(ctx, "[OAuth-LinuxDO] ExchangeToken: token_endpoint=%s, redirect_uri=%s", tokenEndpoint, redirectURI)
 
