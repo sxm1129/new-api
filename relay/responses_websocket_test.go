@@ -880,3 +880,61 @@ func TestResponsesWSRejectsStaleCredentialsAfterReloadFailure(t *testing.T) {
 	assert.Equal(t, "rotated", selected.Key)
 	assert.NotNil(t, session.restoreConnectionContext(c, "chat"))
 }
+
+func TestResponsesWSRepeatsLastResponse(t *testing.T) {
+	assert.True(t, responsesWSRepeatsLastResponse("resp_old", "resp_old"))
+	assert.False(t, responsesWSRepeatsLastResponse("", "resp_old"))
+	assert.False(t, responsesWSRepeatsLastResponse("resp_new", "resp_old"))
+}
+
+type fakeResponsesWSBilling struct {
+	pre      int
+	settled  int
+	refunded bool
+	open     bool
+}
+
+func (f *fakeResponsesWSBilling) Settle(quota int) error {
+	f.settled = quota
+	f.open = false
+	return nil
+}
+func (f *fakeResponsesWSBilling) Refund(*gin.Context) { f.refunded = true; f.open = false }
+func (f *fakeResponsesWSBilling) NeedsRefund() bool   { return f.open }
+func (f *fakeResponsesWSBilling) GetPreConsumedQuota() int {
+	return f.pre
+}
+func (f *fakeResponsesWSBilling) Reserve(int) error             { return nil }
+func (f *fakeResponsesWSBilling) ReserveBeforeSubmit(int) error { return nil }
+
+func TestFinishResponsesWSBillingSettlesPanicAfterWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	billing := &fakeResponsesWSBilling{pre: 30, open: true}
+	info := &relaycommon.RelayInfo{
+		Billing:           billing,
+		StartTime:         time.Now().Add(-time.Second),
+		FirstResponseTime: time.Now(),
+	}
+	require.True(t, info.HasSendResponse())
+	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
+	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	require.Equal(t, apiErr, got)
+	assert.Equal(t, 30, billing.settled)
+	assert.False(t, billing.refunded)
+}
+
+func TestFinishResponsesWSBillingRefundsPanicBeforeWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	billing := &fakeResponsesWSBilling{pre: 30, open: true}
+	info := &relaycommon.RelayInfo{Billing: billing, StartTime: time.Now()}
+	require.False(t, info.HasSendResponse())
+	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
+	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	require.Equal(t, apiErr, got)
+	assert.True(t, billing.refunded)
+	assert.Zero(t, billing.settled)
+}

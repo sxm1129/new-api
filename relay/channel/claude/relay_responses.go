@@ -203,6 +203,16 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		FinalizeStreamUsage(c, info, claudeInfo)
 		return claudeInfo.Usage, nil
 	}
+	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		cutOffErr := helper.UpstreamStreamCutOffError()
+		if !hasDeliveredOutput {
+			markStreamFailed(c, info, cutOffErr)
+			return nil, cutOffErr
+		}
+		FinalizeStreamUsage(c, info, claudeInfo)
+		helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, cutOffErr)
+		return claudeInfo.Usage, nil
+	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)
 	openAIUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage)

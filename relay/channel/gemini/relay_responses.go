@@ -200,6 +200,9 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return finishStream(usage, streamAPIError)
 	}
 	if info.StreamStatus != nil && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseFailed()) {
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone && !deliveredOutput {
+			return nil, helper.UpstreamStreamCutOffError()
+		}
 		if info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
 			info.StreamStatus.MarkResponseFailed()
 			failResponsesStream(fmt.Errorf("gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))

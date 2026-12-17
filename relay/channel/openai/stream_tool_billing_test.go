@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -190,6 +191,41 @@ func TestOpenAIStreamCutOffWithoutBodyIsRetryable(t *testing.T) {
 	assert.Equal(t, "retry", service.DecideRelayRetry(c, apiErr, 1).Action)
 	assert.Empty(t, rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), "[DONE]")
+}
+
+func TestOpenAIStreamClientGoneBeforeWriteDoesNotBill(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	c.Request = req.WithContext(ctx)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		IsStream:        true,
+		DisablePing:     true,
+		StartTime:       time.Now(),
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	body := "data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	usage, apiErr := OaiStreamHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, apiErr)
+	assert.True(t, types.IsSkipRetryError(apiErr))
+	assert.NotContains(t, rec.Body.String(), "hello")
 }
 
 func TestOpenAIStreamCutOffAfterTextWritesErrorWithoutDone(t *testing.T) {
@@ -720,7 +756,8 @@ func TestRealtimeOverQuotaAfterDeliverySettlesUsage(t *testing.T) {
 	}
 	require.Nil(t, apiErr)
 	require.NotNil(t, usage)
-	assert.Equal(t, 400, usage.TotalTokens)
+	assert.Positive(t, usage.TotalTokens)
+	assert.Less(t, usage.TotalTokens, 400)
 	service.PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
 	assert.False(t, info.Billing.NeedsRefund())
 }

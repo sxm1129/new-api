@@ -634,6 +634,32 @@ func TestClaudeToChatCutOffDoesNotSynthesizeDone(t *testing.T) {
 	assert.NotContains(t, got, "message_stop")
 }
 
+func TestClaudeResponsesStreamHandlerCutoffWithoutOutputDoesNotComplete(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		RelayFormat: types.RelayFormatOpenAIResponses,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+	}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+
+	usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+	require.Nil(t, usage)
+	require.NotNil(t, apiErr)
+	assert.NotContains(t, recorder.Body.String(), "response.completed")
+}
+
 func TestClaudeResponsesStreamHandlerMidStreamErrorFinalizesPartialUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	originalTimeout := constant.StreamingTimeout

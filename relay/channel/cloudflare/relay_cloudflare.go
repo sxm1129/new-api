@@ -59,33 +59,28 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 			logger.LogError(c, common.LogText("error_unmarshalling_stream_response: %s", err.Error()))
 			continue
 		}
+		var deliveredText string
 		for _, choice := range response.Choices {
 			choice.Delta.Role = "assistant"
-			responseText += choice.Delta.GetContentString()
+			deliveredText += choice.Delta.GetContentString()
 		}
 		response.Id = id
 		response.Model = info.UpstreamModelName
 		err = helper.ObjectData(c, response)
+		if err != nil {
+			logger.LogError(c, common.LogText("error_rendering_stream_response: %s", err.Error()))
+			continue
+		}
+		responseText += deliveredText
 		if isFirst {
 			isFirst = false
 			info.FirstResponseTime = time.Now()
-		}
-		if err != nil {
-			logger.LogError(c, common.LogText("error_rendering_stream_response: %s", err.Error()))
 		}
 	}
 
 	scanErr := scanner.Err()
 	if scanErr != nil {
 		logger.LogError(c, common.LogText("error_scanning_stream_response: %s", scanErr.Error()))
-	}
-	usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
-	if info.ShouldIncludeUsage {
-		response := helper.GenerateFinalUsageResponse(id, info.StartTime.Unix(), info.UpstreamModelName, *usage)
-		err := helper.ObjectData(c, response)
-		if err != nil {
-			logger.LogError(c, common.LogText("error_rendering_final_usage_response: %s", err.Error()))
-		}
 	}
 	if info.StreamStatus == nil {
 		info.StreamStatus = relaycommon.NewStreamStatus()
@@ -98,6 +93,19 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
 	} else {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+	// A usage frame is itself a body write. Emitting it before the cutoff
+	// check makes an empty failed stream look delivered and keeps the hold.
+	if info.StreamStatus.CutOff() && !helper.ResponseBodyStarted(c) {
+		service.CloseResponseBodyGracefully(resp)
+		return helper.UpstreamStreamCutOffError(), nil
+	}
+	usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+	if info.ShouldIncludeUsage {
+		usageResponse := helper.GenerateFinalUsageResponse(id, info.StartTime.Unix(), info.UpstreamModelName, *usage)
+		if err := helper.ObjectData(c, usageResponse); err != nil {
+			logger.LogError(c, common.LogText("error_rendering_final_usage_response: %s", err.Error()))
+		}
 	}
 	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
 		service.CloseResponseBodyGracefully(resp)

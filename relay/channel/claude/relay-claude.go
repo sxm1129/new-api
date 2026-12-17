@@ -188,7 +188,6 @@ func HandleStreamResponseChunk(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
-		delivered := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
 
 		if claudeResponse.Type == "message_start" {
 			// message_start, 获取usage
@@ -203,8 +202,10 @@ func HandleStreamResponseChunk(c *gin.Context, info *relaycommon.RelayInfo, clau
 			}
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
-		helper.ClaudeChunkData(c, claudeResponse, data)
-		return delivered, nil
+		if err := helper.ClaudeChunkData(c, claudeResponse, data); err != nil {
+			return false, types.NewError(err, types.ErrorCodeBadResponse)
+		}
+		return observeClaudeDeliveredOutput(&claudeResponse, claudeInfo), nil
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		state, err := claudeToChatStreamState(info)
 		if err != nil {

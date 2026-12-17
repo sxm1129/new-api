@@ -176,15 +176,48 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
+	commitWritten := func(data string) {
+		if data == "" {
+			return
+		}
+		delivered, _ := inspectOpenAIStreamFrame(info, data)
+		if delivered {
+			hasDeliveredOutput = true
+		}
+		observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+		if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
+			logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
+		}
+	}
+	// writePending sends the buffered frame. Its text is billable only after
+	// that write succeeds, so a flush failure cannot charge an unseen delta.
+	writePending := func(sr *helper.StreamResult) bool {
+		if lastStreamData == "" {
+			return true
+		}
+		pending := lastStreamData
+		if err := HandleStreamFormat(c, info, pending, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
+			lastStreamData = ""
+			if !hasDeliveredOutput {
+				undeliveredStreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			if sr != nil {
+				sr.Error(err)
+				sr.Stop(err)
+			}
+			return false
+		}
+		commitWritten(pending)
+		return true
+	}
+
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if len(data) > 0 {
-			delivered, sseErr := inspectOpenAIStreamFrame(info, data)
-			if delivered {
-				hasDeliveredOutput = true
-			}
+			_, sseErr := inspectOpenAIStreamFrame(info, data)
 			if sseErr != nil {
-				if lastStreamData != "" && hasDeliveredOutput {
-					_ = HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+				if lastStreamData != "" {
+					_ = writePending(nil)
 				}
 				lastStreamData = ""
 				if info.RelayFormat == types.RelayFormatOpenAI {
@@ -202,31 +235,47 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				return
 			}
 		}
-		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
-				sr.Error(err)
-			}
+		if !writePending(sr) {
+			return
 		}
 		if len(data) > 0 {
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
-
 			lastStreamData = data
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
-				lastStreamData = ""
-				sr.Stop(err)
-				return
-			}
 		}
 	})
 
 	info.StreamStatus.RequireTerminal()
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+
+	// 处理最后的响应。先解析是否要发出最后一帧，写出成功后再把这帧算进用量。
+	shouldSendLastResp := true
+	savedUsage := usage
+	savedContainStreamUsage := containStreamUsage
+	if lastStreamData != "" {
+		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
+			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+		}
+	}
+	if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp && lastStreamData != "" {
+		if err := sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			usage = savedUsage
+			containStreamUsage = savedContainStreamUsage
+			if !hasDeliveredOutput {
+				if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+					return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+				}
+				return nil, helper.UpstreamStreamCutOffError()
+			}
+		} else {
+			commitWritten(lastStreamData)
+		}
+	} else if lastStreamData != "" {
+		commitWritten(lastStreamData)
 	}
 	if info.StreamStatus.CutOff() && !hasDeliveredOutput {
 		info.StreamStatus.MarkResponseFailed()
@@ -235,14 +284,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 		return nil, helper.UpstreamStreamCutOffError()
 	}
-
-	// 处理最后的响应
-	shouldSendLastResp := true
-	if lastStreamData != "" {
-		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-			&containStreamUsage, info, &shouldSendLastResp); err != nil {
-			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	if !hasDeliveredOutput && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
+		return nil, types.NewOpenAIError(fmt.Errorf("client disconnected before the response was written"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
@@ -288,12 +335,6 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			return nil, undeliveredStreamErr
 		}
 		return &dto.Usage{}, nil
-	}
-
-	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp && lastStreamData != "" {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
-		}
 	}
 
 	if !containStreamUsage {

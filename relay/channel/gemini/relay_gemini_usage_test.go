@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -903,6 +904,52 @@ func TestGeminiChatStreamHandlerBillsDeliveredTextAfterLaterFrameFails(t *testin
 	assert.Greater(t, usage.CompletionTokens, 0)
 	assert.Contains(t, rec.Body.String(), "hello")
 	assert.Contains(t, rec.Body.String(), "error")
+}
+
+type geminiFailWriteRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *geminiFailWriteRecorder) Write([]byte) (int, error) {
+	return 0, errors.New("downstream write failed")
+}
+
+func (w *geminiFailWriteRecorder) WriteString(string) (int, error) {
+	return 0, errors.New("downstream write failed")
+}
+
+func TestGeminiChatStreamHandlerWriteFailureDoesNotBillChunk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	writer := &geminiFailWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "secret"}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("data: " + string(chunk) + "\n\n")),
+	})
+	require.NotNil(t, apiErr)
+	assert.NotContains(t, writer.Body.String(), "secret")
+	if usage != nil {
+		assert.Zero(t, usage.CompletionTokens)
+	}
 }
 
 func TestGeminiNativeStreamCutoffAfterFrameWritesProtocolError(t *testing.T) {

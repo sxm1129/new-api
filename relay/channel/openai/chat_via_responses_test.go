@@ -187,6 +187,135 @@ func TestOaiResponsesToChatStreamHandlerFailedAfterDeltaWritesSSEError(t *testin
 	assert.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
 }
 
+func TestOaiResponsesToChatStreamHandlerUnwrittenCompletionDoesNotBillUsage(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test"}}`,
+		`data: {"type":"response.output_text.delta","delta":"VISIBLE"}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":5,"output_tokens":80,"total_tokens":85}}}`,
+		``,
+	}, "\n")
+	writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "VISIBLE"}
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Set(common.RequestIdKey, "responses-test")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+	}
+	info := &relaycommon.RelayInfo{
+		ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+		IsStream:           true,
+		RelayFormat:        types.RelayFormatOpenAI,
+		ShouldIncludeUsage: true,
+		DisablePing:        true,
+		StartTime:          time.Now(),
+	}
+	info.SetEstimatePromptTokens(5)
+
+	usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+	require.NotNil(t, err)
+	assert.Nil(t, usage)
+	assert.NotContains(t, writer.Body.String(), "VISIBLE")
+}
+
+func TestNoteDeliveredGeminiTextIncludesFunctionCall(t *testing.T) {
+	var delivered strings.Builder
+	noteDeliveredGeminiText(&delivered, &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+				{Text: "think", Thought: true},
+				{FunctionCall: &dto.FunctionCall{FunctionName: "lookup", Arguments: map[string]any{"q": "x"}}},
+			}},
+		}},
+	})
+	assert.Equal(t, "think"+`lookup{"q":"x"}`, delivered.String())
+}
+
+func TestOaiResponsesToChatStreamHandlerGeminiToolCallStaysBillable(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	toolEvents := []string{
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","created_at":1710000000}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}`,
+		`data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":\"x\"}"}`,
+	}
+
+	t.Run("failure after the tool frame", func(t *testing.T) {
+		body := strings.Join(append(append([]string{}, toolEvents...),
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+			`data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"message":"boom","type":"server_error","code":"server_error"}}}`,
+			``,
+		), "\n")
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		info.RelayFormat = types.RelayFormatGemini
+		info.SetEstimatePromptTokens(5)
+
+		usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, err)
+		require.NotNil(t, usage)
+		assert.Positive(t, usage.CompletionTokens)
+		got := recorder.Body.String()
+		assert.Contains(t, got, `"functionCall"`)
+		assert.Contains(t, got, `"name":"lookup"`)
+	})
+
+	t.Run("final frame without official usage", func(t *testing.T) {
+		body := strings.Join(append(append([]string{}, toolEvents...), `data: [DONE]`, ``), "\n")
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		info.RelayFormat = types.RelayFormatGemini
+		info.SetEstimatePromptTokens(5)
+
+		usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, err)
+		require.NotNil(t, usage)
+		assert.Positive(t, usage.CompletionTokens)
+		got := recorder.Body.String()
+		assert.Contains(t, got, `"functionCall"`)
+		assert.Contains(t, got, `"name":"lookup"`)
+	})
+
+	t.Run("unwritten tool frame is not billed", func(t *testing.T) {
+		body := strings.Join(append(append([]string{}, toolEvents...), `data: [DONE]`, ``), "\n")
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: `"name":"lookup"`}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.RequestIdKey, "responses-test")
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+		info := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:    true,
+			RelayFormat: types.RelayFormatGemini,
+			DisablePing: true,
+			StartTime:   time.Now(),
+		}
+		info.SetEstimatePromptTokens(5)
+
+		usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.NotNil(t, err)
+		assert.Nil(t, usage)
+		assert.NotContains(t, writer.Body.String(), `"name":"lookup"`)
+	})
+}
+
 func TestOaiResponsesToChatStreamHandlerPingIsNotAReceivedBody(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)
@@ -428,6 +557,10 @@ func (w *failOnNeedleWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("downstream write failed")
 	}
 	return w.ResponseRecorder.Write(p)
+}
+
+func (w *failOnNeedleWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
 }
 
 func TestOaiChatToResponsesStreamHandlerUnsentUsageChunkKeepsEarlierText(t *testing.T) {

@@ -274,31 +274,11 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					}
 					if quotaErr := service.RealtimeWalletQuotaExceeded(c, info, &projected); quotaErr != nil {
 						deliveredBillable := sumUsage.TotalTokens > 0 || localUsage.TotalTokens > 0
-						if !deliveredBillable {
-							usageMu.Unlock()
-							errChan <- quotaErr
-							return
-						}
-						// An empty done has no official usage. It only finalizes
-						// tokens already staged from delivered deltas, so the
-						// frame still has to reach the client.
-						if commitDone != nil {
-							if _, err = preConsumeUsage(commitDone, sumUsage); err != nil {
-								usageMu.Unlock()
-								errChan <- fmt.Errorf("error consume usage: %v", err)
-								return
-							}
-							usage = &dto.RealtimeUsage{}
-							localUsage = &dto.RealtimeUsage{}
-							if commitLocal != nil {
-								info.IsFirstRequest = false
-								if _, err = preConsumeUsage(commitLocal, sumUsage); err != nil {
-									usageMu.Unlock()
-									errChan <- fmt.Errorf("error consume usage: %v", err)
-									return
-								}
-								localUsage = &dto.RealtimeUsage{}
-							}
+						// Official response.done usage is not on the socket yet.
+						// Keep tokens from frames already written and do not add
+						// this frame. An empty done only finalizes those tokens,
+						// so it may still be forwarded below.
+						if !deliveredBillable || commitDone != nil {
 							usageMu.Unlock()
 							errChan <- quotaErr
 							return

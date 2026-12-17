@@ -261,7 +261,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		// A panic inside PrepareRequestBilling can happen after pre-consume
 		// and before billingPrepared is set. Refund that hold too.
 		if info != nil && info.Billing != nil && (billingPrepared || recovered != nil) {
-			apiErr = RefundFailedRequestBilling(c, info, apiErr)
+			apiErr = finishResponsesWSBilling(c, info, apiErr, recovered)
 		}
 		// The request plugins' report hooks get the response once it settled.
 		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, cmp.Or(apiErr, stopErr))
@@ -488,17 +488,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if err := common.Unmarshal(incoming.body, &event); err != nil {
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
+				// A repeated terminal from the previous response must never finish
+				// a subsequent request on this persistent connection. Check it
+				// before any write, including frames whose stream_id belongs to
+				// that previous response.
+				responseID := ""
+				if event.Response != nil {
+					responseID = event.Response.ID
+				}
+				if responsesWSRepeatsLastResponse(responseID, s.lastResponseID) {
+					continue
+				}
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
 					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 						s.shutdown(websocket.CloseInternalServerErr, "")
-					} else {
-						info.SetFirstResponseTime()
 					}
-					continue
-				}
-				// A repeated terminal from the previous response must never finish
-				// a subsequent request on this persistent connection.
-				if event.Response != nil && event.Response.ID != "" && event.Response.ID == s.lastResponseID {
 					continue
 				}
 				if event.Type == "error" {
@@ -935,6 +939,28 @@ func (s *responsesWSSession) finishRequest(state *responsesWSCallState, outgoing
 	close(state.done)
 	s.stateMu.Unlock()
 	s.clientWriteMu.Unlock()
+}
+
+// responsesWSRepeatsLastResponse reports a frame that belongs to the response
+// this connection already finished. It must not mark the request now running.
+func responsesWSRepeatsLastResponse(responseID, lastResponseID string) bool {
+	return responseID != "" && responseID == lastResponseID
+}
+
+// finishResponsesWSBilling refunds a call that never reached the client.
+// A panic after a successful write settles the pre-consume instead, matching
+// the HTTP panic path. A settled session is left alone.
+func finishResponsesWSBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError, recovered any) *types.NewAPIError {
+	if info == nil || info.Billing == nil {
+		return apiErr
+	}
+	if recovered != nil && info.HasSendResponse() && info.Billing.NeedsRefund() {
+		if err := service.SettleBilling(c, info, service.PanicSettlementQuota(info)); err != nil {
+			common.SysError(common.LogText("settle responses websocket billing after panic: %s", err.Error()))
+		}
+		return apiErr
+	}
+	return RefundFailedRequestBilling(c, info, apiErr)
 }
 
 // armUndeliveredTerminalRollback registers a quota reversal for a terminal

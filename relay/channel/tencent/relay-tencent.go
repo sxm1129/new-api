@@ -113,16 +113,19 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		}
 
 		response := streamResponseTencent2OpenAI(&tencentResponse)
+		err = helper.ObjectData(c, response)
+		if err != nil {
+			common.SysLog(err.Error())
+			if !helper.ResponseBodyStarted(c) {
+				break
+			}
+			continue
+		}
 		if len(response.Choices) != 0 {
 			responseText.WriteString(response.Choices[0].Delta.GetContentString())
 			if response.Choices[0].FinishReason != nil {
 				sawTerminal = true
 			}
-		}
-
-		err = helper.ObjectData(c, response)
-		if err != nil {
-			common.SysLog(err.Error())
 		}
 	}
 

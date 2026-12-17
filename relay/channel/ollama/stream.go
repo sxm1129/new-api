@@ -156,7 +156,9 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var deliveredText strings.Builder
 	start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
 	if data, err := common.Marshal(start); err == nil {
-		_ = helper.StringData(c, string(data))
+		if err := helper.StringData(c, string(data)); err != nil {
+			return nil, helper.UpstreamStreamCutOffError()
+		}
 	}
 
 	for scanner.Scan() {
@@ -181,20 +183,37 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 		if !chunk.Done {
 			delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex)
+			data, err := common.Marshal(delta)
+			if err != nil {
+				continue
+			}
+			if err := helper.StringData(c, string(data)); err != nil {
+				if deliveredText.Len() == 0 {
+					return nil, helper.UpstreamStreamCutOffError()
+				}
+				return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
+			}
 			if hasPayload {
 				appendOllamaDeliveredText(&deliveredText, &chunk)
-			}
-			if data, err := common.Marshal(delta); err == nil {
-				_ = helper.StringData(c, string(data))
 			}
 			continue
 		}
 		// done frame
 		if delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex); hasPayload {
-			appendOllamaDeliveredText(&deliveredText, &chunk)
-			if data, err := common.Marshal(delta); err == nil {
-				_ = helper.StringData(c, string(data))
+			data, err := common.Marshal(delta)
+			if err != nil {
+				return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 			}
+			if err := helper.StringData(c, string(data)); err != nil {
+				if deliveredText.Len() == 0 {
+					return nil, helper.UpstreamStreamCutOffError()
+				}
+				return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
+			}
+			appendOllamaDeliveredText(&deliveredText, &chunk)
+		}
+		if deliveredText.Len() == 0 {
+			return nil, helper.UpstreamStreamCutOffError()
 		}
 		// finalize once and break loop
 		usage.PromptTokens = chunk.PromptEvalCount

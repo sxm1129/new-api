@@ -55,22 +55,25 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			return
 		}
 
-		// 把 xAI 的usage转换为 OpenAI 的usage
+		frameUsage := *usage
 		if xAIResp.Usage != nil {
-			containStreamUsage = true
-			usage.PromptTokens = xAIResp.Usage.PromptTokens
-			usage.TotalTokens = xAIResp.Usage.TotalTokens
-			usage.CompletionTokens = usage.TotalTokens - usage.PromptTokens
-			usage.PromptTokensDetails = xAIResp.Usage.PromptTokensDetails
-			usage.CompletionTokenDetails = xAIResp.Usage.CompletionTokenDetails
+			frameUsage.PromptTokens = xAIResp.Usage.PromptTokens
+			frameUsage.TotalTokens = xAIResp.Usage.TotalTokens
+			frameUsage.CompletionTokens = frameUsage.TotalTokens - frameUsage.PromptTokens
+			frameUsage.PromptTokensDetails = xAIResp.Usage.PromptTokensDetails
+			frameUsage.CompletionTokenDetails = xAIResp.Usage.CompletionTokenDetails
 		}
-
-		openaiResponse := streamResponseXAI2OpenAI(xAIResp, usage)
-		_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
+		openaiResponse := streamResponseXAI2OpenAI(xAIResp, &frameUsage)
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
 			sr.Error(err)
+			return
 		}
+		*usage = frameUsage
+		if xAIResp.Usage != nil {
+			containStreamUsage = true
+		}
+		_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
 	})
 
 	if !containStreamUsage {
@@ -78,6 +81,11 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usage.CompletionTokens += toolCount * 7
 	}
 
+	if !helper.ResponseBodyStarted(c) && info.StreamStatus != nil &&
+		(info.StreamStatus.CutOff() || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone) {
+		service.CloseResponseBodyGracefully(resp)
+		return nil, helper.UpstreamStreamCutOffError()
+	}
 	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
 		service.CloseResponseBodyGracefully(resp)
 		return nil, helper.UpstreamStreamCutOffError()

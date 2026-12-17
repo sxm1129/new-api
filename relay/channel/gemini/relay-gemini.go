@@ -411,6 +411,15 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
 		}
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
+		if !callback(data, &geminiResponse) {
+			if isGeminiDownstreamStop(c, info) {
+				sr.Stop(nil)
+				return
+			}
+			streamErr = errors.New("Gemini stream callback stopped")
+			sr.Stop(streamErr)
+			return
+		}
 		for _, candidate := range geminiResponse.Candidates {
 			for _, part := range candidate.Content.Parts {
 				if part.ExecutableCode != nil || part.CodeExecutionResult != nil || len(part.ThoughtSignature) > 0 {
@@ -427,12 +436,12 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			info.StreamStatus.MarkCompleted()
 		}
 
-		// Commit on every frame so a client abort keeps the queries seen so far.
+		// Count a frame only after the callback has written it. A client abort
+		// keeps queries and tokens from frames that already reached the client.
 		grounding.observe(&geminiResponse)
 		grounding.commit(info)
 		countGeminiBillableFunctionCalls(info, &geminiResponse)
 
-		// 统计图片数量
 		chunkImageCount := geminiResponseInlineImageCount(&geminiResponse)
 		imageCount += chunkImageCount
 		unaccountedImageCount += chunkImageCount
@@ -448,7 +457,6 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			unaccountedText.WriteString(chunkCandidateText)
 		}
 
-		// 更新使用量统计
 		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
 			accumulatedUsageMetadata = dto.MergeGeminiUsageMetadataNonZero(accumulatedUsageMetadata, metadata)
 			mappedUsage := buildUsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
@@ -483,15 +491,6 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if imageModalityAdvanced {
 				lastImageModalityTokens = currImageModalityTokens
 			}
-		}
-
-		if !callback(data, &geminiResponse) {
-			if isGeminiDownstreamStop(c, info) {
-				sr.Stop(nil)
-				return
-			}
-			streamErr = errors.New("Gemini stream callback stopped")
-			sr.Stop(streamErr)
 		}
 	})
 	info.StreamStatus.RequireTerminal()
@@ -653,30 +652,26 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 					emptyResponse.Choices[0].Delta.ToolCalls = copiedToolCalls
 				}
 				finishReason = constant.FinishReasonToolCalls
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
-
 				response.ClearToolCalls()
 				if response.IsFinished() {
 					response.Choices[0].FinishReason = nil
 				}
-			} else {
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
+			}
+			if err := handleStream(c, info, emptyResponse); err != nil {
+				logger.LogError(c, err.Error())
+				return false
 			}
 		}
 
-		err := handleStream(c, info, response)
-		if err != nil {
+		if err := handleStream(c, info, response); err != nil {
 			logger.LogError(c, err.Error())
+			return false
 		}
-		if isStop {
-			if info.RelayFormat != types.RelayFormatClaude {
-				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
+		if isStop && info.RelayFormat != types.RelayFormatClaude {
+			if err := handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason)); err != nil {
+				// The model frame is already on the wire. A failed stop marker
+				// must not drop that frame from the bill.
+				logger.LogError(c, err.Error())
 			}
 		}
 		return true
