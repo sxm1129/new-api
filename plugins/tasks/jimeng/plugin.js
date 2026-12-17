@@ -400,9 +400,9 @@ export function parseTaskResult(ctx, body) {
   if (data.status === "not_found") return { code: 0, status: "FAILURE", progress: "100%", reason: "the task was not found or has expired" };
   if (data.status === "expired") return { code: 0, status: "FAILURE", progress: "100%", reason: "the task has expired" };
   if (data.status === "done") {
-    const result = { code: 0, status: "SUCCESS", progress: "100%", reason: "" };
-    if (data.video_url) result.url = data.video_url;
-    return result;
+    const url = typeof data.video_url === "string" ? data.video_url.trim() : "";
+    if (!url) return { code: 0, status: "FAILURE", progress: "100%", reason: "video task completed without a video url" };
+    return { code: 0, status: "SUCCESS", progress: "100%", reason: "", url: url };
   }
   return { code: 0, status: "UNKNOWN", reason: "unrecognized status: " + String(data.status || "") };
 }

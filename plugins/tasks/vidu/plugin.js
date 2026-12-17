@@ -430,7 +430,9 @@ export function parseTaskResult(ctx, body) {
   const statuses = { created: "SUBMITTED", queueing: "SUBMITTED", processing: "IN_PROGRESS", success: "SUCCESS", failed: "FAILURE" };
   const status = statuses[body.state];
   if (!status) return { status: "UNKNOWN", reason: "unknown task state: " + String(body.state || "") };
-  const url = body.creations && body.creations.length ? body.creations[0].url || "" : "";
+  const rawURL = body.creations && body.creations.length ? body.creations[0].url || "" : "";
+  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  if (status === "SUCCESS" && !url) return { status: "FAILURE", reason: "video task succeeded without a video url" };
   const result = { status: status, reason: body.state === "failed" ? body.err_code || "" : "" };
   if (url) result.url = url;
   return result;

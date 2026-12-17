@@ -160,18 +160,30 @@ func TestDolphinCustomPluginsRegisterWithoutConflicts(t *testing.T) {
 
 func TestDolphinImageSizeAndBillingQuality(t *testing.T) {
 	for _, tc := range []struct{ key, model, size, quality, wantSize, wantQuality, tier string }{
-		{"linkmodel", "gpt-image-2", "3840x2160", "", "3840x2160", "medium", "1K"},
-		{"linkmodel", "gpt-image-2", "2160x3840", "", "2160x3840", "medium", "1K"},
+		{"linkmodel", "gpt-image-2", "3840x2160", "", "3840x2160", "medium", "4K"},
+		{"linkmodel", "gpt-image-2", "2160x3840", "", "2160x3840", "medium", "4K"},
+		{"linkmodel", "gpt-image-2", "1536x1024", "", "1536x1024", "medium", "2K"},
 		{"linkmodel", "gpt-image-2", "9:16", "", "720x1280", "medium", "1K"},
-		{"linkmodel", "gpt-image-2.5-flare", "3840x2160", "max", "1792x1008", "max", "4K"},
-		{"linkmodel", "gpt-image-2.6-sunburst", "3839x2159", "high", "3840x2160", "high", "2K"},
+		{"linkmodel", "gpt-image-2", "3840x2160", "low", "3840x2160", "low", "4K"},
+		{"linkmodel", "gpt-image-2", "3840x2160", "auto", "3840x2160", "medium", "4K"},
+		{"linkmodel", "gpt-image-2.5-flare", "3840x2160", "", "1792x1008", "auto", "2K"},
+		{"linkmodel", "gpt-image-2.5-flare", "3840x2160", "max", "1792x1008", "max", "2K"},
+		{"linkmodel", "gpt-image-2.6-sunburst", "3839x2159", "", "3840x2160", "auto", "4K"},
+		{"linkmodel", "gpt-image-2.6-sunburst", "3839x2159", "high", "3840x2160", "high", "4K"},
 		{"linkmodel", "gpt-image-2", "4K", "low", "1024x1024", "low", "1K"},
 		{"visionular", "gpt-image-2", "9:16", "", "720x1280", "auto", "1K"},
-		{"visionular", "gpt-image-2", "2161x3839", "", "2160x3840", "auto", "1K"},
+		{"visionular", "gpt-image-2", "1536x1024", "", "1536x1024", "auto", "2K"},
+		{"visionular", "gpt-image-2", "2992x2000", "", "2992x2000", "auto", "2K"},
+		{"visionular", "gpt-image-2", "3000x2000", "", "3008x2000", "auto", "4K"},
+		{"visionular", "gpt-image-2", "2161x3839", "", "2160x3840", "auto", "4K"},
 		{"visionular", "gpt-image-2", "3840x2160", "4K", "3840x2160", "high", "4K"},
 		{"visionular", "gpt-image-2", "4K", "low", "1024x1024", "low", "1K"},
 	} {
-		t.Run(tc.key+"/"+tc.model+"/"+tc.size, func(t *testing.T) {
+		label := tc.quality
+		if label == "" {
+			label = "omit"
+		}
+		t.Run(tc.key+"/"+tc.model+"/"+tc.size+"/"+label, func(t *testing.T) {
 			plugin, found := jsplugin.DefaultRegistry.Generation().Get(tc.key)
 			require.True(t, found)
 			request := map[string]any{"prompt": "test", "size": tc.size}
@@ -188,6 +200,26 @@ func TestDolphinImageSizeAndBillingQuality(t *testing.T) {
 			final := callPluginMap(t, plugin, "extractUsageOnComplete", ctx, map[string]any{}, map[string]any{"data": map[string]any{"output_images": []any{map[string]any{"url": "https://example.test/image"}}}})
 			assert.Equal(t, map[string]any{"image_count": float64(1)}, final)
 		})
+	}
+	linkmodelPlugin, found := jsplugin.DefaultRegistry.Generation().Get("linkmodel")
+	require.True(t, found)
+	resized := callPluginMap(t, linkmodelPlugin, "extractUsageOnComplete", map[string]any{}, map[string]any{}, map[string]any{
+		"data": map[string]any{"output_images": []any{map[string]any{"url": "https://example.test/image", "size": "3840x2160"}}},
+	})
+	assert.Equal(t, float64(1), resized["image_count"])
+	assert.Equal(t, "4K", resized["quality"])
+	fromImages := callPluginMap(t, linkmodelPlugin, "extractUsageOnComplete", map[string]any{}, map[string]any{}, map[string]any{
+		"data": map[string]any{"images": []any{map[string]any{"url": "https://example.test/image", "width": 2160, "height": 3840}}},
+	})
+	assert.Equal(t, "4K", fromImages["quality"])
+	for _, key := range []string{"linkmodel", "visionular"} {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
+		require.True(t, found)
+		_, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": "gpt-image-2", "upstreamModel": "gpt-image-2",
+			"requestBody": map[string]any{"prompt": "test", "size": "9007199254740993x1024"},
+		})
+		require.Error(t, err, "%s must reject a pixel size that cannot map to a 1K/2K/4K tier", key)
 	}
 }
 
@@ -211,17 +243,26 @@ func TestDolphinVideoResolutionContracts(t *testing.T) {
 				}
 				usage := callPluginMap(t, plugin, "extractUsage", ctx)
 				require.Equal(t, want, usage["resolution"])
-				body := callPluginMap(t, plugin, "buildSubmitRequest", ctx)["body"].(map[string]any)
+				root := callPluginMap(t, plugin, "buildSubmitRequest", ctx)["body"].(map[string]any)
+				body := root
 				if tc.key == "qihu360-media" {
 					body, _ = body["extra_body"].(map[string]any)
 					if tc.model == "wan3.0-video" {
 						body, _ = body["parameters"].(map[string]any)
 					}
 				}
-				if explicit {
+				if explicit || tc.model == "wan3.0-video" {
 					assert.Equal(t, want, body["resolution"])
 				} else {
 					assert.NotContains(t, body, "resolution")
+				}
+				if tc.model == "wan3.0-video" {
+					if tc.key == "shanhai-wan" {
+						assert.Equal(t, "5", body["duration"])
+					} else {
+						assert.Equal(t, float64(5), root["duration"])
+						assert.Equal(t, float64(5), body["duration"])
+					}
 				}
 			}
 			task := map[string]any{"model": tc.model}
@@ -384,7 +425,7 @@ func TestLinkmodelPluginSubmitPollAndSettlement(t *testing.T) {
 	gpt4kDesc := callPluginMap(t, plugin, "buildSubmitRequest", gpt4kCtx)
 	assert.Equal(t, "high", gpt4kDesc["body"].(map[string]any)["quality"])
 	gpt4kUsage := callPluginMap(t, plugin, "extractUsage", gpt4kCtx)
-	assert.Equal(t, "4K", gpt4kUsage["quality"])
+	assert.Equal(t, "1K", gpt4kUsage["quality"])
 
 	// Multipart decode guards empty string numeric fields instead of converting "" -> 0.
 	mpDecoded, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
@@ -502,7 +543,7 @@ func TestVisionularPluginImageLifecycle(t *testing.T) {
 	gpt4kDesc := callPluginMap(t, plugin, "buildSubmitRequest", gpt4kCtx)
 	assert.Equal(t, "high", gpt4kDesc["body"].(map[string]any)["quality"])
 	gpt4kUsage := callPluginMap(t, plugin, "extractUsage", gpt4kCtx)
-	assert.Equal(t, "4K", gpt4kUsage["quality"])
+	assert.Equal(t, "1K", gpt4kUsage["quality"])
 
 	// Multipart decode guards empty string numeric fields instead of converting "" -> 0.
 	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_image", "decodeRequest"}, map[string]any{
@@ -901,6 +942,16 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 		"requestBody": map[string]any{"prompt": "edit", "duration": 5, "reference_videos": []any{"https://cdn.example/ref.mp4"}},
 	})
 	assert.Equal(t, float64(30), wanRefVidUsage["seconds"])
+	wanOmitRefCtx := map[string]any{
+		"baseUrl": "https://example.test", "model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "edit", "reference_videos": []any{"https://cdn.example/ref.mp4"}},
+	}
+	assert.Equal(t, float64(30), callPluginMap(t, plugin, "extractUsage", wanOmitRefCtx)["seconds"])
+	wanOmitRefBody := callPluginMap(t, plugin, "buildSubmitRequest", wanOmitRefCtx)["body"].(map[string]any)
+	wanOmitRefParams := wanOmitRefBody["extra_body"].(map[string]any)["parameters"].(map[string]any)
+	assert.Equal(t, float64(5), wanOmitRefBody["duration"])
+	assert.Equal(t, float64(5), wanOmitRefParams["duration"])
+	assert.Equal(t, "1080P", wanOmitRefParams["resolution"])
 
 	wanSumSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
 		map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"},
@@ -910,13 +961,38 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 	assert.Equal(t, float64(35), wanSumSettled["seconds"])
 	assert.Equal(t, "1080P", wanSumSettled["resolution"])
 
-	wanPartialSettled := callPluginMap(t, plugin, "extractUsageOnComplete",
-		map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"},
-		map[string]any{},
-		map[string]any{"data": map[string]any{"duration": 6}},
-	)
-	_, hasPartialSec := wanPartialSettled["seconds"]
-	assert.False(t, hasPartialSec, "missing input_video_duration must keep reservation")
+	wanRefParsed := callPluginMap(t, plugin, "parseSubmitResponse", map[string]any{
+		"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video",
+		"requestBody": map[string]any{"prompt": "edit", "reference_videos": []any{"https://cdn.example/ref.mp4"}},
+	}, map[string]any{"body": map[string]any{"data": map[string]any{"id": "wan_ref"}}})
+	wanRefState, ok := wanRefParsed["state"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "video", wanRefState["media"])
+	assert.Equal(t, true, wanRefState["hasReferenceVideo"])
+	for _, tc := range []struct {
+		name    string
+		state   map[string]any
+		body    map[string]any
+		seconds float64
+		keep    bool
+	}{
+		{"output duration settles", nil, map[string]any{"data": map[string]any{"duration": 6}}, 6, false},
+		{"output_video_duration settles", nil, map[string]any{"data": map[string]any{"output_video_duration": 7}}, 7, false},
+		{"blank input settles from output", nil, map[string]any{"data": map[string]any{"input_video_duration": "", "output_video_duration": 4}}, 4, false},
+		{"duration_seconds settles", nil, map[string]any{"data": map[string]any{"duration_seconds": 9}}, 9, false},
+		{"reference video keeps the reservation without input duration", wanRefState, map[string]any{"duration": 8, "resolution": "720P"}, 0, true},
+	} {
+		task := map[string]any{"model": "wan3.0-video", "upstreamModel": "alibaba/wan3.0-video"}
+		if tc.state != nil {
+			task["state"] = tc.state
+		}
+		settled := callPluginMap(t, plugin, "extractUsageOnComplete", task, map[string]any{}, tc.body)
+		if tc.keep {
+			assert.Empty(t, settled, tc.name)
+			continue
+		}
+		assert.Equal(t, tc.seconds, settled["seconds"], tc.name)
+	}
 
 	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
 		"model": "wan3.0-video",
@@ -1948,24 +2024,24 @@ func TestDashScopeExtraPluginTTSASRAndTripo3D(t *testing.T) {
 	usage3D := callPluginMap(t, plugin, "extractUsageOnComplete", map[string]any{"model": "tripo-h3.1"}, res3D, pollBody)
 	assert.Equal(t, float64(1), usage3D["count"])
 	for _, tc := range []struct {
-		output   map[string]any
-		delivery string
+		output  map[string]any
+		success bool
 	}{
-		{map[string]any{"model_urls": map[string]any{}, "render_urls": []any{}}, "model_unconfirmed"},
-		{map[string]any{"render_urls": []any{"https://oss.example/view.png"}}, "render_only"},
-		{map[string]any{"results": []any{nil, map[string]any{"url": "https://oss.example/chair.glb"}}}, ""},
-		{map[string]any{"model_urls": map[string]any{"glb": "https://oss.example/chair.glb"}}, ""},
+		{map[string]any{"model_urls": map[string]any{}, "render_urls": []any{}}, false},
+		{map[string]any{"render_urls": []any{"https://oss.example/view.png"}}, false},
+		{map[string]any{"results": []any{nil, map[string]any{"url": "https://oss.example/chair.glb"}}}, true},
+		{map[string]any{"model_urls": map[string]any{"glb": "https://oss.example/chair.glb"}}, true},
 	} {
 		tc.output["task_status"] = "SUCCEEDED"
 		body := map[string]any{"output": tc.output}
 		res := callPluginMap(t, plugin, "parseTaskResult", qCtx, body)
-		assert.Equal(t, "SUCCESS", res["status"])
-		if tc.delivery != "" {
-			assert.Equal(t, map[string]any{"delivery": tc.delivery}, res["state"])
+		if !tc.success {
+			assert.Equal(t, "FAILURE", res["status"])
 			assert.NotContains(t, res, "url")
-		} else {
-			assert.Equal(t, "https://oss.example/chair.glb", res["url"])
+			continue
 		}
+		assert.Equal(t, "SUCCESS", res["status"])
+		assert.Equal(t, "https://oss.example/chair.glb", res["url"])
 		assert.Equal(t, float64(1), callPluginMap(t, plugin, "extractUsageOnComplete", subCtx, res, body)["count"])
 	}
 }
@@ -2017,13 +2093,27 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	for _, tc := range []struct {
 		input, output string
 		ref           any
+		reject        bool
 	}{
-		{"first_frame", "firstFrame", "asset://first"},
-		{"ref_videos", "refVideos", []any{"asset://clip"}},
-		{"ref_images", "refImages", []any{"asset://reference"}},
+		{"first_frame", "firstFrame", "https://cdn.example/first.png", false},
+		{"ref_videos", "refVideos", []any{"https://cdn.example/clip.mp4"}, false},
+		{"ref_images", "refImages", []any{"https://cdn.example/reference.png"}, false},
+		{"first_frame", "firstFrame", "asset://first", true},
+		{"ref_videos", "refVideos", []any{"asset://clip"}, true},
+		{"ref_images", "refImages", []any{"asset://reference"}, true},
 	} {
 		ctx := maps.Clone(submitCtx)
 		ctx["requestBody"] = map[string]any{"prompt": "animate", tc.input: tc.ref}
+		if tc.reject {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+			require.Error(t, err, "shanhai-wan must reject asset:// in %s", tc.input)
+			_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": "wan3.0-video",
+				"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "animate", tc.input: tc.ref}},
+			})
+			require.Error(t, err, "decodeRequest must reject asset:// in %s", tc.input)
+			continue
+		}
 		submit := callPluginMap(t, plugin, "buildSubmitRequest", ctx)
 		assert.Equal(t, tc.ref, submit["body"].(map[string]any)[tc.output])
 	}
@@ -2212,7 +2302,7 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 			map[string]any{"status": "SUCCESS"},
 			incompleteBody,
 		)
-		assert.Empty(t, retained, "reference-video task without input_video_duration must return {} to retain 30s reservation: %v", incompleteBody)
+		assert.Empty(t, retained, "reference video without input duration keeps the reservation: %v", incompleteBody)
 	}
 	refComplete := callPluginMap(t, plugin, "extractUsageOnComplete",
 		map[string]any{"model": "wan3.0-video", "state": refState},
@@ -2302,8 +2392,8 @@ func TestShanhaiWanPluginOpenAPIVideoContract(t *testing.T) {
 	_, hasGenerateAudio := nullAudioDesc["body"].(map[string]any)["generateAudio"]
 	assert.False(t, hasGenerateAudio, "null generate_audio must be treated as omitted")
 
-	// Forbidden non-HTTP(S)/data/asset schemes (e.g. file://, javascript:, ftp://) must be rejected in decodeRequest & buildSubmitRequest.
-	for _, badSchemeURL := range []string{"file:///etc/passwd", "javascript:alert(1)", "ftp://internal.host/v.mp4"} {
+	// Forbidden non-HTTP(S)/data schemes (asset://, file://, javascript:, ftp://) must be rejected in decodeRequest and buildSubmitRequest.
+	for _, badSchemeURL := range []string{"asset://secret", "file:///etc/passwd", "javascript:alert(1)", "ftp://internal.host/v.mp4"} {
 		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
 			"model": "wan3.0-video",
 			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "edit", "input": map[string]any{"video_url": badSchemeURL}}},
@@ -2440,24 +2530,24 @@ func TestDolphinPlugins_Slice3Regressions(t *testing.T) {
 		})
 	}
 
-	t.Run("linkmodel gpt-image-2 1K dimensions alignment", func(t *testing.T) {
+	t.Run("linkmodel gpt-image-2 canonical ratio billing", func(t *testing.T) {
 		plugin, found := jsplugin.DefaultRegistry.Generation().Get("linkmodel")
 		require.True(t, found)
 
-		for ratio, wantSize := range map[string]string{
-			"9:16": "720x1280",
-			"16:9": "1280x720",
-			"21:9": "1792x768",
+		for _, tc := range []struct{ ratio, wantSize, tier string }{
+			{"9:16", "720x1280", "1K"},
+			{"16:9", "1280x720", "1K"},
+			{"21:9", "1792x768", "2K"},
 		} {
 			desc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{
 				"baseUrl": "https://api.linkmodel.ai", "apiKey": "k", "model": "gpt-image-2",
-				"requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": ratio},
+				"requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": tc.ratio},
 			})
-			assert.Equal(t, wantSize, desc["body"].(map[string]any)["size"], "ratio %s must not emit 4K/2K size", ratio)
+			assert.Equal(t, tc.wantSize, desc["body"].(map[string]any)["size"], "ratio %s must keep its canonical pixel size", tc.ratio)
 			usage := callPluginMap(t, plugin, "extractUsage", map[string]any{
-				"model": "gpt-image-2", "requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": ratio},
+				"model": "gpt-image-2", "requestBody": map[string]any{"prompt": "portrait", "aspect_ratio": tc.ratio},
 			})
-			assert.Equal(t, "1K", usage["quality"])
+			assert.Equal(t, tc.tier, usage["quality"], tc.ratio)
 		}
 	})
 

@@ -60,7 +60,7 @@ function resolveOpenApiBase(baseUrl) {
 function assertAllowedShanhaiMediaRef(raw) {
   const s = raw.trim();
   if (!s) return "";
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:|asset:\/\/)/i.test(s)) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(?:https?:\/\/|data:)/i.test(s)) {
     throw new Error("Unsupported media URL scheme");
   }
   return s;
@@ -385,7 +385,7 @@ function parseRequestedResolution(req) {
     chosen = parsed;
     if (!inferredRatio) inferredRatio = parsed.ratio;
   }
-  // Reserve the estimate without forcing a resolution on an unspecified request.
+  // Unspecified requests still bill 1080P; buildSubmitRequest writes that default upstream.
   if (!chosen) return { provided: false, value: DEFAULT_VIDEO_RESOLUTION, inferredRatio: undefined };
   return {
     provided: true,
@@ -530,8 +530,8 @@ export function buildSubmitRequest(ctx) {
 
   const ratio = pickFirstDefined([req.ratio, req.aspect_ratio, paramsObj.ratio, paramsObj.aspect_ratio, resInfo.inferredRatio]);
   if (ratio !== undefined) body.ratio = trimmed(String(ratio));
-  if (resInfo.provided) body.resolution = resInfo.value;
-  if (durationInfo.provided) body.duration = String(durationInfo.value);
+  body.resolution = resInfo.value;
+  body.duration = durationInfo.provided ? String(durationInfo.value) : String(DEFAULT_VIDEO_SECONDS);
 
   if (media.firstFrame) body.firstFrame = media.firstFrame;
   if (media.lastFrame) body.lastFrame = media.lastFrame;
@@ -702,8 +702,8 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   if (output === undefined) output = measuredDuration(sources, ["duration", "duration_seconds"]);
   // Reference video billing requires both durations. Missing or inconsistent
   // metering retains the full reservation, including its resolution.
-  if (input !== null && output != null && (input !== undefined || !hasRefVideo)) {
-    const total = (input || 0) + output;
+  if (input !== null && output != null && output !== undefined && (input !== undefined || !hasRefVideo)) {
+    const total = input === undefined ? output : (input || 0) + output;
     if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = total;
   }
   if (hasRefVideo && facts.seconds === undefined) return {};

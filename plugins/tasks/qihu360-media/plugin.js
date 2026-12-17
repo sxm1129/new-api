@@ -1687,7 +1687,9 @@ function buildVideoSubmitRequest(ctx) {
   const explicitRatio = req.ratio || req.aspect_ratio || requestParams.ratio || requestParams.aspect_ratio;
 
   if (wan3) {
-    if (axes.duration !== undefined) body.duration = axes.duration;
+    const wanDuration = axes.duration !== undefined ? axes.duration : 5;
+    const wanResolution = axes.resolution !== undefined ? axes.resolution : "1080P";
+    body.duration = wanDuration;
     const wanInput = buildWan3DashScopeInput(req, extra);
     if (Object.keys(wanInput).length > 0) extra.input = wanInput;
 
@@ -1736,8 +1738,8 @@ function buildVideoSubmitRequest(ctx) {
       if (wanParameters.prompt_extend === undefined) wanParameters.prompt_extend = wanParameters.enable_prompt_expansion;
       delete wanParameters.enable_prompt_expansion;
     }
-    if (axes.duration !== undefined) wanParameters.duration = axes.duration;
-    if (axes.resolution !== undefined) wanParameters.resolution = axes.resolution;
+    wanParameters.duration = wanDuration;
+    wanParameters.resolution = wanResolution;
     if (explicitRatio !== undefined) wanParameters.ratio = explicitRatio;
     else if (wanParameters.ratio === undefined && axes.inferredRatio !== undefined) wanParameters.ratio = axes.inferredRatio;
     if (axes.generateAudio !== undefined) wanParameters.audio = axes.generateAudio;
@@ -1854,10 +1856,15 @@ export function parseSubmitResponse(ctx, resp) {
   if (!taskId) {
     throw new Error(trimmed(body.message || data.failure_reason) || "Qihoo 360 video response missing task id");
   }
+  const state = { media: "video" };
+  const submitReq = plainObject(ctx && ctx.requestBody) || {};
+  if (isWan3Model(ctx && ctx.model, ctx && ctx.upstreamModel) && hasWan3ReferenceVideo(submitReq)) {
+    state.hasReferenceVideo = true;
+  }
   return {
     taskId: taskId,
     taskData: body,
-    state: { media: "video" },
+    state: state,
   };
 }
 
@@ -1975,23 +1982,37 @@ export function extractUsageOnComplete(task, _taskResult, body) {
 
   if (wan3) {
     const sources = [nestedExtra, rootExtra, dataObj, rootUsage, nestedUsage, payload].filter(Boolean);
-    const input = sources.find((source) => source.input_video_duration != null);
-    const output = sources.find((source) => source.output_video_duration != null);
+    const input = sources.find((source) => source.input_video_duration != null && source.input_video_duration !== "");
+    const output = sources.find((source) => source.output_video_duration != null && source.output_video_duration !== "");
     const rawInput = input && input.input_video_duration;
-    const durationSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload].find((source) => source && source.duration != null);
-    const rawOutput = output ? output.output_video_duration : durationSource && durationSource.duration;
-    // Match alibaba/plugin.js wan3.0-video: both input and output video durations are
-    // required to establish total billable seconds; partial statistics keep the reservation.
-    if (rawInput != null && rawOutput != null) {
+    const durationSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload].find(
+      (source) => source && source.duration != null && source.duration !== "",
+    );
+    let outputRaw = output ? output.output_video_duration : durationSource && durationSource.duration;
+    if (outputRaw == null || outputRaw === "") {
+      const durationSecondsSource = [dataObj, nestedExtra, rootExtra, rootUsage, nestedUsage, payload].find(function (source) {
+        return source && source.duration_seconds != null && source.duration_seconds !== "";
+      });
+      if (durationSecondsSource) outputRaw = durationSecondsSource.duration_seconds;
+    }
+    const taskState = plainObject(task && task.state) || {};
+    const taskReq = plainObject(task && task.requestBody);
+    const hasRefVideo = taskState.hasReferenceVideo === true || Boolean(taskReq && hasWan3ReferenceVideo(taskReq));
+    const inputMissing = rawInput == null || rawInput === "";
+    // Reference video keeps the MAX reservation unless both durations are present.
+    // Other wan3 tasks settle from output duration when input duration is absent.
+    if (!inputMissing && outputRaw != null && outputRaw !== "") {
       const inputSec = parseNonNegativeNumber(rawInput);
-      const outputSec = parseNonNegativeNumber(rawOutput);
+      const outputSec = parseNonNegativeNumber(outputRaw);
       if (inputSec !== null && outputSec !== null) {
         const total = inputSec + outputSec;
-        if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) {
-          facts.seconds = total;
-        }
+        if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = total;
       }
+    } else if (!hasRefVideo && inputMissing && outputRaw != null && outputRaw !== "") {
+      const outputSec = parseNonNegativeNumber(outputRaw);
+      if (outputSec !== null && outputSec > 0 && outputSec <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = outputSec;
     }
+    if (hasRefVideo && facts.seconds === undefined) return {};
   } else {
     const duration = parsePositiveNumber(data.duration) || parsePositiveNumber(extraData.output_video_duration) || parsePositiveNumber(extraData.duration);
     if (duration !== null && duration <= MAX_VIDEO_SECONDS) {

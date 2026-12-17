@@ -1531,3 +1531,31 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 		require.ErrorContains(t, err, "AuthenticationError: the API key is invalid")
 	})
 }
+
+func TestDoubaoTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao"})
+	require.NoError(t, err)
+	parse := func(body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("a running video stays in progress", func(t *testing.T) {
+		assert.Equal(t, "QUEUED", parse(map[string]any{"status": "queued"})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"status": "running", "content": map[string]any{"video_url": "https://cdn.example/early.mp4"}})["status"])
+	})
+	t.Run("succeeded without a video url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded"})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded", "content": map[string]any{"video_url": "  "}})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded", "content": map[string]any{"last_frame_url": "https://cdn.example/frame.png"}})["status"])
+	})
+	t.Run("succeeded with a video url stays success", func(t *testing.T) {
+		got := parse(map[string]any{"status": "succeeded", "content": map[string]any{"video_url": "https://cdn.example/v.mp4"}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/v.mp4", got["url"])
+	})
+}

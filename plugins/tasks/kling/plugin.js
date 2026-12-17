@@ -608,7 +608,12 @@ function parseKling4Result(ctx, body) {
   if (!status) return { status: "UNKNOWN", reason: "unknown task status: " + String(entry.status || "") };
   const result = { code: body.code || 0, taskId: entry.id, status: status, reason: entry.message || "" };
   const videos = status === "SUCCESS" ? kling4Videos(entry) : [];
-  if (videos.length && videos[0].url) result.url = videos[0].url;
+  const rawURL = videos.length && videos[0].url ? videos[0].url : "";
+  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  if (status === "SUCCESS" && !url) {
+    return { code: body.code || 0, taskId: entry.id, status: "FAILURE", reason: "video task succeeded without a video url" };
+  }
+  if (url) result.url = url;
   const usage = kling4CompletedUnits(ctx, body);
   if (usage && usage.units > 0) {
     result.completionTokens = Math.ceil(usage.units);
@@ -624,8 +629,13 @@ export function parseTaskResult(ctx, body) {
   const status = statuses[data.task_status];
   if (!status) return { status: "UNKNOWN", reason: "unknown task status: " + String(data.task_status || "") };
   const videos = status === "SUCCESS" && data.task_result && data.task_result.videos ? data.task_result.videos : [];
+  const rawURL = videos.length && videos[0].url ? videos[0].url : "";
+  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  if (status === "SUCCESS" && !url) {
+    return { code: body.code || 0, taskId: data.task_id, status: "FAILURE", reason: data.task_status_msg || "video task succeeded without a video url" };
+  }
   const result = { code: body.code || 0, taskId: data.task_id, status: status, reason: data.task_status_msg || "" };
-  if (videos.length && videos[0].url) result.url = videos[0].url;
+  if (url) result.url = url;
   const units = Number.parseFloat(data.final_unit_deduction || "");
   if (Number.isFinite(units) && units > 0) {
     result.completionTokens = Math.ceil(units);

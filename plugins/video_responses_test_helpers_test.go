@@ -242,3 +242,32 @@ func testVideoResponsesProtocol(t *testing.T, testCase videoResponsesTestCase) {
 		require.ErrorContains(t, callErr, "video artifact is unavailable")
 	})
 }
+
+func TestDashScopeExtraTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("dashscope-extra")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "dashscope-extra"})
+	require.NoError(t, err)
+	parse := func(body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("an unfinished task stays unfinished", func(t *testing.T) {
+		assert.Equal(t, "QUEUED", parse(map[string]any{"output": map[string]any{"task_status": "PENDING"}})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"output": map[string]any{"task_status": "RUNNING"}})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"output": map[string]any{"task_status": "PROCESSING"}})["status"])
+	})
+	t.Run("succeeded without a model url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "model_urls": map[string]any{}, "render_urls": []any{}}})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"output": map[string]any{"task_status": "COMPLETED"}})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "render_urls": []any{"https://oss.example/view.png"}}})["status"])
+	})
+	t.Run("succeeded with a model url stays success", func(t *testing.T) {
+		got := parse(map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "model_urls": map[string]any{"glb": "https://oss.example/chair.glb"}}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://oss.example/chair.glb", got["url"])
+	})
+}

@@ -212,6 +212,12 @@ function closestGptRatio(ratio) {
   return closest.ratio;
 }
 
+function qualityTierFromMaxEdge(maxDim) {
+  if (maxDim >= 3000) return "4K";
+  if (maxDim >= 1500) return "2K";
+  return "1K";
+}
+
 function normalizeLinkModelGptImage(options) {
   const modelLower = trimmed(options.model).toLowerCase();
   const is25Or26 = modelLower.includes("gpt-image-2.5") || modelLower.includes("gpt-image-2.6");
@@ -256,7 +262,6 @@ function normalizeLinkModelGptImage(options) {
     if (s === "1k" || s === "2k" || s === "4k") {
       detectedRatio = "1:1";
       if (!qRaw) {
-        billingQuality = s.toUpperCase();
         upstreamQuality = s === "1k" ? "medium" : "high";
       }
     } else {
@@ -264,7 +269,9 @@ function normalizeLinkModelGptImage(options) {
       if (!match) throw new Error('Unsupported size "' + options.size + '"');
       const w = parseInt(match[1], 10);
       const h = parseInt(match[2], 10);
-      if (!(w > 0) || !(h > 0)) throw new Error('Invalid size dimensions "' + options.size + '"');
+      if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w <= 0 || h <= 0) {
+        throw new Error('Invalid size dimensions "' + options.size + '"');
+      }
       detectedRatio = closestGptRatio(w / h);
       const candidate = w + "x" + h;
       if (candidate === "1024x1024" || candidate === "1536x1024" || candidate === "1024x1536") {
@@ -276,12 +283,24 @@ function normalizeLinkModelGptImage(options) {
       } else if (is26) {
         const w16 = Math.max(16, Math.round(w / 16) * 16);
         const h16 = Math.max(16, Math.round(h / 16) * 16);
+        if (!Number.isSafeInteger(w16) || !Number.isSafeInteger(h16) || w16 <= 0 || h16 <= 0) {
+          throw new Error('Invalid size dimensions "' + options.size + '"');
+        }
         exactWxH = w16 + "x" + h16;
       }
     }
   }
 
   const finalSize = exactWxH || (is25Or26 ? GPT_IMAGE_25_DIMENSIONS[detectedRatio] : GPT_IMAGE_2_DIMENSIONS[detectedRatio]) || "1024x1024";
+  // Bill the pixels actually sent. A quality word cannot keep a lower tier
+  // when finalSize is a larger WxH. A bare 1k/2k/4k size token has no pixels,
+  // so it bills the square this table actually sends.
+  const px = /^(\d+)x(\d+)$/.exec(String(finalSize).toLowerCase());
+  if (px) {
+    const maxDim = Math.max(parseInt(px[1], 10), parseInt(px[2], 10));
+    if (!Number.isSafeInteger(maxDim) || maxDim <= 0) throw new Error('Invalid size dimensions "' + finalSize + '"');
+    billingQuality = qualityTierFromMaxEdge(maxDim);
+  }
   return { size: finalSize, quality: upstreamQuality, billingQuality: billingQuality };
 }
 
@@ -322,9 +341,7 @@ function resolveSizeAndQuality(req, modelName) {
       const match = normalized.match(/^(\d+)x(\d+)$/);
       if (match && !quality) {
         const maxDim = Math.max(parseInt(match[1], 10), parseInt(match[2], 10));
-        if (maxDim >= 3000) quality = "4K";
-        else if (maxDim >= 1500) quality = "2K";
-        else quality = "1K";
+        quality = qualityTierFromMaxEdge(maxDim);
       }
     }
   }
@@ -487,12 +504,40 @@ export function extractUsage(ctx) {
   };
 }
 
-export function extractUsageOnComplete(_task, _taskResult, body) {
-  const delivered = countDeliveredImages(body);
-  if (delivered > 0 && delivered <= MAX_IMAGE_N) {
-    return { image_count: delivered };
+function qualityFromDeliveredBody(body) {
+  const root = plainObject(body) || {};
+  const data = plainObject(root.data) || root;
+  const images = [];
+  if (Array.isArray(data.output_images)) images.push.apply(images, data.output_images);
+  if (Array.isArray(data.images)) images.push.apply(images, data.images);
+  if (Array.isArray(data.data)) images.push.apply(images, data.data);
+  else if (Array.isArray(root.data)) images.push.apply(images, root.data);
+  images.push(data);
+  let maxDim = 0;
+  function consider(w, h) {
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) maxDim = Math.max(maxDim, w, h);
   }
-  return {};
+  function considerSize(size) {
+    const match = /^(\d+)x(\d+)$/i.exec(String(size || "").trim());
+    if (match) consider(parseInt(match[1], 10), parseInt(match[2], 10));
+  }
+  considerSize(data.size);
+  for (const image of images) {
+    const item = plainObject(image) || {};
+    considerSize(item.size);
+    consider(Number(item.width), Number(item.height));
+  }
+  if (!Number.isSafeInteger(maxDim) || maxDim <= 0) return null;
+  return qualityTierFromMaxEdge(maxDim);
+}
+
+export function extractUsageOnComplete(_task, _taskResult, body) {
+  const facts = {};
+  const delivered = countDeliveredImages(body);
+  if (delivered > 0 && delivered <= MAX_IMAGE_N) facts.image_count = delivered;
+  const quality = qualityFromDeliveredBody(body);
+  if (quality) facts.quality = quality;
+  return facts;
 }
 
 export function buildQueryRequest(ctx) {

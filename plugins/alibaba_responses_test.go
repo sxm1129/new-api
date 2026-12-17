@@ -785,6 +785,42 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 	assert.Equal(t, "https://cdn.example/result.mp4", alibabaObject(t, value)["url"])
 }
 
+func TestAlibabaTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	plugin := newAlibabaPlugin(t)
+	parse := func(model string, output map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{"upstreamModel": model}, map[string]any{"output": output})
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("a running video stays in progress", func(t *testing.T) {
+		assert.Equal(t, "IN_PROGRESS", parse("wan2.7-t2v", map[string]any{"task_status": "RUNNING"})["status"])
+		assert.Equal(t, "QUEUED", parse("wan2.7-t2v", map[string]any{"task_status": "PENDING"})["status"])
+	})
+	t.Run("succeeded without a video url is not success", func(t *testing.T) {
+		for _, output := range []map[string]any{
+			{"task_status": "SUCCEEDED"},
+			{"task_status": "SUCCEEDED", "video_url": "  "},
+			{"task_status": "SUCCEEDED", "results": map[string]any{}},
+		} {
+			assert.Equal(t, "FAILURE", parse("wan2.7-t2v", output)["status"])
+		}
+	})
+	t.Run("succeeded with a video url stays success", func(t *testing.T) {
+		got := parse("wan2.7-t2v", map[string]any{"task_status": "SUCCEEDED", "video_url": "https://cdn.example/result.mp4"})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/result.mp4", got["url"])
+	})
+	t.Run("image26 text without an image stays success", func(t *testing.T) {
+		got := parse("wan2.6-image", map[string]any{"task_status": "SUCCEEDED", "choices": []any{map[string]any{"message": map[string]any{"content": []any{map[string]any{"text": "Text-only answer"}}}}}})
+		assert.Equal(t, "SUCCESS", got["status"])
+	})
+	t.Run("an image model without images stays failure", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse("wan2.6-t2i", map[string]any{"task_status": "SUCCEEDED", "choices": []any{}})["status"])
+	})
+}
+
 func TestAlibabaImageSubmission(t *testing.T) {
 	source, err := builtinplugins.Source("alibaba")
 	require.NoError(t, err)

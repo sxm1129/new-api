@@ -1508,7 +1508,9 @@ export function parseTaskResult(ctx, body) {
       }
       return { status: "SUCCESS", url: images[0].image };
     }
-    return { status: "SUCCESS", url: videoURL(body) };
+    const url = videoURL(body);
+    if (!url) return { status: "FAILURE", reason: "video task succeeded without a video url" };
+    return { status: "SUCCESS", url: url };
   }
   if (["FAILED", "CANCELED", "UNKNOWN"].includes(output.task_status)) {
     let reason = body.message || "";

@@ -827,16 +827,8 @@ export function parseTaskResult(_ctx, body) {
   if (status === "RUNNING" || status === "PROCESSING") return { status: "IN_PROGRESS" };
   if (status === "SUCCEEDED" || status === "COMPLETED" || status === "SUCCESS") {
     const modelUrl = extract3DModelUrl(output);
-    const result = { status: "SUCCESS", progress: "100%" };
-    if (modelUrl) {
-      result.url = modelUrl;
-    } else {
-      // Renders can be available without a downloadable model. Preserve
-      // terminal status and usage, and record the distinction for review.
-      const renders = Array.isArray(output.render_urls) && output.render_urls.some((url) => trimmed(url));
-      result.state = { delivery: renders ? "render_only" : "model_unconfirmed" };
-    }
-    return result;
+    if (!modelUrl) return { status: "FAILURE", reason: "3D generation succeeded without a downloadable model" };
+    return { status: "SUCCESS", progress: "100%", url: modelUrl };
   }
   if (status === "FAILED" || status === "CANCELLED" || status === "CANCELED" || status === "ERROR") {
     return {

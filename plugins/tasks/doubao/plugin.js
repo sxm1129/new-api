@@ -1088,7 +1088,9 @@ export function parseTaskResult(ctx, body) {
   if (body.status === "queued") return { status: "QUEUED", progress: "10%" };
   if (body.status === "running") return { status: "IN_PROGRESS", progress: "50%" };
   if (body.status === "succeeded") {
-    const result = { status: "SUCCESS", progress: "100%", url: body.content && body.content.video_url ? body.content.video_url : "" };
+    const url = body.content && typeof body.content.video_url === "string" ? body.content.video_url.trim() : "";
+    if (!url) return { status: "FAILURE", progress: "100%", reason: "video task succeeded without a video url" };
+    const result = { status: "SUCCESS", progress: "100%", url: url };
     const usage = body.usage || {};
     const completionTokens = Number(usage.completion_tokens || 0);
     const totalTokens = Number(usage.total_tokens || 0);

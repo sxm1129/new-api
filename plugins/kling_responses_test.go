@@ -546,3 +546,38 @@ func TestKling4(t *testing.T) {
 		assert.Equal(t, "processing", data["task_status"], "the earlier query route does not pass a 4.0 reply off as its own")
 	})
 }
+
+func TestKlingTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("kling")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "kling"})
+	require.NoError(t, err)
+	parse := func(ctx, body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", ctx, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("an unfinished task stays unfinished", func(t *testing.T) {
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{}, map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "processing"}})["status"])
+		assert.Equal(t, "SUBMITTED", parse(map[string]any{}, map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "submitted"}})["status"])
+		kling4 := map[string]any{"taskId": "kling_4", "state": map[string]any{"resolution": "1080p"}}
+		assert.Equal(t, "IN_PROGRESS", parse(kling4, map[string]any{"data": []any{map[string]any{"id": "kling_4", "status": "processing"}}})["status"])
+	})
+	t.Run("succeed without a video url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{}, map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "succeed"}})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{}, map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "succeed", "task_result": map[string]any{"videos": []any{map[string]any{"url": "  "}}}}})["status"])
+		kling4 := map[string]any{"taskId": "kling_4", "state": map[string]any{"resolution": "1080p"}}
+		assert.Equal(t, "FAILURE", parse(kling4, map[string]any{"data": []any{map[string]any{"id": "kling_4", "status": "succeeded", "outputs": []any{map[string]any{"type": "video"}}}}})["status"])
+	})
+	t.Run("succeed with a video url stays success", func(t *testing.T) {
+		got := parse(map[string]any{}, map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "succeed", "task_result": map[string]any{"videos": []any{map[string]any{"url": "https://cdn.example/out.mp4"}}}}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/out.mp4", got["url"])
+		kling4 := map[string]any{"taskId": "kling_4", "state": map[string]any{"resolution": "1080p"}}
+		got = parse(kling4, map[string]any{"data": []any{map[string]any{"id": "kling_4", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/kling4.mp4"}}}}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/kling4.mp4", got["url"])
+	})
+}
