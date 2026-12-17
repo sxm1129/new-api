@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func insertUserForPaymentGuardTest(t *testing.T, id int, quota int) *User {
@@ -69,7 +70,8 @@ func insertTopUpForPaymentGuardTest(t *testing.T, tradeNo string, userID int, pa
 
 func getTopUpStatusForPaymentGuardTest(t *testing.T, tradeNo string) string {
 	t.Helper()
-	topUp := GetTopUpByTradeNo(tradeNo)
+	topUp, err := GetTopUpByTradeNo(tradeNo)
+	require.NoError(t, err)
 	require.NotNil(t, topUp)
 	return topUp.Status
 }
@@ -97,7 +99,8 @@ func TestRechargeWaffoPancake_RejectsMismatchedPaymentMethod(t *testing.T) {
 	err := RechargeWaffoPancake("waffo-pancake-guard")
 	require.Error(t, err)
 
-	topUp := GetTopUpByTradeNo("waffo-pancake-guard")
+	topUp, lookupErr := GetTopUpByTradeNo("waffo-pancake-guard")
+	require.NoError(t, lookupErr)
 	require.NotNil(t, topUp)
 	assert.Equal(t, common.TopUpStatusPending, topUp.Status)
 	assert.Equal(t, 0, getUserQuotaForPaymentGuardTest(t, 101))
@@ -150,12 +153,14 @@ func TestCompleteSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T
 	err := CompleteSubscriptionOrder("sub-guard-order", `{"provider":"epay"}`, PaymentProviderEpay, "alipay")
 	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 
-	order := GetSubscriptionOrderByTradeNo("sub-guard-order")
+	order, lookupErr := GetSubscriptionOrderByTradeNo("sub-guard-order")
+	require.NoError(t, lookupErr)
 	require.NotNil(t, order)
 	assert.Equal(t, common.TopUpStatusPending, order.Status)
 	assert.Zero(t, countUserSubscriptionsForPaymentGuardTest(t, 202))
 
-	topUp := GetTopUpByTradeNo("sub-guard-order")
+	topUp, lookupErr := GetTopUpByTradeNo("sub-guard-order")
+	require.ErrorIs(t, lookupErr, gorm.ErrRecordNotFound)
 	assert.Nil(t, topUp)
 }
 
@@ -169,7 +174,8 @@ func TestExpireSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T) 
 	err := ExpireSubscriptionOrder("sub-expire-guard", PaymentProviderCreem)
 	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 
-	order := GetSubscriptionOrderByTradeNo("sub-expire-guard")
+	order, lookupErr := GetSubscriptionOrderByTradeNo("sub-expire-guard")
+	require.NoError(t, lookupErr)
 	require.NotNil(t, order)
 	assert.Equal(t, common.TopUpStatusPending, order.Status)
 }
@@ -205,7 +211,8 @@ func TestRechargeEpayCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.False(t, alreadyDone)
 	assert.Equal(t, 2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
 
-	reloaded := GetTopUpByTradeNo(order.TradeNo)
+	reloaded, err := GetTopUpByTradeNo(order.TradeNo)
+	require.NoError(t, err)
 	require.NotNil(t, reloaded)
 	assert.Equal(t, common.TopUpStatusSuccess, reloaded.Status)
 	assert.NotZero(t, reloaded.CompleteTime)
@@ -258,7 +265,8 @@ func TestRechargeEpayUpdatesPaymentMethodToActual(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, alreadyDone)
 
-	reloaded := GetTopUpByTradeNo(order.TradeNo)
+	reloaded, err := GetTopUpByTradeNo(order.TradeNo)
+	require.NoError(t, err)
 	require.NotNil(t, reloaded)
 	assert.Equal(t, "wxpay", reloaded.PaymentMethod)
 	assert.Equal(t, 2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
@@ -352,4 +360,110 @@ func TestRechargeEpayEnforcesFinalWalletQuotaLimit(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, getTopUpStatusForPaymentGuardTest(t, order.TradeNo))
 		})
 	}
+}
+
+func countTopupLogsForPaymentGuardTest(t *testing.T) int64 {
+	t.Helper()
+	var count int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Where("type = ?", LogTypeTopup).Count(&count).Error)
+	return count
+}
+
+func TestPaidAmountCovers(t *testing.T) {
+	ok, err := PaidAmountCovers("1.00", 1)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = PaidAmountCovers("0.50", 1)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, err = PaidAmountCovers("nope", 1)
+	require.Error(t, err)
+	ok, err = PaidAmountCovers("8.99", 9.99*0.9)
+	require.NoError(t, err)
+	assert.True(t, ok, "a two-decimal charge of a ratio price must cover the rounded amount")
+	ok, err = PaidAmountCovers("1.21", 1.1*1.1)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = PaidAmountCovers("8.98", 9.99*0.9)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func TestManualCompleteTopUpDoesNotRewriteSuccessfulOrders(t *testing.T) {
+	oldQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500000
+	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+
+	t.Run("successful order is idempotent", func(t *testing.T) {
+		truncateTables(t)
+		useUserCacheMiniRedis(t)
+		user := insertUserForPaymentGuardTest(t, 701, 10)
+		require.NoError(t, populateUserCache(*user))
+		order := createEpayTestOrder(t, user.Id, "MANUAL-ALREADY-DONE", PaymentProviderEpay, common.TopUpStatusSuccess)
+		beforeLogs := countTopupLogsForPaymentGuardTest(t)
+
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+
+		assert.Equal(t, 10, getUserQuotaForPaymentGuardTest(t, user.Id))
+		cached, err := cacheGetUserBase(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 10, cached.Quota)
+		assert.Equal(t, beforeLogs, countTopupLogsForPaymentGuardTest(t))
+		var zeroUserLogs int64
+		require.NoError(t, LOG_DB.Model(&Log{}).Where("type = ? AND user_id = ?", LogTypeTopup, 0).Count(&zeroUserLogs).Error)
+		assert.Zero(t, zeroUserLogs)
+	})
+
+	t.Run("pending order is credited once", func(t *testing.T) {
+		truncateTables(t)
+		useUserCacheMiniRedis(t)
+		user := insertUserForPaymentGuardTest(t, 702, 10)
+		require.NoError(t, populateUserCache(*user))
+		order := createEpayTestOrder(t, user.Id, "MANUAL-PENDING", PaymentProviderEpay, common.TopUpStatusPending)
+
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+
+		assert.Equal(t, 10+2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+		assert.Equal(t, common.TopUpStatusSuccess, getTopUpStatusForPaymentGuardTest(t, order.TradeNo))
+		cached, err := cacheGetUserBase(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 10+2*500000, cached.Quota)
+		var logs []Log
+		require.NoError(t, LOG_DB.Where("type = ?", LogTypeTopup).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, user.Id, logs[0].UserId)
+
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+		assert.Equal(t, 10+2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+		cached, err = cacheGetUserBase(user.Id)
+		require.NoError(t, err)
+		assert.Equal(t, 10+2*500000, cached.Quota)
+		assert.EqualValues(t, 1, countTopupLogsForPaymentGuardTest(t))
+	})
+
+	t.Run("pending creem order credits the stored quota once", func(t *testing.T) {
+		truncateTables(t)
+		useUserCacheMiniRedis(t)
+		user := insertUserForPaymentGuardTest(t, 703, 10)
+		require.NoError(t, populateUserCache(*user))
+		order := TopUp{
+			UserId: user.Id, Amount: 500000, Money: 1, TradeNo: "MANUAL-CREEM",
+			PaymentMethod: PaymentMethodCreem, PaymentProvider: PaymentProviderCreem,
+			CreateTime: common.GetTimestamp(), Status: common.TopUpStatusPending,
+		}
+		require.NoError(t, DB.Create(&order).Error)
+
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+
+		assert.Equal(t, 10+500000, getUserQuotaForPaymentGuardTest(t, user.Id))
+		assert.Equal(t, common.TopUpStatusSuccess, getTopUpStatusForPaymentGuardTest(t, order.TradeNo))
+	})
+
+	t.Run("missing order fails", func(t *testing.T) {
+		truncateTables(t)
+		err := ManualCompleteTopUp("MANUAL-MISSING", "127.0.0.1")
+		require.EqualError(t, err, "Top-up order does not exist")
+		_, lookupErr := GetTopUpByTradeNo("MANUAL-MISSING")
+		require.ErrorIs(t, lookupErr, gorm.ErrRecordNotFound)
+	})
 }

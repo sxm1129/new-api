@@ -1,13 +1,25 @@
 package controller
 
 import (
+	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/waffo-com/waffo-go/core"
+	"gorm.io/gorm"
 )
 
 func TestFormatWaffoPancakeAmount_UsesDisplayPriceString(t *testing.T) {
@@ -87,4 +99,269 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 			require.InDelta(t, tc.expected, actual, 0.000001)
 		})
 	}
+}
+
+func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
+	previousCurrency := setting.WaffoCurrency
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	setting.WaffoCurrency = "USD"
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		setting.WaffoCurrency = previousCurrency
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 10, TradeNo: "waffo-cover", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+
+	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderAmount: "10.00", FinalDealAmount: "1.00",
+	}))
+	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: "10", FinalDealAmount: "10000",
+	}))
+	assert.True(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "10.00", FinalDealAmount: "1.00",
+	}))
+	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "1.00", FinalDealAmount: "10000",
+	}))
+}
+
+func TestWaffoPancakeWebhookRejectsNonUSDCurrency(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	originalMerchantID := setting.WaffoPancakeMerchantID
+	originalPrivateKey := setting.WaffoPancakePrivateKey
+	originalProductID := setting.WaffoPancakeProductID
+	originalVerify := verifyConfiguredWaffoPancakeWebhook
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	setting.WaffoPancakeMerchantID = "merchant"
+	setting.WaffoPancakePrivateKey = "private"
+	setting.WaffoPancakeProductID = "product"
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		setting.WaffoPancakeMerchantID = originalMerchantID
+		setting.WaffoPancakePrivateKey = originalPrivateKey
+		setting.WaffoPancakeProductID = originalProductID
+		verifyConfiguredWaffoPancakeWebhook = originalVerify
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	const userID = 801
+	require.NoError(t, db.Create(&model.User{
+		Id: userID, Username: "pancake-currency", Status: common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: userID, Money: 9.99, Amount: 100, TradeNo: "pancake-jpy",
+		PaymentProvider: model.PaymentProviderWaffoPancake, Status: common.TopUpStatusPending,
+	}).Error)
+	event := &service.WaffoPancakeWebhookEvent{
+		ID: "evt_jpy", EventType: "order.completed", Mode: "test",
+		Data: service.WaffoPancakeWebhookData{
+			OrderID: "ORD_jpy", OrderMerchantExternalID: "pancake-jpy",
+			MerchantProvidedBuyerIdentity: service.WaffoPancakeBuyerIdentityFromUserID(userID),
+			Currency:                      "JPY", Amount: "100",
+		},
+	}
+	verifyConfiguredWaffoPancakeWebhook = func(string, string) (*service.WaffoPancakeWebhookEvent, error) {
+		return event, nil
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "env", Value: "test"}}
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo-pancake/webhook/test", strings.NewReader(`{}`))
+	ctx.Request.Header.Set("X-Waffo-Signature", "t=1,v1=test")
+	WaffoPancakeWebhook(ctx)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Equal(t, "currency", recorder.Body.String())
+	stored, err := model.GetTopUpByTradeNo("pancake-jpy")
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusPending, stored.Status)
+}
+
+func TestWaffoPancakeWebhook_DatabaseErrorIsNotOrderNotFound(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+
+	originalMerchantID := setting.WaffoPancakeMerchantID
+	originalPrivateKey := setting.WaffoPancakePrivateKey
+	originalProductID := setting.WaffoPancakeProductID
+	originalVerify := verifyConfiguredWaffoPancakeWebhook
+	originalDB := model.DB
+	originalLogDB := model.LOG_DB
+	setting.WaffoPancakeMerchantID = "merchant"
+	setting.WaffoPancakePrivateKey = "private"
+	setting.WaffoPancakeProductID = "product"
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+	model.DB = db
+	model.LOG_DB = db
+
+	t.Cleanup(func() {
+		setting.WaffoPancakeMerchantID = originalMerchantID
+		setting.WaffoPancakePrivateKey = originalPrivateKey
+		setting.WaffoPancakeProductID = originalProductID
+		verifyConfiguredWaffoPancakeWebhook = originalVerify
+		model.DB = originalDB
+		model.LOG_DB = originalLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+
+	const userID = 701
+	require.NoError(t, db.Create(&model.User{
+		Id:       userID,
+		Username: "waffo_pancake_webhook",
+		Quota:    0,
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	gin.SetMode(gin.TestMode)
+	var event *service.WaffoPancakeWebhookEvent
+	verifyConfiguredWaffoPancakeWebhook = func(payload string, signatureHeader string) (*service.WaffoPancakeWebhookEvent, error) {
+		return event, nil
+	}
+
+	post := func(tradeNo string) *httptest.ResponseRecorder {
+		t.Helper()
+		event = &service.WaffoPancakeWebhookEvent{
+			ID:        "evt_" + tradeNo,
+			EventType: "order.completed",
+			Mode:      "test",
+			Data: service.WaffoPancakeWebhookData{
+				OrderID:                       "ORD_" + tradeNo,
+				OrderMerchantExternalID:       tradeNo,
+				MerchantProvidedBuyerIdentity: service.WaffoPancakeBuyerIdentityFromUserID(userID),
+			},
+		}
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Params = gin.Params{{Key: "env", Value: "test"}}
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo-pancake/webhook/test", strings.NewReader(`{}`))
+		ctx.Request.Header.Set("X-Waffo-Signature", "t=1,v1=test")
+		WaffoPancakeWebhook(ctx)
+		return recorder
+	}
+
+	failQueries := func(t *testing.T) func() {
+		t.Helper()
+		const callbackName = "waffo-pancake-test:fail-query"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+			tx.AddError(errors.New("dial tcp: connect: connection refused"))
+		}))
+		stopped := false
+		stop := func() {
+			if stopped {
+				return
+			}
+			stopped = true
+			require.NoError(t, db.Callback().Query().Remove(callbackName))
+		}
+		t.Cleanup(stop)
+		return stop
+	}
+
+	assertQuotaUnchanged := func(t *testing.T) {
+		t.Helper()
+		var user model.User
+		require.NoError(t, db.Select("quota").First(&user, userID).Error)
+		assert.Equal(t, 0, user.Quota)
+	}
+
+	t.Run("top-up database error returns 5xx and leaves the order pending", func(t *testing.T) {
+		const tradeNo = "waffo-pancake-db-error"
+		require.NoError(t, db.Create(&model.TopUp{
+			UserId:          userID,
+			Amount:          2,
+			Money:           9.99,
+			TradeNo:         tradeNo,
+			PaymentMethod:   model.PaymentMethodWaffoPancake,
+			PaymentProvider: model.PaymentProviderWaffoPancake,
+			Status:          common.TopUpStatusPending,
+			CreateTime:      time.Now().Unix(),
+		}).Error)
+		stopFailingQueries := failQueries(t)
+		rec := post(tradeNo)
+		stopFailingQueries()
+		require.NotEqual(t, http.StatusOK, rec.Code)
+		require.GreaterOrEqual(t, rec.Code, 500)
+		require.Less(t, rec.Code, 600)
+
+		var topUp model.TopUp
+		require.NoError(t, db.Where("trade_no = ?", tradeNo).First(&topUp).Error)
+		assert.Equal(t, common.TopUpStatusPending, topUp.Status)
+		assertQuotaUnchanged(t)
+	})
+
+	t.Run("missing top-up returns 200 and does not credit quota", func(t *testing.T) {
+		rec := post("waffo-pancake-missing")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "OK", rec.Body.String())
+		assertQuotaUnchanged(t)
+
+		var count int64
+		require.NoError(t, db.Model(&model.TopUp{}).Where("trade_no = ?", "waffo-pancake-missing").Count(&count).Error)
+		assert.Zero(t, count)
+	})
+
+	t.Run("subscription database error returns 5xx and leaves the order pending", func(t *testing.T) {
+		const tradeNo = "WAFFO_PANCAKE_SUB-db-error"
+		require.NoError(t, db.Create(&model.SubscriptionOrder{
+			UserId:          userID,
+			PlanId:          1,
+			Money:           9.99,
+			TradeNo:         tradeNo,
+			PaymentMethod:   model.PaymentMethodWaffoPancake,
+			PaymentProvider: model.PaymentProviderWaffoPancake,
+			Status:          common.TopUpStatusPending,
+			CreateTime:      time.Now().Unix(),
+		}).Error)
+		stopFailingQueries := failQueries(t)
+		rec := post(tradeNo)
+		stopFailingQueries()
+		require.NotEqual(t, http.StatusOK, rec.Code)
+		require.GreaterOrEqual(t, rec.Code, 500)
+		require.Less(t, rec.Code, 600)
+
+		var order model.SubscriptionOrder
+		require.NoError(t, db.Where("trade_no = ?", tradeNo).First(&order).Error)
+		assert.Equal(t, common.TopUpStatusPending, order.Status)
+		assertQuotaUnchanged(t)
+
+		var subscriptions int64
+		require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", userID).Count(&subscriptions).Error)
+		assert.Zero(t, subscriptions)
+	})
+
+	t.Run("missing subscription returns 200 and does not credit quota", func(t *testing.T) {
+		const tradeNo = "WAFFO_PANCAKE_SUB-missing"
+		rec := post(tradeNo)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "OK", rec.Body.String())
+		assertQuotaUnchanged(t)
+
+		var subscriptions int64
+		require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", userID).Count(&subscriptions).Error)
+		assert.Zero(t, subscriptions)
+	})
 }

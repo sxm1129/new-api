@@ -21,6 +21,7 @@ import (
 	"github.com/waffo-com/waffo-go/config"
 	"github.com/waffo-com/waffo-go/core"
 	"github.com/waffo-com/waffo-go/types/order"
+	"gorm.io/gorm"
 )
 
 func getWaffoSDK() (*waffo.Waffo, error) {
@@ -411,6 +412,11 @@ func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.Pa
 	LockOrder(merchantOrderId)
 	defer UnlockOrder(merchantOrderId)
 
+	if !waffoPaidCoversOrder(c, merchantOrderId, result) {
+		sendWaffoWebhookResponse(c, wh, false, "paid amount does not cover the order")
+		return
+	}
+
 	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP()); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo top-up processing failed trade_no=%s client_ip=%s error=%q", merchantOrderId, c.ClientIP(), err.Error()))
 		sendWaffoWebhookResponse(c, wh, false, err.Error())
@@ -419,6 +425,36 @@ func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.Pa
 
 	logger.LogInfo(c.Request.Context(), common.LogText("Waffo top-up succeeded trade_no=%s client_ip=%s", merchantOrderId, c.ClientIP()))
 	sendWaffoWebhookResponse(c, wh, true, "")
+}
+
+// waffoPaidCoversOrder rejects a success notice whose charged amount is below
+// the local USD price. A missing order still falls through to RechargeWaffo.
+func waffoPaidCoversOrder(c *gin.Context, tradeNo string, result *core.PaymentNotificationResult) bool {
+	topUp, err := model.GetTopUpByTradeNo(tradeNo)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return true
+		}
+		logger.LogError(c.Request.Context(), common.LogText("Waffo top-up order lookup failed trade_no=%s error=%q", tradeNo, err.Error()))
+		return false
+	}
+	if topUp == nil || topUp.Status != common.TopUpStatusPending {
+		return true
+	}
+	currency := strings.TrimSpace(result.OrderCurrency)
+	if currency == "" || !strings.EqualFold(currency, getWaffoCurrency()) {
+		logger.LogError(c.Request.Context(), common.LogText("Waffo order currency does not match the charge trade_no=%s currency=%s", tradeNo, currency))
+		return false
+	}
+	// finalDealAmount is the cardholder charge and can be in userCurrency.
+	// The local order is orderAmount in orderCurrency.
+	paid := strings.TrimSpace(result.OrderAmount)
+	ok, parseErr := model.PaidAmountCovers(paid, topUp.Money)
+	if parseErr != nil || !ok {
+		logger.LogError(c.Request.Context(), common.LogText("Waffo paid amount is below the local order trade_no=%s paid=%q money=%.2f", tradeNo, paid, topUp.Money))
+		return false
+	}
+	return true
 }
 
 // sendWaffoWebhookResponse 发送签名响应

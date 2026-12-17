@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -133,14 +134,36 @@ func GetTopUpById(id int) *TopUp {
 	return topUp
 }
 
-func GetTopUpByTradeNo(tradeNo string) *TopUp {
-	var topUp *TopUp
-	var err error
-	err = DB.Where("trade_no = ?", tradeNo).First(&topUp).Error
-	if err != nil {
-		return nil
+// PaidAmountCovers reports whether a webhook's major-unit amount is at least
+// the local order price. A short or unparsable amount must not be credited.
+func PaidAmountCovers(paid string, money float64) (bool, error) {
+	if money <= 0 {
+		return true, nil
 	}
-	return topUp
+	amount, err := decimal.NewFromString(strings.TrimSpace(paid))
+	if err != nil {
+		return false, err
+	}
+	// The provider was charged the rounded major-unit string, not the raw
+	// float64 bits. 9.99 * 0.9 formats as 8.99 while NewFromFloat is 8.991.
+	return !amount.LessThan(decimal.NewFromFloat(money).Round(paidAmountScale(paid))), nil
+}
+
+func paidAmountScale(paid string) int32 {
+	paid = strings.TrimSpace(paid)
+	dot := strings.LastIndex(paid, ".")
+	if dot < 0 {
+		return 0
+	}
+	return int32(len(paid) - dot - 1)
+}
+
+func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
+	var topUp *TopUp
+	if err := DB.Where("trade_no = ?", tradeNo).First(&topUp).Error; err != nil {
+		return nil, err
+	}
+	return topUp, nil
 }
 
 func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, targetStatus string) error {
@@ -464,6 +487,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var quotaToAdd int
 	var payMoney float64
 	var paymentMethod string
+	credited := false
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
@@ -472,7 +496,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return common.NewMessage("Top-up order does not exist")
 		}
 
-		// 幂等处理：已成功直接返回
+		// 幂等处理：已成功直接返回，事务外不再写日志或增加缓存。
 		if topUp.Status == common.TopUpStatusSuccess {
 			return nil
 		}
@@ -482,14 +506,18 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 计算应充值额度：
-		// - Stripe 订单：Money 代表经分组倍率换算后的美元数量，直接 * QuotaPerUnit
-		// - 其他订单（如易支付）：Amount 为美元数量，* QuotaPerUnit
+		// - Stripe 订单：Money 是换算后的美元，乘 QuotaPerUnit。
+		// - Creem 订单：Amount 在下单时已经是到账额度，回调也按这个整数入账。
+		// - 其他订单（如易支付）：Amount 是美元数量，乘 QuotaPerUnit。
 		var quotaErr error
-		if topUp.PaymentProvider == PaymentProviderStripe {
+		switch topUp.PaymentProvider {
+		case PaymentProviderStripe:
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 			)
-		} else {
+		case PaymentProviderCreem:
+			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
+		default:
 			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
 				decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 			)
@@ -513,11 +541,15 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		userId = topUp.UserId
 		payMoney = topUp.Money
 		paymentMethod = topUp.PaymentMethod
+		credited = true
 		return nil
 	})
 
 	if err != nil {
 		return err
+	}
+	if !credited {
+		return nil
 	}
 
 	// 事务外记录日志，避免阻塞
