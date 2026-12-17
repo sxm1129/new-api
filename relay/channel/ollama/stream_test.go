@@ -242,3 +242,45 @@ func TestOllamaStreamHandlerDoneToolCalls(t *testing.T) {
 	assert.Equal(t, constant.FinishReasonToolCalls, *chunks[stopChunkIndex].Choices[0].FinishReason)
 	assert.Contains(t, w.Body.String(), "data: [DONE]")
 }
+
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		if r.err == nil {
+			return 0, io.EOF
+		}
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestOllamaStreamDisconnectBeforeDoneBillsDeliveredText(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	body := &errAfterReader{
+		data: []byte("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n"),
+		err:  io.ErrUnexpectedEOF,
+	}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+	info.SetEstimatePromptTokens(11)
+
+	usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(body),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 11, usage.PromptTokens)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, w.Body.String(), "hello")
+	assert.Contains(t, w.Body.String(), "error")
+}

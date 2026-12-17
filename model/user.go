@@ -569,19 +569,150 @@ func HardDeleteUserById(id int) (int64, error) {
 	return user.HardDelete()
 }
 
-func inviteUser(inviterId int) error {
-	result := DB.Model(&User{}).Where("id = ?", inviterId).Updates(map[string]any{
-		"aff_count":   gorm.Expr("aff_count + ?", 1),
-		"aff_quota":   gorm.Expr("aff_quota + ?", common.QuotaForInviter),
-		"aff_history": gorm.Expr("aff_history + ?", common.QuotaForInviter),
+// UserInviteReward is the single invitation bonus for one new user.
+// uk_user_invite_reward_invitee blocks a second grant on SQLite, MySQL, and PostgreSQL.
+type UserInviteReward struct {
+	Id           int   `json:"id" gorm:"primaryKey;autoIncrement"`
+	InviteeId    int   `json:"invitee_id" gorm:"not null;uniqueIndex:uk_user_invite_reward_invitee"`
+	InviterId    int   `json:"inviter_id" gorm:"not null"`
+	InviteeQuota int   `json:"invitee_quota" gorm:"not null"`
+	InviterQuota int   `json:"inviter_quota" gorm:"not null"`
+	CreatedAt    int64 `json:"created_at" gorm:"bigint"`
+}
+
+var errInvitationRewardAlreadyGranted = errors.New("invitation reward already granted")
+
+// GrantUserInvitationReward credits an existing user at most once.
+// A unique conflict means this user was already granted: quota and the success log stay unchanged.
+func GrantUserInvitationReward(inviteeId, inviterId int) error {
+	var inviteeQuota, inviterQuota int
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var applyErr error
+		inviteeQuota, inviterQuota, applyErr = ApplyInvitationReward(tx, inviteeId, inviterId)
+		return applyErr
 	})
-	if result.Error != nil {
-		return result.Error
+	if errors.Is(err, errInvitationRewardAlreadyGranted) {
+		return nil
 	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
+	if err != nil {
+		return err
 	}
+	RecordInvitationRewardLogs(inviteeId, inviterId, inviteeQuota, inviterQuota)
 	return nil
+}
+
+// ApplyInvitationReward adds the invitee wallet quota and inviter affiliate quota
+// and inserts the reward row in the caller's transaction. Quota and the row commit
+// or roll back together. Already granted returns errInvitationRewardAlreadyGranted
+// without changing quota.
+func ApplyInvitationReward(tx *gorm.DB, inviteeId, inviterId int) (int, int, error) {
+	if inviteeId == 0 || inviterId == 0 || !operation_setting.IsPaymentComplianceConfirmed() {
+		return 0, 0, nil
+	}
+	inviteeQuota := common.QuotaForInvitee
+	inviterQuota := common.QuotaForInviter
+	if inviteeQuota <= 0 && inviterQuota <= 0 {
+		return 0, 0, nil
+	}
+	if inviteeQuota < 0 {
+		inviteeQuota = 0
+	}
+	if inviterQuota < 0 {
+		inviterQuota = 0
+	}
+	if inviteeQuota > 0 {
+		if err := common.ValidateWalletQuota(inviteeQuota); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	lockIDs := make([]int, 0, 2)
+	if inviteeQuota > 0 {
+		lockIDs = append(lockIDs, inviteeId)
+	}
+	if inviterQuota > 0 && (len(lockIDs) == 0 || lockIDs[0] != inviterId) {
+		lockIDs = append(lockIDs, inviterId)
+	}
+	if len(lockIDs) == 2 && lockIDs[0] > lockIDs[1] {
+		lockIDs[0], lockIDs[1] = lockIDs[1], lockIDs[0]
+	}
+	for _, id := range lockIDs {
+		var locked User
+		if err := lockForUpdate(tx).Select("id").First(&locked, id).Error; err != nil {
+			return 0, 0, err
+		}
+	}
+
+	reward := UserInviteReward{
+		InviteeId:    inviteeId,
+		InviterId:    inviterId,
+		InviteeQuota: inviteeQuota,
+		InviterQuota: inviterQuota,
+		CreatedAt:    common.GetTimestamp(),
+	}
+	if err := tx.Create(&reward).Error; err != nil {
+		if isUniqueConstraintViolation(err) {
+			return 0, 0, errInvitationRewardAlreadyGranted
+		}
+		return 0, 0, err
+	}
+	if inviteeQuota > 0 {
+		result := tx.Model(&User{}).
+			Where("id = ? AND quota <= ?", inviteeId, common.MaxWalletQuota-inviteeQuota).
+			Update("quota", gorm.Expr("quota + ?", inviteeQuota))
+		if result.Error != nil {
+			return 0, 0, result.Error
+		}
+		if result.RowsAffected != 1 {
+			var count int64
+			if err := tx.Model(&User{}).Where("id = ?", inviteeId).Count(&count).Error; err != nil {
+				return 0, 0, err
+			}
+			if count == 0 {
+				return 0, 0, gorm.ErrRecordNotFound
+			}
+			return 0, 0, ErrWalletQuotaLimitExceeded
+		}
+	}
+	if inviterQuota > 0 {
+		result := tx.Model(&User{}).Where("id = ?", inviterId).Updates(map[string]any{
+			"aff_count":   gorm.Expr("aff_count + ?", 1),
+			"aff_quota":   gorm.Expr("aff_quota + ?", inviterQuota),
+			"aff_history": gorm.Expr("aff_history + ?", inviterQuota),
+		})
+		if result.Error != nil {
+			return 0, 0, result.Error
+		}
+		if result.RowsAffected != 1 {
+			return 0, 0, gorm.ErrRecordNotFound
+		}
+	}
+	return inviteeQuota, inviterQuota, nil
+}
+
+// RecordInvitationRewardLogs writes the granted logs after the reward transaction commits.
+// Zero amounts write nothing. Cache invalidation matches the previous wallet credit path.
+func RecordInvitationRewardLogs(inviteeId, inviterId, inviteeQuota, inviterQuota int) {
+	if inviteeQuota > 0 {
+		RecordLog(inviteeId, LogTypeSystem, common.NewMessage("Invitation code bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(inviteeQuota)}))
+		invalidateQuotaSnapshot(getUserCacheKey(inviteeId))
+	}
+	if inviterQuota > 0 {
+		RecordLog(inviterId, LogTypeSystem, common.NewMessage("Bonus for inviting a user {{quota}}", map[string]any{"quota": logger.FormatQuota(inviterQuota)}))
+	}
+}
+
+func isUniqueConstraintViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unique constraint") ||
+		strings.Contains(message, "duplicate entry") ||
+		strings.Contains(message, "duplicate key")
 }
 
 func (user *User) TransferAffQuotaToQuota(quota int) error {
@@ -607,18 +738,29 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if user.AffQuota < quota {
 		return common.NewMessage("Invitation quota is insufficient!")
 	}
-
-	// 更新用户额度
-	user.AffQuota -= quota
-	user.Quota += quota
-
-	// 保存用户状态
-	if err := tx.Save(user).Error; err != nil {
-		return err
+	if quota > common.MaxWalletQuota {
+		return ErrWalletQuotaLimitExceeded
 	}
 
-	// 提交事务
-	return tx.Commit().Error
+	// 条件更新避免把钱包加过其余入账路径共用的上限，也不把整行读改写回去。
+	result := tx.Model(&User{}).
+		Where("id = ? AND aff_quota >= ? AND quota <= ?", user.Id, quota, common.MaxWalletQuota-quota).
+		Updates(map[string]any{
+			"aff_quota": gorm.Expr("aff_quota - ?", quota),
+			"quota":     gorm.Expr("quota + ?", quota),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrWalletQuotaLimitExceeded
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	syncCreditUserQuotaCache(user.Id, quota, common.LogText("affiliate quota transfer"))
+	return nil
 }
 
 func (user *User) prepareForInsert(tx *gorm.DB) error {
@@ -673,8 +815,9 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 }
 
 func (user *User) Insert(inviterId int) error {
+	var inviteeQuota, inviterQuota int
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
+		if err := withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 			if err := user.prepareForInsert(tx); err != nil {
 				return err
 			}
@@ -689,12 +832,18 @@ func (user *User) Insert(inviterId int) error {
 			}
 
 			return tx.Create(user).Error
-		})
+		}); err != nil {
+			return err
+		}
+		var err error
+		inviteeQuota, inviterQuota, err = ApplyInvitationReward(tx, user.Id, inviterId)
+		return err
 	}); err != nil {
 		return err
 	}
 
 	user.finishInsert(inviterId)
+	RecordInvitationRewardLogs(user.Id, inviterId, inviteeQuota, inviterQuota)
 	return nil
 }
 
@@ -717,17 +866,6 @@ func (user *User) finishInsert(inviterId int) {
 	if common.QuotaForNewUser > 0 {
 		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
 	}
-	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
-		if common.QuotaForInvitee > 0 {
-			_ = IncreaseUserQuota(user.Id, common.QuotaForInvitee, true)
-			RecordLog(user.Id, LogTypeSystem, common.NewMessage("Invitation code bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForInvitee)}))
-		}
-		if common.QuotaForInviter > 0 {
-			//_ = IncreaseUserQuota(inviterId, common.QuotaForInviter)
-			RecordLog(inviterId, LogTypeSystem, common.NewMessage("Bonus for inviting a user {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForInviter)}))
-			_ = inviteUser(inviterId)
-		}
-	}
 }
 
 func (user *User) FinishInsert(inviterId int) {
@@ -736,7 +874,7 @@ func (user *User) FinishInsert(inviterId int) {
 
 // InsertWithTx inserts a new user within an existing transaction.
 // This is used for OAuth registration where user creation and binding need to be atomic.
-// Post-creation tasks (sidebar config, logs, inviter rewards) are handled after the transaction commits.
+// The caller applies invitation rewards in that same transaction, then writes logs after commit.
 func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 	return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
 		if err := user.prepareForInsert(tx); err != nil {
@@ -773,16 +911,6 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 
 	if common.QuotaForNewUser > 0 {
 		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
-	}
-	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
-		if common.QuotaForInvitee > 0 {
-			_ = IncreaseUserQuota(user.Id, common.QuotaForInvitee, true)
-			RecordLog(user.Id, LogTypeSystem, common.NewMessage("Invitation code bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForInvitee)}))
-		}
-		if common.QuotaForInviter > 0 {
-			RecordLog(inviterId, LogTypeSystem, common.NewMessage("Bonus for inviting a user {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForInviter)}))
-			_ = inviteUser(inviterId)
-		}
 	}
 }
 
@@ -1205,11 +1333,16 @@ func ResetUserPasswordByEmail(email string, password string) error {
 	}); err != nil {
 		return err
 	}
+	// The password is already committed. A cache or session failure must not
+	// surface as a retryable error: the caller would restore the one-time
+	// token and rotate the password again without returning it.
 	if err := PublishUserAuthCache(user.Id); err != nil {
-		return err
+		common.SysError(common.LogText("password reset committed but auth cache refresh failed for user %d: %s", user.Id, err.Error()))
 	}
-	_, err = RevokeAllUserSessions(user.Id, "password_reset")
-	return err
+	if _, err := RevokeAllUserSessions(user.Id, "password_reset"); err != nil {
+		common.SysError(common.LogText("password reset committed but session revoke failed for user %d: %s", user.Id, err.Error()))
+	}
+	return nil
 }
 
 func IsAdmin(userId int) bool {

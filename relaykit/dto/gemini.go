@@ -405,6 +405,11 @@ type GeminiChatTool struct {
 	Retrieval             json.RawMessage `json:"retrieval,omitempty"`
 }
 
+// MaxGeminiCandidateCount is the chat completion bound for Gemini
+// candidateCount. It matches the admitted chat `n` limit so a capped
+// subscription can reserve every candidate the request is allowed to return.
+const MaxGeminiCandidateCount = 16
+
 type GeminiChatGenerationConfig struct {
 	Temperature                *float64              `json:"temperature,omitempty"`
 	TopP                       *float64              `json:"topP,omitempty"`

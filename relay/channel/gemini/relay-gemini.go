@@ -511,6 +511,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			!info.StreamStatus.IsNormalEnd() ||
 			(info.StreamStatus.ResponseOutcome() == "" && info.StreamStatus.EndReason != relaycommon.StreamEndReasonDone))))
 
+	cutoff := info.StreamStatus != nil && info.StreamStatus.CutOff()
 	if zeroOutputFailed {
 		if info.StreamStatus != nil {
 			info.StreamStatus.MarkResponseFailed()
@@ -524,6 +525,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
 			}
 			return &dto.Usage{}, apiErr
+		}
+		if cutoff && !info.PerformanceBusinessRejection {
+			return &dto.Usage{}, helper.UpstreamStreamCutOffError()
 		}
 		return &dto.Usage{}, nil
 	}
@@ -559,6 +563,16 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if c != nil {
 				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 			}
+		}
+		// Output already reached the client. Bill the estimate and append one
+		// protocol error instead of failing the request, which would refund it.
+		if hasDeliveredOutput {
+			format := types.RelayFormatOpenAI
+			if info != nil && info.RelayFormat != "" {
+				format = info.RelayFormat
+			}
+			helper.WriteStreamProtocolError(c, format, apiErr)
+			return usage, nil
 		}
 		return usage, apiErr
 	}
@@ -673,6 +687,13 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	}
 	if info.StreamStatus != nil && info.StreamStatus.ResponseFailed() {
 		return usage, nil
+	}
+	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		if helper.ResponseBodyStarted(c) {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+			return usage, nil
+		}
+		return nil, helper.UpstreamStreamCutOffError()
 	}
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)

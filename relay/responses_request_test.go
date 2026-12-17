@@ -884,3 +884,34 @@ func TestGeminiAudioEmbeddingRerankValidateOutboundVolcAssets(t *testing.T) {
 		assert.Zero(t, upstreamHits.Load())
 	})
 }
+
+func TestCappedCompletionBoundsGeminiCandidatesAndCompaction(t *testing.T) {
+	candidates := 4
+	maxOut := uint(100)
+	geminiInfo := &relaycommon.RelayInfo{
+		BillingSource:           "subscription",
+		SubscriptionAmountTotal: 100,
+		RelayFormat:             types.RelayFormatGemini,
+		Request: &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{
+			MaxOutputTokens: &maxOut,
+			CandidateCount:  &candidates,
+		}},
+	}
+	assert.Equal(t, 400, cappedCompletionTokens(geminiInfo))
+
+	compactInfo := &relaycommon.RelayInfo{
+		BillingSource:           "subscription",
+		SubscriptionAmountTotal: 100,
+		RelayFormat:             types.RelayFormatOpenAIResponsesCompaction,
+		Request:                 &dto.OpenAIResponsesCompactionRequest{Model: "gpt-4o"},
+	}
+	assert.Equal(t, omittedCappedCompletionTokens, cappedCompletionTokens(compactInfo))
+	assert.Equal(t, omittedCappedCompletionTokens, compactInfo.GatewayCompletionCeiling)
+	assert.Equal(t, omittedCappedCompletionTokens, cappedCompactionCeiling(compactInfo))
+
+	plain := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatOpenAIResponsesCompaction,
+		Request:     &dto.OpenAIResponsesCompactionRequest{Model: "gpt-4o"},
+	}
+	assert.Equal(t, 0, cappedCompletionTokens(plain))
+}

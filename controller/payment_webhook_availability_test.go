@@ -19,8 +19,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func confirmPaymentComplianceForTest(t *testing.T) {
@@ -505,4 +507,62 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	assert.Equal(t, operation_setting.EpaySignTypeMD5, returned[signTypeKey])
 	assert.Equal(t, platformPublicKey, returned[publicKeyKey])
 	assert.NotContains(t, returned, privateKeyKey)
+}
+
+func TestCreemPaidCoversUsesCurrencyScale(t *testing.T) {
+	assert.True(t, creemPaidCovers(1000, "USD", "USD", 10))
+	assert.False(t, creemPaidCovers(999, "USD", "USD", 10))
+	assert.False(t, creemPaidCovers(1000, "KWD", "KWD", 10))
+	assert.True(t, creemPaidCovers(10000, "KWD", "KWD", 10))
+	assert.False(t, creemPaidCovers(10000, "KWD", "USD", 10))
+	assert.True(t, creemPaidCovers(10, "JPY", "JPY", 10))
+	assert.False(t, creemPaidCovers(1000, "", "USD", 10))
+	assert.True(t, creemPaidCovers(1000, "USD", "", 10))
+}
+
+func TestCreemSubscriptionRejectsUnderpaidThreeDecimalCurrency(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousType := common.MainDatabaseType()
+	db, err := gorm.Open(sqlite.Open("file:creem-sub-underpay?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionOrder{}))
+	model.DB, model.LOG_DB = db, db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetMainDatabaseType(previousType)
+		_ = model.PurgeSubscriptionPlanCache()
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+
+	plan := &model.SubscriptionPlan{Title: "kwd", PriceAmount: 10, Currency: "KWD", TotalAmount: 100, Enabled: true}
+	require.NoError(t, model.DB.Create(plan).Error)
+	order := &model.SubscriptionOrder{
+		UserId: 1, PlanId: plan.Id, Money: 10, TradeNo: "ref_kwd_under",
+		PaymentMethod: model.PaymentMethodCreem, PaymentProvider: model.PaymentProviderCreem,
+		Status: common.TopUpStatusPending,
+	}
+	require.NoError(t, order.Insert())
+
+	event := &CreemWebhookEvent{}
+	event.Object.RequestId = order.TradeNo
+	event.Object.Order.Status = "paid"
+	event.Object.Order.Id = "creem_1"
+	event.Object.Order.AmountPaid = 1000
+	event.Object.Order.Currency = "KWD"
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/creem/webhook", nil)
+	handleCheckoutCompleted(c, event)
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	stored, err := model.GetSubscriptionOrderByTradeNo(order.TradeNo)
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusPending, stored.Status)
 }

@@ -153,6 +153,7 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var responseId = common.GetUUID()
 	var created = time.Now().Unix()
 	var toolCallIndex int
+	var deliveredText strings.Builder
 	start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
 	if data, err := common.Marshal(start); err == nil {
 		_ = helper.StringData(c, string(data))
@@ -167,7 +168,11 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		var chunk ollamaChatStreamChunk
 		if err := common.Unmarshal([]byte(line), &chunk); err != nil {
 			logger.LogError(c, common.LogText("ollama stream json decode error: %s line=%s", err.Error(), line))
-			return usage, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			if deliveredText.Len() > 0 {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError))
+				return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
+			}
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 		}
 		if chunk.Model != "" {
 			model = chunk.Model
@@ -175,7 +180,10 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		created = toUnix(chunk.CreatedAt)
 
 		if !chunk.Done {
-			delta, _ := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex)
+			delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex)
+			if hasPayload {
+				appendOllamaDeliveredText(&deliveredText, &chunk)
+			}
 			if data, err := common.Marshal(delta); err == nil {
 				_ = helper.StringData(c, string(data))
 			}
@@ -183,6 +191,7 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		// done frame
 		if delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex); hasPayload {
+			appendOllamaDeliveredText(&deliveredText, &chunk)
 			if data, err := common.Marshal(delta); err == nil {
 				_ = helper.StringData(c, string(data))
 			}
@@ -216,8 +225,38 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 	if err := scanner.Err(); err != nil && err != io.EOF {
 		logger.LogError(c, common.LogText("ollama stream scan error: %s", err.Error()))
+		if deliveredText.Len() > 0 || usage.TotalTokens > 0 {
+			if usage.TotalTokens == 0 {
+				usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
+			}
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			return usage, nil
+		}
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 	}
 	return usage, nil
+}
+
+func appendOllamaDeliveredText(dst *strings.Builder, chunk *ollamaChatStreamChunk) {
+	if dst == nil || chunk == nil {
+		return
+	}
+	if chunk.Message != nil {
+		dst.WriteString(chunk.Message.Content)
+		if len(chunk.Message.Thinking) > 0 {
+			dst.Write(chunk.Message.Thinking)
+		}
+		for _, call := range chunk.Message.ToolCalls {
+			dst.WriteString(call.Function.Name)
+			if call.Function.Arguments != nil {
+				if encoded, err := common.Marshal(call.Function.Arguments); err == nil {
+					dst.Write(encoded)
+				}
+			}
+		}
+		return
+	}
+	dst.WriteString(chunk.Response)
 }
 
 // non-stream handler for chat/generate

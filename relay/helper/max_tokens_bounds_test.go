@@ -58,6 +58,13 @@ func TestMaxTokensBounds(t *testing.T) {
 		require.EqualValues(t, 8192, *req.MaxTokens)
 	})
 
+	t.Run("gemini candidateCount above the chat bound is rejected", func(t *testing.T) {
+		c := newJSONContext(t, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":17}}`)
+		_, err := GetAndValidateGeminiRequest(c)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "candidateCount must be an integer between 1 and 16")
+	})
+
 	t.Run("gemini maxOutputTokens overflow rejected", func(t *testing.T) {
 		c := newJSONContext(t, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":`+hugeN+`}}`)
 		_, err := GetAndValidateGeminiRequest(c)

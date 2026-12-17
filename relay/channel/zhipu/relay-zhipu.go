@@ -157,6 +157,9 @@ func streamMetaResponseZhipu2OpenAI(zhipuResponse *ZhipuStreamMetaResponse) (*dt
 
 func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	var usage *dto.Usage
+	var streamErr error
+	var responseText strings.Builder
+	wroteChunk := false
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 	dataChan := make(chan string)
@@ -181,6 +184,7 @@ func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			streamErr = err
 			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 		}
 		stopChan <- true
@@ -196,6 +200,8 @@ func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 				return true
 			}
 			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
+			responseText.WriteString(data)
+			wroteChunk = true
 			return true
 		case data := <-metaChan:
 			var zhipuResponse ZhipuStreamMetaResponse
@@ -212,13 +218,32 @@ func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 			}
 			usage = zhipuUsage
 			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
+			wroteChunk = true
 			return true
 		case <-stopChan:
+			if streamErr != nil {
+				if wroteChunk {
+					helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway))
+				}
+				return false
+			}
 			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
 			return false
 		}
 	})
 	service.CloseResponseBodyGracefully(resp)
+	if streamErr != nil && !wroteChunk {
+		return nil, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
+	if usage == nil && wroteChunk {
+		modelName := ""
+		promptTokens := 0
+		if info != nil {
+			modelName = info.GetUpstreamModelName()
+			promptTokens = info.GetEstimatePromptTokens()
+		}
+		usage = service.ResponseText2Usage(c, responseText.String(), modelName, promptTokens)
+	}
 	return usage, nil
 }
 

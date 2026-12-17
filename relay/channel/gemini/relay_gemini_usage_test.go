@@ -831,7 +831,7 @@ func TestGeminiChatEmptyCandidatesAndZeroOutputStreamFailures(t *testing.T) {
 			{
 				name:    "empty EOF stream without output",
 				sse:     "",
-				wantErr: false,
+				wantErr: true,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -868,6 +868,95 @@ func TestGeminiChatEmptyCandidatesAndZeroOutputStreamFailures(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestGeminiChatStreamHandlerBillsDeliveredTextAfterLaterFrameFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "hello"}}},
+		}},
+	})
+	require.NoError(t, err)
+	sse := "data: " + string(chunk) + "\n\ndata: {not-valid-json\n\n"
+
+	usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, rec.Body.String(), "hello")
+	assert.Contains(t, rec.Body.String(), "error")
+}
+
+func TestGeminiNativeStreamCutoffAfterFrameWritesProtocolError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini:streamGenerateContent", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatGemini,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "hello"}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	usage, apiErr := GeminiTextGenerationStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(&errAfterReader{
+			data: []byte("data: " + string(chunk) + "\n\n"),
+			err:  io.ErrUnexpectedEOF,
+		}),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, rec.Body.String(), "hello")
+	assert.Contains(t, rec.Body.String(), "error")
+}
+
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		if r.err == nil {
+			return 0, io.EOF
+		}
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
 }
 
 func TestGeminiImageGenerationRoutingConvertAndResponse(t *testing.T) {

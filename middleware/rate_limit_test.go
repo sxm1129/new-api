@@ -198,7 +198,7 @@ func TestRedisFixedWindowRepairsCounterWithoutTTL(t *testing.T) {
 	assert.False(t, redisServer.Exists(key), "a recovered counter must not remain permanently rate-limited")
 }
 
-func TestRedisFailurePolicies(t *testing.T) {
+func TestRedisRateLimitStorageFailureFailsClosed(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	_, redisClient := useRateLimitMiniRedis(t)
 	require.NoError(t, redisClient.Close())
@@ -214,17 +214,46 @@ func TestRedisFailurePolicies(t *testing.T) {
 		userRateLimitFactory(1, 30, "FAIL-USER"),
 		func(c *gin.Context) { c.Status(http.StatusNoContent) },
 	)
-	router.GET("/email", EmailVerificationRateLimit(), func(c *gin.Context) {
+
+	ipAllowed := performRateLimitRequest(router, "/ip", "192.0.2.60:12345")
+	assert.Equal(t, http.StatusInternalServerError, ipAllowed.Code)
+	ipLimited := performRateLimitRequest(router, "/ip", "192.0.2.60:12345")
+	assert.Equal(t, http.StatusInternalServerError, ipLimited.Code)
+
+	userAllowed := performRateLimitRequest(router, "/user", "192.0.2.61:12345")
+	assert.Equal(t, http.StatusInternalServerError, userAllowed.Code)
+	userLimited := performRateLimitRequest(router, "/user", "198.51.100.61:12345")
+	assert.Equal(t, http.StatusInternalServerError, userLimited.Code)
+
+	emailRouter := gin.New()
+	require.NoError(t, emailRouter.SetTrustedProxies(nil))
+	emailRouter.GET("/email", EmailVerificationRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(emailRouter, "/email", "192.0.2.62:12345").Code)
+}
+
+func TestRateLimitWithoutRedisUsesInMemoryLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousRedisEnabled := common.RedisEnabled
+	previousRedisClient := common.RDB
+	common.RedisEnabled = false
+	common.RDB = nil
+	t.Cleanup(func() {
+		common.RedisEnabled = previousRedisEnabled
+		common.RDB = previousRedisClient
+	})
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/limited", rateLimitFactory(1, 30, "NO-REDIS"), func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
 
-	ipResponse := performRateLimitRequest(router, "/ip", "192.0.2.60:12345")
-	assert.Equal(t, http.StatusInternalServerError, ipResponse.Code)
-	assert.Empty(t, ipResponse.Body.String())
-	userResponse := performRateLimitRequest(router, "/user", "192.0.2.61:12345")
-	assert.Equal(t, http.StatusInternalServerError, userResponse.Code)
-	assert.Empty(t, userResponse.Body.String())
-	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", "192.0.2.62:12345").Code)
+	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/limited", "192.0.2.80:12345").Code)
+	limited := performRateLimitRequest(router, "/limited", "192.0.2.80:12345")
+	assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+	assert.Equal(t, "30", limited.Header().Get("Retry-After"))
 }
 
 func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
@@ -313,7 +342,7 @@ func TestRedisRateLimitAcrossIndependentGateways(t *testing.T) {
 	assert.Equal(t, 429, limited.Code)
 	assert.Equal(t, "20", limited.Header().Get("Retry-After"))
 	server.SetError("ERR unavailable")
-	assert.Equal(t, 500, request(1, second).Code)
+	assert.Equal(t, http.StatusInternalServerError, request(1, second).Code)
 	server.SetError("")
 	assert.Equal(t, 429, request(1, second).Code)
 	server.FastForward(20 * time.Second)

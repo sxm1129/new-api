@@ -37,6 +37,10 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			PromptCacheOptions:   req.PromptCacheOptions,
 			PromptCacheRetention: req.PromptCacheRetention,
 		}
+		if ceiling := cappedCompactionCeiling(info); ceiling > 0 {
+			capTokens := uint(ceiling)
+			responsesReq.MaxOutputTokens = &capTokens
+		}
 	default:
 		return types.NewErrorWithStatusCode(
 			fmt.Errorf("invalid request type, expected dto.OpenAIResponsesRequest or dto.OpenAIResponsesCompactionRequest, got %T", info.Request),

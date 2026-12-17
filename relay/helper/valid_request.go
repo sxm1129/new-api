@@ -488,6 +488,9 @@ func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error)
 	if ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
 		return nil, errors.New("maxOutputTokens is invalid")
 	}
+	if count := request.GenerationConfig.CandidateCount; count != nil && (*count < 1 || *count > dto.MaxGeminiCandidateCount) {
+		return nil, fmt.Errorf("candidateCount must be an integer between 1 and %d", dto.MaxGeminiCandidateCount)
+	}
 	if request.GenerationConfig.MaxOutputTokens == nil {
 		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
 			request.GenerationConfig.MaxOutputTokens = common.GetPointer(bounded)

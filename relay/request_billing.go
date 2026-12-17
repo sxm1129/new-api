@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"math"
 	"net/http"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -62,7 +64,217 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
-	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+	if apiErr := service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info); apiErr != nil {
+		return apiErr
+	}
+	// Capped subscriptions must hold the possible completion before the upstream
+	// request is sent. The max-token fields are already bounded by validation.
+	return ReserveSelectedGroupCompletion(c, info)
+}
+
+// ReserveSelectedGroupCompletion holds a capped subscription's possible
+// completion at the group ratio currently on the relay info. Channel retry
+// can change that ratio after the first hold, so each attempt calls this
+// again before the request is sent.
+func ReserveSelectedGroupCompletion(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info == nil {
+		return nil
+	}
+	if cappedSubscription(info) && (unboundedCappedFormat(info.RelayFormat) || passthroughDropsCompletionBound(c, info)) {
+		if info.Billing != nil {
+			info.Billing.Refund(c)
+		}
+		return types.NewErrorWithStatusCode(
+			errors.New("capped subscription cannot bound this request"),
+			types.ErrorCodeInsufficientUserQuota,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return helper.ReserveCappedSubscriptionCompletion(c, info, info.GetEstimatePromptTokens(), cappedCompletionTokens(info))
+}
+
+// passthroughDropsCompletionBound is true when a capped subscription omitted
+// max tokens and the outbound body is the original client JSON. Writing the
+// ceiling onto the in-memory request would not reach upstream.
+func passthroughDropsCompletionBound(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info == nil || !boundedCompletionFormat(info.RelayFormat) || clientDeclaredCompletion(info) > 0 {
+		return false
+	}
+	if service.HasMaaSAdmittedOperation(c) {
+		return false
+	}
+	if model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+		return true
+	}
+	// ChannelMeta is assigned in InitChannelMeta, which runs after the first
+	// pre-consume. Reading ChannelSetting before that panics on the nil embed.
+	if info.ChannelMeta == nil {
+		if c == nil {
+			return false
+		}
+		setting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+		return ok && setting.PassThroughBodyEnabled
+	}
+	return info.ChannelSetting.PassThroughBodyEnabled
+}
+
+func clientDeclaredCompletion(info *relaycommon.RelayInfo) int {
+	if info == nil || info.Request == nil {
+		return 0
+	}
+	// A ceiling this gateway wrote is not a client max-token field.
+	if info.GatewayCompletionCeiling > 0 {
+		return 0
+	}
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		return int(max(lo.FromPtr(request.MaxTokens), lo.FromPtr(request.MaxCompletionTokens)))
+	case *dto.OpenAIResponsesRequest:
+		return int(lo.FromPtr(request.MaxOutputTokens))
+	case *dto.ClaudeRequest:
+		return int(max(lo.FromPtr(request.MaxTokens), lo.FromPtr(request.MaxTokensToSample)))
+	case *dto.GeminiChatRequest:
+		return int(lo.FromPtr(request.GenerationConfig.MaxOutputTokens))
+	default:
+		return 0
+	}
+}
+
+func cappedSubscription(info *relaycommon.RelayInfo) bool {
+	return info != nil && info.BillingSource == "subscription" && info.SubscriptionAmountTotal > 0
+}
+
+func unboundedCappedFormat(format types.RelayFormat) bool {
+	return format == types.RelayFormatOpenAIRealtime || format == types.RelayFormatOpenAIAudio
+}
+
+func boundedCompletionFormat(format types.RelayFormat) bool {
+	switch format {
+	case types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini,
+		types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+		return true
+	default:
+		return false
+	}
+}
+
+// omittedCappedCompletionTokens is the completion ceiling written onto a
+// capped-subscription request that did not declare one. Claude uses its
+// configured default instead. The same value is what upstream will see.
+const omittedCappedCompletionTokens = 8192
+
+// cappedCompletionTokens is the request's max completion, already rejected
+// when it exceeds the validator cap. Image token-count metadata is not a
+// completion limit and is left out. A capped subscription with no declared
+// completion receives the gateway ceiling, written back onto the request.
+func cappedCompletionTokens(info *relaycommon.RelayInfo) int {
+	if info == nil || info.Request == nil {
+		return 0
+	}
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if helper.ExceedsMaxTokensLimit(request.MaxTokens, request.MaxCompletionTokens) {
+			return 0
+		}
+		declared := int(max(lo.FromPtr(request.MaxTokens), lo.FromPtr(request.MaxCompletionTokens)))
+		if declared == 0 {
+			declared = bindOmittedCompletion(info, func(cap uint) { request.MaxCompletionTokens = &cap })
+		}
+		return scaleCompletion(declared, completionChoiceCount(request.N))
+	case *dto.OpenAIResponsesRequest:
+		if helper.ExceedsMaxTokensLimit(request.MaxOutputTokens) {
+			return 0
+		}
+		declared := int(lo.FromPtr(request.MaxOutputTokens))
+		if declared == 0 {
+			declared = bindOmittedCompletion(info, func(cap uint) { request.MaxOutputTokens = &cap })
+		}
+		return declared
+	case *dto.ClaudeRequest:
+		if helper.ExceedsMaxTokensLimit(request.MaxTokens, request.MaxTokensToSample) {
+			return 0
+		}
+		declared := int(max(lo.FromPtr(request.MaxTokens), lo.FromPtr(request.MaxTokensToSample)))
+		if declared == 0 {
+			declared = bindOmittedCompletion(info, func(cap uint) { request.MaxTokens = &cap })
+		}
+		return declared
+	case *dto.GeminiChatRequest:
+		if helper.ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
+			return 0
+		}
+		declared := int(lo.FromPtr(request.GenerationConfig.MaxOutputTokens))
+		if declared == 0 {
+			declared = bindOmittedCompletion(info, func(cap uint) { request.GenerationConfig.MaxOutputTokens = &cap })
+		}
+		return scaleCompletion(declared, geminiCandidateCount(request.GenerationConfig.CandidateCount))
+	case *dto.OpenAIResponsesCompactionRequest:
+		ceiling := cappedCompactionCeiling(info)
+		if ceiling <= 0 {
+			return 0
+		}
+		info.GatewayCompletionCeiling = ceiling
+		return ceiling
+	default:
+		return 0
+	}
+}
+
+// cappedCompactionCeiling is the completion limit written onto a forwarded
+// compact request. The compact DTO has no max_output_tokens field, so a
+// capped subscription otherwise reserves only the prompt.
+func cappedCompactionCeiling(info *relaycommon.RelayInfo) int {
+	if !cappedSubscription(info) || info.RelayFormat != types.RelayFormatOpenAIResponsesCompaction {
+		return 0
+	}
+	return omittedCappedCompletionTokens
+}
+
+func geminiCandidateCount(count *int) int {
+	if count == nil || *count <= 1 {
+		return 1
+	}
+	return *count
+}
+
+func bindOmittedCompletion(info *relaycommon.RelayInfo, write func(uint)) int {
+	if !cappedSubscription(info) || !boundedCompletionFormat(info.RelayFormat) {
+		return 0
+	}
+	ceiling := omittedCappedCompletionTokens
+	if info.RelayFormat == types.RelayFormatClaude {
+		modelName := ""
+		if request, ok := info.Request.(*dto.ClaudeRequest); ok {
+			modelName = request.Model
+		}
+		if configured := model_setting.GetClaudeSettings().GetDefaultMaxTokens(modelName); configured > 0 {
+			ceiling = configured
+		}
+	}
+	if ceiling <= 0 {
+		return 0
+	}
+	write(uint(ceiling))
+	info.GatewayCompletionCeiling = ceiling
+	return ceiling
+}
+
+func completionChoiceCount(n *int) int {
+	if n == nil || *n <= 1 {
+		return 1
+	}
+	return *n
+}
+
+func scaleCompletion(tokens, choices int) int {
+	if tokens <= 0 || choices <= 1 {
+		return tokens
+	}
+	if tokens > math.MaxInt/choices {
+		return math.MaxInt
+	}
+	return tokens * choices
 }
 
 // RefundFailedRequestBilling applies the common final-failure policy after all
