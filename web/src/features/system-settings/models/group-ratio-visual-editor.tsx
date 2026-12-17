@@ -586,20 +586,32 @@ function GroupPricingTable({
   return (
     <Card className={sectionCardClassName}>
       <CardHeader className={sectionHeaderClassName}>
-        <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
-          <div>
-            <CardTitle>{t('Pricing groups')}</CardTitle>
-            <CardDescription>
-              {t(
-                'All group names live here. Ratio applies when calls are billed as this group; top-up ratio applies to users whose account is in this group.'
-              )}
-            </CardDescription>
-          </div>
+        <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+          <CardTitle>{t('Pricing groups')}</CardTitle>
           <Button onClick={addRow} size='sm' className='sm:self-start'>
             <Plus className='mr-2 h-4 w-4' />
             {t('Add group')}
           </Button>
         </div>
+        <CardDescription>
+          <ul className='list-disc space-y-1 pl-4 leading-5'>
+            <li>
+              {t(
+                'A group name is a customer tier, not a channel. The channel Group field must contain the same name, comma-separated if the channel serves several tiers. Only those channels can serve requests billed as that group.'
+              )}
+            </li>
+            <li>
+              {t(
+                'A request uses the token group when the token has one, otherwise the user account group.'
+              )}
+            </li>
+            <li>
+              {t(
+                'Call ratio multiplies the model price only when the request is billed as this group. Top-up ratio applies only when the user account is in this group and does not pick a channel. Selectable when creating a token means the user can choose this name.'
+              )}
+            </li>
+          </ul>
+        </CardDescription>
       </CardHeader>
       <CardContent>
         <div className='flex min-w-0 flex-col gap-4'>
@@ -670,15 +682,15 @@ function GroupPricingTable({
               },
               {
                 id: 'ratio',
-                header: t('Ratio'),
-                className: 'w-28',
+                header: t('Call ratio'),
+                className: 'w-32',
                 cell: (row) => (
                   <Input
                     type='number'
                     min={0}
                     step={0.0001}
                     value={row.ratio}
-                    aria-label={t('Ratio')}
+                    aria-label={t('Call ratio')}
                     onChange={(event) =>
                       updateRow(row._id, 'ratio', event.target.value)
                     }
@@ -705,8 +717,8 @@ function GroupPricingTable({
               },
               {
                 id: 'selectable',
-                header: t('User selectable'),
-                className: 'w-28 text-center',
+                header: t('Selectable when creating a token'),
+                className: 'min-w-44 text-center',
                 cell: (row) => (
                   <div className='flex justify-center'>
                     <Checkbox
@@ -714,7 +726,7 @@ function GroupPricingTable({
                       onCheckedChange={(checked) =>
                         updateRow(row._id, 'selectable', checked === true)
                       }
-                      aria-label={t('User selectable')}
+                      aria-label={t('Selectable when creating a token')}
                     />
                   </div>
                 ),

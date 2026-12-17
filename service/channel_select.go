@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -88,6 +89,25 @@ func (p *RetryParam) IncreaseRetry() {
 
 func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
+}
+
+// ChannelSelectionClientDetail is safe to place in a client response.
+// Driver and SQL text is logged and replaced with a fixed sentence.
+func ChannelSelectionClientDetail(detail string) string {
+	if channelSelectionDetailIsPublic(detail) {
+		return detail
+	}
+	common.SysError(common.LogText("channel selection database error: %s", detail))
+	return model.ErrDatabase.Error()
+}
+
+func channelSelectionDetailIsPublic(detail string) bool {
+	switch detail {
+	case model.ErrDatabase.Error(), "auto groups is not enabled", "channel authorization could not be verified":
+		return true
+	default:
+		return strings.HasPrefix(detail, "database consistency error:")
+	}
 }
 
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
@@ -238,6 +258,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			excludeIDs,
 		)
 		if err != nil {
+			detail := ChannelSelectionClientDetail(err.Error())
+			if detail != err.Error() {
+				return nil, param.TokenGroup, model.ErrDatabase
+			}
 			return nil, param.TokenGroup, err
 		}
 		if channel != nil && param.Ctx != nil {
@@ -522,7 +546,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 			return nil, selectGroup, &ChannelSelectError{
 				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorGetChannelFailed,
-				Params: map[string]any{"Group": showGroup, "Model": modelName, "Error": err.Error()},
+				Params: map[string]any{"Group": showGroup, "Model": modelName, "Error": ChannelSelectionClientDetail(err.Error())},
 			}
 		}
 		if channel == nil {

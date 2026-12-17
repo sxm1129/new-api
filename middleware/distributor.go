@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -129,7 +130,15 @@ func Distribute() func(c *gin.Context) {
 				if selectErr.NoAvailableChannel {
 					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model)
 				} else if selectErr.MessageID != "" {
-					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+					params := selectErr.Params
+					if raw, ok := params["Error"].(string); ok {
+						safe := service.ChannelSelectionClientDetail(raw)
+						if safe != raw {
+							params = maps.Clone(params)
+							params["Error"] = safe
+						}
+					}
+					message = i18n.T(c, selectErr.MessageID, params)
 				}
 				abortWithOpenAiMessage(c, selectErr.StatusCode, message, selectErr.Code)
 				return

@@ -359,6 +359,79 @@ test('an unavailable default URL endpoint keeps the fallback placeholder and all
   expect(onInternalServerError).not.toHaveBeenCalled()
 })
 
+test('saving a dirty drawer omits models the administrator did not change after another entry updated them', async () => {
+  const put = vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const name = await screen.findByDisplayValue('Existing channel')
+  await user.clear(name)
+  await user.type(name, 'Renamed channel')
+  editingChannel.models = 'from-another-entry'
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const body = put.mock.calls[0]?.[1] as Record<string, unknown>
+  expect(body).toMatchObject({ id: 42, name: 'Renamed channel' })
+  expect(body).not.toHaveProperty('models')
+  expect(body).not.toHaveProperty('other')
+})
+
+test('a locally edited address that diverged from the latest channel is sent with its opened value and a version conflict is not saved again', async () => {
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 409,
+      data: {
+        success: false,
+        code: 'version_conflict',
+        message:
+          'This channel changed while you were editing. Refresh and try again.',
+        fields: ['base_url'],
+      },
+    },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const address = screen.getByRole('textbox', { name: 'Base URL' })
+  await user.clear(address)
+  await user.type(address, 'https://edited.example')
+  editingChannel.base_url = 'https://other-entry.example'
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const body = put.mock.calls[0]?.[1] as {
+    base_url?: string
+    expected?: { base_url?: string }
+  }
+  expect(body.base_url).toBe('https://edited.example')
+  expect(body.expected?.base_url).toBe('https://saved.example')
+  expect(put).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: 'Update Channel' })).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /overwrite/i })
+  ).not.toBeInTheDocument()
+})
+
+test('a 409 that is not a version conflict does not save the channel again', async () => {
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 409,
+      data: { success: false, code: 'edit_rejected', message: 'Edit rejected' },
+    },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const address = screen.getByRole('textbox', { name: 'Base URL' })
+  await user.clear(address)
+  await user.type(address, 'https://edited.example')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: 'Update Channel' })).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /overwrite/i })
+  ).not.toBeInTheDocument()
+})
+
 test('model mapping help opens on click, stays open after pointer exit, and closes without dismissing the channel', async () => {
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -832,16 +905,21 @@ test.each(['create', 'edit'])(
         expect(put).toHaveBeenCalledWith(
           '/api/channel/',
           expect.objectContaining({
-            type: 1,
-            base_url: 'https://saved.example',
+            id: 42,
             models: 'custom-model,sora-2',
-            model_mapping: '{"custom-model":"upstream-model"}',
+            expected: { models: 'custom-model' },
           }),
           expect.anything()
         )
       )
-      const payload = put.mock.calls[0]?.[1] as { setting: string }
-      expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
+      const payload = put.mock.calls[0]?.[1] as {
+        base_url?: string
+        model_mapping?: string
+      }
+      expect(payload).not.toHaveProperty('base_url')
+      expect(payload).not.toHaveProperty('model_mapping')
+      expect(payload).not.toHaveProperty('type')
+      expect(payload).not.toHaveProperty('setting')
     }
   }
 )
@@ -1247,19 +1325,15 @@ test('quick options and detailed settings share changes across tabs and save the
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as {
-    auto_ban: number
     setting: string
-    settings: string
+    settings?: string
   }
-  expect(payload.auto_ban).toBe(0)
+  expect(payload).not.toHaveProperty('auto_ban')
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
     responses_websocket_enabled: false,
   })
-  expect(JSON.parse(payload.settings)).toMatchObject({
-    upstream_model_update_check_enabled: true,
-    upstream_model_update_auto_sync_enabled: true,
-  })
+  expect(payload).not.toHaveProperty('settings')
 })
 
 test.each(['stacked', 'inline'])(
@@ -1481,14 +1555,15 @@ test('editing legacy channels retains the full provider list and saves the origi
       '/api/channel/',
       expect.objectContaining({
         id: 42,
-        type: 55,
         name: 'Renamed legacy channel',
+        expected: { name: 'Existing channel' },
       }),
       expect.anything()
     )
   )
-  const payload = put.mock.calls[0]?.[1] as { setting: string }
-  expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
+  const payload = put.mock.calls[0]?.[1]
+  expect(payload).not.toHaveProperty('type')
+  expect(payload).not.toHaveProperty('setting')
 })
 
 test('opening and reselecting an existing plugin preserves its saved configuration', async () => {
@@ -1541,8 +1616,10 @@ test('an unavailable plugin keeps its identifier and binding when other fields a
   })
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { setting: string }
-  expect(JSON.parse(payload.setting).task_plugin_key).toBe('removed-plugin')
+  const payload = put.mock.calls[0]?.[1] as { name?: string }
+  expect(payload.name).toBe('Updated name')
+  expect(payload).not.toHaveProperty('setting')
+  expect(payload).not.toHaveProperty('type')
 })
 
 test('a failed detail request blocks updating until retry loads the saved channel', async () => {
@@ -2398,7 +2475,8 @@ test('an unknown saved type remains editable without selecting a new provider', 
   expect(screen.getByText('#999')).toBeVisible()
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, type: 999 })
+  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42 })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('type')
 })
 
 test('a background refresh updates untouched values without moving the selected category', async () => {

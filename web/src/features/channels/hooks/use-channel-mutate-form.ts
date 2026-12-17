@@ -26,15 +26,22 @@ import {
   hasPermission,
 } from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
-import { createServerError } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { createChannel, updateChannel } from '../api'
+import { createChannel, getChannel, updateChannel } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
+  selectChannelUpdateFields,
+  transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
+  type ChannelFieldBaseline,
   type ChannelFormValues,
+  type ChannelSnapshotField,
 } from '../lib'
 import type { Channel } from '../types'
 
@@ -43,8 +50,22 @@ type UseChannelMutateFormParams = {
   isEditing: boolean
   isMultiKeyChannel: boolean
   routingDefaults?: Pick<ChannelFormValues, 'weight' | 'priority'>
+  openedChannelEdit?: () => {
+    form: ChannelFormValues
+    baseline: ChannelFieldBaseline
+  } | null
   onSuccess: () => void
 }
+
+const SENSITIVE_SNAPSHOT_FIELDS = [
+  'base_url',
+  'param_override',
+  'settings',
+  'setting',
+  'type',
+  'header_override',
+  'openai_organization',
+] as const satisfies readonly ChannelSnapshotField[]
 
 const SENSITIVE_UPDATE_FIELDS = [
   'type',
@@ -72,8 +93,24 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       data: ChannelFormValues
     ): Promise<{ messageKey: string; channelId?: number }> => {
       if (props.isEditing && props.currentRow) {
-        const payload = transformFormDataToUpdatePayload(
-          data,
+        const opened = props.openedChannelEdit?.()
+        if (!opened) {
+          throw createServerError(
+            { success: false },
+            t(ERROR_MESSAGES.UPDATE_FAILED)
+          )
+        }
+        const latest = requireServerSuccess(
+          await getChannel(props.currentRow.id)
+        )
+        if (!latest.data) {
+          throw createServerError(latest, t(ERROR_MESSAGES.UPDATE_FAILED))
+        }
+        const payload = selectChannelUpdateFields(
+          transformFormDataToUpdatePayload(data, props.currentRow.id),
+          opened.form,
+          transformChannelToFormDefaults(latest.data),
+          opened.baseline,
           props.currentRow.id
         )
         // A separate editor may have saved new routing values since the
@@ -90,6 +127,14 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
           for (const field of SENSITIVE_UPDATE_FIELDS) {
             delete payload[field]
           }
+          if (payload.expected) {
+            for (const field of SENSITIVE_SNAPSHOT_FIELDS) {
+              delete payload.expected[field]
+            }
+            if (Object.keys(payload.expected).length === 0) {
+              delete payload.expected
+            }
+          }
         }
         const payloadWithKeyMode =
           canEditSensitive &&
@@ -104,7 +149,9 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
 
         const response = await updateChannel(props.currentRow.id, {
           ...payloadWithKeyMode,
-          ...(canEditSensitive && props.isMultiKeyChannel
+          ...(canEditSensitive &&
+          props.isMultiKeyChannel &&
+          data.multi_key_type !== opened.form.multi_key_type
             ? { multi_key_mode: data.multi_key_type }
             : {}),
         })

@@ -67,6 +67,11 @@ type Channel struct {
 
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
+	// FieldBaseline is the value the editor last read for a field it is changing.
+	// ClearOther writes an explicit empty other. Neither is a column.
+	FieldBaseline *ChannelFieldBaseline `json:"-" gorm:"-"`
+	ClearOther    bool                  `json:"-" gorm:"-"`
+
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
@@ -75,6 +80,40 @@ type Channel struct {
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
+
+// ChannelFieldConflictMessage is the fixed console sentence for a stale channel edit.
+const ChannelFieldConflictMessage = "This channel changed while you were editing. Refresh and try again."
+
+// ChannelFieldBaseline is the value the editor last read for a field it is changing.
+// A nil member means the editor is not changing that field.
+type ChannelFieldBaseline struct {
+	Models             *string `json:"models"`
+	Group              *string `json:"group"`
+	ModelMapping       *string `json:"model_mapping"`
+	BaseURL            *string `json:"base_url"`
+	ParamOverride      *string `json:"param_override"`
+	Settings           *string `json:"settings"`
+	Setting            *string `json:"setting"`
+	Name               *string `json:"name"`
+	Type               *string `json:"type"`
+	AutoBan            *string `json:"auto_ban"`
+	HeaderOverride     *string `json:"header_override"`
+	StatusCodeMapping  *string `json:"status_code_mapping"`
+	Tag                *string `json:"tag"`
+	Remark             *string `json:"remark"`
+	TestModel          *string `json:"test_model"`
+	OpenAIOrganization *string `json:"openai_organization"`
+	Other              *string `json:"other"`
+}
+
+// ChannelFieldConflict names fields that changed after the editor read them.
+type ChannelFieldConflict struct {
+	Fields []string
+}
+
+func (e *ChannelFieldConflict) Error() string {
+	return ChannelFieldConflictMessage
+}
 
 type ChannelInfo struct {
 	IsMultiKey             bool                  `json:"is_multi_key"`                        // 是否多Key模式
@@ -733,6 +772,9 @@ func (channel *Channel) UpdateWithKeys(edit func(*Channel) error) error {
 
 // Routing fields, credential changes and the derived abilities commit together.
 func (channel *Channel) updateRouting(tx *gorm.DB, stored *Channel) error {
+	if conflicts := channel.conflictingFields(stored); len(conflicts) > 0 {
+		return &ChannelFieldConflict{Fields: conflicts}
+	}
 	if err := ValidateChannelRouting(channel.Priority, channel.Weight, stored); err != nil {
 		return err
 	}
@@ -747,11 +789,91 @@ func (channel *Channel) updateRouting(tx *gorm.DB, stored *Channel) error {
 	if err := tx.Model(channel).Omit(omit...).Updates(channel).Error; err != nil {
 		return err
 	}
+	if channel.ClearOther {
+		// Updates skips the zero string, so an explicit clear is a map write.
+		if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"other": ""}).Error; err != nil {
+			return err
+		}
+	}
 	*stored = Channel{}
 	if err := tx.First(stored, "id = ?", channel.Id).Error; err != nil {
 		return err
 	}
 	return stored.UpdateAbilities(tx)
+}
+
+func (channel *Channel) conflictingFields(stored *Channel) []string {
+	base := channel.FieldBaseline
+	if base == nil || stored == nil {
+		return nil
+	}
+	var fields []string
+	if base.Models != nil && stored.Models != *base.Models {
+		fields = append(fields, "models")
+	}
+	if base.Group != nil && stored.Group != *base.Group {
+		fields = append(fields, "group")
+	}
+	if base.ModelMapping != nil && !optionalStringMatches(stored.ModelMapping, *base.ModelMapping) {
+		fields = append(fields, "model_mapping")
+	}
+	if base.BaseURL != nil && !optionalStringMatches(stored.BaseURL, *base.BaseURL) {
+		fields = append(fields, "base_url")
+	}
+	if base.ParamOverride != nil && !optionalStringMatches(stored.ParamOverride, *base.ParamOverride) {
+		fields = append(fields, "param_override")
+	}
+	if base.Settings != nil && stored.OtherSettings != *base.Settings {
+		fields = append(fields, "settings")
+	}
+	if base.Setting != nil && !optionalStringMatches(stored.Setting, *base.Setting) {
+		fields = append(fields, "setting")
+	}
+	if base.Name != nil && stored.Name != *base.Name {
+		fields = append(fields, "name")
+	}
+	if base.Type != nil && fmt.Sprint(stored.Type) != *base.Type {
+		fields = append(fields, "type")
+	}
+	if base.AutoBan != nil && autoBanBaselineText(stored.AutoBan) != *base.AutoBan {
+		fields = append(fields, "auto_ban")
+	}
+	if base.HeaderOverride != nil && !optionalStringMatches(stored.HeaderOverride, *base.HeaderOverride) {
+		fields = append(fields, "header_override")
+	}
+	if base.StatusCodeMapping != nil && !optionalStringMatches(stored.StatusCodeMapping, *base.StatusCodeMapping) {
+		fields = append(fields, "status_code_mapping")
+	}
+	if base.Tag != nil && !optionalStringMatches(stored.Tag, *base.Tag) {
+		fields = append(fields, "tag")
+	}
+	if base.Remark != nil && !optionalStringMatches(stored.Remark, *base.Remark) {
+		fields = append(fields, "remark")
+	}
+	if base.TestModel != nil && !optionalStringMatches(stored.TestModel, *base.TestModel) {
+		fields = append(fields, "test_model")
+	}
+	if base.OpenAIOrganization != nil && !optionalStringMatches(stored.OpenAIOrganization, *base.OpenAIOrganization) {
+		fields = append(fields, "openai_organization")
+	}
+	if base.Other != nil && stored.Other != *base.Other {
+		fields = append(fields, "other")
+	}
+	return fields
+}
+
+func autoBanBaselineText(value *int) string {
+	if value == nil {
+		return ""
+	}
+	return fmt.Sprint(*value)
+}
+
+func optionalStringMatches(stored *string, expected string) bool {
+	if stored == nil {
+		return expected == ""
+	}
+	return *stored == expected
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -1285,7 +1407,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	if priority != nil {
 		routeChanges["priority"] = *priority
 	}
-	if models != nil {
+	if models != nil && strings.TrimSpace(*models) != "" {
 		update.Models = *models
 	}
 	if group != nil {

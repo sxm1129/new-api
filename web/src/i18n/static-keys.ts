@@ -932,6 +932,7 @@ export const STATIC_I18N_KEYS = [
   'Provider ID',
   // Channel priority ordering API errors.
   'Channel priorities changed. Refresh and try again.',
+  'This channel changed while you were editing. Refresh and try again.',
   'Invalid channel priority move',
   'Channel priority is outside the sortable range',
   // Channel friendly visibility group labels (resolved dynamically from FRIENDLY_GROUP_LABEL_KEYS).

@@ -16,10 +16,13 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type streamedBodyStorage struct {
@@ -523,4 +526,53 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	require.Nil(t, SetupContextForSelectedChannel(c, channel, "task-model"))
 	assert.Equal(t, "alpha", c.GetString("task_plugin_key"), "the first bound candidate executes regardless of the earlier pin")
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
+}
+
+func TestDistributeHidesChannelSelectionDatabaseErrors(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	previousType := common.MainDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	require.NoError(t, database.Exec("ALTER TABLE abilities RENAME TO abilities_hidden").Error)
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		common.SetMainDatabaseType(previousType)
+	})
+
+	var logs bytes.Buffer
+	previousErrorWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logs
+	t.Cleanup(func() { gin.DefaultErrorWriter = previousErrorWriter })
+
+	selector, _ := gin.CreateTestContext(httptest.NewRecorder())
+	selector.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	_, _, selectErr := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+		Ctx: selector, TokenGroup: "default", ModelName: "gpt-test", Retry: common.GetPointer(0),
+	})
+	require.Error(t, selectErr)
+	assert.NotContains(t, selectErr.Error(), "no such table")
+	assert.NotContains(t, selectErr.Error(), "abilities_hidden")
+
+	router := gin.New()
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	}, Distribute())
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-test"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept-Language", "en")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.NotContains(t, response.Body.String(), "no such table")
+	assert.NotContains(t, response.Body.String(), "abilities_hidden")
+	assert.Contains(t, response.Body.String(), "database error")
+	assert.Contains(t, logs.String(), "no such table")
 }

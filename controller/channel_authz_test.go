@@ -36,6 +36,10 @@ func TestChannelHasSensitiveChanges(t *testing.T) {
 			"models": updated.Models,
 			"group":  updated.Group,
 		}))
+		assert.False(t, channelHasSensitiveChanges(&updated, origin, map[string]any{
+			"models":   updated.Models,
+			"expected": map[string]any{"models": origin.Models},
+		}), "a field baseline is not a sensitive edit")
 	})
 
 	t.Run("key change", func(t *testing.T) {

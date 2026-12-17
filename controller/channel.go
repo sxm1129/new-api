@@ -660,6 +660,25 @@ func channelInputError(err error) error {
 }
 
 // validateChannel 通用的渠道校验函数
+// validateRequiredChannelBaseURL rejects an empty address for channel types
+// that have no built-in default. GetBaseURL substitutes a built-in default
+// for an empty string, so types that have one are left alone.
+func validateRequiredChannelBaseURL(channel *model.Channel) error {
+	if strings.TrimSpace(channel.GetBaseURL()) != "" {
+		return nil
+	}
+	switch channel.Type {
+	case constant.ChannelTypeNewAPI:
+		return fmt.Errorf("New API channel base URL cannot be empty")
+	case constant.ChannelTypeVLLM:
+		return fmt.Errorf("vLLM channel base URL cannot be empty")
+	case constant.ChannelTypeSGLang:
+		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	default:
+		return nil
+	}
+}
+
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
@@ -756,14 +775,8 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 
-	if channel.Type == constant.ChannelTypeNewAPI && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("New API channel base URL cannot be empty")
-	}
-	if channel.Type == constant.ChannelTypeVLLM && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("vLLM channel base URL cannot be empty")
-	}
-	if channel.Type == constant.ChannelTypeSGLang && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	if err := validateRequiredChannelBaseURL(channel); err != nil {
+		return err
 	}
 
 	// 如果是添加操作，检查 channel 和 key 是否为空
@@ -1340,6 +1353,20 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// An omitted type decodes as 0, and validateChannel has already skipped
+	// the empty-address rules. The stored type is what this update keeps.
+	// Leave that type off the request value: copying it back would make the
+	// task-plugin path replace an omitted base_url with the plugin default.
+	// A nil base_url was omitted or JSON null, which GORM does not write, so
+	// only an explicit address is checked.
+	if channel.Type == 0 && channel.BaseURL != nil {
+		checked := channel.Channel
+		checked.Type = originChannel.Type
+		if err := validateRequiredChannelBaseURL(&checked); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1492,6 +1519,15 @@ func UpdateChannel(c *gin.Context) {
 			return
 		}
 	}
+	baseline, err := presentedChannelBaseline(requestData)
+	if err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	channel.FieldBaseline = baseline
+	if _, ok := requestData["other"]; ok && channel.Other == "" {
+		channel.ClearOther = true
+	}
 	// A new key is made from the key stored when the channel's key lock is
 	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore string
@@ -1519,6 +1555,14 @@ func UpdateChannel(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
+		var conflict *model.ChannelFieldConflict
+		if errors.As(err, &conflict) {
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(model.ChannelFieldConflictMessage), gin.H{
+				"code":   "version_conflict",
+				"fields": conflict.Fields,
+			})
+			return
+		}
 		var message *common.Message
 		if errors.As(err, &message) {
 			common.ApiError(c, message)
@@ -1649,6 +1693,74 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 
 func isManageableChannelStatus(status int) bool {
 	return status == common.ChannelStatusEnabled || status == common.ChannelStatusManuallyDisabled
+}
+
+// presentedChannelBaseline keeps expected values only for fields this request changes.
+func presentedChannelBaseline(request map[string]any) (*model.ChannelFieldBaseline, error) {
+	raw, ok := request["expected"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	encoded, err := common.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var baseline model.ChannelFieldBaseline
+	if err := common.Unmarshal(encoded, &baseline); err != nil {
+		return nil, err
+	}
+	if _, ok := request["models"]; !ok {
+		baseline.Models = nil
+	}
+	if _, ok := request["group"]; !ok {
+		baseline.Group = nil
+	}
+	if _, ok := request["model_mapping"]; !ok {
+		baseline.ModelMapping = nil
+	}
+	if _, ok := request["base_url"]; !ok {
+		baseline.BaseURL = nil
+	}
+	if _, ok := request["param_override"]; !ok {
+		baseline.ParamOverride = nil
+	}
+	if _, ok := request["settings"]; !ok {
+		baseline.Settings = nil
+	}
+	if _, ok := request["setting"]; !ok {
+		baseline.Setting = nil
+	}
+	if _, ok := request["name"]; !ok {
+		baseline.Name = nil
+	}
+	if _, ok := request["type"]; !ok {
+		baseline.Type = nil
+	}
+	if _, ok := request["auto_ban"]; !ok {
+		baseline.AutoBan = nil
+	}
+	if _, ok := request["header_override"]; !ok {
+		baseline.HeaderOverride = nil
+	}
+	if _, ok := request["status_code_mapping"]; !ok {
+		baseline.StatusCodeMapping = nil
+	}
+	if _, ok := request["tag"]; !ok {
+		baseline.Tag = nil
+	}
+	if _, ok := request["remark"]; !ok {
+		baseline.Remark = nil
+	}
+	if _, ok := request["test_model"]; !ok {
+		baseline.TestModel = nil
+	}
+	if _, ok := request["openai_organization"]; !ok {
+		baseline.OpenAIOrganization = nil
+	}
+	if _, ok := request["other"]; !ok {
+		baseline.Other = nil
+	}
+	return &baseline, nil
 }
 
 // equalStringPtr 比较两个 *string 是否相等（均为 nil 视为相等）。
@@ -1887,10 +1999,8 @@ func GetTagModels(c *gin.Context) {
 
 	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.SysError(common.LogText("failed to get channels by tag: %s", err.Error()))
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to fetch channels with this tag. Please try again later"))
 		return
 	}
 

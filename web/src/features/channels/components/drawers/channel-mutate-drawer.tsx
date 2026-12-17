@@ -185,6 +185,7 @@ import {
   invalidateChannelQueries,
   parseCostMultiplierInput,
   transformChannelToFormDefaults,
+  type ChannelFieldBaseline,
   type ChannelFormValues,
   deduplicateKeys,
   getKeyPromptForType,
@@ -588,6 +589,8 @@ export function ChannelMutateDrawer({
     channelId: number
     snapshot: string
     routing: Pick<ChannelFormValues, 'priority' | 'weight'>
+    form: ChannelFormValues
+    baseline: ChannelFieldBaseline
   } | null>(null)
 
   const { data: defaultBaseURLs } = useQuery({
@@ -1214,6 +1217,29 @@ export function ChannelMutateDrawer({
         channelId: channelData.data.id,
         snapshot: JSON.stringify(form.getValues()),
         routing: { priority: defaults.priority, weight: defaults.weight },
+        form: structuredClone(form.getValues()),
+        baseline: {
+          models: channelData.data.models || '',
+          group: channelData.data.group || '',
+          model_mapping: channelData.data.model_mapping || '',
+          base_url: channelData.data.base_url || '',
+          param_override: channelData.data.param_override || '',
+          settings: channelData.data.settings || '',
+          setting: channelData.data.setting || '',
+          name: channelData.data.name || '',
+          type: String(channelData.data.type ?? ''),
+          auto_ban:
+            channelData.data.auto_ban == null
+              ? ''
+              : String(channelData.data.auto_ban),
+          header_override: channelData.data.header_override || '',
+          status_code_mapping: channelData.data.status_code_mapping || '',
+          tag: channelData.data.tag || '',
+          remark: channelData.data.remark || '',
+          test_model: channelData.data.test_model || '',
+          openai_organization: channelData.data.openai_organization || '',
+          other: channelData.data.other || '',
+        },
       }
       setProviderTarget(
         defaults.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -1834,6 +1860,11 @@ export function ChannelMutateDrawer({
     isEditing,
     isMultiKeyChannel,
     routingDefaults: form.formState.defaultValues,
+    openedChannelEdit: () => {
+      const loaded = loadedForm.current
+      if (!loaded || loaded.channelId !== channelId) return null
+      return { form: loaded.form, baseline: loaded.baseline }
+    },
     onSuccess: handleSuccess,
   })
 

@@ -79,6 +79,40 @@ function Fixture(props: {
 }
 
 describe('group settings workspace', () => {
+  it('explains pricing groups above the table without opening the usage guide', () => {
+    render(<Fixture />)
+
+    expect(
+      screen.getByText(
+        'A group name is a customer tier, not a channel. The channel Group field must contain the same name, comma-separated if the channel serves several tiers. Only those channels can serve requests billed as that group.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.getByText(
+        'A request uses the token group when the token has one, otherwise the user account group.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.getByText(
+        'Call ratio multiplies the model price only when the request is billed as this group. Top-up ratio applies only when the user account is in this group and does not pick a channel. Selectable when creating a token means the user can choose this name.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.getByRole('columnheader', { name: 'Call ratio' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('columnheader', { name: 'Top-up ratio' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('columnheader', {
+        name: 'Selectable when creating a token',
+      })
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('dialog', { name: 'Group pricing usage guide' })
+    ).not.toBeInTheDocument()
+  })
+
   it('filters by description and clears search without discarding edits', async () => {
     const user = userEvent.setup()
     render(<Fixture />)
@@ -92,15 +126,18 @@ describe('group settings workspace', () => {
     expect(screen.getByRole('textbox', { name: 'Group name' })).toHaveValue(
       'vip'
     )
-    await user.clear(screen.getByRole('spinbutton', { name: 'Ratio' }))
-    await user.type(screen.getByRole('spinbutton', { name: 'Ratio' }), '0.6')
+    await user.clear(screen.getByRole('spinbutton', { name: 'Call ratio' }))
+    await user.type(
+      screen.getByRole('spinbutton', { name: 'Call ratio' }),
+      '0.6'
+    )
     await user.click(screen.getByRole('button', { name: 'Clear search' }))
     expect(screen.getAllByRole('textbox', { name: 'Group name' })).toHaveLength(
       2
     )
-    expect(screen.getAllByRole('spinbutton', { name: 'Ratio' })[1]).toHaveValue(
-      0.6
-    )
+    expect(
+      screen.getAllByRole('spinbutton', { name: 'Call ratio' })[1]
+    ).toHaveValue(0.6)
     await user.type(search, 'missing')
     expect(screen.getByText('No results found')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Add group' }))
@@ -110,9 +147,9 @@ describe('group settings workspace', () => {
         .getAllByRole<HTMLInputElement>('textbox', { name: 'Group name' })
         .map((input) => input.value)
     ).toEqual(['group_1', 'default', 'vip'])
-    expect(screen.getAllByRole('spinbutton', { name: 'Ratio' })[2]).toHaveValue(
-      0.6
-    )
+    expect(
+      screen.getAllByRole('spinbutton', { name: 'Call ratio' })[2]
+    ).toHaveValue(0.6)
   })
 
   it('prepends consecutive new groups and saves them without changing existing settings', async () => {

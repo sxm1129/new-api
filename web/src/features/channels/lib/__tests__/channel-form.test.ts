@@ -27,8 +27,11 @@ import {
   COST_MULTIPLIER_MIN,
   parseCostMultiplierInput,
   transformChannelToFormDefaults,
+  selectChannelUpdateFields,
+  tagModelsForUpdate,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
+  type ChannelFieldBaseline,
   type ChannelFormValues,
 } from '../channel-form'
 
@@ -257,6 +260,90 @@ describe('skip_balance_sync channel other setting', () => {
     expect(JSON.parse(payload.settings ?? '{}')).toMatchObject({
       skip_balance_sync: true,
     })
+  })
+})
+
+describe('tag model submission', () => {
+  test('omits models that are unchanged or empty and submits a changed list', () => {
+    expect(tagModelsForUpdate('gpt-4o,gpt-4o-mini', 'gpt-4o,gpt-4o-mini')).toBeUndefined()
+    expect(tagModelsForUpdate('gpt-4o,gpt-4o-mini', '  ')).toBeUndefined()
+    expect(tagModelsForUpdate('gpt-4o', 'gpt-4o,gpt-4o-mini')).toBe(
+      'gpt-4o,gpt-4o-mini'
+    )
+  })
+})
+
+describe('channel snapshot fields', () => {
+  const baseline: ChannelFieldBaseline = {
+    models: 'gpt-4o',
+    group: 'default',
+    model_mapping: '',
+    base_url: 'https://a.example',
+    param_override: '',
+    settings: '{}',
+    setting: '',
+    name: 'Test Channel',
+    type: '1',
+    auto_ban: '1',
+    header_override: '',
+    status_code_mapping: '',
+    tag: '',
+    remark: '',
+    test_model: '',
+    openai_organization: '',
+    other: 'east',
+  }
+
+  test('omits an unchanged model list even when the latest record differs and sends a cleared other plus a diverged address', () => {
+    const opened = validChannelForm({
+      models: 'gpt-4o',
+      other: 'east',
+      base_url: 'https://a.example',
+    })
+    const latest = validChannelForm({
+      models: 'gpt-4o-mini',
+      other: 'east',
+      base_url: 'https://a.example',
+    })
+    const current = validChannelForm({
+      name: 'Renamed',
+      models: 'gpt-4o',
+      other: '',
+      base_url: 'https://b.example',
+    })
+    const payload = selectChannelUpdateFields(
+      transformFormDataToUpdatePayload(current, 7),
+      opened,
+      latest,
+      baseline,
+      7
+    )
+    expect(payload.name).toBe('Renamed')
+    expect(payload).not.toHaveProperty('models')
+    expect(payload).not.toHaveProperty('setting')
+    expect(payload.other).toBe('')
+    expect(payload.base_url).toBe('https://b.example')
+    expect(payload.expected).toEqual({
+      base_url: 'https://a.example',
+      name: 'Test Channel',
+      other: 'east',
+    })
+    expect(payload.priority).toBe(0)
+  })
+})
+
+describe('channel other on update', () => {
+  test('keeps an explicit empty other string so a cleared value can be saved', () => {
+    const cleared = transformFormDataToUpdatePayload(
+      validChannelForm({ other: '' }),
+      7
+    )
+    expect(cleared.other).toBe('')
+    const replaced = transformFormDataToUpdatePayload(
+      validChannelForm({ other: 'west' }),
+      7
+    )
+    expect(replaced.other).toBe('west')
   })
 })
 

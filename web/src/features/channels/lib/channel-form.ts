@@ -1119,8 +1119,89 @@ export function transformFormDataToUpdatePayload(
   payload.status_code_mapping = formData.status_code_mapping || ''
   payload.param_override = formData.param_override || ''
   payload.header_override = formData.header_override || ''
+  payload.other = formData.other || ''
 
   return payload
+}
+
+export const CHANNEL_SNAPSHOT_FIELDS = [
+  'models',
+  'group',
+  'model_mapping',
+  'base_url',
+  'param_override',
+  'settings',
+  'setting',
+  'name',
+  'type',
+  'auto_ban',
+  'header_override',
+  'status_code_mapping',
+  'tag',
+  'remark',
+  'test_model',
+  'openai_organization',
+  'other',
+] as const
+
+export type ChannelSnapshotField = (typeof CHANNEL_SNAPSHOT_FIELDS)[number]
+
+export type ChannelFieldBaseline = Record<ChannelSnapshotField | 'other', string>
+
+function channelFieldText(
+  payload: Partial<Channel>,
+  field: ChannelSnapshotField | 'other'
+): string {
+  const value = payload[field]
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+// tagModelsForUpdate returns the models list only when the administrator
+// changed it from the value shown when the editor opened. An empty box keeps
+// each channel's current models.
+export function tagModelsForUpdate(
+  opened: string,
+  current: string
+): string | undefined {
+  const next = current.trim()
+  if (!next || next === opened.trim()) return undefined
+  return next
+}
+
+// selectChannelUpdateFields drops snapshot fields the administrator did not
+// change relative to the latest channel, and records the opened value for
+// fields that still differ so the server can report a version conflict.
+export function selectChannelUpdateFields(
+  payload: Partial<Channel>,
+  opened: ChannelFormValues,
+  latest: ChannelFormValues,
+  baseline: ChannelFieldBaseline,
+  channelId: number
+): Partial<Channel> & {
+  expected?: Partial<Record<ChannelSnapshotField, string>>
+} {
+  const openedPayload = transformFormDataToUpdatePayload(opened, channelId)
+  const latestPayload = transformFormDataToUpdatePayload(latest, channelId)
+  const next: Partial<Channel> & {
+    expected?: Partial<Record<ChannelSnapshotField, string>>
+  } = { ...payload }
+  const expected: Partial<Record<ChannelSnapshotField, string>> = {}
+  for (const field of CHANNEL_SNAPSHOT_FIELDS) {
+    const currentText = channelFieldText(payload, field)
+    const openedText = channelFieldText(openedPayload, field)
+    const latestText = channelFieldText(latestPayload, field)
+    if (currentText === openedText || currentText === latestText) {
+      delete next[field]
+      continue
+    }
+    expected[field] = baseline[field] ?? ''
+  }
+  if (Object.keys(expected).length > 0) {
+    next.expected = expected
+  }
+  return next
 }
 
 // ============================================================================

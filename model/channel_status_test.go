@@ -129,6 +129,71 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 					}
 				})
 			}
+			t.Run("blank tag models do not replace channel models", func(t *testing.T) {
+				tag := "blank-models"
+				short := &Channel{Name: "short", Tag: &tag, Status: common.ChannelStatusEnabled, Key: "k", Models: "short", Group: "default"}
+				longer := &Channel{Name: "longer", Tag: &tag, Status: common.ChannelStatusEnabled, Key: "k2", Models: "short,extra", Group: "default"}
+				require.NoError(t, DB.Create(short).Error)
+				require.NoError(t, short.AddAbilities(DB))
+				require.NoError(t, DB.Create(longer).Error)
+				require.NoError(t, longer.AddAbilities(DB))
+				blank := "   "
+				require.NoError(t, EditChannelByTag(tag, nil, nil, &blank, nil, nil, nil, nil, nil))
+				renamed := "renamed-blank"
+				require.NoError(t, EditChannelByTag(tag, &renamed, nil, nil, nil, nil, nil, nil, nil))
+				var stored []Channel
+				require.NoError(t, DB.Where("id IN ?", []int{short.Id, longer.Id}).Order("id").Find(&stored).Error)
+				require.Len(t, stored, 2)
+				assert.Equal(t, "short", stored[0].Models)
+				assert.Equal(t, "short,extra", stored[1].Models)
+				assert.Equal(t, renamed, *stored[0].Tag)
+				var routes []Ability
+				require.NoError(t, DB.Where("channel_id = ?", short.Id).Find(&routes).Error)
+				require.NotEmpty(t, routes)
+				for _, route := range routes {
+					assert.Equal(t, "short", route.Model)
+					assert.Equal(t, renamed, *route.Tag)
+				}
+			})
+			t.Run("empty other is written and a stale model edit conflicts", func(t *testing.T) {
+				channel := &Channel{Name: "other", Status: common.ChannelStatusEnabled, Key: "k", Models: "m", Group: "default", Other: "east"}
+				require.NoError(t, DB.Create(channel).Error)
+				edit := *channel
+				edit.Name = "renamed"
+				edit.Other = ""
+				require.NoError(t, edit.Update())
+				var stored Channel
+				require.NoError(t, DB.First(&stored, channel.Id).Error)
+				assert.Equal(t, "east", stored.Other)
+				assert.Equal(t, "renamed", stored.Name)
+
+				stale := "old"
+				edit = stored
+				edit.Models = "changed"
+				edit.FieldBaseline = &ChannelFieldBaseline{Models: &stale}
+				err := edit.Update()
+				var conflict *ChannelFieldConflict
+				require.ErrorAs(t, err, &conflict)
+				assert.Equal(t, []string{"models"}, conflict.Fields)
+				require.NoError(t, DB.First(&stored, channel.Id).Error)
+				assert.Equal(t, "m", stored.Models)
+				assert.Equal(t, "renamed", stored.Name)
+
+				edit = stored
+				edit.ClearOther = true
+				edit.Other = ""
+				edit.FieldBaseline = nil
+				require.NoError(t, edit.Update())
+				require.NoError(t, DB.First(&stored, channel.Id).Error)
+				assert.Empty(t, stored.Other)
+
+				edit = stored
+				edit.Other = "west"
+				edit.ClearOther = false
+				require.NoError(t, edit.Update())
+				require.NoError(t, DB.First(&stored, channel.Id).Error)
+				assert.Equal(t, "west", stored.Other)
+			})
 			t.Run("edit by tag", testEditChannelByTag)
 		})
 	}

@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -917,4 +918,122 @@ func TestChannelManualUndoUsesAuthenticatedActor(t *testing.T) {
 	assert.Equal(t, order.Items, restored.Items)
 	assert.Empty(t, restored.UndoToken)
 	post(7, undo, false)
+}
+
+func TestGetTagModelsHidesDriverErrors(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	tag := "tagged"
+	require.NoError(t, db.Model(ch).Update("tag", tag).Error)
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("tag_models_driver_error", func(tx *gorm.DB) {
+		if strings.HasSuffix(tx.Statement.Table, "channels") {
+			tx.AddError(errors.New("private driver: dial tcp secret-db-host:5432"))
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Callback().Query().Remove("tag_models_driver_error"))
+	})
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/tag/models?tag="+tag, nil)
+	GetTagModels(ctx)
+	body := recorder.Body.String()
+	assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+	assert.Contains(t, body, "Failed to fetch channels with this tag. Please try again later")
+	assert.NotContains(t, body, "secret-db-host")
+	assert.NotContains(t, body, "dial tcp")
+	assert.NotContains(t, body, "private driver")
+}
+
+func TestUpdateChannelClearsOtherAndReportsFieldConflicts(t *testing.T) {
+	db, ch := setupManagedChannel(t)
+	require.NoError(t, db.Model(ch).Updates(map[string]any{
+		"other":    "east",
+		"base_url": "https://saved.example",
+		"settings": `{"skip_balance_sync":true}`,
+	}).Error)
+
+	put := func(t *testing.T, body string) (int, string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("session_id", "browser-session")
+		ctx.Set("auth_version", int64(1))
+		ctx.Set("session_version", int64(1))
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		return recorder.Code, recorder.Body.String()
+	}
+	stored := func(t *testing.T) *model.Channel {
+		t.Helper()
+		row, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		return row
+	}
+
+	status, raw := put(t, fmt.Sprintf(`{"id":%d,"name":"renamed","models":"next","expected":{"models":"chat"}}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	assert.Equal(t, "next", stored(t).Models)
+	assert.Equal(t, "renamed", stored(t).Name)
+	assert.Equal(t, "east", stored(t).Other)
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"name":"stolen","models":"stolen","base_url":"https://stolen.example","expected":{"models":"chat","base_url":"https://saved.example"}}`, ch.Id))
+	assert.Equal(t, http.StatusConflict, status, raw)
+	assert.Contains(t, raw, `"code":"version_conflict"`)
+	assert.Contains(t, raw, "This channel changed while you were editing. Refresh and try again.")
+	assert.Contains(t, raw, `"models"`)
+	assert.NotContains(t, raw, `"base_url"`)
+	row := stored(t)
+	assert.Equal(t, "next", row.Models)
+	assert.Equal(t, "renamed", row.Name)
+	assert.Equal(t, "https://saved.example", row.GetBaseURL())
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"name":"only-name"}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	row = stored(t)
+	assert.Equal(t, "only-name", row.Name)
+	assert.Equal(t, "next", row.Models)
+	assert.Equal(t, "east", row.Other)
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"other":""}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	assert.Empty(t, stored(t).Other)
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"name":"kept-other"}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	assert.Empty(t, stored(t).Other)
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"other":"west"}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	assert.Equal(t, "west", stored(t).Other)
+
+	status, raw = put(t, fmt.Sprintf(`{"id":%d,"models":"direct"}`, ch.Id))
+	require.Equal(t, http.StatusOK, status, raw)
+	assert.Equal(t, "direct", stored(t).Models)
+}
+
+func TestUpdateChannelRejectsEmptyNewAPIBaseURLWhenTypeOmitted(t *testing.T) {
+	setupManagedChannel(t)
+	baseURL := "https://new-api.example"
+	ch := &model.Channel{
+		Name:    "gateway",
+		Type:    constant.ChannelTypeNewAPI,
+		Key:     "sk-test",
+		Status:  common.ChannelStatusEnabled,
+		Group:   "default",
+		Models:  "chat",
+		BaseURL: &baseURL,
+	}
+	require.NoError(t, ch.Insert())
+
+	response, raw := callChannelAPI(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"base_url":""}`, ch.Id))
+	require.False(t, response.Success, raw)
+	assert.Contains(t, response.Message, "New API channel base URL cannot be empty")
+
+	stored, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, constant.ChannelTypeNewAPI, stored.Type)
+	assert.Equal(t, baseURL, stored.GetBaseURL())
 }

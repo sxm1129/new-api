@@ -72,8 +72,7 @@ func getPriority(group string, model string, retry int) (int, error) {
 		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
 
 	if err != nil {
-		// 处理错误
-		return 0, err
+		return 0, channelSelectionDatabaseError(err)
 	}
 
 	if len(priorities) == 0 {
@@ -116,7 +115,7 @@ func GetChannel(
 	var abilities []Ability
 	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
-		return nil, err
+		return nil, channelSelectionDatabaseError(err)
 	}
 	abilities = filterAbilitiesByConstraints(abilities, model, filters)
 	// Like the memory cache, retry with the routing name (for example without
@@ -124,7 +123,7 @@ func GetChannel(
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
 		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
-			return nil, err
+			return nil, channelSelectionDatabaseError(err)
 		}
 		abilities = filterAbilitiesByConstraints(abilities, model, filters)
 	}
@@ -171,7 +170,15 @@ func GetChannel(
 		return nil, nil
 	}
 	err = DB.First(&channel, "id = ?", channel.Id).Error
-	return &channel, err
+	return &channel, channelSelectionDatabaseError(err)
+}
+
+func channelSelectionDatabaseError(err error) error {
+	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	common.SysError(common.LogText("channel selection database error: %s", err.Error()))
+	return ErrDatabase
 }
 
 func GetCandidateChannelsDB(
@@ -184,13 +191,13 @@ func GetCandidateChannelsDB(
 	var abilities []Ability
 	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, modelName, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
-		return nil, err
+		return nil, channelSelectionDatabaseError(err)
 	}
 	abilities = filterAbilitiesByConstraints(abilities, modelName, filters)
 	if normalized := ratio_setting.RoutingMatchModelName(modelName); len(abilities) == 0 && normalized != "" && normalized != modelName {
 		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
-			return nil, err
+			return nil, channelSelectionDatabaseError(err)
 		}
 		abilities = filterAbilitiesByConstraints(abilities, modelName, filters)
 	}
@@ -259,7 +266,7 @@ func GetCandidateChannelsDB(
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
-		return nil, err
+		return nil, channelSelectionDatabaseError(err)
 	}
 	channelsByID := make(map[int]*Channel, len(channels))
 	for _, ch := range channels {
