@@ -75,6 +75,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var failedFrameWrite *types.NewAPIError
+	var undeliveredWrite *types.NewAPIError
+	deliveredOutput := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -88,9 +91,29 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if streamResponse.Response != nil {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
+		failureEvent := streamResponse.Type == "response.failed" || streamResponse.Type == "response.error" || streamResponse.Type == "error"
+		writeErr := helper.ResponseChunkData(c, streamResponse, data)
+		frameWritten := helper.ResponseFrameWritten(writeErr)
+		if writeErr != nil && !frameWritten {
+			sr.Stop(writeErr)
+			apiErr := types.NewOpenAIError(writeErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+			if failureEvent {
+				failedFrameWrite = apiErr
+			} else {
+				undeliveredWrite = apiErr
+			}
+			return
+		}
+		// Usage, image commits, and completion are recorded only after the
+		// event and data lines are written. A flush error still bills that
+		// frame, then stops the stream.
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
-			sr.Stop(err)
+		if !failureEvent {
+			deliveredOutput = true
+		}
+		if writeErr != nil {
+			sr.Stop(writeErr)
+			undeliveredWrite = types.NewOpenAIError(writeErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
 			return
 		}
 		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
@@ -100,8 +123,50 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	})
 
 	info.StreamStatus.RequireTerminal()
+	// A frame that never fully reached the client, and no earlier event did,
+	// is still an error: Relay refunds the pre-consume. A partial SSE line
+	// does not count. Events already written keep the usage observed from
+	// those events and must not refund the hold.
+	if !deliveredOutput {
+		if failedFrameWrite != nil {
+			return nil, failedFrameWrite
+		}
+		if undeliveredWrite != nil {
+			info.StreamStatus.MarkResponseFailed()
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+			return nil, undeliveredWrite
+		}
+	}
+	// Finish marks a missing terminal as failed, so read the transport outcome first.
+	cutOff := info.StreamStatus.CutOff()
+	if cutOff && !deliveredOutput {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return nil, helper.UpstreamStreamCutOffError()
+	}
 	usage := accumulator.Finish()
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	if cutOff || (undeliveredWrite != nil && deliveredOutput) {
+		format := info.RelayFormat
+		if format == "" {
+			format = types.RelayFormatOpenAIResponses
+		}
+		protocolErr := helper.UpstreamStreamCutOffError()
+		if undeliveredWrite != nil {
+			protocolErr = undeliveredWrite
+		}
+		helper.WriteStreamProtocolError(c, format, protocolErr)
+		outcome := info.StreamStatus.ResponseOutcome()
+		if outcome != string(relaycommon.ResponseOutcomeCompleted) && outcome != string(relaycommon.ResponseOutcomeIncomplete) {
+			info.StreamStatus.MarkResponseFailed()
+		}
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		return usage, nil
+	}
 	return usage, nil
 }
 

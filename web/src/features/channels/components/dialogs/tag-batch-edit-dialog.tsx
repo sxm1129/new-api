@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, AlertCircle } from 'lucide-react'
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -37,6 +37,7 @@ import {
   channelGroupOptions,
   channelTagModelOptions,
   invalidateChannelQueries,
+  tagModelsForUpdate,
 } from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -56,12 +57,14 @@ export function TagBatchEditDialog({
   const queryClient = useQueryClient()
   const [isLoading, setIsLoading] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
+  const [tagLoadFailed, setTagLoadFailed] = useState(false)
 
   // Form fields
   const [newTag, setNewTag] = useState('')
   const [models, setModels] = useState('')
   const [modelMapping, setModelMapping] = useState('')
   const [groups, setGroups] = useState<string[]>([])
+  const openedModelsRef = useRef('')
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
@@ -81,7 +84,11 @@ export function TagBatchEditDialog({
 
   useEffect(() => {
     if (open && currentTag) {
-      loadTagData()
+      // Keep the current name before the fetch. A failed load must not
+      // leave the field empty and submit new_tag: "".
+      setNewTag(currentTag)
+      setTagLoadFailed(false)
+      void loadTagData()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, currentTag])
@@ -98,11 +105,14 @@ export function TagBatchEditDialog({
       })
       if (tagModelsResponse.success && tagModelsResponse.data) {
         setModels(tagModelsResponse.data)
+        openedModelsRef.current = tagModelsResponse.data
+      } else {
+        openedModelsRef.current = ''
       }
 
-      // Initialize new tag with current tag name
       setNewTag(currentTag)
     } catch (_error: unknown) {
+      setTagLoadFailed(true)
       handleServerError(_error, t('Failed to load tag data'))
     } finally {
       setIsLoading(false)
@@ -110,7 +120,7 @@ export function TagBatchEditDialog({
   }
 
   const handleSave = async () => {
-    if (!currentTag) return
+    if (!currentTag || tagLoadFailed) return
 
     // Validate model mapping JSON if provided
     if (modelMapping.trim()) {
@@ -129,11 +139,12 @@ export function TagBatchEditDialog({
       }
 
       if (newTag !== currentTag) {
-        params.new_tag = newTag || undefined
+        params.new_tag = newTag
       }
 
-      if (models.trim()) {
-        params.models = models
+      const modelsUpdate = tagModelsForUpdate(openedModelsRef.current, models)
+      if (modelsUpdate) {
+        params.models = modelsUpdate
       }
 
       if (modelMapping.trim()) {
@@ -170,6 +181,7 @@ export function TagBatchEditDialog({
   const handleClose = () => {
     setNewTag('')
     setModels('')
+    openedModelsRef.current = ''
     setModelMapping('')
     setGroups([])
     onOpenChange(false)
@@ -197,7 +209,7 @@ export function TagBatchEditDialog({
             <Button variant='outline' onClick={handleClose} disabled={isSaving}>
               {t('Cancel')}
             </Button>
-            <Button onClick={handleSave} disabled={isSaving}>
+            <Button onClick={handleSave} disabled={isSaving || tagLoadFailed}>
               {isSaving ? (
                 <Loader2 className='mr-2 h-4 w-4 animate-spin' />
               ) : null}
@@ -217,7 +229,7 @@ export function TagBatchEditDialog({
             <AlertCircle className='h-4 w-4' />
             <AlertDescription>
               {t(
-                'All edits are overwrite operations. Leave fields empty to keep current values unchanged.'
+                'All edits are overwrite operations. Leave models, mapping, and groups empty to keep their current values. An empty tag name dissolves the tag.'
               )}
             </AlertDescription>
           </Alert>

@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -187,20 +188,26 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			info.SetEstimatePromptTokens(7)
 			resp := &http.Response{StatusCode: http.StatusOK, Body: upstream, Header: http.Header{"Content-Type": {"text/event-stream"}}}
 			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
-			require.Nil(t, apiErr)
-			require.NotNil(t, usage)
 			require.NotNil(t, info.StreamStatus)
 			assert.Equal(t, tc.wantEnd, info.StreamStatus.EndReason)
-			assert.Equal(t, tc.responseStatus, info.StreamStatus.ResponseOutcome())
 			log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1).Snapshot()["stream_status"].(map[string]any)
 			assert.Equal(t, tc.wantError, log["status"] == "error")
-			if tc.responseStatus != "" {
-				assert.Equal(t, 7, usage.PromptTokens)
-				assert.Equal(t, 5, usage.CompletionTokens)
-				assert.Equal(t, 12, usage.TotalTokens)
-				require.NotNil(t, info.ResponsesUsageInfo)
-				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
-				assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+			// A completed event that never reached the client is not usage.
+			if tc.failWrite > 0 {
+				require.NotNil(t, apiErr)
+				assert.Nil(t, usage)
+			} else {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, tc.responseStatus, info.StreamStatus.ResponseOutcome())
+				if tc.responseStatus != "" {
+					assert.Equal(t, 7, usage.PromptTokens)
+					assert.Equal(t, 5, usage.CompletionTokens)
+					assert.Equal(t, 12, usage.TotalTokens)
+					require.NotNil(t, info.ResponsesUsageInfo)
+					require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
+					assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+				}
 			}
 			if tc.failWrite == 0 {
 				assert.Contains(t, writer.Body.String(), payload+"\n\n")
@@ -705,4 +712,68 @@ func TestAzureHostedWebSearch(t *testing.T) {
 			assert.Equal(t, map[string]int{"bing_web_search": 5}, billed)
 		})
 	}
+}
+
+func TestOaiResponsesStreamHandlerPingIsNotAReceivedBody(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	newResponsesStream := func(t *testing.T, body string) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			RelayFormat:     types.RelayFormatOpenAIResponses,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+		return c, recorder, resp, info
+	}
+
+	t.Run("empty cutoff", func(t *testing.T) {
+		c, recorder, resp, info := newResponsesStream(t, "")
+		primeStreamWithPing(t, c)
+
+		usage, err := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, err)
+		assert.False(t, types.IsSkipRetryError(err))
+		assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+		assert.False(t, helper.ResponseBodyStarted(c))
+		assert.True(t, c.Writer.Written())
+		assert.Greater(t, c.Writer.Size(), 0)
+		got := recorder.Body.String()
+		assert.Contains(t, got, ": PING")
+		assert.NotContains(t, got, "[DONE]")
+		assert.NotContains(t, got, "upstream stream ended")
+	})
+
+	t.Run("delta after ping is delivered", func(t *testing.T) {
+		body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+		c, recorder, resp, info := newResponsesStream(t, body)
+		primeStreamWithPing(t, c)
+
+		usage, err := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, err)
+		require.NotNil(t, usage)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.True(t, helper.ResponseBodyStarted(c))
+		got := recorder.Body.String()
+		assert.Contains(t, got, "hello")
+		assert.NotContains(t, got, "[DONE]")
+	})
 }

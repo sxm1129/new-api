@@ -154,14 +154,13 @@ func TestVerificationCodeDoesNotFallBackToMemoryWhenRedisUnavailable(t *testing.
 	assert.True(t, common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose))
 	assert.False(t, common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose))
 
-	common.RedisEnabled = false
+	common.RedisEnabled = true
 	common.RDB = nil
 	err := common.RegisterVerificationCodeWithKey("memory@example.com", "memory-code", common.PasswordResetPurpose)
 	require.Error(t, err)
 	assert.False(t, common.VerifyCodeWithKey("memory@example.com", "memory-code", common.PasswordResetPurpose))
 	assert.NotContains(t, logs.String(), "memory-code")
 
-	common.RedisEnabled = true
 	common.RDB = client
 	assert.False(t, common.VerifyCodeWithKey("memory@example.com", "memory-code", common.PasswordResetPurpose))
 	for _, key := range server.Keys() {
@@ -326,7 +325,7 @@ func TestResetPasswordRedisOutageIsFixedAndDoesNotUseMemory(t *testing.T) {
 	const token = "outage-reset-token-0123456789abcd"
 	require.NoError(t, common.RegisterVerificationCodeWithKey(user.Email, token, common.PasswordResetPurpose))
 
-	common.RedisEnabled = false
+	common.RedisEnabled = true
 	common.RDB = nil
 	logs := captureServerLogs(t)
 	body := readPasswordReset(t, postPasswordReset(user.Email, token))
@@ -336,7 +335,6 @@ func TestResetPasswordRedisOutageIsFixedAndDoesNotUseMemory(t *testing.T) {
 	assert.NotContains(t, logs.String(), token)
 	assert.Equal(t, oldHash, storedPassword(t, user.Id))
 
-	common.RedisEnabled = true
 	common.RDB = client
 	restored := readPasswordReset(t, postPasswordReset(user.Email, token))
 	assert.True(t, restored.Success, restored.Message)
@@ -430,6 +428,24 @@ func TestSendEmailVerificationDoesNotRevealTakenAddress(t *testing.T) {
 	assert.Equal(t, unknown.Message, known.Message)
 	assert.NotContains(t, unknown.Message, "already in use")
 	assert.NotContains(t, known.Message, user.Email)
+}
+
+func TestSendEmailVerificationStoreWriteFailureDoesNotRevealAddress(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	server, user, _ := setupPasswordResetFixture(t)
+	server.SetError("ERR unavailable")
+	logs := captureServerLogs(t)
+
+	unknown := readPasswordReset(t, sendEmailVerification("new-user@example.com"))
+	known := readPasswordReset(t, sendEmailVerification(user.Email))
+	assert.True(t, unknown.Success)
+	assert.True(t, known.Success)
+	assert.Empty(t, unknown.Message)
+	assert.Equal(t, unknown.Message, known.Message)
+	assert.NotContains(t, unknown.Message, "already in use")
+	assert.Contains(t, logs.String(), "verification code store failed")
+	assert.NotContains(t, logs.String(), "new-user@example.com")
+	assert.NotContains(t, logs.String(), user.Email)
 }
 
 func TestSendEmailVerificationHidesSMTPError(t *testing.T) {

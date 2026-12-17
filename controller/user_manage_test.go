@@ -724,3 +724,62 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 		})
 	}
 }
+
+func TestRegisterVerificationFailuresShareOneSentence(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Username: "taken-user",
+		Password: "password1",
+		Email:    "taken@example.com",
+		Role:     common.RoleCommonUser,
+		Status:   common.UserStatusEnabled,
+		AffCode:  "taken-user-aff",
+	}).Error)
+
+	prevRegister, prevPassword, prevEmail := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	prevRedis, prevRDB := common.RedisEnabled, common.RDB
+	common.RegisterEnabled = true
+	common.PasswordRegisterEnabled = true
+	common.EmailVerificationEnabled = true
+	t.Cleanup(func() {
+		common.RegisterEnabled = prevRegister
+		common.PasswordRegisterEnabled = prevPassword
+		common.EmailVerificationEnabled = prevEmail
+		common.RedisEnabled = prevRedis
+		common.RDB = prevRDB
+	})
+
+	require.NoError(t, common.RegisterVerificationCodeWithKey("taken@example.com", "taken-code", common.EmailVerificationPurpose))
+	require.NoError(t, common.RegisterVerificationCodeWithKey("fresh@example.com", "fresh-code", common.EmailVerificationPurpose))
+
+	post := func(body string) string {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		Register(c)
+		var payload struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		assert.False(t, payload.Success)
+		return payload.Message
+	}
+
+	badCode := post(`{"username":"new-user","password":"password1","email":"fresh@example.com","verification_code":"wrong-code"}`)
+	takenEmail := post(`{"username":"new-user","password":"password1","email":"taken@example.com","verification_code":"taken-code"}`)
+	takenUser := post(`{"username":"taken-user","password":"password1","email":"fresh@example.com","verification_code":"fresh-code"}`)
+	assert.Equal(t, "Please try again later.", badCode)
+	assert.Equal(t, badCode, takenEmail)
+	assert.Equal(t, badCode, takenUser)
+	assert.NotContains(t, takenEmail, "Verification code")
+	assert.NotContains(t, takenUser, "Username already exists")
+
+	common.RedisEnabled = true
+	common.RDB = nil
+	unavailable := post(`{"username":"other-user","password":"password1","email":"other@example.com","verification_code":"fresh-code"}`)
+	assert.Equal(t, badCode, unavailable)
+}

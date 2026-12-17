@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -20,10 +21,11 @@ import (
 // streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
 type streamKeepAliveWriter struct {
 	gin.ResponseWriter
-	mutex       sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	pingContext *gin.Context
+	mutex           sync.Mutex
+	cancel          context.CancelFunc
+	done            chan struct{}
+	pingContext     *gin.Context
+	responseStarted bool
 }
 
 func (writer *streamKeepAliveWriter) stop() {
@@ -35,14 +37,28 @@ func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
 	return writer.ResponseWriter
 }
 
+func (writer *streamKeepAliveWriter) markResponse() {
+	writer.mutex.Lock()
+	writer.responseStarted = true
+	writer.mutex.Unlock()
+}
+
 func (writer *streamKeepAliveWriter) Write(data []byte) (int, error) {
 	writer.stop()
-	return writer.ResponseWriter.Write(data)
+	n, err := writer.ResponseWriter.Write(data)
+	if n > 0 {
+		writer.markResponse()
+	}
+	return n, err
 }
 
 func (writer *streamKeepAliveWriter) WriteString(data string) (int, error) {
 	writer.stop()
-	return writer.ResponseWriter.WriteString(data)
+	n, err := writer.ResponseWriter.WriteString(data)
+	if n > 0 {
+		writer.markResponse()
+	}
+	return n, err
 }
 
 func (writer *streamKeepAliveWriter) WriteHeader(status int) {
@@ -76,6 +92,21 @@ func (writer *streamKeepAliveWriter) Written() bool {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
 	return writer.ResponseWriter.Written()
+}
+
+// ResponseBodyStarted reports a business write. Keepalive pings hit the
+// underlying writer and do not count.
+func ResponseBodyStarted(c *gin.Context) bool {
+	if c == nil || c.Writer == nil {
+		return false
+	}
+	if keepAlive := keepAliveWriter(c); keepAlive != nil {
+		keepAlive.mutex.Lock()
+		started := keepAlive.responseStarted
+		keepAlive.mutex.Unlock()
+		return started
+	}
+	return c.Writer.Written()
 }
 
 func (writer *streamKeepAliveWriter) ping() error {
@@ -250,7 +281,23 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
-	return FlushWriter(c)
+	if err := FlushWriter(c); err != nil {
+		// The SSE frame is already in the buffer. Callers can bill it and
+		// still treat the flush error as a stream stop.
+		return fmt.Errorf("%w: %w", errResponsesFrameWritten, err)
+	}
+	return nil
+}
+
+// errResponsesFrameWritten is wrapped around a flush error after both the
+// event line and the data line were written.
+var errResponsesFrameWritten = errors.New("responses frame written")
+
+// ResponseFrameWritten reports that the SSE event and data lines were written.
+// A nil error and a flush error after those lines both count. A failed event
+// or data line does not.
+func ResponseFrameWritten(err error) bool {
+	return err == nil || errors.Is(err, errResponsesFrameWritten)
 }
 
 func StringData(c *gin.Context, str string) error {
@@ -275,7 +322,13 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(": PING\n\n")); err != nil {
+	// Pings are not response bytes. Write under a keepalive wrapper so they
+	// do not mark the business body as started.
+	writer := http.ResponseWriter(c.Writer)
+	if keepAlive := keepAliveWriter(c); keepAlive != nil {
+		writer = keepAlive.ResponseWriter
+	}
+	if _, err := writer.Write([]byte(": PING\n\n")); err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
 	return FlushWriter(c)
@@ -294,6 +347,72 @@ func ObjectData(c *gin.Context, object any) error {
 
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
+}
+
+// EndOpenAIStream writes [DONE] only after a normal end. A cut-off that already
+// reached the client gets one error event and no [DONE].
+func EndOpenAIStream(c *gin.Context, info *relaycommon.RelayInfo, transportErr error) (cutoff bool) {
+	if info != nil && info.StreamStatus != nil && info.StreamStatus.ResponseFailed() {
+		if ResponseBodyStarted(c) {
+			WriteStreamProtocolError(c, types.RelayFormatOpenAI, UpstreamStreamCutOffError())
+		}
+		return true
+	}
+	cutoff = transportErr != nil
+	if info != nil && info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		cutoff = true
+	}
+	if !cutoff {
+		Done(c)
+		return false
+	}
+	if ResponseBodyStarted(c) {
+		WriteStreamProtocolError(c, types.RelayFormatOpenAI, UpstreamStreamCutOffError())
+	}
+	return true
+}
+
+// UpstreamStreamCutOffError is a retryable failure for a stream that ended
+// before any response body was written.
+func UpstreamStreamCutOffError() *types.NewAPIError {
+	return types.NewOpenAIError(fmt.Errorf("upstream stream ended before a terminal event"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+}
+
+// WriteStreamProtocolError appends one protocol error event and does not
+// synthesize a terminal marker.
+func WriteStreamProtocolError(c *gin.Context, format types.RelayFormat, apiErr *types.NewAPIError) {
+	if c == nil || c.Writer == nil || apiErr == nil {
+		return
+	}
+	SetEventStreamHeaders(c)
+	upstreamURLs := common.UpstreamAddresses(c)
+	reqID := c.GetString(common.RequestIdKey)
+	switch format {
+	case types.RelayFormatClaude:
+		claudeErr := apiErr.ToClaudeError(upstreamURLs...)
+		if reqID != "" {
+			claudeErr.Message = common.MessageWithRequestId(claudeErr.Message, reqID)
+		}
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: claudeErr})
+	case types.RelayFormatOpenAIResponses:
+		oaiErr := apiErr.ToOpenAIError(upstreamURLs...)
+		if reqID != "" {
+			oaiErr.Message = common.MessageWithRequestId(oaiErr.Message, reqID)
+		}
+		payload, err := common.Marshal(gin.H{"type": "error", "error": oaiErr})
+		if err != nil {
+			return
+		}
+		c.Render(-1, common.CustomEvent{Data: "event: error\n"})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(payload)})
+		_ = FlushWriter(c)
+	default:
+		oaiErr := apiErr.ToOpenAIError(upstreamURLs...)
+		if reqID != "" {
+			oaiErr.Message = common.MessageWithRequestId(oaiErr.Message, reqID)
+		}
+		_ = ObjectData(c, gin.H{"error": oaiErr})
+	}
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

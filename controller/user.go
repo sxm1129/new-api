@@ -168,7 +168,8 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 	}
 	currentUser, err := model.GetSelfUserById(user.Id)
 	if err != nil {
-		common.ApiError(c, err)
+		common.SysLog(common.LogText("failed to load user %d after password login: %s", user.Id, err.Error()))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
 		return
 	}
 	var bundle *service.AuthBundle
@@ -244,13 +245,18 @@ func Register(c *gin.Context) {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
 			return
 		}
-		if !common.VerifyCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
-			common.ApiErrorT(c, "Verification code is incorrect or has expired")
+		// Consume before any existence check. Taken emails, taken usernames,
+		// a bad code, and a down store must share one sentence.
+		if err := common.ConsumeVerificationCode(user.Email, user.VerificationCode, common.EmailVerificationPurpose); err != nil {
+			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
 		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
+			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
-				common.ApiErrorT(c, "Email address is already in use")
+				common.ApiErrorT(c, "Please try again later.")
 				return
 			}
 			common.ApiErrorT(c, "Database error, please contact the administrator")
@@ -263,11 +269,23 @@ func Register(c *gin.Context) {
 	}
 	exist, err := model.CheckUserExistOrDeleted(user.Username, emailForExistCheck)
 	if err != nil {
+		if common.EmailVerificationEnabled {
+			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
+		}
 		common.ApiErrorT(c, "Database error, please contact the administrator")
 		common.SysLog(common.LogText("CheckUserExistOrDeleted error: %v", err))
 		return
 	}
 	if exist {
+		if common.EmailVerificationEnabled {
+			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
+			common.ApiErrorT(c, "Please try again later.")
+			return
+		}
 		common.ApiErrorT(c, "Username already exists or has been deleted")
 		return
 	}
@@ -284,11 +302,17 @@ func Register(c *gin.Context) {
 		cleanUser.Email = user.Email
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
+		if common.EmailVerificationEnabled {
+			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
-			common.ApiErrorT(c, "Email address is already in use")
+			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
-		common.ApiError(c, err)
+		logger.LogError(c.Request.Context(), common.LogText("user registration insert failed: %s", err.Error()))
+		common.ApiErrorT(c, "Please try again later.")
 		return
 	}
 
