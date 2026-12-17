@@ -38,6 +38,7 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	id := helper.GetResponseID(c)
 	var responseText string
 	isFirst := true
+	sawTerminal := false
 
 	for scanner.Scan() {
 		data := scanner.Text()
@@ -48,6 +49,7 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		data = strings.TrimSuffix(data, "\r")
 
 		if data == "[DONE]" {
+			sawTerminal = true
 			break
 		}
 
@@ -73,8 +75,9 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		logger.LogError(c, common.LogText("error_scanning_stream_response: %s", err.Error()))
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		logger.LogError(c, common.LogText("error_scanning_stream_response: %s", scanErr.Error()))
 	}
 	usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	if info.ShouldIncludeUsage {
@@ -84,7 +87,22 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 			logger.LogError(c, common.LogText("error_rendering_final_usage_response: %s", err.Error()))
 		}
 	}
-	helper.Done(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	if sawTerminal {
+		info.StreamStatus.MarkCompleted()
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	} else if scanErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
+		service.CloseResponseBodyGracefully(resp)
+		return helper.UpstreamStreamCutOffError(), nil
+	}
 
 	service.CloseResponseBodyGracefully(resp)
 

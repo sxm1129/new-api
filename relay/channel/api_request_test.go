@@ -2,15 +2,262 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type probeAdaptor struct {
+	Adaptor
+	url string
+}
+
+func (a probeAdaptor) GetRequestURL(*relaycommon.RelayInfo) (string, error) {
+	return a.url, nil
+}
+
+func (a probeAdaptor) SetupRequestHeader(*gin.Context, *http.Header, *relaycommon.RelayInfo) error {
+	return nil
+}
+
+type blockingRoundTripper struct {
+	got chan *http.Request
+}
+
+func (b *blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	b.got <- req
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestDoApiRequestCancelsWithClientContext(t *testing.T) {
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	previous := client.Transport
+	transport := &blockingRoundTripper{got: make(chan *http.Request, 1)}
+	client.Transport = transport
+	t.Cleanup(func() { client.Transport = previous })
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	requestContext, cancel := context.WithCancel(context.Background())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(requestContext)
+
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := DoApiRequest(probeAdaptor{url: "http://upstream.test/v1/chat/completions"}, c, info, strings.NewReader(`{"model":"m"}`))
+		done <- err
+	}()
+
+	select {
+	case <-transport.got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request was not started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("outbound request stayed running after the client context was canceled")
+	}
+}
+
+type captureRoundTripper struct {
+	req  *http.Request
+	body []byte
+}
+
+func (c *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.req = req
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		c.body = body
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{}`)),
+	}, nil
+}
+
+func TestDoApiRequestImagePostIsNotReplayable(t *testing.T) {
+	service.InitHttpClient()
+	client := service.GetHttpClient()
+	previous := client.Transport
+	transport := &captureRoundTripper{}
+	client.Transport = transport
+	t.Cleanup(func() { client.Transport = previous })
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{}`))
+	payload := []byte(`{"model":"img","prompt":"cat"}`)
+	body, closer, err := relaycommon.NewOutboundJSONBody(payload)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	info := &relaycommon.RelayInfo{
+		RelayMode:   relayconstant.RelayModeImagesGenerations,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+	resp, err := DoApiRequest(probeAdaptor{url: "http://upstream.test/v1/images/generations"}, c, info, body)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.NotNil(t, transport.req)
+	assert.Nil(t, transport.req.GetBody)
+	assert.Equal(t, payload, transport.body)
+	assert.True(t, info.UpstreamRequestWritten)
+
+	chatInfo := &relaycommon.RelayInfo{
+		RelayMode:   relayconstant.RelayModeChatCompletions,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+	chatBody, chatCloser, err := relaycommon.NewOutboundJSONBody(payload)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = chatCloser.Close() })
+	chatTransport := &captureRoundTripper{}
+	client.Transport = chatTransport
+	chatResp, err := DoApiRequest(probeAdaptor{url: "http://upstream.test/v1/chat/completions"}, c, chatInfo, chatBody)
+	require.NoError(t, err)
+	defer chatResp.Body.Close()
+	require.NotNil(t, chatTransport.req.GetBody)
+	assert.False(t, chatInfo.UpstreamRequestWritten)
+}
+
+func TestNonStreamBodyReadStopsWhenIdle(t *testing.T) {
+	service.InitHttpClient()
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{IsStream: false, ChannelMeta: &relaycommon.ChannelMeta{}}
+	resp, err := doRequest(c, req, info)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, readErr := io.ReadAll(resp.Body)
+		done <- readErr
+	}()
+	select {
+	case readErr := <-done:
+		require.Error(t, readErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("non-streaming body read did not stop at the streaming idle timeout")
+	}
+}
+
+func TestNonIdempotentBodyReadWaitsPastStreamingIdle(t *testing.T) {
+	service.InitHttpClient()
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(1500 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"created":1}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{}`))
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		IsStream:    false,
+		RelayMode:   relayconstant.RelayModeImagesGenerations,
+		ChannelMeta: &relaycommon.ChannelMeta{},
+	}
+	resp, err := doRequest(c, req, info)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(resp.Body)
+	require.NoError(t, readErr)
+	assert.JSONEq(t, `{"created":1}`, string(body))
+}
+
+func TestNonStreamBodyReadCancelsWithClient(t *testing.T) {
+	service.InitHttpClient()
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	requestContext, cancel := context.WithCancel(context.Background())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(requestContext)
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{IsStream: false, ChannelMeta: &relaycommon.ChannelMeta{}}
+	resp, err := doRequest(c, req, info)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, readErr := io.ReadAll(resp.Body)
+		done <- readErr
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case readErr := <-done:
+		require.Error(t, readErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("client disconnect did not cancel the upstream body read")
+	}
+}
 
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()

@@ -582,7 +582,8 @@ func (a *Adaptor) convertCrossProtocolChatRequest(c *gin.Context, info *relaycom
 		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
 	}
 	if info.SupportStreamOptions && info.IsStream {
-		chatRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+		includeUsage := true
+		chatRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: &includeUsage}
 	}
 	return a.convertOpenAICompatibleRequest(c, info, chatRequest)
 }

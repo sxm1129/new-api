@@ -172,6 +172,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var lastStreamData string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	var hasDeliveredOutput bool
+	var undeliveredStreamErr *types.NewAPIError
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
@@ -187,7 +188,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				}
 				lastStreamData = ""
 				if info.RelayFormat == types.RelayFormatOpenAI {
-					_ = helper.StringData(c, data)
+					if writeErr := helper.StringData(c, data); writeErr != nil && !hasDeliveredOutput {
+						undeliveredStreamErr = sseErr
+					}
+				} else if !hasDeliveredOutput {
+					undeliveredStreamErr = sseErr
+				} else {
+					helper.WriteStreamProtocolError(c, info.RelayFormat, sseErr)
 				}
 				info.StreamStatus.MarkResponseFailed()
 				info.StreamStatus.MarkFailed(string(sseErr.GetErrorCode()), sseErr.ToOpenAIError().Type, sseErr.StatusCode)
@@ -220,6 +227,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	info.StreamStatus.RequireTerminal()
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	if info.StreamStatus.CutOff() && !hasDeliveredOutput {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return nil, helper.UpstreamStreamCutOffError()
 	}
 
 	// 处理最后的响应
@@ -270,6 +284,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
+		if undeliveredStreamErr != nil {
+			return nil, undeliveredStreamErr
+		}
 		return &dto.Usage{}, nil
 	}
 
@@ -288,6 +305,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+	}
+
+	if info.StreamStatus.CutOff() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+		return usage, nil
 	}
 
 	if info.StreamStatus.ResponseFailed() || info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd() {

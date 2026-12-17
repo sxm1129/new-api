@@ -185,10 +185,19 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 	if streamErr != nil {
 		markStreamFailed(c, info, streamErr)
+		// Output already sent to the client must be settled. An error return
+		// skips settlement and refunds the whole pre-consume.
+		if hasDeliveredOutput {
+			FinalizeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
+		}
 		return nil, streamErr
 	}
 	if streamFailed {
 		if !hasDeliveredOutput {
+			// response.failed is already on the wire. A non-nil error makes
+			// Relay append another error and [DONE] and refunds the hold.
+			// Zero usage keeps that delivered failure on the settlement path.
 			return &dto.Usage{}, nil
 		}
 		FinalizeStreamUsage(c, info, claudeInfo)
@@ -201,16 +210,30 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
 		finalAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-		if failResponsesStream(err, finalAPIErr) {
+		if failResponsesStream(err, finalAPIErr) && streamFailed {
 			if !hasDeliveredOutput {
-				return &dto.Usage{}, streamErr
+				return &dto.Usage{}, nil
 			}
-			return claudeInfo.Usage, streamErr
+			FinalizeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
+		}
+		if hasDeliveredOutput {
+			FinalizeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
 		}
 		return nil, finalAPIErr
 	}
 	for _, result := range finalResults {
 		if !sendResult(result) {
+			if hasDeliveredOutput {
+				FinalizeStreamUsage(c, info, claudeInfo)
+				return claudeInfo.Usage, nil
+			}
+			// Nothing reached the client and response.failed was not fully
+			// written (streamFailed is still false). Surface the write error.
+			if streamErr == nil {
+				streamErr = types.NewOpenAIError(fmt.Errorf("failed to write the responses stream"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
 			return nil, streamErr
 		}
 	}

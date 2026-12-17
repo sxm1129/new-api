@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -103,6 +104,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	var relayInfo *relaycommon.RelayInfo
+	defer func() {
+		if relayInfo != nil {
+			relayInfo.CancelUpstreamRequest()
+		}
+	}()
 	var ingressRecord []relaycommon.RequestPluginRecord
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the request once the client has the whole response and
@@ -182,6 +188,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		resultErr := newAPIError
 		if recovered != nil {
 			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+			// The refund defer below already ran, while newAPIError was still nil.
+			// Return the hold with this failure before the panic leaves. Leave
+			// newAPIError unset so the response writer does not append the
+			// panic text to a body that may already have been sent.
+			if relayInfo != nil {
+				settleOrRefundAfterPanic(c, relayInfo, resultErr)
+			}
 		}
 		if relayFormat != types.RelayFormatOpenAIRealtime {
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
@@ -201,6 +214,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 	defer func() {
+		if newAPIError == nil {
+			return
+		}
 		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
 
@@ -230,6 +246,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attemptSettled = false
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+			newAPIError = billingErr
+			break
+		}
+		if billingErr := relay.ReserveSelectedGroupCompletion(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break
 		}
@@ -290,6 +310,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attemptSettled = true
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if relayInfo.UpstreamRequestWritten || clientReceivedResponse(c, relayInfo) {
+			reason := "upstream_request_written"
+			if clientReceivedResponse(c, relayInfo) {
+				reason = "response_already_written"
+			}
+			decision = service.PolicyDecision{Action: "stop", Reason: reason, Source: "system"}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -305,6 +332,32 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 }
 
+// settleOrRefundAfterPanic keeps a hold that already reached the client.
+// Nothing written yet is refunded. A settled session is left alone.
+func settleOrRefundAfterPanic(c *gin.Context, info *relaycommon.RelayInfo, failure *types.NewAPIError) {
+	if info == nil || info.Billing == nil || !info.Billing.NeedsRefund() {
+		return
+	}
+	if clientReceivedResponse(c, info) {
+		if err := service.SettleBilling(c, info, service.PanicSettlementQuota(info)); err != nil {
+			common.SysError(common.LogText("settle billing after panic: %s", err.Error()))
+		}
+		return
+	}
+	_ = relay.RefundFailedRequestBilling(c, info, failure)
+}
+
+// clientReceivedResponse is a business payload, not a keepalive ping and not
+// the WebSocket upgrade that marks the Gin writer as written.
+func clientReceivedResponse(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && info.RelayFormat == types.RelayFormatOpenAIRealtime {
+		// GenRelayInfo seeds FirstResponseTime one second before StartTime.
+		// Only a later event means the client was sent something.
+		return info.HasSendResponse()
+	}
+	return helper.ResponseBodyStarted(c)
+}
+
 func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	// 心跳提交响应头后，最终错误继续通过同一个流返回。
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
@@ -312,6 +365,7 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		status = relaycommon.NewStreamStatus()
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
+	alreadyFailed := status.ResponseFailed()
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
@@ -319,6 +373,11 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
+	// The handler already marked a protocol failure. Ping bytes can make
+	// Written() true; appending [DONE] would make that failure look finished.
+	if alreadyFailed {
+		return
+	}
 	helper.Done(c)
 }
 
@@ -675,12 +734,11 @@ func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
-) (*taskSubmissionOutcome, *taskdto.TaskError) {
+) (outcome *taskSubmissionOutcome, taskErr *taskdto.TaskError) {
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
 	var result *relay.TaskSubmitResult
-	var taskErr *taskdto.TaskError
 	durable := false
 	stage := "start"
 	activeChannelID := c.GetInt("channel_id")
@@ -695,12 +753,37 @@ func executeTaskSubmissionWith(
 		}
 	}()
 	defer func() {
-		// The client of a relayed event stream already holds the vendor's
-		// work, so the submission is billed instead of refunded.
-		if !durable && relayInfo.Billing != nil && !c.Writer.Written() {
-			diagnostics.refund(stage)
-			relayInfo.Billing.Refund(c)
+		recovered := recover()
+		// A written response and an open hold must end as one settlement.
+		// An unwritten failure refunds that hold. The same exit does only one.
+		if !durable && relayInfo != nil && relayInfo.Billing != nil && relayInfo.Billing.NeedsRefund() {
+			if c.Writer.Written() {
+				quota := relayInfo.Billing.GetPreConsumedQuota()
+				if result != nil {
+					quota = result.Quota
+				}
+				if settleErr := service.SettleBilling(c, relayInfo, quota); settleErr != nil {
+					common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+				}
+			} else {
+				diagnostics.refund(stage)
+				relayInfo.Billing.Refund(c)
+			}
 		}
+		if recovered == nil {
+			return
+		}
+		// The body is already the vendor's stream. Log the panic and return
+		// a failure without appending a second error payload.
+		if c.Writer.Written() {
+			common.SysLog(common.LogText("panic detected: %v", recovered))
+			common.SysLog(common.LogText("stacktrace from panic: %s", string(debug.Stack())))
+			if taskErr == nil {
+				taskErr = service.TaskErrorWrapperLocal(errors.New("task submission failed"), "task_submit_failed", http.StatusInternalServerError)
+			}
+			return
+		}
+		panic(recovered)
 	}()
 	stage = "before_attempt"
 	if requestErr := c.Request.Context().Err(); requestErr != nil {

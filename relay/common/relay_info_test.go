@@ -210,6 +210,19 @@ func TestGenRelayInfoKeepsOriginAndLeavesBillingUnset(t *testing.T) {
 	assert.Equal(t, model, info.GetBillingModelName())
 }
 
+func TestInitChannelMetaEnablesStreamOptionsForOpenRouterAndXinference(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, channelType := range []int{constant.ChannelTypeOpenRouter, constant.ChannelTypeXinference} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		common.SetContextKey(ctx, constant.ContextKeyChannelType, channelType)
+		info, err := GenRelayInfo(ctx, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "m"}, nil)
+		require.NoError(t, err)
+		info.InitChannelMeta(ctx)
+		assert.True(t, info.SupportStreamOptions, "channel type %d", channelType)
+	}
+}
+
 func TestInitChannelMetaRestoresRequestReasoningEffortForRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())

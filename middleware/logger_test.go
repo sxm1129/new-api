@@ -171,3 +171,47 @@ func TestChannelSearchRedirectPrivacy(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 	}
 }
+
+func TestPanicRecoverHidesPanicValue(t *testing.T) {
+	previousMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	var logs bytes.Buffer
+	previousWriter, previousErrorWriter := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+	t.Cleanup(func() {
+		gin.SetMode(previousMode)
+		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
+	})
+
+	const marker = "panic-secret-marker"
+	for _, recoverer := range []struct {
+		name    string
+		handler gin.HandlerFunc
+	}{
+		{name: "server", handler: PanicRecover()},
+		{name: "relay", handler: RelayPanicRecover()},
+	} {
+		t.Run(recoverer.name, func(t *testing.T) {
+			router := gin.New()
+			router.Use(recoverer.handler)
+			router.GET("/panic", func(c *gin.Context) { panic(marker) })
+			router.GET("/written", func(c *gin.Context) {
+				c.String(http.StatusOK, "already-sent")
+				panic(marker)
+			})
+
+			panicResponse := httptest.NewRecorder()
+			router.ServeHTTP(panicResponse, httptest.NewRequest(http.MethodGet, "/panic", nil))
+			require.Equal(t, http.StatusInternalServerError, panicResponse.Code)
+			assert.NotContains(t, panicResponse.Body.String(), marker)
+			assert.Contains(t, panicResponse.Body.String(), "Internal server error")
+			assert.Contains(t, logs.String(), marker)
+
+			written := httptest.NewRecorder()
+			router.ServeHTTP(written, httptest.NewRequest(http.MethodGet, "/written", nil))
+			assert.Equal(t, "already-sent", written.Body.String())
+			assert.NotContains(t, written.Body.String(), marker)
+			assert.NotContains(t, written.Body.String(), "Internal server error")
+		})
+	}
+}

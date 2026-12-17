@@ -53,7 +53,7 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 	if info.SupportStreamOptions && info.IsStream {
 		openaiRequest.StreamOptions = &dto.StreamOptions{
-			IncludeUsage: true,
+			IncludeUsage: common.GetPointer(true),
 		}
 	}
 	return a.ConvertOpenAIRequest(c, info, openaiRequest)
@@ -89,7 +89,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	//}
 	if info.SupportStreamOptions && info.IsStream {
 		aiRequest.StreamOptions = &dto.StreamOptions{
-			IncludeUsage: true,
+			IncludeUsage: common.GetPointer(true),
 		}
 	}
 	return a.ConvertOpenAIRequest(c, info, aiRequest)
@@ -257,7 +257,8 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAzure {
+	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAzure &&
+		info.ChannelType != constant.ChannelTypeOpenRouter && info.ChannelType != constant.ChannelTypeXinference {
 		request.StreamOptions = nil
 	}
 	// Nested reasoning is an OpenRouter-compatible input dialect and needs

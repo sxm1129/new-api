@@ -598,6 +598,42 @@ func TestClaudeStreamHandlerMidStreamErrorHandling(t *testing.T) {
 	}
 }
 
+func TestClaudeToChatCutOffDoesNotSynthesizeDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	sse := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-20250514\",\"content\":[],\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:           true,
+		RelayFormat:        types.RelayFormatOpenAI,
+		ShouldIncludeUsage: true,
+		ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+	}
+	info.SetEstimatePromptTokens(8)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}
+
+	usage, apiErr := ClaudeStreamHandler(c, resp, info)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	got := recorder.Body.String()
+	assert.Contains(t, got, "partial")
+	assert.Contains(t, got, `"error"`)
+	assert.NotContains(t, got, "[DONE]")
+	assert.NotContains(t, got, "message_stop")
+}
+
 func TestClaudeResponsesStreamHandlerMidStreamErrorFinalizesPartialUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	originalTimeout := constant.StreamingTimeout
@@ -630,8 +666,6 @@ func TestClaudeResponsesStreamHandlerMidStreamErrorFinalizesPartialUsage(t *test
 		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Zero(t, usage.PromptTokens)
-		assert.Zero(t, usage.CompletionTokens)
 		assert.Zero(t, usage.TotalTokens)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.Contains(t, recorder.Body.String(), "event: response.failed")

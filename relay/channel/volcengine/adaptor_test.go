@@ -111,5 +111,6 @@ func TestConvertClaudeRequestPreservesStreamOptionsForNonSpecialBase(t *testing.
 	oaiReq, ok := converted.(*dto.GeneralOpenAIRequest)
 	require.True(t, ok)
 	require.NotNil(t, oaiReq.StreamOptions, "Volcengine non-special base streaming /v1/messages must keep StreamOptions")
-	assert.True(t, oaiReq.StreamOptions.IncludeUsage)
+	require.NotNil(t, oaiReq.StreamOptions.IncludeUsage)
+	assert.True(t, *oaiReq.StreamOptions.IncludeUsage)
 }

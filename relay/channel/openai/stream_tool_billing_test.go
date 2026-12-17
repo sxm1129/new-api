@@ -10,12 +10,20 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
+
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
@@ -57,14 +65,17 @@ func TestZeroOutputOpenAIAndResponsesStreamFailuresMarkFailedAndReturnZeroUsage(
 		name      string
 		responses bool
 		sseBody   string
+		wantErr   bool
 	}{
 		{
 			name:    "chat empty stream abrupt EOF",
 			sseBody: "",
+			wantErr: true,
 		},
 		{
 			name:    "chat role-only delta without finish_reason or DONE",
 			sseBody: "data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+			wantErr: true,
 		},
 		{
 			name:    "chat SSE error frame with zero output",
@@ -79,6 +90,7 @@ func TestZeroOutputOpenAIAndResponsesStreamFailuresMarkFailedAndReturnZeroUsage(
 			name:      "responses invalid JSON frame with zero output",
 			responses: true,
 			sseBody:   "data: {corrupt-json\n\n",
+			wantErr:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,6 +139,12 @@ func TestZeroOutputOpenAIAndResponsesStreamFailuresMarkFailedAndReturnZeroUsage(
 					completionTokens = usage.CompletionTokens
 				}
 			}
+			if tc.wantErr {
+				require.NotNil(t, err)
+				assert.False(t, types.IsSkipRetryError(err))
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
+				return
+			}
 			require.Nil(t, err)
 			assert.Zero(t, promptTokens, "0-output stream failure must not bill estimated prompt tokens")
 			assert.Zero(t, completionTokens)
@@ -138,4 +156,595 @@ func TestZeroOutputOpenAIAndResponsesStreamFailuresMarkFailedAndReturnZeroUsage(
 			assert.NotContains(t, rec.Body.String(), "[DONE]")
 		})
 	}
+}
+
+func TestOpenAIStreamCutOffWithoutBodyIsRetryable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		IsStream:        true,
+		DisablePing:     true,
+		StartTime:       time.Now(),
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+
+	usage, apiErr := OaiStreamHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.False(t, types.IsSkipRetryError(apiErr))
+	assert.Equal(t, "retry", service.DecideRelayRetry(c, apiErr, 1).Action)
+	assert.Empty(t, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "[DONE]")
+}
+
+func TestOpenAIStreamCutOffAfterTextWritesErrorWithoutDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		IsStream:        true,
+		DisablePing:     true,
+		StartTime:       time.Now(),
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	info.SetEstimatePromptTokens(12)
+	body := "data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	usage, apiErr := OaiStreamHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	got := rec.Body.String()
+	assert.Contains(t, got, "hello")
+	assert.Contains(t, got, `"error"`)
+	assert.NotContains(t, got, "[DONE]")
+	assert.NotContains(t, got, "\n{")
+}
+
+func TestResponsesStreamCutOffAfterEventWritesErrorWithoutDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		RelayMode:       relayconstant.RelayModeResponses,
+		IsStream:        true,
+		DisablePing:     true,
+		StartTime:       time.Now(),
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	body := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	got := rec.Body.String()
+	assert.Contains(t, got, "response.created")
+	assert.Contains(t, got, "event: error")
+	assert.NotContains(t, got, "[DONE]")
+	assert.NotContains(t, got, "response.completed")
+}
+
+// One successful Realtime session is settled once. The wallet drop, used_quota,
+// and consume log are the same amount; per-response charges must not add another.
+func TestRealtimeSessionChargesOnce(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 5_000_000
+	user := model.User{Username: "rt_once", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-once"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-once-key", Name: "rt-once", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "rt-once", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-once",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "rt-bill-once"},
+		OriginModelName: "rt-bill-once", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		ClientWs:    clientAccepted, TargetWs: targetAccepted,
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, 50, info))
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+
+	payload, err := common.Marshal(dto.RealtimeEvent{
+		Type: dto.RealtimeEventTypeResponseDone,
+		Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{
+			TotalTokens: 200, InputTokens: 100, OutputTokens: 100,
+			InputTokenDetails:  dto.InputTokenDetails{TextTokens: 100},
+			OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 100},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, payload))
+	require.NoError(t, clientDial.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, forwarded, err := clientDial.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(forwarded), "response.done")
+	require.NoError(t, targetDial.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")))
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	require.NotZero(t, usage.TotalTokens)
+	service.PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
+	require.False(t, info.Billing.NeedsRefund(), "a settled session must not be refunded")
+
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Take(&log).Error)
+	assert.Positive(t, log.Quota)
+	assert.Equal(t, starting-user.Quota, user.UsedQuota)
+	assert.Equal(t, user.UsedQuota, log.Quota)
+}
+
+// A socket failure before settlement returns an error and refunds the
+// pre-consume. It must not settle the in-flight usage.
+func TestRealtimeSocketFailureRefundsUnsettledPreConsume(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 1_000
+	const reserved = 100
+	user := model.User{Username: "rt_fail", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-fail"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-fail-key", Name: "rt-fail", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	_, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-fail",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 1, UpstreamModelName: "rt-bill-once"},
+		OriginModelName: "rt-bill-once", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		ClientWs:    clientAccepted, TargetWs: targetAccepted,
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, reserved, info))
+	held, err := model.GetUserQuota(user.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, starting-reserved, held)
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	go func() {
+		defer close(done)
+		apiErr, _ = OpenaiRealtimeHandler(ctx, info)
+	}()
+	require.NoError(t, targetDial.UnderlyingConn().Close())
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.NotNil(t, apiErr)
+	require.True(t, info.Billing.NeedsRefund())
+	info.Billing.Refund(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		quota, quotaErr := model.GetUserQuota(user.Id, true)
+		require.NoError(t, quotaErr)
+		if quota == starting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unsettled pre-consume was not refunded, quota=%d", quota)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	require.NoError(t, model.DB.First(&token, token.Id).Error)
+	assert.Equal(t, starting, user.Quota)
+	assert.Zero(t, user.UsedQuota)
+	assert.Equal(t, starting, token.RemainQuota)
+	var logs int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ?", user.Id).Count(&logs).Error)
+	assert.Zero(t, logs)
+}
+
+// An empty response.done must not discard usage already written to the client.
+func TestRealtimeEmptyDoneKeepsDeliveredUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		StartTime:       time.Now(),
+		ClientWs:        clientAccepted,
+		TargetWs:        targetAccepted,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o-realtime-preview"},
+		OriginModelName: "gpt-4o-realtime-preview",
+	}
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+
+	delta, err := common.Marshal(dto.RealtimeEvent{
+		Type:  dto.RealtimeEventResponseAudioTranscriptionDelta,
+		Delta: "hello",
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, delta))
+	require.NoError(t, clientDial.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, forwarded, err := clientDial.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(forwarded), "hello")
+
+	emptyDone, err := common.Marshal(dto.RealtimeEvent{
+		Type:     dto.RealtimeEventTypeResponseDone,
+		Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, emptyDone))
+	_, _, err = clientDial.ReadMessage()
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")))
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.NotZero(t, usage.TotalTokens)
+}
+
+// Client input that reached upstream is not settled when no server frame
+// was written back to the client.
+func TestRealtimeUndeliveredServerFrameDoesNotSettleClientInput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		StartTime:       time.Now(),
+		ClientWs:        clientAccepted,
+		TargetWs:        targetAccepted,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o-realtime-preview"},
+		OriginModelName: "gpt-4o-realtime-preview",
+	}
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+
+	payload, err := common.Marshal(dto.RealtimeEvent{
+		Type:    dto.RealtimeEventTypeSessionUpdate,
+		Session: &dto.RealtimeSession{Instructions: "count this input"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, clientDial.WriteMessage(websocket.TextMessage, payload))
+	require.NoError(t, targetDial.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = targetDial.ReadMessage()
+	require.NoError(t, err)
+	require.NoError(t, clientAccepted.Close())
+	serverPayload, err := common.Marshal(dto.RealtimeEvent{Type: dto.RealtimeEventTypeSessionCreated})
+	require.NoError(t, err)
+	_ = targetDial.WriteMessage(websocket.TextMessage, serverPayload)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.NotNil(t, apiErr)
+	assert.Nil(t, usage)
+}
+
+// Usage already forwarded to the client is settled once when the socket then fails.
+// Returning an error would refund that delivery.
+func TestRealtimeDeliveryThenSocketFailureSettlesOnce(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 5_000_000
+	user := model.User{Username: "rt_delivered", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-delivered"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-delivered-key", Name: "rt-delivered", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "rt-delivered", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-delivered",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "rt-bill-once"},
+		OriginModelName: "rt-bill-once", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		ClientWs:    clientAccepted, TargetWs: targetAccepted,
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, 50, info))
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+
+	payload, err := common.Marshal(dto.RealtimeEvent{
+		Type: dto.RealtimeEventTypeResponseDone,
+		Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{
+			TotalTokens: 200, InputTokens: 100, OutputTokens: 100,
+			InputTokenDetails:  dto.InputTokenDetails{TextTokens: 100},
+			OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 100},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, payload))
+	require.NoError(t, clientDial.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, forwarded, err := clientDial.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(forwarded), "response.done")
+	require.NoError(t, targetDial.UnderlyingConn().Close())
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 200, usage.TotalTokens)
+	service.PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
+	require.False(t, info.Billing.NeedsRefund())
+
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Take(&log).Error)
+	assert.Positive(t, log.Quota)
+	assert.Equal(t, starting-user.Quota, user.UsedQuota)
+	assert.Equal(t, user.UsedQuota, log.Quota)
+}
+
+func openRealtimeBillingDB(t *testing.T) {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldRedis := common.RedisEnabled
+	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB, model.LOG_DB = db, db
+	common.RedisEnabled = false
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}))
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.RedisEnabled = oldRedis
+		common.SetDatabaseTypes(oldMain, oldLogType)
+		_ = sqlDB.Close()
+	})
+}
+
+func TestRealtimeOverQuotaBeforeDeliveryDoesNotForward(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 80
+	user := model.User{Username: "rt_over_early", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-over-early"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-over-early-key", Name: "rt-over-early", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-over-early",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 1, UpstreamModelName: "rt-bill-once"},
+		OriginModelName: "rt-bill-once", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		ClientWs:    clientAccepted, TargetWs: targetAccepted,
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, 50, info))
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+	payload, err := common.Marshal(dto.RealtimeEvent{
+		Type: dto.RealtimeEventTypeResponseDone,
+		Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{
+			TotalTokens: 200, InputTokens: 100, OutputTokens: 100,
+			InputTokenDetails:  dto.InputTokenDetails{TextTokens: 100},
+			OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 100},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, payload))
+	require.NoError(t, clientDial.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, readErr := clientDial.ReadMessage()
+	require.Error(t, readErr)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.NotNil(t, apiErr)
+	assert.Nil(t, usage)
+	assert.True(t, info.Billing.NeedsRefund())
+}
+
+func TestRealtimeOverQuotaAfterDeliverySettlesUsage(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 80
+	user := model.User{Username: "rt_over_late", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-over-late"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-over-late-key", Name: "rt-over-late", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "rt-over-late", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	clientDial, clientAccepted := websocketPair(t)
+	targetDial, targetAccepted := websocketPair(t)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-over-late",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "rt-bill-once"},
+		OriginModelName: "rt-bill-once", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		ClientWs:    clientAccepted, TargetWs: targetAccepted,
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, 50, info))
+
+	done := make(chan struct{})
+	var apiErr *types.NewAPIError
+	var usage *dto.RealtimeUsage
+	go func() {
+		defer close(done)
+		apiErr, usage = OpenaiRealtimeHandler(ctx, info)
+	}()
+	delta, err := common.Marshal(dto.RealtimeEvent{
+		Type:  dto.RealtimeEventResponseAudioTranscriptionDelta,
+		Delta: "hello from the model",
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, delta))
+	require.NoError(t, clientDial.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, forwarded, err := clientDial.ReadMessage()
+	require.NoError(t, err)
+	assert.Contains(t, string(forwarded), "hello from the model")
+
+	payload, err := common.Marshal(dto.RealtimeEvent{
+		Type: dto.RealtimeEventTypeResponseDone,
+		Response: &dto.RealtimeResponse{Usage: &dto.RealtimeUsage{
+			TotalTokens: 400, InputTokens: 100, OutputTokens: 300,
+			InputTokenDetails:  dto.InputTokenDetails{TextTokens: 100},
+			OutputTokenDetails: dto.OutputTokenDetails{TextTokens: 300},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, targetDial.WriteMessage(websocket.TextMessage, payload))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("realtime handler did not return")
+	}
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 400, usage.TotalTokens)
+	service.PostWssConsumeQuota(ctx, info, info.OriginModelName, usage, nil)
+	assert.False(t, info.Billing.NeedsRefund())
+}
+
+func websocketPair(t *testing.T) (dialed, accepted *websocket.Conn) {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	acceptedCh := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		require.NoError(t, err)
+		acceptedCh <- conn
+	}))
+	t.Cleanup(server.Close)
+	dialed, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	select {
+	case accepted = <-acceptedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("websocket accept timed out")
+	}
+	t.Cleanup(func() {
+		_ = dialed.Close()
+		_ = accepted.Close()
+	})
+	return dialed, accepted
 }

@@ -281,23 +281,14 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
-	if err := FlushWriter(c); err != nil {
-		// The SSE frame is already in the buffer. Callers can bill it and
-		// still treat the flush error as a stream stop.
-		return fmt.Errorf("%w: %w", errResponsesFrameWritten, err)
-	}
-	return nil
+	// FlushError means the frame is still buffered. Callers must not bill it.
+	return FlushWriter(c)
 }
 
-// errResponsesFrameWritten is wrapped around a flush error after both the
-// event line and the data line were written.
-var errResponsesFrameWritten = errors.New("responses frame written")
-
-// ResponseFrameWritten reports that the SSE event and data lines were written.
-// A nil error and a flush error after those lines both count. A failed event
-// or data line does not.
+// ResponseFrameWritten reports that ResponseChunkData flushed the SSE frame.
+// A flush error leaves the frame in the server buffer and is not delivery.
 func ResponseFrameWritten(err error) bool {
-	return err == nil || errors.Is(err, errResponsesFrameWritten)
+	return err == nil
 }
 
 func StringData(c *gin.Context, str string) error {

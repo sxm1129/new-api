@@ -68,6 +68,69 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 	return err
 }
 
+// postedSettleQuota settles actualQuota and returns the amount funding
+// actually holds. A failure before fundingSettled leaves only the pre-consumed
+// amount posted, and callers must record that amount rather than actualQuota.
+func postedSettleQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) int {
+	if actualQuota < 0 {
+		actualQuota = 0
+	}
+	funded, err := settleBilling(ctx, relayInfo, actualQuota)
+	posted := actualQuota
+	if err != nil && !funded {
+		posted = preConsumedBillingQuota(relayInfo)
+	}
+	if posted < 0 {
+		posted = 0
+	}
+	if err != nil {
+		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	}
+	return posted
+}
+
+func preConsumedBillingQuota(relayInfo *relaycommon.RelayInfo) int {
+	if relayInfo == nil {
+		return 0
+	}
+	if relayInfo.Billing != nil {
+		return relayInfo.Billing.GetPreConsumedQuota()
+	}
+	return relayInfo.FinalPreConsumedQuota
+}
+
+// PanicSettlementQuota is the amount to keep when a handler panics after the
+// client has received a body. A capped subscription's extra completion hold is
+// not usage the client necessarily received, so the settlement stays at the
+// original pre-consume. Other funding sources settle the full hold.
+func PanicSettlementQuota(relayInfo *relaycommon.RelayInfo) int {
+	if relayInfo == nil || relayInfo.Billing == nil {
+		return 0
+	}
+	if relayInfo.BillingSource == BillingSourceSubscription && textCompletionFormat(relayInfo.RelayFormat) {
+		if session, ok := relayInfo.Billing.(*BillingSession); ok {
+			session.mu.Lock()
+			quota := session.preConsumedQuota - session.extraReserved
+			session.mu.Unlock()
+			if quota < 0 {
+				return 0
+			}
+			return quota
+		}
+	}
+	return relayInfo.Billing.GetPreConsumedQuota()
+}
+
+func textCompletionFormat(format types.RelayFormat) bool {
+	switch format {
+	case types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini,
+		types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+		return true
+	default:
+		return false
+	}
+}
+
 // Funding can succeed even when the token adjustment fails. A caller must
 // never refund a second time to compensate for a token error.
 func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) (fundingApplied bool, err error) {

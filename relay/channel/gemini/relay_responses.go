@@ -94,6 +94,8 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	hostedBridge := relayconvert.NewGeminiHostedStreamBridge()
 	var streamErr *types.NewAPIError
+	deliveredOutput := false
+	failureWritten := false
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -102,12 +104,35 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data)); err != nil {
-			if info.StreamStatus != nil {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+				if info.StreamStatus != nil {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+				}
+			} else {
+				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 			}
 			return false
 		}
+		if event.Type != "response.failed" && event.Type != "response.error" && event.Type != "error" {
+			deliveredOutput = true
+		}
 		return true
+	}
+	// Output already on the wire, or a complete response.failed, must settle.
+	// Returning the error refunds the pre-consume and lets Relay append another error and [DONE].
+	finishStream := func(usage *dto.Usage, streamAPIError *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
+		if streamAPIError != nil && !deliveredOutput && !failureWritten {
+			return nil, streamAPIError
+		}
+		// A completed response.failed with no earlier output settles as an
+		// empty usage. Returning the error would refund it and append [DONE].
+		if failureWritten && !deliveredOutput {
+			return &dto.Usage{}, nil
+		}
+		if usage == nil && (deliveredOutput || streamAPIError != nil) {
+			usage = &dto.Usage{}
+		}
+		return usage, nil
 	}
 	failResponsesStream := func(err error) bool {
 		if info.StreamStatus != nil {
@@ -134,6 +159,7 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 				return true
 			}
 		}
+		failureWritten = true
 		return true
 	}
 	sendChunk := func(chunk *dto.GeminiChatResponse) bool {
@@ -170,10 +196,8 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 			}
 		}
-		if failResponsesStream(streamAPIError) && streamErr == nil {
-			return usage, nil
-		}
-		return usage, streamAPIError
+		failResponsesStream(streamAPIError)
+		return finishStream(usage, streamAPIError)
 	}
 	if info.StreamStatus != nil && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseFailed()) {
 		if info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
@@ -183,21 +207,21 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
-		return usage, nil
+		return finishStream(usage, streamErr)
 	}
 	if streamErr != nil {
-		return nil, streamErr
+		return finishStream(usage, streamErr)
 	}
 	hostedEvents, err := hostedBridge.Finalize(state)
 	if err != nil {
+		if failResponsesStream(err) || deliveredOutput {
+			return finishStream(usage, streamErr)
+		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	for _, event := range hostedEvents {
 		if !sendEvent(event) {
-			if streamErr != nil {
-				return usage, streamErr
-			}
-			return usage, nil
+			return finishStream(usage, streamErr)
 		}
 	}
 
@@ -206,8 +230,8 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
-		if failResponsesStream(err) {
-			return usage, streamErr
+		if failResponsesStream(err) || deliveredOutput {
+			return finishStream(usage, streamErr)
 		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
@@ -217,10 +241,7 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 			return nil, types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 		if !sendEvent(event) {
-			if streamErr != nil {
-				return usage, streamErr
-			}
-			return usage, nil
+			return finishStream(usage, streamErr)
 		}
 	}
 	return usage, nil

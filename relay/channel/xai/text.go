@@ -42,6 +42,10 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var containStreamUsage bool
 
 	helper.SetEventStreamHeaders(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var xAIResp *dto.ChatCompletionsStreamResponse
@@ -74,7 +78,10 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usage.CompletionTokens += toolCount * 7
 	}
 
-	helper.Done(c)
+	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
+		service.CloseResponseBodyGracefully(resp)
+		return nil, helper.UpstreamStreamCutOffError()
+	}
 	service.CloseResponseBodyGracefully(resp)
 	return usage, nil
 }

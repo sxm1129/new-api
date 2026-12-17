@@ -418,6 +418,61 @@ func TestOaiChatToResponsesStreamHandlerFirstWriteFailureDoesNotBill(t *testing.
 	assert.NotContains(t, writer.Body.String(), "hello")
 }
 
+type failOnNeedleWriter struct {
+	*httptest.ResponseRecorder
+	needle string
+}
+
+func (w *failOnNeedleWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.needle) {
+		return 0, errors.New("downstream write failed")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestOaiChatToResponsesStreamHandlerUnsentUsageChunkKeepsEarlierText(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`,
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"TAIL"},"finish_reason":null}],"usage":{"prompt_tokens":11,"completion_tokens":40,"total_tokens":51,"prompt_tokens_details":{"cached_tokens":9}}}`,
+		``,
+	}, "\n")
+	writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "TAIL"}
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set(common.RequestIdKey, "responses-test")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+	}
+	info := &relaycommon.RelayInfo{
+		ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+		IsStream:           true,
+		RelayFormat:        types.RelayFormatOpenAIResponses,
+		ShouldIncludeUsage: true,
+		DisablePing:        true,
+		StartTime:          time.Now(),
+	}
+	info.SetEstimatePromptTokens(4)
+
+	usage, err := OaiChatToResponsesStreamHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 4, usage.PromptTokens)
+	assert.Less(t, usage.CompletionTokens, 40)
+	assert.Zero(t, usage.PromptTokensDetails.CachedTokens)
+	assert.Contains(t, writer.Body.String(), "hello")
+	assert.NotContains(t, writer.Body.String(), "TAIL")
+}
+
 func TestOaiChatToResponsesStreamHandlerErrorBeforeOutputReturnsEmptyUsage(t *testing.T) {
 	oldMode := gin.Mode()
 	gin.SetMode(gin.TestMode)

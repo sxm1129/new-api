@@ -1019,7 +1019,8 @@ func TestAdaptorCrossProtocolChatUpstreamRequestsStreamUsage(t *testing.T) {
 				return
 			}
 			require.NotNil(t, chatReq.StreamOptions)
-			assert.True(t, chatReq.StreamOptions.IncludeUsage)
+			require.NotNil(t, chatReq.StreamOptions.IncludeUsage)
+			assert.True(t, *chatReq.StreamOptions.IncludeUsage)
 		})
 	}
 }

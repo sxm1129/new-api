@@ -96,6 +96,7 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 	scanner.Split(bufio.ScanLines)
 
 	helper.SetEventStreamHeaders(c)
+	sawTerminal := false
 
 	for scanner.Scan() {
 		data := scanner.Text()
@@ -114,6 +115,9 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		response := streamResponseTencent2OpenAI(&tencentResponse)
 		if len(response.Choices) != 0 {
 			responseText.WriteString(response.Choices[0].Delta.GetContentString())
+			if response.Choices[0].FinishReason != nil {
+				sawTerminal = true
+			}
 		}
 
 		err = helper.ObjectData(c, response)
@@ -122,11 +126,26 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		common.SysLog(common.LogText("error reading stream: %s", err.Error()))
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		common.SysLog(common.LogText("error reading stream: %s", scanErr.Error()))
 	}
-
-	helper.Done(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	if sawTerminal {
+		info.StreamStatus.MarkCompleted()
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	} else if scanErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
+		service.CloseResponseBodyGracefully(resp)
+		return nil, helper.UpstreamStreamCutOffError()
+	}
 
 	service.CloseResponseBodyGracefully(resp)
 

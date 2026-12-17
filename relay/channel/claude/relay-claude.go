@@ -495,6 +495,15 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		HandleMidStreamError(c, info, claudeInfo, err)
 		return claudeInfo.Usage, nil
 	}
+	if info.StreamStatus.CutOff() {
+		cutOffErr := helper.UpstreamStreamCutOffError()
+		if !hasDeliveredOutput {
+			markStreamFailed(c, info, cutOffErr)
+			return nil, cutOffErr
+		}
+		HandleMidStreamError(c, info, claudeInfo, cutOffErr)
+		return claudeInfo.Usage, nil
+	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)
 	return claudeInfo.Usage, nil

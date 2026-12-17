@@ -245,7 +245,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	// stopped while checking its text.
 	var stopErr *types.NewAPIError
 	defer func() {
-		if recovered := recover(); recovered != nil {
+		recovered := recover()
+		if recovered != nil {
 			apiErr = types.NewError(fmt.Errorf("responses websocket call panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			state.closeCode = websocket.CloseInternalServerErr
 		}
@@ -257,7 +258,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		// Settlement already marks the request policy successful, and nothing
 		// reads a termination decision after this point on the WebSocket path,
 		// so neither policy record belongs here.
-		if info != nil && billingPrepared {
+		// A panic inside PrepareRequestBilling can happen after pre-consume
+		// and before billingPrepared is set. Refund that hold too.
+		if info != nil && info.Billing != nil && (billingPrepared || recovered != nil) {
 			apiErr = RefundFailedRequestBilling(c, info, apiErr)
 		}
 		// The request plugins' report hooks get the response once it settled.

@@ -88,7 +88,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	responseFailedWritten := false
 	// deliveredText is only the delta text whose event write succeeded.
 	// Converter usageText is recorded before the write and is not delivery.
+	// committedUsage is official usage from a chunk whose events all flushed.
 	var deliveredText strings.Builder
+	var committedUsage *dto.Usage
 	deliveredEvent := false
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
@@ -98,24 +100,21 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return false
 		}
 		writeErr := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: event.Type}, string(data))
-		frameWritten := helper.ResponseFrameWritten(writeErr)
-		if frameWritten {
-			switch event.Type {
-			case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
-				deliveredText.WriteString(event.Payload.Delta)
-			}
-			deliveredEvent = true
-		}
-		if writeErr != nil {
-			// A frame that did not land must not be billed. Client disconnect
-			// settles only events whose event and data lines were written.
-			if c.Request.Context().Err() != nil {
+		if writeErr != nil || !helper.ResponseFrameWritten(writeErr) {
+			// A flush error leaves the frame buffered. Client disconnect and
+			// write errors both settle only frames that flushed.
+			if c.Request != nil && c.Request.Context().Err() != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, writeErr)
 				return false
 			}
 			streamErr = types.NewOpenAIError(writeErr, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 			return false
 		}
+		switch event.Type {
+		case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+			deliveredText.WriteString(event.Payload.Delta)
+		}
+		deliveredEvent = true
 		return true
 	}
 	failResponsesStream := func(err error) bool {
@@ -184,6 +183,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			stopStream(sr, streamErr)
 			return
 		}
+		chunkSent := true
 		for _, result := range results {
 			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 			if !ok {
@@ -192,15 +192,26 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 			if !sendEvent(event) {
+				chunkSent = false
 				stopStream(sr, streamErr)
 				return
+			}
+		}
+		// Usage is stored before the chunk's events are sent. Keep it only
+		// after every event in that chunk has flushed.
+		if chunkSent {
+			if usage := state.Usage(); usage != nil && usage.TotalTokens > 0 {
+				committedUsage = usage
 			}
 		}
 	})
 
 	if streamErr != nil {
 		if deliveredEvent {
-			usage := service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage := committedUsage
+			if usage == nil || usage.TotalTokens == 0 {
+				usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			}
 			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, streamErr)
 			return usage, nil
 		}
@@ -239,10 +250,10 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if !deliveredEvent {
 			return nil, types.NewOpenAIError(fmt.Errorf("request context done: %w", c.Request.Context().Err()), types.ErrorCodeBadResponse, http.StatusBadGateway)
 		}
-		if noUpstreamUsage {
-			usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		if committedUsage != nil && committedUsage.TotalTokens > 0 {
+			return committedUsage, nil
 		}
-		return usage, nil
+		return service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)

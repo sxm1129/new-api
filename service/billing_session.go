@@ -133,6 +133,9 @@ func (s *BillingSession) ReverseSettlement() error {
 		s.mu.Unlock()
 		return nil
 	}
+	// Claim the reversal before any quota write. A second caller sees the
+	// claim and does not move money. The claim stays if a later write fails,
+	// so a retry cannot apply the same delta twice.
 	s.reversed = true
 	actual := s.settledActual
 	delta := s.settledDelta

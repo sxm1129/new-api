@@ -22,6 +22,9 @@ import (
 
 func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if newAPIError = ReserveSelectedGroupCompletion(c, info); newAPIError != nil {
+		return newAPIError
+	}
 
 	geminiReq, ok := info.Request.(*dto.GeminiChatRequest)
 	if !ok {

@@ -171,6 +171,34 @@ type failingReadCloser struct{}
 func (failingReadCloser) Read([]byte) (int, error) { return 0, errors.New("mid-stream read failure") }
 func (failingReadCloser) Close() error             { return nil }
 
+func TestConvertOpenAIRequestKeepsExplicitIncludeUsageForOpenRouterAndXinference(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, channelType := range []int{constant.ChannelTypeOpenRouter, constant.ChannelTypeXinference} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		includeUsage := true
+		req := &dto.GeneralOpenAIRequest{
+			Model:         "m",
+			Messages:      []dto.Message{{Role: "user", Content: "hi"}},
+			StreamOptions: &dto.StreamOptions{IncludeUsage: &includeUsage},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "m",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:       channelType,
+				UpstreamModelName: "m",
+			},
+		}
+		converted, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, req)
+		require.NoError(t, err)
+		chat, ok := converted.(*dto.GeneralOpenAIRequest)
+		require.True(t, ok)
+		require.NotNil(t, chat.StreamOptions, "channel type %d", channelType)
+		require.NotNil(t, chat.StreamOptions.IncludeUsage, "channel type %d", channelType)
+		assert.True(t, *chat.StreamOptions.IncludeUsage)
+	}
+}
+
 func TestOpenaiAdaptorMaaSMaxTokensAndAudioHandlers(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

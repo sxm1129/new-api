@@ -52,6 +52,32 @@ func TestGeneralOpenAIRequestPreserveExplicitZeroValues(t *testing.T) {
 	require.True(t, ojson.GetBytes(encoded, "return_related_questions").Exists())
 }
 
+func TestStreamOptionsPreserveExplicitFalse(t *testing.T) {
+	raw := []byte(`{"include_usage":false,"include_obfuscation":false}`)
+	var opts StreamOptions
+	require.NoError(t, kitutil.Unmarshal(raw, &opts))
+	encoded, err := kitutil.Marshal(opts)
+	require.NoError(t, err)
+	usage := ojson.GetBytes(encoded, "include_usage")
+	obfuscation := ojson.GetBytes(encoded, "include_obfuscation")
+	require.True(t, usage.Exists())
+	require.True(t, obfuscation.Exists())
+	assert.False(t, usage.Bool())
+	assert.False(t, obfuscation.Bool())
+
+	encoded, err = kitutil.Marshal(StreamOptions{})
+	require.NoError(t, err)
+	assert.False(t, ojson.GetBytes(encoded, "include_usage").Exists())
+	assert.False(t, ojson.GetBytes(encoded, "include_obfuscation").Exists())
+
+	raw = []byte(`{"include_usage":true,"include_obfuscation":true}`)
+	require.NoError(t, kitutil.Unmarshal(raw, &opts))
+	encoded, err = kitutil.Marshal(opts)
+	require.NoError(t, err)
+	assert.True(t, ojson.GetBytes(encoded, "include_usage").Bool())
+	assert.True(t, ojson.GetBytes(encoded, "include_obfuscation").Bool())
+}
+
 func TestGeneralOpenAIRequestPreserveQwenThinkingBudget(t *testing.T) {
 	raw := []byte(`{
 		"model":"qwen-plus",

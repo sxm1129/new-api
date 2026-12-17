@@ -156,6 +156,97 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	return quota, nil
 }
 
+// RealtimeWalletQuotaExceeded reports whether settling this running realtime
+// total would exceed the wallet or token balance. It does not move quota.
+// Subscription sessions are not checked here; capped ones are rejected before
+// the socket starts, and the final settlement still posts the delivered total.
+func RealtimeWalletQuotaExceeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) error {
+	if ctx == nil || relayInfo == nil || usage == nil {
+		return nil
+	}
+	if relayInfo.TieredBillingSnapshot == nil && (relayInfo.UsePrice || relayInfo.PriceData.UsePrice) {
+		return nil
+	}
+	if relayInfo.BillingSource == BillingSourceSubscription {
+		return nil
+	}
+	// Handler unit tests and unbound sockets have no wallet to enforce.
+	// A missing user must not be reported as an over-quota stop.
+	if relayInfo.Billing == nil && relayInfo.UserId <= 0 {
+		return nil
+	}
+	quota, err := estimateRealtimeQuota(ctx, relayInfo, usage)
+	if err != nil || quota <= 0 {
+		return err
+	}
+	userQuota, err := model.GetUserQuota(relayInfo.UserId, true)
+	if err != nil {
+		return err
+	}
+	if relayInfo.Billing != nil {
+		userQuota += relayInfo.Billing.GetPreConsumedQuota()
+	}
+	if userQuota < quota {
+		return fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
+	}
+	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), true)
+	if err != nil {
+		return err
+	}
+	remain := token.RemainQuota
+	if relayInfo.Billing != nil {
+		remain += relayInfo.Billing.GetPreConsumedQuota()
+	}
+	if !token.UnlimitedQuota && remain < quota {
+		return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(token.RemainQuota), logger.FormatQuota(quota))
+	}
+	return nil
+}
+
+func estimateRealtimeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		used := billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
+		if ok, quota, _ := TryTieredSettle(relayInfo, realtimeTieredTokenParams(usage, used)); ok && quota > 0 {
+			return quota, nil
+		}
+	}
+	modelName := relayInfo.OriginModelName
+	textIn := usage.InputTokenDetails.TextTokens
+	audioIn := usage.InputTokenDetails.AudioTokens
+	if textIn == 0 && audioIn == 0 {
+		textIn = usage.InputTokens
+	}
+	textOut := usage.OutputTokenDetails.TextTokens
+	audioOut := usage.OutputTokenDetails.AudioTokens
+	if textOut == 0 && audioOut == 0 {
+		textOut = usage.OutputTokens
+	}
+	groupRatio := ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
+	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
+	if autoGroup, exists := common.GetContextKey(ctx, constant.ContextKeyAutoGroup); exists {
+		if name, ok := autoGroup.(string); ok && name != "" {
+			groupRatio = ratio_setting.GetGroupRatio(name)
+		}
+	}
+	if userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup); ok {
+		groupRatio = userGroupRatio
+	}
+	quota, _ := calculateAudioQuota(QuotaInfo{
+		InputDetails: TokenDetails{
+			TextTokens:  textIn,
+			AudioTokens: audioIn,
+		},
+		OutputDetails: TokenDetails{
+			TextTokens:  textOut,
+			AudioTokens: audioOut,
+		},
+		ModelName:  modelName,
+		ModelRatio: modelRatio,
+		GroupRatio: groupRatio,
+	})
+	return quota, nil
+}
+
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent []*common.Message) {
 

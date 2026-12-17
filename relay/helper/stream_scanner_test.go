@@ -724,3 +724,20 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+func TestKeepAlivePingDoesNotCountAsResponseBody(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	stop := StartStreamKeepAlive(c, time.Hour)
+	t.Cleanup(stop)
+
+	require.NoError(t, keepAliveWriter(c).ping())
+	require.NoError(t, PingData(c))
+	assert.True(t, c.Writer.Written())
+	assert.False(t, ResponseBodyStarted(c))
+
+	_, err := c.Writer.Write([]byte("data: hi\n\n"))
+	require.NoError(t, err)
+	assert.True(t, ResponseBodyStarted(c))
+}

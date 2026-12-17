@@ -192,8 +192,9 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			assert.Equal(t, tc.wantEnd, info.StreamStatus.EndReason)
 			log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1).Snapshot()["stream_status"].(map[string]any)
 			assert.Equal(t, tc.wantError, log["status"] == "error")
-			// A completed event that never reached the client is not usage.
-			if tc.failWrite > 0 {
+			// A completed event that never flushed is not usage. Bytes left in
+			// the buffer by a failed flush or a cancel before flush do not count.
+			if tc.failWrite > 0 || tc.failFlush || tc.cancelBeforeFlush {
 				require.NotNil(t, apiErr)
 				assert.Nil(t, usage)
 			} else {

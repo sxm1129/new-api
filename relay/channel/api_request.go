@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -607,6 +608,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 }
 
 func doRequestWithClient(c *gin.Context, req *http.Request, info *common.RelayInfo, client *http.Client) (*http.Response, error) {
+	req = bindOutboundAttempt(c, req, info)
 	// Clients are cached and shared across channels, so override redirect
 	// behavior on a shallow copy instead of mutating the cached client. This
 	// still reuses its transport and connection pools, including HTTP/2's
@@ -636,6 +638,9 @@ func doRequestWithClient(c *gin.Context, req *http.Request, info *common.RelayIn
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		if info != nil {
+			info.CancelUpstreamRequest()
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()
@@ -667,7 +672,106 @@ func doRequestWithClient(c *gin.Context, req *http.Request, info *common.RelayIn
 	// would abort a body still being written after an early response and
 	// make the transport drop the connection that carries the response.
 	_ = c.Request.Body.Close()
+	// Image and audio posts are not replayable. An idle cut after the body
+	// has been written becomes a refund of work the upstream may still finish.
+	// Replayable calls keep the idle limit so a silent body can be retried.
+	if info != nil && !info.IsStream && !info.NonIdempotentUpstream() && resp.Body != nil {
+		if idle := time.Duration(appconstant.StreamingTimeout) * time.Second; idle > 0 {
+			resp.Body = &idleTimeoutReadCloser{ctx: req.Context(), body: resp.Body, idle: idle}
+		}
+	}
 	return resp, nil
+}
+
+// bindOutboundAttempt ties the outbound call to the client context and, for
+// image, audio, and speech posts, refuses a replayable body.
+func bindOutboundAttempt(c *gin.Context, req *http.Request, info *common.RelayInfo) *http.Request {
+	if req == nil {
+		return nil
+	}
+	parent := context.Background()
+	if c != nil && c.Request != nil {
+		parent = c.Request.Context()
+	}
+	attemptCtx, cancel := context.WithCancel(parent)
+	if info != nil {
+		info.SetUpstreamCancel(cancel)
+		if info.NonIdempotentUpstream() {
+			req.GetBody = nil
+			if req.Body != nil {
+				req.Body = &upstreamBodySentReader{ReadCloser: req.Body, info: info}
+			}
+		}
+	}
+	return req.WithContext(attemptCtx)
+}
+
+type upstreamBodySentReader struct {
+	io.ReadCloser
+	info *common.RelayInfo
+}
+
+func (r *upstreamBodySentReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 && r.info != nil {
+		r.info.UpstreamRequestWritten = true
+	}
+	return n, err
+}
+
+// idleTimeoutReadCloser ends a non-streaming body read when no bytes arrive
+// for the same idle budget the stream scanner uses, or when the client goes away.
+type idleTimeoutReadCloser struct {
+	ctx  context.Context
+	body io.ReadCloser
+	idle time.Duration
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	type readResult struct {
+		n   int
+		err error
+	}
+	// Read into a private buffer. A timeout must not write the caller's slice
+	// after Read has returned, and a read that already finished wins over the timer.
+	buf := make([]byte, len(p))
+	done := make(chan readResult, 1)
+	go func() {
+		n, err := r.body.Read(buf)
+		done <- readResult{n: n, err: err}
+	}()
+	timer := time.NewTimer(r.idle)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		copy(p, buf[:res.n])
+		return res.n, res.err
+	case <-timer.C:
+		select {
+		case res := <-done:
+			copy(p, buf[:res.n])
+			return res.n, res.err
+		default:
+			_ = r.body.Close()
+			return 0, fmt.Errorf("upstream response body idle timeout")
+		}
+	case <-r.ctx.Done():
+		select {
+		case res := <-done:
+			copy(p, buf[:res.n])
+			return res.n, res.err
+		default:
+			_ = r.body.Close()
+			return 0, r.ctx.Err()
+		}
+	}
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	return r.body.Close()
 }
 
 func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {

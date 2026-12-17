@@ -129,8 +129,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		writer.stop()
 	}
 
-	// 无条件新建 StreamStatus
+	// Each scan starts clean. A caller may still require a terminal event;
+	// that flag is kept, earlier errors are not.
+	expectsTerminal := info.StreamStatus != nil && info.StreamStatus.ExpectsTerminal()
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	if expectsTerminal {
+		info.StreamStatus.RequireTerminal()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -145,6 +150,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
 		cleanupOnce sync.Once
 		stopOnce    sync.Once
+		scanErr     error
 	)
 
 	stop := func() {
@@ -184,6 +190,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			wg.Wait()
+			// Handlers such as Dify message_end record Done while draining.
+			// EOF must not win that race.
+			if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
+				if scanErr != nil && scanErr != io.EOF {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+				} else {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+				}
+			}
 		})
 	}
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
@@ -329,13 +344,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if ctx.Err() != nil {
 			return
 		}
-		if err := scanner.Err(); err != nil {
-			if err != io.EOF {
-				logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
+		if err := scanner.Err(); err != nil && err != io.EOF {
+			logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
+			scanErr = err
+			// A real read error is the transport outcome. Record it before the
+			// handler drains, so a queued completion cannot hide it. Clean EOF
+			// stays deferred and still loses to message_end / sr.Done().
+			if info.StreamStatus != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
 			}
 		}
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})
 
 	// 主循环等待完成或超时

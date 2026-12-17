@@ -188,6 +188,26 @@ func (s *StreamStatus) ResponseFailed() bool {
 	return s.ResponseOutcome() == string(ResponseOutcomeFailed)
 }
 
+// CutOff reports a transport end that never reached a protocol terminal and
+// was not an upstream error event the handler already recorded.
+func (s *StreamStatus) CutOff() bool {
+	if s == nil || s.ResponseFailed() {
+		return false
+	}
+	switch s.ResponseOutcome() {
+	case string(ResponseOutcomeCompleted), string(ResponseOutcomeIncomplete), string(ResponseOutcomeCancelled):
+		return false
+	}
+	switch s.EndReason {
+	case StreamEndReasonScannerErr, StreamEndReasonTimeout, StreamEndReasonPanic:
+		return true
+	case StreamEndReasonEOF, StreamEndReasonNone:
+		return s.MissingTerminal()
+	default:
+		return false
+	}
+}
+
 func (s *StreamStatus) OutcomeSnapshot() StreamOutcome {
 	if s == nil {
 		return StreamOutcome{}

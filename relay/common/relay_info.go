@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,7 +94,11 @@ type RelayInfo struct {
 	FirstResponseTime time.Time
 	isFirstResponse   bool
 	//SendLastReasoningResponse bool
-	IsStream               bool
+	IsStream bool
+	// UpstreamRequestWritten is set once an image, audio, or speech body has
+	// been read by the outbound transport. Channel retry stops after that.
+	UpstreamRequestWritten bool
+	cancelUpstream         context.CancelFunc
 	IsGeminiBatchEmbedding bool
 	IsPlayground           bool
 	UsePrice               bool
@@ -235,6 +240,11 @@ type RelayInfo struct {
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
+
+	// GatewayCompletionCeiling is the max-token ceiling this gateway wrote
+	// because the client omitted one. Passthrough must not treat it as a
+	// client declaration. Zero means the client sent the value, or none.
+	GatewayCompletionCeiling int
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
@@ -486,6 +496,48 @@ var streamSupportedChannels = map[int]bool{
 	constant.ChannelTypeVLLM:           true,
 	constant.ChannelTypeSGLang:         true,
 	constant.ChannelTypeTencent:        true,
+	// OpenRouter accepts stream_options and always returns usage; the
+	// include_usage flag is deprecated and ignored. Xinference reads
+	// stream_options.include_usage and emits the final usage chunk.
+	constant.ChannelTypeOpenRouter: true,
+	constant.ChannelTypeXinference: true,
+}
+
+// NonIdempotentUpstream reports image, audio, and speech posts that must not
+// be submitted twice after the body has been written.
+func (info *RelayInfo) NonIdempotentUpstream() bool {
+	if info == nil {
+		return false
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits,
+		relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranslation,
+		relayconstant.RelayModeAudioTranscription:
+		return true
+	default:
+		return false
+	}
+}
+
+// SetUpstreamCancel replaces the cancel func of the in-flight upstream call.
+func (info *RelayInfo) SetUpstreamCancel(cancel context.CancelFunc) {
+	if info == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	info.CancelUpstreamRequest()
+	info.cancelUpstream = cancel
+}
+
+// CancelUpstreamRequest aborts the in-flight upstream call, if one is open.
+func (info *RelayInfo) CancelUpstreamRequest() {
+	if info == nil || info.cancelUpstream == nil {
+		return
+	}
+	info.cancelUpstream()
+	info.cancelUpstream = nil
 }
 
 func GenRelayInfoWs(c *gin.Context, ws *websocket.Conn) *RelayInfo {

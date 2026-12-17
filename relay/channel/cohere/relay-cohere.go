@@ -85,6 +85,8 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	createdTime := common.GetTimestamp()
 	usage := &dto.Usage{}
 	responseText := ""
+	var streamErr error
+	wroteChunk := false
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		if atEOF && len(data) == 0 {
@@ -106,6 +108,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			dataChan <- data
 		}
 		if err := scanner.Err(); err != nil {
+			streamErr = err
 			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 		}
 		stopChan <- true
@@ -162,12 +165,22 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				return true
 			}
 			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
+			wroteChunk = true
 			return true
 		case <-stopChan:
+			if streamErr != nil {
+				if wroteChunk {
+					helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway))
+				}
+				return false
+			}
 			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
 			return false
 		}
 	})
+	if streamErr != nil && !wroteChunk {
+		return nil, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
 	if usage.PromptTokens == 0 {
 		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}

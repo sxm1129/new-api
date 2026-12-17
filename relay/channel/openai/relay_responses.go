@@ -93,8 +93,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 		failureEvent := streamResponse.Type == "response.failed" || streamResponse.Type == "response.error" || streamResponse.Type == "error"
 		writeErr := helper.ResponseChunkData(c, streamResponse, data)
-		frameWritten := helper.ResponseFrameWritten(writeErr)
-		if writeErr != nil && !frameWritten {
+		if writeErr != nil || !helper.ResponseFrameWritten(writeErr) {
 			sr.Stop(writeErr)
 			apiErr := types.NewOpenAIError(writeErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
 			if failureEvent {
@@ -105,16 +104,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		// Usage, image commits, and completion are recorded only after the
-		// event and data lines are written. A flush error still bills that
-		// frame, then stops the stream.
+		// frame has been flushed. A buffered frame whose flush failed is not
+		// delivered, even when the event and data lines were written.
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
 		if !failureEvent {
 			deliveredOutput = true
-		}
-		if writeErr != nil {
-			sr.Stop(writeErr)
-			undeliveredWrite = types.NewOpenAIError(writeErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
-			return
 		}
 		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {

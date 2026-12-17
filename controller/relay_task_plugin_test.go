@@ -36,15 +36,21 @@ import (
 )
 
 type taskSubmissionTestBilling struct {
-	events     *[]string
-	settleErr  error
-	reserveErr error
-	onSettle   func()
-	refunds    int
+	events         *[]string
+	settleErr      error
+	reserveErr     error
+	onSettle       func()
+	refunds        int
+	preConsumed    int
+	settledQuota   int
+	settled        bool
+	panicOnReserve bool
 }
 
-func (b *taskSubmissionTestBilling) Settle(int) error {
+func (b *taskSubmissionTestBilling) Settle(quota int) error {
 	*b.events = append(*b.events, "settle")
+	b.settledQuota = quota
+	b.settled = true
 	if b.onSettle != nil {
 		b.onSettle()
 	}
@@ -56,9 +62,12 @@ func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
 	b.refunds++
 }
 
-func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
-func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return 0 }
+func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return !b.settled && b.refunds == 0 }
+func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return b.preConsumed }
 func (b *taskSubmissionTestBilling) Reserve(int) error {
+	if b.panicOnReserve {
+		panic("task stream panic")
+	}
 	*b.events = append(*b.events, "reserve")
 	return b.reserveErr
 }
@@ -1299,6 +1308,43 @@ func TestExecuteTaskSubmissionChargesDeliveredStreamOnInsertError(t *testing.T) 
 	require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
 	require.Len(t, logs, 1)
 	assert.Equal(t, 60, logs[0].Quota)
+}
+
+// A panic after the vendor stream is written settles that result once.
+// The hold is not refunded, and the panic text is not appended to the body.
+func TestExecuteTaskSubmissionPanicAfterWriteSettlesWithoutRefund(t *testing.T) {
+	events := make([]string, 0)
+	setupTaskSubmissionDatabase(t, true, &events)
+	billing := &taskSubmissionTestBilling{events: &events, preConsumed: 40, panicOnReserve: true}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/plugin/submit", strings.NewReader(`{}`))
+	info := taskSubmissionRelayInfo(billing)
+
+	var outcome *taskSubmissionOutcome
+	var taskErr *dto.TaskError
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		outcome, taskErr = executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			_, err := c.Writer.WriteString("data: delivered\n\n")
+			require.NoError(t, err)
+			return &relay.TaskSubmitResult{Platform: "plugin", Quota: 60}, nil
+		})
+	}()
+
+	require.Equal(t, []string{"settle"}, events)
+	assert.Equal(t, 60, billing.settledQuota)
+	assert.Zero(t, billing.refunds)
+	assert.False(t, panicked)
+	assert.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "data: delivered\n\n", recorder.Body.String())
+	assert.NotContains(t, recorder.Body.String(), "task stream panic")
 }
 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
