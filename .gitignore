@@ -26,6 +26,7 @@ tiktoken_cache
 .plans
 .claude
 .cursor
+.codex
 
 electron/node_modules
 electron/dist
@@ -49,3 +50,6 @@ go.work.sum
 docs/基础配置.md
 docs/基础服务组件配置.md
 docs/ecs_release_plan.md
+
+__pycache__/
+*.py[cod]
