@@ -659,6 +659,29 @@ func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *tes
 	require.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 }
 
+func TestGeminiStreamHandlerEmptyDoneKeepsPromptEstimate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-3-flash-preview",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-3-flash-preview"},
+	}
+	info.SetEstimatePromptTokens(20)
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}
+
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse) bool { return true })
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 20, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 20, usage.TotalTokens)
+}
+
 // Google Search grounding records the unique trimmed non-empty queries
 // (webSearchQueries and imageSearchQueries of every candidate, across every
 // stream frame) under google_search and one grounded prompt when any query

@@ -199,7 +199,7 @@ func (s *StreamStatus) CutOff() bool {
 		return false
 	}
 	switch s.EndReason {
-	case StreamEndReasonScannerErr, StreamEndReasonTimeout, StreamEndReasonPanic:
+	case StreamEndReasonScannerErr, StreamEndReasonTimeout, StreamEndReasonPanic, StreamEndReasonPingFail:
 		return true
 	case StreamEndReasonEOF, StreamEndReasonNone:
 		return s.MissingTerminal()

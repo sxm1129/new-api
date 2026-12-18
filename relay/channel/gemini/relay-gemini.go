@@ -504,7 +504,6 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	zeroOutputFailed := !hasDeliveredOutput && (streamErr != nil ||
 		info.PerformanceBusinessRejection ||
-		info.ReceivedResponseCount == 0 ||
 		(info.StreamStatus != nil && (info.StreamStatus.ResponseFailed() ||
 			info.StreamStatus.HasErrors() ||
 			!info.StreamStatus.IsNormalEnd() ||
@@ -532,12 +531,8 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 
 	if !hasBillableUsageMetadata {
-		if info.ReceivedResponseCount > 0 {
-			modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
-			usage = service.ResponseText2Usage(c, responseText.String(), modelName, info.GetEstimatePromptTokens())
-		} else {
-			usage = &dto.Usage{}
-		}
+		modelName := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
+		usage = service.ResponseText2Usage(c, responseText.String(), modelName, info.GetEstimatePromptTokens())
 		if imageCount > 0 {
 			addedImageTokens := imageCount * geminiInlineImageFallbackTokens
 			usage.CompletionTokens += addedImageTokens

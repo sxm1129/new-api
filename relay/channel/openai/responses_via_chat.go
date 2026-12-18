@@ -243,7 +243,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return &dto.Usage{}, nil
 	}
 	if noUpstreamUsage {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		// UsageText is recorded when the converter builds an event, before the
+		// write. Settlement uses only text whose flush succeeded.
+		usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
@@ -293,6 +295,10 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, protocolErr)
 			return usage, nil
 		}
+	}
+	if noUpstreamUsage {
+		usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		state.SetUsage(usage)
 	}
 
 	return usage, nil

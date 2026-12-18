@@ -213,12 +213,19 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			appendOllamaDeliveredText(&deliveredText, &chunk)
 		}
 		if deliveredText.Len() == 0 {
-			return nil, helper.UpstreamStreamCutOffError()
+			if chunk.PromptEvalCount > 0 || chunk.EvalCount > 0 {
+				usage.PromptTokens = chunk.PromptEvalCount
+				usage.CompletionTokens = chunk.EvalCount
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			} else {
+				estimated := service.ResponseText2Usage(c, "", model, info.GetEstimatePromptTokens())
+				usage = estimated
+			}
+		} else {
+			usage.PromptTokens = chunk.PromptEvalCount
+			usage.CompletionTokens = chunk.EvalCount
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		}
-		// finalize once and break loop
-		usage.PromptTokens = chunk.PromptEvalCount
-		usage.CompletionTokens = chunk.EvalCount
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		finishReason := chunk.DoneReason
 		if finishReason == "" {
 			finishReason = "stop"

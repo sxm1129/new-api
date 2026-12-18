@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -283,4 +284,35 @@ func TestOllamaStreamDisconnectBeforeDoneBillsDeliveredText(t *testing.T) {
 	assert.Greater(t, usage.CompletionTokens, 0)
 	assert.Contains(t, w.Body.String(), "hello")
 	assert.Contains(t, w.Body.String(), "error")
+}
+
+func TestOllamaStreamEmptyDoneKeepsPromptEstimate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prev := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = prev })
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "llama"},
+		IsStream:    true,
+		StartTime:   time.Now(),
+	}
+	info.SetEstimatePromptTokens(7)
+	body := `{"model":"llama","done":true,"done_reason":"stop","prompt_eval_count":7,"eval_count":0}` + "\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/x-ndjson"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	usage, apiErr := ollamaStreamHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 7, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 7, usage.TotalTokens)
+	assert.Contains(t, rec.Body.String(), "[DONE]")
 }

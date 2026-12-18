@@ -374,6 +374,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	for _, result := range finalResults {
+		if estimatedUsage && info.RelayFormat == types.RelayFormatClaude {
+			refreshClaudeMessageDelta(result, deliveredUsage(), usage)
+		}
 		if !sendStreamResult(result) {
 			usage = deliveredUsage()
 			if usage == nil {
@@ -442,7 +445,17 @@ func noteDeliveredGeminiText(dst *strings.Builder, resp *dto.GeminiChatResponse)
 }
 
 func noteDeliveredClaudeText(dst *strings.Builder, chunk *dto.ClaudeResponse) {
-	if dst == nil || chunk == nil || chunk.Delta == nil {
+	if dst == nil || chunk == nil {
+		return
+	}
+	if chunk.Type == "content_block_start" && chunk.ContentBlock != nil {
+		block := chunk.ContentBlock
+		switch block.Type {
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			dst.WriteString(block.Name)
+		}
+	}
+	if chunk.Delta == nil {
 		return
 	}
 	if chunk.Delta.Text != nil {
@@ -454,4 +467,23 @@ func noteDeliveredClaudeText(dst *strings.Builder, chunk *dto.ClaudeResponse) {
 	if chunk.Delta.PartialJson != nil {
 		dst.WriteString(*chunk.Delta.PartialJson)
 	}
+}
+
+// refreshClaudeMessageDelta updates the usage snapshot on a not-yet-sent
+// message_delta so the client sees the text that already flushed. The wallet
+// still settles the handler's returned usage.
+func refreshClaudeMessageDelta(result relayconvert.ResponseResult, delivered, fallback *dto.Usage) {
+	chunk, ok := result.Value.(*dto.ClaudeResponse)
+	if !ok || chunk == nil || chunk.Type != "message_delta" || chunk.Usage == nil {
+		return
+	}
+	bill := delivered
+	if bill == nil {
+		bill = fallback
+	}
+	if bill == nil {
+		return
+	}
+	chunk.Usage.InputTokens = bill.PromptTokens
+	chunk.Usage.OutputTokens = bill.CompletionTokens
 }

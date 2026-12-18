@@ -253,6 +253,20 @@ func TestOaiResponsesToChatStreamHandlerEmptySuccessKeepsPromptEstimate(t *testi
 	assert.Equal(t, 5, usage.TotalTokens)
 }
 
+func TestNoteDeliveredClaudeTextIncludesToolName(t *testing.T) {
+	var delivered strings.Builder
+	noteDeliveredClaudeText(&delivered, &dto.ClaudeResponse{
+		Type:         "content_block_start",
+		ContentBlock: &dto.ClaudeMediaMessage{Type: "tool_use", Name: "read_file"},
+	})
+	partial := `{"path":"main.go"}`
+	noteDeliveredClaudeText(&delivered, &dto.ClaudeResponse{
+		Type:  "content_block_delta",
+		Delta: &dto.ClaudeMediaMessage{PartialJson: &partial},
+	})
+	assert.Equal(t, `read_file{"path":"main.go"}`, delivered.String())
+}
+
 func TestNoteDeliveredGeminiTextIncludesFunctionCall(t *testing.T) {
 	var delivered strings.Builder
 	noteDeliveredGeminiText(&delivered, &dto.GeminiChatResponse{
@@ -529,6 +543,27 @@ func TestOaiChatToResponsesStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {
 		`event: response.function_call_arguments.done`,
 		`event: response.completed`,
 	)
+}
+
+func TestOaiChatToResponsesStreamHandlerEmptyDoneKeepsPromptEstimate(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	c, _, resp, info := newResponsesChatTestContext(t, "data: [DONE]\n\n", true)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info.SetEstimatePromptTokens(9)
+
+	usage, err := OaiChatToResponsesStreamHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 9, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 9, usage.TotalTokens)
 }
 
 func TestOaiChatToResponsesStreamHandlerFirstWriteFailureDoesNotBill(t *testing.T) {

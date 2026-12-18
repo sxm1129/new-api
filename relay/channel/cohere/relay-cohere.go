@@ -157,14 +157,24 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 						Index: 0,
 					},
 				}
-				responseText += cohereResp.Text
 			}
 			jsonStr, err := json.Marshal(openaiResp)
 			if err != nil {
 				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
 				return true
 			}
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
+			event := common.CustomEvent{Data: "data: " + string(jsonStr)}
+			if err := event.Render(c.Writer); err != nil {
+				streamErr = err
+				return false
+			}
+			if err := helper.FlushWriter(c); err != nil {
+				streamErr = err
+				return false
+			}
+			if !cohereResp.IsFinished {
+				responseText += cohereResp.Text
+			}
 			wroteChunk = true
 			return true
 		case <-stopChan:

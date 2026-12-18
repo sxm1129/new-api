@@ -318,9 +318,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if responseTextBuilder.Len() > 0 || toolCount > 0 || len(streamFunctionCallNames) > 0 {
 		hasDeliveredOutput = true
 	}
-	hasTerminalCompletion := info.ReceivedResponseCount > 0 &&
-		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
-			info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted))
+	// [DONE] with no data frames is still a clean end. Requiring a received
+	// body here turned that end into a failure and refunded the prompt hold.
+	hasTerminalCompletion := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
+		info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
 	streamFailedOrAborted := info.StreamStatus.ResponseFailed() ||
 		info.StreamStatus.HasErrors() ||
 		!info.StreamStatus.IsNormalEnd() ||

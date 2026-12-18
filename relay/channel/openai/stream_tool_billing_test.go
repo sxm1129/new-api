@@ -228,6 +228,38 @@ func TestOpenAIStreamClientGoneBeforeWriteDoesNotBill(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "hello")
 }
 
+func TestOpenAIStreamEmptyDoneKeepsPromptEstimate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		RelayFormat:     types.RelayFormatOpenAI,
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+		IsStream:        true,
+		DisablePing:     true,
+		StartTime:       time.Now(),
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	info.SetEstimatePromptTokens(12)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+	}
+
+	usage, apiErr := OaiStreamHandler(c, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 12, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 12, usage.TotalTokens)
+}
+
 func TestOpenAIStreamCutOffAfterTextWritesErrorWithoutDone(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prevTimeout := constant.StreamingTimeout

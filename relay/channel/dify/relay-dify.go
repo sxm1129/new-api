@@ -254,15 +254,18 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			return
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
+		var chunkText string
 		if len(openaiResponse.Choices) != 0 {
-			responseText += openaiResponse.Choices[0].Delta.GetContentString()
-			if openaiResponse.Choices[0].Delta.ReasoningContent != nil {
-				nodeToken += 1
-			}
+			chunkText = openaiResponse.Choices[0].Delta.GetContentString()
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
 			sr.Error(err)
+			return
+		}
+		responseText += chunkText
+		if len(openaiResponse.Choices) != 0 && openaiResponse.Choices[0].Delta.ReasoningContent != nil {
+			nodeToken += 1
 		}
 	})
 	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {

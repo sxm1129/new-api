@@ -215,7 +215,10 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 		choice.Delta.SetContentString(content)
 		openaiResponse.Choices = append(openaiResponse.Choices, choice)
 
-		helper.ObjectData(c, openaiResponse)
+		if err := helper.ObjectData(c, openaiResponse); err != nil {
+			*responseText = (*responseText)[:len(*responseText)-len(content)]
+			return err
+		}
 		return nil
 
 	case "error":
