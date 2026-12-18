@@ -227,6 +227,32 @@ func TestOaiResponsesToChatStreamHandlerUnwrittenCompletionDoesNotBillUsage(t *t
 	assert.NotContains(t, writer.Body.String(), "VISIBLE")
 }
 
+func TestOaiResponsesToChatStreamHandlerEmptySuccessKeepsPromptEstimate(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	body := strings.Join([]string{
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","created_at":1710000000}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	c, _, resp, info := newResponsesChatTestContext(t, body, true)
+	info.SetEstimatePromptTokens(5)
+
+	usage, err := OaiResponsesToChatStreamHandler(c, info, resp)
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	assert.Equal(t, 5, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 5, usage.TotalTokens)
+}
+
 func TestNoteDeliveredGeminiTextIncludesFunctionCall(t *testing.T) {
 	var delivered strings.Builder
 	noteDeliveredGeminiText(&delivered, &dto.GeminiChatResponse{

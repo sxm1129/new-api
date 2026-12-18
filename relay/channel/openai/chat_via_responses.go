@@ -347,7 +347,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if estimatedUsage {
 		usage = deliveredUsage()
 		if usage == nil {
-			usage = &dto.Usage{}
+			// Nothing reached the client, but the request still consumed the
+			// prompt. A zero Usage is non-nil, so settlement refunds that hold.
+			// Failure paths keep the nil from deliveredUsage and refund.
+			usage = service.ResponseText2Usage(c, "", info.UpstreamModelName, info.GetEstimatePromptTokens())
 		}
 		state.SetUsage(usage)
 	}
