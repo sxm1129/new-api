@@ -1,6 +1,8 @@
 package model
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -8,8 +10,10 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestFilterCandidateIDs(t *testing.T) {
@@ -252,4 +256,111 @@ func TestTaskPluginChannelResponsesWebSocket(t *testing.T) {
 	assert.False(t, ok, "a converted route cannot forward native events")
 	ok, _ = ChannelSatisfiesFilters(channel("ws-missing", true), "m1", filters)
 	assert.False(t, ok)
+}
+
+func TestChannelConstraintMalformedSettingsReadOnlyConcurrent(t *testing.T) {
+	previousDB := DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&Channel{}))
+	DB = db
+	t.Cleanup(func() {
+		DB = previousDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	var dbWrites atomic.Int64
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("channel-constraint-test:count-update", func(tx *gorm.DB) {
+		dbWrites.Add(1)
+	}))
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("channel-constraint-test:count-create", func(tx *gorm.DB) {
+		dbWrites.Add(1)
+	}))
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("channel-constraint-test:count-delete", func(tx *gorm.DB) {
+		dbWrites.Add(1)
+	}))
+
+	const malformedJSON = `{"task_plugin_key":"alpha","broken":`
+	settingRaw := malformedJSON
+	taskCh := &Channel{
+		Id:            910001,
+		Type:          constant.ChannelTypeTaskPlugin,
+		Key:           "EMPTY",
+		Status:        common.ChannelStatusEnabled,
+		Setting:       &settingRaw,
+		OtherSettings: malformedJSON,
+	}
+	advancedRaw := malformedJSON
+	advancedCh := &Channel{
+		Id:            910002,
+		Type:          constant.ChannelTypeAdvancedCustom,
+		Key:           "EMPTY",
+		Status:        common.ChannelStatusEnabled,
+		Setting:       &advancedRaw,
+		OtherSettings: malformedJSON,
+	}
+	require.NoError(t, db.Create(taskCh).Error)
+	require.NoError(t, db.Create(advancedCh).Error)
+	dbWrites.Store(0)
+
+	channelSyncLock.Lock()
+	previousIDM := channelsIDM
+	channelsIDM = map[int]*Channel{
+		taskCh.Id:     taskCh,
+		advancedCh.Id: advancedCh,
+	}
+	channelSyncLock.Unlock()
+	t.Cleanup(func() {
+		channelSyncLock.Lock()
+		channelsIDM = previousIDM
+		channelSyncLock.Unlock()
+	})
+
+	filters := []dto.ChannelFilter{
+		{Kind: dto.FilterRequestPath, RequestPath: "/v1/chat/completions"},
+		{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "alpha", TaskPluginKeys: []string{"alpha"}},
+		{Kind: dto.FilterTaskPluginEndpoint, RequestPath: "/v1/chat/completions", TaskPluginKeys: []string{"alpha"}},
+		{Kind: dto.FilterResponsesWebSocket},
+	}
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 50 {
+				channelSyncLock.RLock()
+				kept, _ := filterCandidateIDs([]int{taskCh.Id, advancedCh.Id}, "gpt-4", filters)
+				assert.Empty(t, kept)
+				ok, _ := ChannelSatisfiesFilters(taskCh, "gpt-4", filters)
+				assert.False(t, ok)
+				ok, _ = ChannelSatisfiesFilters(advancedCh, "gpt-4", filters)
+				assert.False(t, ok)
+				channelSyncLock.RUnlock()
+			}
+		})
+	}
+	wg.Wait()
+
+	assert.Zero(t, dbWrites.Load(), "reading malformed channel settings must not write to the database")
+	require.NotNil(t, taskCh.Setting)
+	assert.Equal(t, malformedJSON, *taskCh.Setting)
+	assert.Equal(t, malformedJSON, taskCh.OtherSettings)
+	require.NotNil(t, advancedCh.Setting)
+	assert.Equal(t, malformedJSON, *advancedCh.Setting)
+	assert.Equal(t, malformedJSON, advancedCh.OtherSettings)
+	assert.Equal(t, kitdto.ChannelSettings{}, taskCh.GetSetting(), "malformed JSON must yield clean zero settings")
+	assert.Equal(t, kitdto.ChannelOtherSettings{}, advancedCh.GetOtherSettings(), "malformed JSON must yield clean zero other settings")
+
+	vllmCh := &Channel{Type: constant.ChannelTypeVLLM, OtherSettings: malformedJSON}
+	assert.Equal(t, common.GetAdvancedCustomPreset(constant.ChannelTypeVLLM), vllmCh.GetOtherSettings().AdvancedCustom, "preset must still be applied when OtherSettings is malformed")
+
+	for _, id := range []int{taskCh.Id, advancedCh.Id} {
+		var stored Channel
+		require.NoError(t, db.First(&stored, id).Error)
+		require.NotNil(t, stored.Setting)
+		assert.Equal(t, malformedJSON, *stored.Setting)
+		assert.Equal(t, malformedJSON, stored.OtherSettings)
+	}
 }

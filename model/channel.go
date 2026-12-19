@@ -1731,13 +1731,9 @@ func (channel *Channel) ValidateSettings() error {
 func (channel *Channel) GetSetting() dto.ChannelSettings {
 	setting := dto.ChannelSettings{}
 	if channel.Setting != nil && *channel.Setting != "" {
-		err := common.Unmarshal([]byte(*channel.Setting), &setting)
-		if err != nil {
+		if err := common.Unmarshal([]byte(*channel.Setting), &setting); err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
-			channel.Setting = nil // 清空设置以避免后续错误
-			// Only the cleared column is written: the rest of this copy, its key
-			// included, may be older than the stored channel.
-			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", nil).Error
+			return dto.ChannelSettings{}
 		}
 	}
 	return setting
@@ -1755,12 +1751,9 @@ func (channel *Channel) SetSetting(setting dto.ChannelSettings) {
 func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {
 	setting := dto.ChannelOtherSettings{}
 	if channel.OtherSettings != "" {
-		err := common.UnmarshalJsonStr(channel.OtherSettings, &setting)
-		if err != nil {
+		if err := common.UnmarshalJsonStr(channel.OtherSettings, &setting); err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
-			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			// Only the cleared column is written, as in GetSetting.
-			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error
+			setting = dto.ChannelOtherSettings{}
 		}
 	}
 	if preset := common.GetAdvancedCustomPreset(channel.Type); preset != nil {

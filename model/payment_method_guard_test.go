@@ -1,6 +1,8 @@
 package model
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -370,23 +372,56 @@ func countTopupLogsForPaymentGuardTest(t *testing.T) int64 {
 }
 
 func TestPaidAmountCovers(t *testing.T) {
-	ok, err := PaidAmountCovers("1.00", 1)
-	require.NoError(t, err)
-	assert.True(t, ok)
-	ok, err = PaidAmountCovers("0.50", 1)
-	require.NoError(t, err)
-	assert.False(t, ok)
-	_, err = PaidAmountCovers("nope", 1)
-	require.Error(t, err)
-	ok, err = PaidAmountCovers("8.99", 9.99*0.9)
-	require.NoError(t, err)
-	assert.True(t, ok, "a two-decimal charge of a ratio price must cover the rounded amount")
-	ok, err = PaidAmountCovers("1.21", 1.1*1.1)
-	require.NoError(t, err)
-	assert.True(t, ok)
-	ok, err = PaidAmountCovers("8.98", 9.99*0.9)
-	require.NoError(t, err)
-	assert.False(t, ok)
+	testCases := []struct {
+		name     string
+		paid     string
+		money    float64
+		currency string
+		wantOK   bool
+		wantErr  bool
+	}{
+		{name: "exact USD", paid: "1.00", money: 1, currency: "USD", wantOK: true},
+		{name: "short USD", paid: "0.50", money: 1, currency: "USD", wantOK: false},
+		{name: "invalid string", paid: "nope", money: 1, currency: "USD", wantErr: true},
+		{name: "ratio price rounded to USD cents", paid: "8.99", money: 9.99 * 0.9, currency: "USD", wantOK: true},
+		{name: "float multiplication exact USD cents", paid: "1.21", money: 1.1 * 1.1, currency: "USD", wantOK: true},
+		{name: "one cent short USD", paid: "8.98", money: 9.99 * 0.9, currency: "USD", wantOK: false},
+		{name: "integer string cannot round USD down", paid: "1", money: 1.49, currency: "USD", wantOK: false},
+		{name: "zero string cannot round USD down", paid: "0", money: 0.49, currency: "USD", wantOK: false},
+		{name: "one decimal string cannot round USD down", paid: "1.4", money: 1.44, currency: "USD", wantOK: false},
+		{name: "empty currency defaults to two decimals", paid: "1", money: 1.49, currency: "", wantOK: false},
+		{name: "zero paid cannot cover tiny positive order", paid: "0.00", money: 0.001, currency: "USD", wantOK: false},
+		{name: "negative paid rejected", paid: "-1.00", money: 1, currency: "USD", wantOK: false},
+		{name: "scientific notation lowercase rejected", paid: "1e-2", money: 0.01, currency: "USD", wantErr: true},
+		{name: "scientific notation uppercase rejected", paid: "1E2", money: 100, currency: "USD", wantErr: true},
+		{name: "empty paid rejected", paid: "", money: 1, currency: "USD", wantErr: true},
+		{name: "whitespace paid rejected", paid: "   ", money: 1, currency: "USD", wantErr: true},
+		{name: "overlong paid rejected", paid: strings.Repeat("9", maxPaidAmountLength+1), money: 1, currency: "USD", wantErr: true},
+		{name: "negative money rejected", paid: "1.00", money: -1, currency: "USD", wantErr: true},
+		{name: "NaN money rejected", paid: "1.00", money: math.NaN(), currency: "USD", wantErr: true},
+		{name: "Inf money rejected", paid: "1.00", money: math.Inf(1), currency: "USD", wantErr: true},
+		{name: "zero money covered", paid: "0", money: 0, currency: "USD", wantOK: true},
+		{name: "exact JPY", paid: "150", money: 150, currency: "JPY", wantOK: true},
+		{name: "normalized lowercase JPY", paid: "150", money: 150.4, currency: " jpy ", wantOK: true},
+		{name: "short JPY", paid: "149", money: 150.4, currency: "JPY", wantOK: false},
+		{name: "rounded-up JPY short", paid: "150", money: 150.6, currency: "JPY", wantOK: false},
+		{name: "exact KRW", paid: "1000", money: 1000, currency: "KRW", wantOK: true},
+		{name: "exact VND", paid: "25000", money: 25000, currency: "VND", wantOK: true},
+		{name: "exact IDR", paid: "15000", money: 15000, currency: "IDR", wantOK: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := PaidAmountCovers(tc.paid, tc.money, tc.currency)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.False(t, ok)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOK, ok)
+		})
+	}
 }
 
 func TestManualCompleteTopUpDoesNotRewriteSuccessfulOrders(t *testing.T) {

@@ -522,7 +522,7 @@ func WaffoPancakeWebhook(c *gin.Context) {
 				c.String(http.StatusBadRequest, "currency")
 				return
 			}
-			ok, parseErr := model.PaidAmountCovers(event.Data.Amount, subOrder.Money)
+			ok, parseErr := model.PaidAmountCovers(event.Data.Amount, subOrder.Money, "USD")
 			if parseErr != nil || !ok {
 				logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription paid amount is below the local order trade_no=%s paid=%q money=%.2f", tradeNo, event.Data.Amount, subOrder.Money))
 				c.String(http.StatusBadRequest, "amount")
@@ -571,7 +571,7 @@ func WaffoPancakeWebhook(c *gin.Context) {
 			c.String(http.StatusBadRequest, "currency")
 			return
 		}
-		ok, parseErr := model.PaidAmountCovers(event.Data.Amount, topUp.Money)
+		ok, parseErr := model.PaidAmountCovers(event.Data.Amount, topUp.Money, "USD")
 		if parseErr != nil || !ok {
 			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake paid amount is below the local order trade_no=%s paid=%q money=%.2f", tradeNo, event.Data.Amount, topUp.Money))
 			c.String(http.StatusBadRequest, "amount")

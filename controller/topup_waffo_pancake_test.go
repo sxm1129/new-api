@@ -125,18 +125,76 @@ func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
 
-	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+	covered, err := waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
 		OrderAmount: "10.00", FinalDealAmount: "1.00",
-	}))
-	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
 		OrderCurrency: "JPY", OrderAmount: "10", FinalDealAmount: "10000",
-	}))
-	assert.True(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
 		OrderCurrency: "USD", OrderAmount: "10.00", FinalDealAmount: "1.00",
-	}))
-	assert.False(t, waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
 		OrderCurrency: "USD", OrderAmount: "1.00", FinalDealAmount: "10000",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+
+	// Whole-number paid string must not round down a non-zero-decimal USD order.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 1.49, TradeNo: "waffo-usd-round", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-usd-round", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "1",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+
+	// Zero-decimal currency orders use scale 0.
+	setting.WaffoCurrency = "JPY"
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 150, TradeNo: "waffo-jpy", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-jpy", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: "150",
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+	assert.Equal(t, "150", formatWaffoAmount(150, "jpy"))
+	setting.WaffoCurrency = "USD"
+
+	// Transient DB lookup errors return an error so handleWaffoPayment replies 500
+	// instead of reporting an underpayment.
+	const callbackName = "waffo-test:fail-query"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		tx.AddError(errors.New("db unavailable"))
 	}))
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove(callbackName)
+	})
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "10.00",
+	})
+	require.Error(t, err)
+	assert.False(t, covered)
+
+	errRecorder := httptest.NewRecorder()
+	errCtx, _ := gin.CreateTestContext(errRecorder)
+	errCtx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+	handleWaffoPayment(errCtx, nil, &core.PaymentNotificationResult{
+		OrderStatus: "PAY_SUCCESS", MerchantOrderID: "waffo-cover",
+		OrderCurrency: "USD", OrderAmount: "10.00",
+	})
+	assert.Equal(t, http.StatusInternalServerError, errRecorder.Code)
+	assert.NotContains(t, errRecorder.Body.String(), "paid amount does not cover the order")
 }
 
 func TestWaffoPancakeWebhookRejectsNonUSDCurrency(t *testing.T) {

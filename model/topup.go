@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -134,28 +135,46 @@ func GetTopUpById(id int) *TopUp {
 	return topUp
 }
 
+const maxPaidAmountLength = 64
+
+// zeroDecimalCurrencies lists currencies formatted and billed without fractional units.
+var zeroDecimalCurrencies = map[string]bool{
+	"IDR": true, "JPY": true, "KRW": true, "VND": true,
+}
+
+// IsZeroDecimalCurrency reports whether currency is billed in whole major units.
+func IsZeroDecimalCurrency(currency string) bool {
+	return zeroDecimalCurrencies[strings.ToUpper(strings.TrimSpace(currency))]
+}
+
 // PaidAmountCovers reports whether a webhook's major-unit amount is at least
-// the local order price. A short or unparsable amount must not be credited.
-func PaidAmountCovers(paid string, money float64) (bool, error) {
-	if money <= 0 {
+// the local order price rounded to the expected order currency's minor-unit
+// scale. A short, non-positive, or unparsable amount must not be credited.
+func PaidAmountCovers(paid string, money float64, currency string) (bool, error) {
+	if math.IsNaN(money) || math.IsInf(money, 0) || money < 0 {
+		return false, errors.New("invalid order amount")
+	}
+	if money == 0 {
 		return true, nil
 	}
-	amount, err := decimal.NewFromString(strings.TrimSpace(paid))
+	trimmed := strings.TrimSpace(paid)
+	if trimmed == "" || len(trimmed) > maxPaidAmountLength || strings.ContainsAny(trimmed, "eE") {
+		return false, errors.New("invalid paid amount")
+	}
+	amount, err := decimal.NewFromString(trimmed)
 	if err != nil {
 		return false, err
 	}
+	if !amount.IsPositive() {
+		return false, nil
+	}
+	scale := int32(2)
+	if IsZeroDecimalCurrency(currency) {
+		scale = 0
+	}
 	// The provider was charged the rounded major-unit string, not the raw
 	// float64 bits. 9.99 * 0.9 formats as 8.99 while NewFromFloat is 8.991.
-	return !amount.LessThan(decimal.NewFromFloat(money).Round(paidAmountScale(paid))), nil
-}
-
-func paidAmountScale(paid string) int32 {
-	paid = strings.TrimSpace(paid)
-	dot := strings.LastIndex(paid, ".")
-	if dot < 0 {
-		return 0
-	}
-	return int32(len(paid) - dot - 1)
+	return !amount.LessThan(decimal.NewFromFloat(money).Round(scale)), nil
 }
 
 func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
