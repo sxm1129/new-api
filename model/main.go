@@ -410,6 +410,8 @@ func migrateDB() error {
 		&TopUp{},
 		&QuotaData{},
 		&Task{},
+		&VideoOrder{},
+		&VideoOrderEvent{},
 		&TaskPlugin{},
 		&Model{},
 		&Vendor{},
