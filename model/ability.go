@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -47,6 +48,153 @@ func GetGroupEnabledModels(group string) []string {
 	// Find distinct models
 	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
 	return models
+}
+
+// GroupModelRoute is one enabled channel route behind a group model. Channel
+// secrets and upstream addresses are intentionally absent; Setting is used
+// internally to inspect task-plugin bindings and is never returned to clients.
+type GroupModelRoute struct {
+	Model       string
+	ChannelType int
+	ChannelID   int
+	Setting     *string
+}
+
+func GetGroupModelRoutes(group string) ([]GroupModelRoute, error) {
+	if group == "" {
+		return nil, nil
+	}
+	if common.MemoryCacheEnabled && channelCacheFailures.Load() == 0 {
+		if routes, ok := getGroupModelRoutesFromCache(group, ""); ok {
+			return routes, nil
+		}
+	}
+	var routes []GroupModelRoute
+	err := DB.Table("abilities").
+		Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting").
+		Joins("join channels on channels.id = abilities.channel_id").
+		Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ? AND channels.status = ?", group, true, common.ChannelStatusEnabled).
+		Scan(&routes).Error
+	if err != nil {
+		return nil, channelSelectionDatabaseError(err)
+	}
+	return routes, nil
+}
+
+// GetGroupModelRoutesForModel returns enabled routes serving modelName in group,
+// matching exact name, RoutingMatchModelName fallback, and then ASCII case-fold.
+func GetGroupModelRoutesForModel(group, modelName string) ([]GroupModelRoute, error) {
+	if group == "" || modelName == "" {
+		return nil, nil
+	}
+	if common.MemoryCacheEnabled && channelCacheFailures.Load() == 0 {
+		if routes, ok := getGroupModelRoutesFromCache(group, modelName); ok {
+			return routes, nil
+		}
+	}
+	queryRoutes := func(condition string, args ...any) ([]GroupModelRoute, error) {
+		var routes []GroupModelRoute
+		err := DB.Table("abilities").
+			Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting").
+			Joins("join channels on channels.id = abilities.channel_id").
+			Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ? AND channels.status = ? AND "+condition, append([]any{group, true, common.ChannelStatusEnabled}, args...)...).
+			Scan(&routes).Error
+		if err != nil {
+			return nil, channelSelectionDatabaseError(err)
+		}
+		return routes, nil
+	}
+	routes, err := queryRoutes("abilities.model = ?", modelName)
+	if err != nil || len(routes) > 0 {
+		return routes, err
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	if normalized != "" && normalized != modelName {
+		routes, err = queryRoutes("abilities.model = ?", normalized)
+		if err != nil || len(routes) > 0 {
+			return routes, err
+		}
+	}
+	lowerTargets := []string{strings.ToLower(modelName)}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		lowerTargets = append(lowerTargets, strings.ToLower(normalized))
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	routes, err = queryRoutes("LOWER(abilities.model) IN ?", lowerTargets)
+	if err != nil || len(routes) == 0 {
+		return routes, err
+	}
+	filtered := make([]GroupModelRoute, 0, len(routes))
+	for _, route := range routes {
+		foldedRoute := jsplugin.ASCIIFold(route.Model)
+		if foldedRoute == foldedModel || (foldedNormalized != "" && foldedRoute == foldedNormalized) {
+			filtered = append(filtered, route)
+		}
+	}
+	return filtered, nil
+}
+
+func getGroupModelRoutesFromCache(group, modelName string) ([]GroupModelRoute, bool) {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2model2channels == nil {
+		return nil, false
+	}
+	modelMap := group2model2channels[group]
+	if len(modelMap) == 0 {
+		return nil, true
+	}
+	appendModelRoutes := func(dst []GroupModelRoute, name string, ids []int) []GroupModelRoute {
+		seen := make(map[int]struct{}, len(ids))
+		for _, id := range ids {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			ch := channelsIDM[id]
+			if ch == nil || ch.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			dst = append(dst, GroupModelRoute{
+				Model:       name,
+				ChannelType: ch.Type,
+				ChannelID:   ch.Id,
+				Setting:     ch.Setting,
+			})
+		}
+		return dst
+	}
+	if modelName == "" {
+		routes := make([]GroupModelRoute, 0)
+		for name, ids := range modelMap {
+			routes = appendModelRoutes(routes, name, ids)
+		}
+		return routes, true
+	}
+	if routes := appendModelRoutes(nil, modelName, modelMap[modelName]); len(routes) > 0 {
+		return routes, true
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	if normalized != "" && normalized != modelName {
+		if routes := appendModelRoutes(nil, normalized, modelMap[normalized]); len(routes) > 0 {
+			return routes, true
+		}
+	}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	var routes []GroupModelRoute
+	for cachedModel, ids := range modelMap {
+		foldedCached := jsplugin.ASCIIFold(cachedModel)
+		if foldedCached == foldedModel || (foldedNormalized != "" && foldedCached == foldedNormalized) {
+			routes = appendModelRoutes(routes, cachedModel, ids)
+		}
+	}
+	return routes, true
 }
 
 func GetEnabledModels() []string {

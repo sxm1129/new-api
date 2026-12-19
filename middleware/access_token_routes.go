@@ -314,6 +314,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// router/relay-router.go
 	"POST /pg/chat/completions": accessTokenSessionRule,
+	"GET /pg/capabilities":      accessTokenSessionRule,
 
 	// MaaS control-plane routes under /api/maas/v1 (all session-only; PATs rejected).
 	"GET /api/maas/v1/organizations":                                             accessTokenSessionRule,

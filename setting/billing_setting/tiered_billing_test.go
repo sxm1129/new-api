@@ -120,6 +120,42 @@ func TestSmokeTestTaskExprCapsOversizedEnumProductsAtLastCombination(t *testing.
 	require.ErrorContains(t, err, "result must be finite and non-negative")
 }
 
+func TestResolveTaskBillingExprKeepsExplicitZeroAndConstant(t *testing.T) {
+	const modelName = "MiniMax-H3-Highspeed"
+	pluginKey := PluginBillingExprKey("hailuo", modelName)
+	previousMode, hadMode := billingSetting.BillingMode[modelName]
+	previousExpr, hadExpr := billingSetting.BillingExpr[modelName]
+	previousPluginExpr, hadPluginExpr := billingSetting.PluginBillingExpr[pluginKey]
+	t.Cleanup(func() {
+		if hadMode {
+			billingSetting.BillingMode[modelName] = previousMode
+		} else {
+			delete(billingSetting.BillingMode, modelName)
+		}
+		if hadExpr {
+			billingSetting.BillingExpr[modelName] = previousExpr
+		} else {
+			delete(billingSetting.BillingExpr, modelName)
+		}
+		if hadPluginExpr {
+			billingSetting.PluginBillingExpr[pluginKey] = previousPluginExpr
+		} else {
+			delete(billingSetting.PluginBillingExpr, pluginKey)
+		}
+	})
+	delete(billingSetting.PluginBillingExpr, pluginKey)
+	billingSetting.BillingMode[modelName] = BillingModeTieredExpr
+	for _, expression := range []string{`tier("free", 0)`, `tier("promo", 0.01)`} {
+		billingSetting.BillingExpr[modelName] = expression
+		resolved, overridden, ok := ResolveTaskBillingExpr("hailuo", modelName, "")
+		require.True(t, ok)
+		assert.False(t, overridden)
+		assert.Equal(t, expression, resolved)
+		_, builtin := GetBuiltinBillingExpr(modelName)
+		assert.False(t, builtin)
+	}
+}
+
 func TestSmokeTestExprRejectsTaskUsageWithoutSchema(t *testing.T) {
 	err := SmokeTestExpr(`u("mode") == "std" ? 1 : 2`)
 	require.Error(t, err)

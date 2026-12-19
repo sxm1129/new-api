@@ -53,6 +53,7 @@ interface PlaygroundChatProps {
   onEditMessage?: (message: MessageType) => void
   onDeleteMessage?: (message: MessageType) => void
   onSelectPrompt?: (prompt: string) => void
+  isChatUnsupported?: boolean
   isGenerating?: boolean
   isLoadingMessages?: boolean
   editingKey?: string | null
@@ -69,6 +70,7 @@ export function PlaygroundChat({
   onEditMessage,
   onDeleteMessage,
   onSelectPrompt,
+  isChatUnsupported = false,
   isGenerating = false,
   isLoadingMessages = false,
   editingKey,
@@ -137,6 +139,7 @@ export function PlaygroundChat({
           {isEditing ? (
             <PlaygroundMessageEditor
               editText={editText}
+              isChatUnsupported={isChatUnsupported}
               message={message}
               onCancelEdit={onCancelEdit}
               onEditTextChange={setEditText}
@@ -155,6 +158,7 @@ export function PlaygroundChat({
                   onToggleSource={handleToggleMessageSource}
                   onEdit={onEditMessage}
                   onDelete={onDeleteMessage}
+                  isChatUnsupported={isChatUnsupported}
                   isSourceVisible={isSourceVisible}
                   isGenerating={isGenerating}
                   alwaysVisible={alwaysShowActions}
@@ -166,7 +170,7 @@ export function PlaygroundChat({
               errorActions={
                 isError ? (
                   <MessageErrorActions
-                    disabled={isGenerating}
+                    disabled={isGenerating || isChatUnsupported}
                     onRetry={
                       onRegenerateMessage
                         ? () => onRegenerateMessage(message)
@@ -195,7 +199,11 @@ export function PlaygroundChat({
 
   if (visibleMessages.length === 0 && onSelectPrompt) {
     chatContent = [
-      <PlaygroundEmptyState key='empty' onSelectPrompt={onSelectPrompt} />,
+      <PlaygroundEmptyState
+        disabled={isGenerating || isChatUnsupported}
+        key='empty'
+        onSelectPrompt={onSelectPrompt}
+      />,
     ]
   }
 

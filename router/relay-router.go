@@ -68,9 +68,12 @@ func SetRelayRouter(router *gin.Engine) {
 	playgroundRouter := router.Group("/pg")
 	playgroundRouter.Use(middleware.RouteTag("relay"))
 	playgroundRouter.Use(middleware.SystemPerformanceCheck())
-	playgroundRouter.Use(middleware.UserAuth(), middleware.ResolveVolcAssetAffinity(), middleware.Distribute())
+	playgroundRouter.Use(middleware.UserAuth())
 	{
-		playgroundRouter.POST("/chat/completions", controller.Playground)
+		playgroundRouter.GET("/capabilities", controller.GetPlaygroundCapabilities)
+		playgroundWriteRouter := playgroundRouter.Group("")
+		playgroundWriteRouter.Use(middleware.PlaygroundSessionOriginGuard(), middleware.ResolveVolcAssetAffinity(), middleware.Distribute())
+		playgroundWriteRouter.POST("/chat/completions", controller.Playground)
 	}
 	relayV1Router := router.Group("/v1")
 	relayV1Router.Use(middleware.RouteTag("relay"))

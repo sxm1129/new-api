@@ -66,6 +66,26 @@ func TestSessionCookieOriginGuard(t *testing.T) {
 	}
 }
 
+func TestPlaygroundSessionOriginGuardUsesSessionOriginRule(t *testing.T) {
+	previousSecure := common.SessionCookieSecure
+	common.SessionCookieSecure = true
+	t.Cleanup(func() { common.SessionCookieSecure = previousSecure })
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/pg/videos", PlaygroundSessionOriginGuard(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	request := httptest.NewRequest(http.MethodPost, "https://panel.example.com/pg/videos", nil)
+	request.Host = "panel.example.com"
+	request.Header.Set("Origin", "https://evil.example")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+
+	request.Header.Set("Origin", "https://panel.example.com")
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNoContent, response.Code)
+}
+
 func TestSessionCookieOriginGuardDevelopmentCompatibility(t *testing.T) {
 	previousSecure := common.SessionCookieSecure
 	previousTrustedURLs := common.SessionCookieTrustedURLs

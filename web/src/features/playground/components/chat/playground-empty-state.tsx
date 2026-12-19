@@ -28,6 +28,7 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 
 type PlaygroundEmptyStateProps = {
+  disabled?: boolean
   onSelectPrompt: (prompt: string) => void
 }
 
@@ -39,6 +40,7 @@ const starterPrompts = [
 ]
 
 export function PlaygroundEmptyState({
+  disabled = false,
   onSelectPrompt,
 }: PlaygroundEmptyStateProps) {
   const { t } = useTranslation()
@@ -68,6 +70,7 @@ export function PlaygroundEmptyState({
             return (
               <Button
                 className='h-auto min-h-11 justify-start gap-2 px-3 py-2.5 text-left whitespace-normal'
+                disabled={disabled}
                 key={text}
                 onClick={() => onSelectPrompt(prompt)}
                 variant='outline'

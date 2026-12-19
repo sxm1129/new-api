@@ -915,3 +915,107 @@ func TestCappedCompletionBoundsGeminiCandidatesAndCompaction(t *testing.T) {
 	}
 	assert.Equal(t, 0, cappedCompletionTokens(plain))
 }
+
+func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+
+	registry := jsplugin.NewRegistry()
+	_, err := registry.Register(`export const meta = {
+		apiVersion: 1, key: "billing-guard-video", name: "Billing Guard Video", version: "1.0.0", author: { name: "Test" },
+		channelTypes: [35], models: ["MiniMax-Hailuo-2.3"], fetchMode: "per_task",
+		protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { method: "POST", path: "/submit", body: {} }; }
+	export function parseSubmitResponse() { return { taskId: "t1", taskData: {} }; }
+	export function buildQueryRequest() { return { method: "GET", path: "/query" }; }
+	export function parseTaskResult() { return { status: "IN_PROGRESS", taskData: {} }; }
+	export function listArtifacts() { return []; }
+	export function buildContentRequest() { return { method: "GET", path: "/content" }; }
+	export const protocols = {
+		openai_video: {
+			decodeRequest() { return { model: "MiniMax-Hailuo-2.3", prompt: "p" }; },
+			render() { return { id: "t1", status: "in_progress" }; },
+		},
+	};`, jsplugin.Options{})
+	require.NoError(t, err)
+
+	prevRegistry := jsplugin.DefaultRegistry
+	prevDB := model.DB
+	prevCache := common.MemoryCacheEnabled
+	db, err := gorm.Open(sqlite.Open("file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 1, Type: constant.ChannelTypeMiniMax, Key: "sk", Status: common.ChannelStatusEnabled,
+		Name: "hailuo", Group: "video", Models: "MiniMax-Hailuo-2.3",
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "video", Model: "MiniMax-Hailuo-2.3", ChannelId: 1, Enabled: true}).Error)
+
+	jsplugin.DefaultRegistry = registry
+	model.DB = db
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() {
+		jsplugin.DefaultRegistry = prevRegistry
+		model.DB = prevDB
+		common.MemoryCacheEnabled = prevCache
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	newCtx := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		// Short-circuit downstream billing estimation once the capability guard passes.
+		c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
+		return c
+	}
+
+	// Non-chat RelayModeResponses must bypass the chat-only guard.
+	respCtx := newCtx()
+	respInfo := &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeResponses,
+	}
+	assert.Nil(t, PrepareRequestBilling(respCtx, respInfo))
+
+	// Chat mode rejects video-only model with HTTP 400 and SkipRetry.
+	chatCtx := newCtx()
+	chatErr := PrepareRequestBilling(chatCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	})
+	require.NotNil(t, chatErr)
+	assert.Equal(t, http.StatusBadRequest, chatErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeInvalidRequest, chatErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(chatErr))
+
+	// "auto" token with selected ContextKeyAutoGroup rejects video-only model with HTTP 400.
+	autoCtx := newCtx()
+	common.SetContextKey(autoCtx, constant.ContextKeyAutoGroup, "video")
+	autoErr := PrepareRequestBilling(autoCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "auto",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeCompletions,
+	})
+	require.NotNil(t, autoErr)
+	assert.Equal(t, http.StatusBadRequest, autoErr.StatusCode)
+	assert.True(t, types.IsSkipRetryError(autoErr))
+
+	// DB error returns sanitized database error message (no raw SQL/driver text).
+	require.NoError(t, db.Migrator().DropTable(&model.Ability{}))
+	dbErrCtx := newCtx()
+	dbErr := PrepareRequestBilling(dbErrCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	})
+	require.NotNil(t, dbErr)
+	assert.Equal(t, types.ErrorCodeQueryDataError, dbErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(dbErr))
+	assert.Equal(t, i18n.T(dbErrCtx, i18n.MsgDatabaseError), dbErr.Error())
+	assert.NotContains(t, strings.ToLower(dbErr.Error()), "no such table")
+}

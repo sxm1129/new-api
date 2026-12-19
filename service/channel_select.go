@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -172,6 +173,17 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		if len(autoGroups) == 0 {
 			return nil, selectGroup, errors.New("auto groups is not enabled")
 		}
+		requestPath := param.RequestPath
+		if requestPath == "" && param.Ctx != nil && param.Ctx.Request != nil && param.Ctx.Request.URL != nil {
+			requestPath = param.Ctx.Request.URL.Path
+		}
+		var chatCapGeneration *jsplugin.RoutingGeneration
+		if mode := relayconstant.Path2RelayMode(requestPath); mode == relayconstant.RelayModeChatCompletions || mode == relayconstant.RelayModeCompletions {
+			gen := jsplugin.DefaultRegistry.Generation()
+			if generationHasVideoClaimForModel(gen, param.ModelName) {
+				chatCapGeneration = gen
+			}
+		}
 
 		// startGroupIndex: the group index to start searching from
 		// startGroupIndex: 开始搜索的分组索引
@@ -184,8 +196,33 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 		}
 
+		fallbackVideoGroupIdx := -1
+		sawChatRoute := false
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
+			if chatCapGeneration != nil {
+				routes, capErr := model.GetGroupModelRoutesForModel(autoGroup, param.ModelName)
+				if capErr != nil {
+					ChannelSelectionClientDetail(capErr.Error())
+					return nil, selectGroup, model.ErrDatabase
+				}
+				hasOp, hasChat := inspectRoutesChatSupport(chatCapGeneration, routes)
+				if hasChat {
+					sawChatRoute = true
+				} else if hasOp {
+					if fallbackVideoGroupIdx < 0 {
+						fallbackVideoGroupIdx = i
+					}
+					logger.LogDebug(param.Ctx, "Skipping video-only auto group %s for chat model %s", autoGroup, param.ModelName)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
+					affinityRetryOffset = 0
+					if param.Ctx != nil {
+						param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+					}
+					continue
+				}
+			}
 			// Calculate priorityRetry for current group
 			// 计算当前分组的 priorityRetry
 			groupRetry := param.GetRetry()
@@ -246,6 +283,27 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
 			break
+		}
+		// Preserve the video-only 400 rejection path when no auto group can serve chat
+		// on the initial full-list selection.
+		if channel == nil && fallbackVideoGroupIdx >= 0 && !sawChatRoute && startGroupIndex == 0 {
+			fallbackGroup := autoGroups[fallbackVideoGroupIdx]
+			fallbackCh, fallbackDecision, fallbackProbeID, _ := selectChannelWithCircuitBreakerDescent(
+				fallbackGroup,
+				param.ModelName,
+				0,
+				filters,
+				excludeIDs,
+			)
+			if fallbackCh != nil {
+				channel = fallbackCh
+				selectGroup = fallbackGroup
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, fallbackGroup)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, fallbackVideoGroupIdx)
+				if param.Ctx != nil {
+					setContextSmartRouteDecision(param.Ctx, fallbackCh.Id, param.ModelName, fallbackDecision, fallbackProbeID)
+				}
+			}
 		}
 	} else {
 		var routeDecision string
@@ -510,15 +568,37 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if affinitySatisfied {
 				if usingGroup == "auto" {
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
-							selectGroup = g
-							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
-							channel = preferred
-							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, preferred.Id)
-							break
+					requestPath := retry.RequestPath
+					if requestPath == "" && c != nil && c.Request != nil && c.Request.URL != nil {
+						requestPath = c.Request.URL.Path
+					}
+					var chatCapGeneration *jsplugin.RoutingGeneration
+					if mode := relayconstant.Path2RelayMode(requestPath); mode == relayconstant.RelayModeChatCompletions || mode == relayconstant.RelayModeCompletions {
+						gen := jsplugin.DefaultRegistry.Generation()
+						if generationHasVideoClaimForModel(gen, modelName) {
+							chatCapGeneration = gen
 						}
+					}
+					for _, g := range GetRequestAutoGroups(c, userGroup) {
+						if !model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+							continue
+						}
+						if chatCapGeneration != nil {
+							routes, capErr := model.GetGroupModelRoutesForModel(g, modelName)
+							if capErr != nil {
+								ChannelSelectionClientDetail(capErr.Error())
+								break
+							}
+							if hasOp, hasChat := inspectRoutesChatSupport(chatCapGeneration, routes); hasOp && !hasChat {
+								continue
+							}
+						}
+						selectGroup = g
+						common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+						channel = preferred
+						affinityUsable = true
+						MarkChannelAffinityUsed(c, g, preferred.Id)
+						break
 					}
 				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
 					channel = preferred

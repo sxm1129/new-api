@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -17,7 +18,9 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -614,4 +617,148 @@ func TestExportedGlobalAPIRateLimitDynamicToggle(t *testing.T) {
 	req2.RemoteAddr = "10.99.0.2:4000"
 	eng.ServeHTTP(w2, req2)
 	assert.Equal(t, http.StatusTooManyRequests, w2.Code)
+}
+
+func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.Channel{}))
+
+	prevSecure := common.SessionCookieSecure
+	prevCache := common.MemoryCacheEnabled
+	prevUsable := setting.UserUsableGroups2JSONString()
+	prevAutoGroups := setting.AutoGroups2JsonString()
+	prevGroupRatios := ratio_setting.GroupRatio2JSONString()
+	common.SessionCookieSecure = true
+	common.MemoryCacheEnabled = false
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","video":"Video","chat":"Chat","auto":"Auto"}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["video","chat"]`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"video":1,"chat":1}`))
+	t.Cleanup(func() {
+		common.SessionCookieSecure = prevSecure
+		common.MemoryCacheEnabled = prevCache
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(prevUsable))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(prevAutoGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(prevGroupRatios))
+	})
+
+	const autoCapPluginSrc = `export const meta = {
+		apiVersion: 1, key: "auto-cap-video", name: "Auto Cap Video", version: "1.0.0", author: { name: "Test" },
+		channelTypes: [35], models: ["alpha-video", "MiniMax-Hailuo-2.3"], fetchMode: "per_task",
+		upstreams: ["vendor"], protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { method: "POST", path: "/submit", body: {} }; }
+	export function parseSubmitResponse() { return { taskId: "t1", taskData: {} }; }
+	export function buildQueryRequest() { return { method: "GET", path: "/query" }; }
+	export function parseTaskResult() { return { status: "IN_PROGRESS", taskData: {} }; }
+	export function listArtifacts() { return []; }
+	export function buildContentRequest() { return { method: "GET", path: "/content" }; }
+	export const protocols = { openai_video: { decodeRequest() { return { model: "m", prompt: "p" }; }, render() { return { id: "t1", status: "in_progress" }; } } };`
+	videoPlugin, err := jsplugin.DefaultRegistry.Register(autoCapPluginSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(videoPlugin.Meta.Key) })
+
+	user := &model.User{
+		Username:    "pg-cap-user",
+		Status:      common.UserStatusEnabled,
+		Role:        common.RoleCommonUser,
+		Group:       "default",
+		Quota:       1000,
+		AuthVersion: 1,
+	}
+	require.NoError(t, model.DB.Create(user).Error)
+	session := &model.UserSession{
+		SID:             "pg-cap-session",
+		UserID:          user.Id,
+		Version:         1,
+		UserAuthVersion: 1,
+		Status:          model.UserSessionStatusActive,
+		RefreshHash:     "placeholder",
+		LoginMethod:     "password",
+		LastActiveAt:    time.Now().Unix(),
+		ExpiresAt:       time.Now().Add(time.Hour).Unix(),
+	}
+	require.NoError(t, model.CreateUserSession(session))
+	jwt, _, err := service.IssueAccessToken(service.AuthIdentity{
+		UserID:          user.Id,
+		SessionID:       session.SID,
+		UserAuthVersion: 1,
+		SessionVersion:  1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Name: "gpt", Group: "default", Models: "gpt-test"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: "gpt-test", ChannelId: 1, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 2, Type: constant.ChannelTypeMiniMax, Key: "sk", Status: common.ChannelStatusEnabled, Name: "video-ch", Group: "video", Models: "MiniMax-Hailuo-2.3,alpha-video"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "video", Model: "MiniMax-Hailuo-2.3", ChannelId: 2, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "video", Model: "alpha-video", ChannelId: 2, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 3, Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Name: "chat-ch", Group: "chat", Models: "MiniMax-Hailuo-2.3,gpt-test"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "chat", Model: "MiniMax-Hailuo-2.3", ChannelId: 3, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "chat", Model: "gpt-test", ChannelId: 3, Enabled: true}).Error)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+
+	// GET /pg/capabilities succeeds with 200 without model param or Origin/Referer header.
+	req := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=default", nil)
+	req.Host = "panel.example.com"
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var payload map[string]any
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payload))
+	assert.Equal(t, true, payload["success"])
+
+	// GET /pg/capabilities?group=auto unions operations across GetUserAutoGroup deterministically.
+	autoReq := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=auto", nil)
+	autoReq.Host = "panel.example.com"
+	autoReq.Header.Set("Authorization", "Bearer "+jwt)
+	autoRec := httptest.NewRecorder()
+	engine.ServeHTTP(autoRec, autoReq)
+	require.Equal(t, http.StatusOK, autoRec.Code, autoRec.Body.String())
+	var autoResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Models []service.GroupModelCapability `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(autoRec.Body.Bytes(), &autoResp))
+	assert.True(t, autoResp.Success)
+	assert.Equal(t, []service.GroupModelCapability{
+		{Model: "MiniMax-Hailuo-2.3", Operations: []string{service.VideoOperationChat, service.VideoOperationOpenAIVideo}, Available: true},
+		{Model: "alpha-video", Operations: []string{service.VideoOperationOpenAIVideo}, Available: true},
+		{Model: "gpt-test", Operations: []string{service.VideoOperationChat}, Available: true},
+	}, autoResp.Data.Models)
+
+	// When auto has no usable auto groups configured, return an empty models list.
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`[]`))
+	emptyAutoReq := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=auto", nil)
+	emptyAutoReq.Host = "panel.example.com"
+	emptyAutoReq.Header.Set("Authorization", "Bearer "+jwt)
+	emptyAutoRec := httptest.NewRecorder()
+	engine.ServeHTTP(emptyAutoRec, emptyAutoReq)
+	require.Equal(t, http.StatusOK, emptyAutoRec.Code, emptyAutoRec.Body.String())
+	require.NoError(t, common.Unmarshal(emptyAutoRec.Body.Bytes(), &autoResp))
+	assert.Empty(t, autoResp.Data.Models)
+
+	// POST /pg/chat/completions still enforces PlaygroundSessionOriginGuard when SessionCookieSecure is true.
+	postReq := httptest.NewRequest(http.MethodPost, "https://panel.example.com/pg/chat/completions", strings.NewReader(`{"model":"gpt-test","messages":[]}`))
+	postReq.Host = "panel.example.com"
+	postReq.Header.Set("Authorization", "Bearer "+jwt)
+	postReq.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	engine.ServeHTTP(postRec, postReq)
+	assert.Equal(t, http.StatusForbidden, postRec.Code, postRec.Body.String())
+	assert.Contains(t, postRec.Body.String(), "AUTH_ORIGIN_FORBIDDEN")
+
+	// DB failure on /pg/capabilities returns HTTP 500 with sanitized error message (no raw SQL text).
+	require.NoError(t, model.DB.Migrator().DropTable(&model.Ability{}))
+	errReq := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=default", nil)
+	errReq.Host = "panel.example.com"
+	errReq.Header.Set("Authorization", "Bearer "+jwt)
+	errRec := httptest.NewRecorder()
+	engine.ServeHTTP(errRec, errReq)
+	require.Equal(t, http.StatusInternalServerError, errRec.Code, errRec.Body.String())
+	assert.Contains(t, errRec.Body.String(), model.ErrDatabase.Error())
+	assert.NotContains(t, strings.ToLower(errRec.Body.String()), "no such table")
 }
