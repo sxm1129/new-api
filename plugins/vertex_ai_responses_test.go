@@ -275,7 +275,7 @@ func TestVertexAIThroughNewAPIGateway(t *testing.T) {
 			tc.task["task_id"] = "task_pub"
 			rendered := call("native", []string{"operation"}, map[string]any{"params": fetchParams}, []any{tc.task})
 			assert.Equal(t, "projects/-/locations/global/publishers/google/models/"+veo+"/operations/task_pub", rendered["name"])
-			result := call("parseTaskResult", nil, map[string]any{}, rendered)
+			result := call("parseTaskResult", nil, map[string]any{"upstream": gateway}, rendered)
 			assert.Equal(t, tc.wantStatus, result["status"])
 			assert.Equal(t, tc.wantReason, common.Interface2String(result["reason"]))
 		})

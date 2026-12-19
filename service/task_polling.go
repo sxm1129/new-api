@@ -689,7 +689,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			if len(payload) == 0 || string(payload) == "null" {
 				payload = responseBody
 			}
-			if parsed, parseErr := adaptor.ParseTaskResult(task, resp, payload); parseErr == nil && parsed != nil && parsed.Status == dto.Status {
+			parsed, parseErr := adaptor.ParseTaskResult(task, resp, payload)
+			if parseErr == nil && parsed != nil && parsed.Status == dto.Status {
 				taskResult.UsageFacts = parsed.UsageFacts
 				taskResult.TotalTokens, taskResult.CompletionTokens = parsed.TotalTokens, parsed.CompletionTokens
 				if taskResult.Url == "" {
@@ -698,6 +699,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			}
 			if taskResult.Url == "" && (strings.HasPrefix(dto.FailReason, "https://") || strings.HasPrefix(dto.FailReason, "http://")) {
 				taskResult.Url = dto.FailReason
+			}
+			if taskResult.Url == "" && parseErr == nil && parsed != nil && parsed.Status == model.TaskStatusFailure {
+				taskResult = parsed
 			}
 		}
 	} else if taskResult, err = adaptor.ParseTaskResult(task, resp, responseBody); err != nil {

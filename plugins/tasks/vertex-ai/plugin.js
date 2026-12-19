@@ -508,8 +508,23 @@ export function parseTaskResult(ctx, body) {
   // unrecognized.
   if (!body || typeof body !== "object" || !String(body.name || "").trim()) return { status: "UNKNOWN", reason: "unrecognized operation state" };
   if (body.done !== true) return { status: "IN_PROGRESS", progress: "50%" };
+  const video = firstVideo(body);
+  const gcsUri = trimmed(video.gcsUri);
+  // A downstream New API gateway strips bytesBase64Encoded from stored inline
+  // operations and keeps mimeType so the caller fetches the artifact endpoint.
+  const hasInlineVideo = Boolean(trimmed(video.bytesBase64Encoded)) || (viaGateway(ctx) && Boolean(trimmed(video.mimeType)));
+  if (!gcsUri && !hasInlineVideo) {
+    const response = plainObject(body.response) || {};
+    const reasons = Array.isArray(response.raiMediaFilteredReasons)
+      ? response.raiMediaFilteredReasons.map(trimmed).filter(Boolean)
+      : [];
+    const filteredCount = Number(response.raiMediaFilteredCount);
+    let reason = "video operation completed without a video";
+    if (reasons.length) reason = reasons.join("; ");
+    else if (Number.isFinite(filteredCount) && filteredCount > 0) reason = "video operation filtered by RAI (" + filteredCount + ")";
+    return { status: "FAILURE", progress: "100%", reason: reason };
+  }
   const result = { status: "SUCCESS", progress: "100%" };
-  const gcsUri = trimmed(firstVideo(body).gcsUri);
   if (gcsUri) result.remoteUrl = gcsUri;
   return result;
 }

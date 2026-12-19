@@ -822,7 +822,9 @@ export function parseTaskResult(ctx, body) {
     const h3Result = { code: 0, status: h3Status, progress: h3Status === "QUEUED" ? "30%" : h3Status === "IN_PROGRESS" ? "50%" : "100%" };
     if (h3Status === "SUCCESS") {
       const url = trimmed(h3Task.content && h3Task.content.url);
-      if (url) h3Result.url = url;
+      // A success status without a retrievable video is not a delivered task.
+      if (!url) return { status: "UNKNOWN", reason: "upstream reported success without output url" };
+      h3Result.url = url;
     }
     if (h3Status === "FAILURE") {
       h3Result.reason = trimmed(h3Task.error && h3Task.error.message) || "task " + trimmed(h3Task.status);
@@ -837,6 +839,9 @@ export function parseTaskResult(ctx, body) {
   const status = statuses[body.status];
   if (!status) {
     return { status: "UNKNOWN", reason: "unrecognized status: " + String(body.status || "") };
+  }
+  if (status === "SUCCESS" && !trimmed(body.file_id)) {
+    return { status: "UNKNOWN", reason: "upstream reported success without output url" };
   }
   const progress = status === "SUCCESS" || status === "FAILURE" ? "100%" : body.status === "Processing" ? "50%" : "30%";
   const reason = status === "FAILURE" ? "task failed" : "";

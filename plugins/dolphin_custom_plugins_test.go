@@ -816,12 +816,75 @@ func TestQihu360MediaPluginImageAndVideoContracts(t *testing.T) {
 		require.Error(t, err)
 	}
 
-	// 8. Missing output URL on terminal succeeded returns UNKNOWN (never IN_PROGRESS).
+	// 8. Missing output URL on terminal succeeded returns UNKNOWN (never IN_PROGRESS),
+	// while a delivered URL stays SUCCESS even if a stale failure_reason/error.message is present,
+	// and an empty URL carrying failure_reason returns FAILURE.
 	missingVideoURL := callPluginMap(t, plugin, "parseTaskResult", queryCtx, map[string]any{
 		"data": map[string]any{"id": "q360_vid_9", "status": "succeeded"},
 	})
 	assert.Equal(t, "UNKNOWN", missingVideoURL["status"])
 	assert.Contains(t, missingVideoURL["reason"], "without output url")
+
+	for _, tc := range []struct {
+		name       string
+		body       map[string]any
+		wantStatus string
+		wantURL    string
+		wantReason string
+	}{
+		{
+			name: "succeeded with url and failure_reason stays SUCCESS",
+			body: map[string]any{
+				"data": map[string]any{"id": "q360_vid_9", "status": "succeeded", "url": "https://cdn.360.cn/out.mp4", "failure_reason": "stale warning"},
+			},
+			wantStatus: "SUCCESS",
+			wantURL:    "https://cdn.360.cn/out.mp4",
+		},
+		{
+			name: "completed with url and error.message stays SUCCESS",
+			body: map[string]any{
+				"data":  map[string]any{"id": "q360_vid_9", "status": "completed", "video_url": "https://cdn.360.cn/out.mp4"},
+				"error": map[string]any{"message": "non-fatal notice"},
+			},
+			wantStatus: "SUCCESS",
+			wantURL:    "https://cdn.360.cn/out.mp4",
+		},
+		{
+			name: "succeeded without url and with failure_reason fails",
+			body: map[string]any{
+				"data": map[string]any{"id": "q360_vid_9", "status": "succeeded", "failure_reason": "content blocked"},
+			},
+			wantStatus: "FAILURE",
+			wantReason: "content blocked",
+		},
+		{
+			name: "failed status with url still fails",
+			body: map[string]any{
+				"data": map[string]any{"id": "q360_vid_9", "status": "failed", "url": "https://cdn.360.cn/out.mp4", "failure_reason": "render aborted"},
+			},
+			wantStatus: "FAILURE",
+			wantReason: "render aborted",
+		},
+		{
+			name: "non-terminal status with failure_reason still fails",
+			body: map[string]any{
+				"data": map[string]any{"id": "q360_vid_9", "status": "processing", "failure_reason": "worker crashed"},
+			},
+			wantStatus: "FAILURE",
+			wantReason: "worker crashed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := callPluginMap(t, plugin, "parseTaskResult", queryCtx, tc.body)
+			assert.Equal(t, tc.wantStatus, res["status"])
+			if tc.wantURL != "" {
+				assert.Equal(t, tc.wantURL, res["url"])
+			}
+			if tc.wantReason != "" {
+				assert.Equal(t, tc.wantReason, res["reason"])
+			}
+		})
+	}
 
 	// 9. buildVideoSubmitRequest hasMedia inspects rebuilt body.content for MiniMax-H3.
 	h3RebuildDesc := callPluginMap(t, plugin, "buildSubmitRequest", map[string]any{

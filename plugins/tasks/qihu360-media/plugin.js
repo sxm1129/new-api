@@ -1908,14 +1908,20 @@ export function parseTaskResult(_ctx, body) {
   const failure = trimmed(task.failure_reason || (plainObject(envelope.error) ? envelope.error.message : ""));
   const url = extractVideoUrl(envelope);
 
-  if (status === "cancelled" || status === "canceled" || status === "failed" || status === "failure" || status === "error" || status === "expired" || failure) {
+  if (status === "cancelled" || status === "canceled" || status === "failed" || status === "failure" || status === "error" || status === "expired") {
     return { status: "FAILURE", reason: failure || "Qihoo 360 video task failed" };
   }
   if (status === "success" || status === "succeeded" || status === "completed") {
-    if (!url) {
-      return { status: "UNKNOWN", reason: "upstream reported success without output url" };
+    if (url) {
+      return { status: "SUCCESS", progress: "100%", url: url };
     }
-    return { status: "SUCCESS", progress: "100%", url: url };
+    if (failure) {
+      return { status: "FAILURE", reason: failure };
+    }
+    return { status: "UNKNOWN", reason: "upstream reported success without output url" };
+  }
+  if (failure) {
+    return { status: "FAILURE", reason: failure };
   }
   if (status === "pending" || status === "queued" || status === "submitted") {
     return { status: "QUEUED" };

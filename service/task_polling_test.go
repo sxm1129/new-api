@@ -1024,6 +1024,95 @@ func TestTaskPollingGatewayResponseIdentity(t *testing.T) {
 	assert.Equal(t, "https://example.test/video", task.GetResultURL())
 }
 
+func TestTaskPollingGatewaySuccessHonorsPluginFailureOnEmptyArtifact(t *testing.T) {
+	testCases := []struct {
+		name       string
+		body       string
+		parsed     *relaycommon.TaskInfo
+		wantStatus model.TaskStatus
+		wantURL    string
+		wantReason string
+		wantRefund bool
+	}{
+		{
+			name:       "empty result_url with plugin FAILURE marks failed and refunds",
+			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","data":{"name":"op","done":true,"response":{"videos":[]}}}}`,
+			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "video operation completed without a video"},
+			wantStatus: model.TaskStatusFailure,
+			wantReason: "video operation completed without a video",
+			wantRefund: true,
+		},
+		{
+			name:       "non-empty result_url ignores plugin FAILURE on redacted payload",
+			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","result_url":"https://gateway.example/video.mp4","data":{"name":"op","done":true,"response":{"videos":[{"mimeType":"video/mp4"}]}}}}`,
+			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "video operation completed without a video"},
+			wantStatus: model.TaskStatusSuccess,
+			wantURL:    "https://gateway.example/video.mp4",
+		},
+		{
+			name:       "non-empty result_url ignores plugin UNKNOWN when data is omitted",
+			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","result_url":"https://gateway.example/video.mp4"}}`,
+			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusUnknown, Reason: "unrecognized operation state"},
+			wantStatus: model.TaskStatusSuccess,
+			wantURL:    "https://gateway.example/video.mp4",
+		},
+		{
+			name:       "empty result_url with legacy fail_reason URL ignores plugin FAILURE",
+			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","fail_reason":"https://example.test/legacy.mp4"}}`,
+			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "unrecognized"},
+			wantStatus: model.TaskStatusSuccess,
+			wantURL:    "https://example.test/legacy.mp4",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const userID, tokenID = 620, 620
+			const initialQuota, preConsumed, tokenRemain = 10_000, 4_000, 7_000
+			seedUser(t, userID, initialQuota)
+			seedToken(t, tokenID, userID, "sk-gw-unwrap", tokenRemain)
+			ch := model.Channel{Type: constant.ChannelTypeNewAPI, Name: "gateway", Key: "current", Status: common.ChannelStatusEnabled}
+			require.NoError(t, model.DB.Create(&ch).Error)
+
+			task := makeTask(userID, ch.Id, preConsumed, tokenID, BillingSourceWallet, 0)
+			task.TaskID = "public_gw"
+			task.PrivateData.UpstreamTaskID = "upstream"
+			require.NoError(t, model.DB.Create(task).Error)
+
+			adaptor := &scriptedPollingAdaptor{
+				statusCode: http.StatusOK,
+				body:       []byte(tc.body),
+				parse:      tc.parsed,
+			}
+			require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, &ch, "upstream", map[string]*model.Task{"upstream": task}))
+
+			var persisted model.Task
+			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
+			assert.EqualValues(t, tc.wantStatus, persisted.Status)
+			if tc.wantURL != "" {
+				assert.Equal(t, tc.wantURL, persisted.GetResultURL())
+			} else {
+				assert.Empty(t, persisted.PrivateData.ResultURL)
+			}
+			if tc.wantReason != "" {
+				assert.Equal(t, tc.wantReason, persisted.FailReason)
+			}
+			if tc.wantRefund {
+				assert.Equal(t, initialQuota+preConsumed, getUserQuota(t, userID))
+				assert.Equal(t, tokenRemain+preConsumed, getTokenRemainQuota(t, tokenID))
+				assert.Zero(t, persisted.Quota)
+				log := getLastLog(t)
+				require.NotNil(t, log)
+				assert.Equal(t, model.LogTypeRefund, log.Type)
+			} else {
+				assert.Equal(t, initialQuota, getUserQuota(t, userID))
+				assert.Equal(t, tokenRemain, getTokenRemainQuota(t, tokenID))
+			}
+		})
+	}
+}
+
 func TestTaskPollingIdentityConflictSurvivesTimeout(t *testing.T) {
 	db := useTaskPollingDatabase(t)
 	oldTimeout, oldFactory, oldLimit := constant.TaskTimeoutMinutes, GetTaskAdaptorFunc, constant.TaskQueryLimit
