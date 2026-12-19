@@ -104,13 +104,13 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 			common.SysLog(common.LogText("failed to send request: %s", err.Error()))
 			return nil
 		}
-		defer resp.Body.Close()
+		defer service.CloseResponseBodyGracefully(resp)
 
 		// Parse response
 		var result struct {
 			Id string `json:"id"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := common.DecodeJson(resp.Body, &result); err != nil {
 			common.SysLog(common.LogText("failed to decode response: %s", err.Error()))
 			return nil
 		}
@@ -135,7 +135,7 @@ func requestOpenAI2Dify(c *gin.Context, info *relaycommon.RelayInfo, request dto
 		user = json.RawMessage(helper.GetResponseID(c))
 	}
 	var stringUser string
-	err := json.Unmarshal(user, &stringUser)
+	err := common.Unmarshal(user, &stringUser)
 	if err != nil {
 		common.SysLog(common.LogText("failed to unmarshal user: %s", err.Error()))
 		stringUser = helper.GetResponseID(c)
@@ -224,8 +224,12 @@ func streamResponseDify2OpenAI(difyResponse DifyChunkChatCompletionResponse) *dt
 }
 
 func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	if resp == nil || resp.Body == nil {
+		return nil, types.NewError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponseBody)
+	}
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText string
-	usage := &dto.Usage{}
+	var deliveredUsage *dto.Usage
 	var nodeToken int
 	helper.SetEventStreamHeaders(c)
 	if info.StreamStatus == nil {
@@ -234,13 +238,27 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	info.StreamStatus.RequireTerminal()
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
-		if err := json.Unmarshal([]byte(data), &difyResponse); err != nil {
+		if err := common.Unmarshal([]byte(data), &difyResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			sr.Error(err)
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+			}
+			sr.Stop(types.NewError(err, types.ErrorCodeBadResponseBody))
 			return
 		}
 		if difyResponse.Event == "message_end" {
-			usage = &difyResponse.MetaData.Usage
+			if info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed()) {
+				sr.Stop(types.NewError(fmt.Errorf("dify stream failed before message_end"), types.ErrorCodeBadResponseBody))
+				return
+			}
+			endUsage := difyResponse.MetaData.Usage
+			deliveredUsage = &endUsage
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkCompleted()
+			}
 			sr.Done()
 			return
 		} else if difyResponse.Event == "error" {
@@ -250,7 +268,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 				}
 			}
-			sr.Stop(fmt.Errorf("dify error event"))
+			sr.Stop(types.NewError(fmt.Errorf("dify error event"), types.ErrorCodeBadResponseBody))
 			return
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
@@ -260,7 +278,13 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
-			sr.Error(err)
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+			}
+			sr.Stop(types.NewError(err, types.ErrorCodeBadResponseBody))
 			return
 		}
 		responseText += chunkText
@@ -268,25 +292,49 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			nodeToken += 1
 		}
 	})
-	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
-		return nil, helper.UpstreamStreamCutOffError()
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
-	if usage.TotalTokens == 0 {
+	failed := info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed())
+	cutoff := info.StreamStatus != nil && info.StreamStatus.CutOff()
+	if failed || cutoff {
+		if helper.ResponseBodyStarted(c) {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		} else {
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if responseText == "" && nodeToken == 0 {
+			return &dto.Usage{}, nil
+		}
+		usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage.CompletionTokens += nodeToken
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		return usage, nil
+	}
+	if info.StreamStatus == nil || info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
+		helper.EndOpenAIStream(c, info, nil)
+	}
+	usage := deliveredUsage
+	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 	usage.CompletionTokens += nodeToken
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return usage, nil
 }
 
 func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	if resp == nil || resp.Body == nil {
+		return nil, types.NewError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponseBody)
+	}
+	defer service.CloseResponseBodyGracefully(resp)
 	var difyResponse DifyChatCompletionResponse
 	responseBody, err := io.ReadAll(resp.Body)
 
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &difyResponse)
+	err = common.Unmarshal(responseBody, &difyResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -305,7 +353,7 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 		FinishReason: "stop",
 	}
 	fullTextResponse.Choices = append(fullTextResponse.Choices, choice)
-	jsonResponse, err := json.Marshal(fullTextResponse)
+	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

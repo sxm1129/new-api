@@ -247,17 +247,28 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	})
 
 	info.StreamStatus.RequireTerminal()
+	markFailed := func() {
+		if info.StreamStatus == nil {
+			info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+	}
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
 
 	// 处理最后的响应。先解析是否要发出最后一帧，写出成功后再把这帧算进用量。
 	shouldSendLastResp := true
+	lastFrameHasFinish := false
 	savedUsage := usage
 	savedContainStreamUsage := containStreamUsage
+	isDeferredFinalFormat := info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini
 	if lastStreamData != "" {
 		if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
-			&containStreamUsage, info, &shouldSendLastResp); err != nil {
+			&containStreamUsage, info, &shouldSendLastResp, &lastFrameHasFinish); err != nil {
 			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 		}
 	}
@@ -266,6 +277,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			usage = savedUsage
 			containStreamUsage = savedContainStreamUsage
 			if !hasDeliveredOutput {
+				markFailed()
 				if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 					return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 				}
@@ -274,27 +286,24 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		} else {
 			commitWritten(lastStreamData)
 		}
-	} else if lastStreamData != "" {
+	} else if info.RelayFormat == types.RelayFormatOpenAI && lastStreamData != "" {
 		commitWritten(lastStreamData)
 	}
-	if info.StreamStatus.CutOff() && !hasDeliveredOutput {
-		info.StreamStatus.MarkResponseFailed()
-		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		}
+	lastFrameCutOff := info.StreamStatus.CutOff() && !(isDeferredFinalFormat && lastFrameHasFinish &&
+		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF || info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone))
+	if lastFrameCutOff && !hasDeliveredOutput {
+		markFailed()
 		return nil, helper.UpstreamStreamCutOffError()
 	}
 	if !hasDeliveredOutput && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
-		info.StreamStatus.MarkResponseFailed()
-		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		}
+		markFailed()
 		return nil, types.NewOpenAIError(fmt.Errorf("client disconnected before the response was written"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
 
 	// 部分兼容网关把完整的累计usage附在倒数第二个事件上，随后发送一个空的最后事件。
 	// 仅当最后一个事件没有有效usage时，回退到倒数第二个事件的完整快照。
 	usageFrame := lastStreamData
+	usedSecondLastUsage := false
 	if !containStreamUsage && secondLastStreamData != "" {
 		var streamResp struct {
 			Usage *dto.Usage `json:"usage"`
@@ -305,6 +314,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			(streamResp.Usage.CompletionTokens > 0 || streamResp.Usage.TotalTokens > 0) {
 			usage = dto.MergeUsageNonZero(usage, streamResp.Usage)
 			containStreamUsage = true
+			usedSecondLastUsage = true
 			usageFrame = secondLastStreamData
 
 			if common.DebugEnabled {
@@ -318,24 +328,148 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if responseTextBuilder.Len() > 0 || toolCount > 0 || len(streamFunctionCallNames) > 0 {
 		hasDeliveredOutput = true
 	}
-	// [DONE] with no data frames is still a clean end. Requiring a received
-	// body here turned that end into a failure and refunded the prompt hold.
+	if isDeferredFinalFormat && lastStreamData == "" && !hasDeliveredOutput {
+		markFailed()
+		if undeliveredStreamErr != nil {
+			return nil, undeliveredStreamErr
+		}
+		if !helper.ResponseBodyStarted(c) {
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+		return &dto.Usage{}, nil
+	}
+	// [DONE] with no data frames is still a clean end for OpenAI format.
+	// Requiring a received body here turned that end into a failure and refunded the prompt hold.
 	hasTerminalCompletion := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
-		info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
+		info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) ||
+		(isDeferredFinalFormat && lastFrameHasFinish)
 	streamFailedOrAborted := info.StreamStatus.ResponseFailed() ||
 		info.StreamStatus.HasErrors() ||
 		!info.StreamStatus.IsNormalEnd() ||
 		!hasTerminalCompletion
 
 	if !hasDeliveredOutput && streamFailedOrAborted {
-		info.StreamStatus.MarkResponseFailed()
-		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		}
+		markFailed()
 		if undeliveredStreamErr != nil {
 			return nil, undeliveredStreamErr
 		}
 		return &dto.Usage{}, nil
+	}
+
+	if isDeferredFinalFormat {
+		if lastFrameCutOff {
+			if !usedSecondLastUsage {
+				usage = savedUsage
+				containStreamUsage = savedContainStreamUsage
+			}
+			if !containStreamUsage {
+				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+				usage.CompletionTokens += toolCount * 7
+			}
+			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			for _, name := range streamFunctionCallNames {
+				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+			}
+			markFailed()
+			helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+			return usage, nil
+		}
+		if info.StreamStatus.ResponseFailed() || info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd() {
+			if !usedSecondLastUsage {
+				usage = savedUsage
+				containStreamUsage = savedContainStreamUsage
+			}
+			if !containStreamUsage {
+				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+				usage.CompletionTokens += toolCount * 7
+			}
+			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			for _, name := range streamFunctionCallNames {
+				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+			}
+			markFailed()
+			return usage, nil
+		}
+
+		// Preview usage for the final frame without committing it before write succeeds.
+		var finalUsage dto.Usage
+		if containStreamUsage && usage != nil {
+			finalUsage = *usage
+		} else {
+			var previewText strings.Builder
+			previewText.WriteString(responseTextBuilder.String())
+			previewToolCount := toolCount
+			switch info.RelayMode {
+			case relayconstant.RelayModeChatCompletions:
+				var streamResponse dto.ChatCompletionsStreamResponse
+				if err := common.UnmarshalJsonStr(lastStreamData, &streamResponse); err == nil {
+					_ = ProcessStreamResponse(streamResponse, &previewText, &previewToolCount)
+				}
+			case relayconstant.RelayModeCompletions:
+				var streamResponse dto.CompletionsStreamResponse
+				if err := common.UnmarshalJsonStr(lastStreamData, &streamResponse); err == nil {
+					processCompletionsStreamResponse(streamResponse, &previewText)
+				}
+			}
+			estimated := service.ResponseText2Usage(c, previewText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			estimated.CompletionTokens += previewToolCount * 7
+			finalUsage = *estimated
+		}
+		applyUsagePostProcessing(info, &finalUsage, common.StringToByteSlice(usageFrame))
+
+		hadPriorWrite := helper.ResponseBodyStarted(c)
+		if anyFinalWritten, err := handleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, &finalUsage, containStreamUsage); err != nil {
+			logger.LogError(c, common.LogText("failed to handle final response: %s", err.Error()))
+			clientGone := info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone ||
+				(c != nil && c.Request != nil && c.Request.Context().Err() != nil)
+			if clientGone {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+			}
+			markFailed()
+			if !usedSecondLastUsage {
+				usage = savedUsage
+				containStreamUsage = savedContainStreamUsage
+			}
+			if !hasDeliveredOutput {
+				if !hadPriorWrite && !anyFinalWritten {
+					if clientGone {
+						return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+					}
+					return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
+				}
+				if !clientGone {
+					helper.WriteStreamProtocolError(c, info.RelayFormat, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+				}
+				return &dto.Usage{}, nil
+			}
+			if !containStreamUsage {
+				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+				usage.CompletionTokens += toolCount * 7
+			}
+			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			for _, name := range streamFunctionCallNames {
+				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+			}
+			if !clientGone {
+				helper.WriteStreamProtocolError(c, info.RelayFormat, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			}
+			return usage, nil
+		}
+
+		commitWritten(lastStreamData)
+		if !containStreamUsage {
+			usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage.CompletionTokens += toolCount * 7
+		}
+		applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+		for _, name := range streamFunctionCallNames {
+			info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+		}
+		if c != nil && info.StreamStatus != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return usage, nil
 	}
 
 	if !containStreamUsage {
@@ -350,19 +484,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.StreamStatus.CutOff() {
-		info.StreamStatus.MarkResponseFailed()
-		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		}
+		markFailed()
 		helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
 		return usage, nil
 	}
 
 	if info.StreamStatus.ResponseFailed() || info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd() {
-		info.StreamStatus.MarkResponseFailed()
-		if c != nil {
-			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		}
+		markFailed()
 		return usage, nil
 	}
 

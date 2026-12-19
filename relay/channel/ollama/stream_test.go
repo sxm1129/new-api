@@ -1,6 +1,8 @@
 package ollama
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +13,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -315,4 +319,231 @@ func TestOllamaStreamEmptyDoneKeepsPromptEstimate(t *testing.T) {
 	assert.Equal(t, 0, usage.CompletionTokens)
 	assert.Equal(t, 7, usage.TotalTokens)
 	assert.Contains(t, rec.Body.String(), "[DONE]")
+}
+
+func TestOllamaStreamCutoffAndErrorHandling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prev := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = prev })
+
+	t.Run("empty EOF does not commit start chunk and fails retryably", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info.SetEstimatePromptTokens(9)
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+		})
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.False(t, types.IsSkipRetryError(apiErr))
+		assert.False(t, helper.ResponseBodyStarted(c))
+		assert.Empty(t, rec.Body.String())
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("bad json on first line does not commit start chunk", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("{bad-json\n")),
+		})
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.Empty(t, rec.Body.String())
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("partial text followed by clean EOF marks failed and bills delivered text", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info.SetEstimatePromptTokens(11)
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n")),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 11, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.Contains(t, rec.Body.String(), "hello")
+		assert.Contains(t, rec.Body.String(), `"error"`)
+		assert.NotContains(t, rec.Body.String(), "[DONE]")
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("done with zero counts estimates delivered text and prompt", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info.SetEstimatePromptTokens(13)
+		body := strings.Join([]string{
+			`{"message":{"role":"assistant","content":"hello world"},"done":false}`,
+			`{"model":"qwen","done":true,"done_reason":"stop","prompt_eval_count":0,"eval_count":0}`,
+			``,
+		}, "\n")
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 13, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+		assert.False(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("done with eval count and zero prompt count keeps prompt estimate", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info.SetEstimatePromptTokens(15)
+		body := strings.Join([]string{
+			`{"message":{"role":"assistant","content":"hello"},"done":false}`,
+			`{"model":"qwen","done":true,"done_reason":"stop","prompt_eval_count":0,"eval_count":9}`,
+			``,
+		}, "\n")
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 15, usage.PromptTokens)
+		assert.Equal(t, 9, usage.CompletionTokens)
+		assert.Equal(t, 24, usage.TotalTokens)
+	})
+
+	t.Run("client cancel before output sets skip retry and marks failed", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		c.Request = req.WithContext(ctx)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n")),
+		})
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	})
+
+	t.Run("midstream invalid json and scanner error mark failed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body io.ReadCloser
+		}{
+			{
+				name: "bad json after text",
+				body: io.NopCloser(strings.NewReader("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n{bad-json\n")),
+			},
+			{
+				name: "scanner error after text",
+				body: io.NopCloser(&errAfterReader{
+					data: []byte("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n"),
+					err:  io.ErrUnexpectedEOF,
+				}),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+				info.SetEstimatePromptTokens(8)
+
+				usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       tc.body,
+				})
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 8, usage.PromptTokens)
+				assert.Greater(t, usage.CompletionTokens, 0)
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, ctxStatus.ResponseFailed())
+			})
+		}
+	})
+
+	t.Run("midstream write failure after text marks failed", func(t *testing.T) {
+		writer := &ollamaFailOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "SECOND"}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info.SetEstimatePromptTokens(6)
+		body := strings.Join([]string{
+			`{"message":{"role":"assistant","content":"FIRST"},"done":false}`,
+			`{"message":{"role":"assistant","content":"SECOND"},"done":false}`,
+			``,
+		}, "\n")
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 6, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+}
+
+type ollamaFailOnNeedleWriter struct {
+	*httptest.ResponseRecorder
+	needle string
+}
+
+func (w *ollamaFailOnNeedleWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.needle) {
+		return 0, errors.New("downstream write failed")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *ollamaFailOnNeedleWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
 }

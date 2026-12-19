@@ -1,6 +1,7 @@
 package minimax
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -223,9 +225,77 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		adaptor := claude.Adaptor{}
 		return adaptor.DoResponse(c, resp, info)
 	default:
+		if apiErr := miniMaxChatBaseRespError(resp); apiErr != nil {
+			return nil, apiErr
+		}
 		adaptor := openai.Adaptor{}
 		return adaptor.DoResponse(c, resp, info)
 	}
+}
+
+const maxMiniMaxErrorProbeBytes = 1 << 20
+
+type bodyReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// miniMaxChatBaseRespError rejects a MiniMax business failure before the
+// OpenAI handler can treat the HTTP 200 body as a completed chat. SSE streams
+// and oversized responses pass through without buffering or truncation while
+// preserving the original body closer. Status 0 and bodies without base_resp
+// stay on the normal path.
+func miniMaxChatBaseRespError(resp *http.Response) *types.NewAPIError {
+	if resp == nil || resp.Body == nil || resp.StatusCode >= http.StatusBadRequest {
+		return nil
+	}
+	mediaType, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), ";")
+	mediaType = strings.TrimSpace(mediaType)
+	if mediaType == "text/event-stream" {
+		return nil
+	}
+	origBody := resp.Body
+	var src io.Reader = origBody
+	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+		br := bufio.NewReader(origBody)
+		first, err := br.Peek(1)
+		if err != nil {
+			service.CloseResponseBodyGracefully(resp)
+			resp.Body = io.NopCloser(bytes.NewReader(nil))
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+		}
+		if len(first) == 0 || first[0] != '{' {
+			resp.Body = &bodyReadCloser{Reader: br, Closer: origBody}
+			return nil
+		}
+		src = br
+	}
+	body, err := io.ReadAll(io.LimitReader(src, maxMiniMaxErrorProbeBytes+1))
+	if err != nil {
+		service.CloseResponseBodyGracefully(resp)
+		resp.Body = io.NopCloser(bytes.NewReader(nil))
+		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	if len(body) > maxMiniMaxErrorProbeBytes {
+		resp.Body = &bodyReadCloser{Reader: io.MultiReader(bytes.NewReader(body), src), Closer: origBody}
+		return nil
+	}
+	service.CloseResponseBodyGracefully(resp)
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	var payload struct {
+		BaseResp *MiniMaxBaseResp `json:"base_resp"`
+	}
+	if err := common.Unmarshal(body, &payload); err != nil || payload.BaseResp == nil || payload.BaseResp.StatusCode == 0 {
+		return nil
+	}
+	message := strings.TrimSpace(payload.BaseResp.StatusMsg)
+	if message == "" {
+		message = fmt.Sprintf("MiniMax request failed (%d)", payload.BaseResp.StatusCode)
+	}
+	return types.NewOpenAIError(fmt.Errorf("%s", message), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 }
 
 func (a *Adaptor) GetModelList() []string {

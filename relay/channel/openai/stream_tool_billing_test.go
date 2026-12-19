@@ -260,6 +260,177 @@ func TestOpenAIStreamEmptyDoneKeepsPromptEstimate(t *testing.T) {
 	assert.Equal(t, 12, usage.TotalTokens)
 }
 
+func TestOpenAIStreamConvertedFormatsEmptyDoneAndFinalWriteFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini} {
+		t.Run("empty DONE "+string(format), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "gpt-4o",
+				RelayFormat:     format,
+				RelayMode:       relayconstant.RelayModeChatCompletions,
+				IsStream:        true,
+				DisablePing:     true,
+				StartTime:       time.Now(),
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+			}
+			info.SetEstimatePromptTokens(19)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+			}
+
+			usage, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, usage)
+			require.NotNil(t, apiErr)
+			assert.Empty(t, rec.Body.String())
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+			require.True(t, ok)
+			assert.True(t, ctxStatus.ResponseFailed())
+		})
+	}
+
+	t.Run("claude single chunk finish_reason without DONE completes", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			RelayFormat:     types.RelayFormatClaude,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(10)
+		body := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Positive(t, usage.CompletionTokens)
+		require.NotNil(t, info.ClaudeConvertInfo)
+		assert.True(t, info.ClaudeConvertInfo.Done)
+		assert.Contains(t, rec.Body.String(), "hello")
+		assert.Contains(t, rec.Body.String(), "message_stop")
+	})
+
+	t.Run("claude final frame write failure does not commit unsent frame", func(t *testing.T) {
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "UNSENT"}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			RelayFormat:     types.RelayFormatClaude,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(10)
+		body := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"UNSENT\"},\"finish_reason\":\"stop\"}]}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Zero(t, usage.TotalTokens)
+		require.NotNil(t, info.ClaudeConvertInfo)
+		assert.False(t, info.ClaudeConvertInfo.Done)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("claude final frame write failure after chunk 1 bills only chunk 1", func(t *testing.T) {
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "message_stop"}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			RelayFormat:     types.RelayFormatClaude,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(10)
+		body := strings.Join([]string{
+			`data: {"id":"chat_1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}`,
+			`data: {"id":"chat_1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"second-long-tail-not-committed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":99,"total_tokens":109}}`,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 10, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.Less(t, usage.CompletionTokens, 99)
+		require.NotNil(t, info.ClaudeConvertInfo)
+		assert.False(t, info.ClaudeConvertInfo.Done)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("gemini final frame write failure before body start returns error", func(t *testing.T) {
+		writer := &responsesLifecycleWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			failWrite:        1,
+			writeErr:         io.ErrClosedPipe,
+		}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-4o:streamGenerateContent", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gpt-4o",
+			RelayFormat:     types.RelayFormatGemini,
+			RelayMode:       relayconstant.RelayModeChatCompletions,
+			IsStream:        true,
+			DisablePing:     true,
+			StartTime:       time.Now(),
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(10)
+		body := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"UNSENT\"},\"finish_reason\":\"stop\"}]}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+}
+
 func TestOpenAIStreamCutOffAfterTextWritesErrorWithoutDone(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prevTimeout := constant.StreamingTimeout

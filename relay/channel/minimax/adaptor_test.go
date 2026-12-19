@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,194 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMiniMaxChatRejectsBusinessFailureBeforeSettlement(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+	for _, tc := range []struct {
+		name       string
+		body       string
+		statusCode int
+		wantErr    bool
+	}{
+		{name: "unknown video model", body: `{"base_resp":{"status_code":2013,"status_msg":"unknown model 'minimax-h3-highspeed'"}}`, statusCode: http.StatusOK, wantErr: true},
+		{name: "explicit success stays available", body: `{"choices":[{"message":{"content":"ok"}}],"base_resp":{"status_code":0}}`, statusCode: http.StatusOK},
+		{name: "ordinary chat without base_resp stays available", body: `{"choices":[{"message":{"content":"ok"}}]}`, statusCode: http.StatusOK},
+		{name: "transport failure is unchanged", body: `{"base_resp":{"status_code":2013,"status_msg":"unknown model"}}`, statusCode: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "MiniMax-M2"}}
+			resp := &http.Response{StatusCode: tc.statusCode, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+			_, apiErr := adaptor.DoResponse(ctx, resp, info)
+			if tc.wantErr {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				assert.Contains(t, apiErr.Err.Error(), "unknown model")
+				assert.False(t, ctx.Writer.Written())
+				return
+			}
+			if tc.statusCode == http.StatusOK {
+				require.Nil(t, apiErr)
+			} else if apiErr != nil {
+				assert.NotContains(t, apiErr.Err.Error(), "unknown model")
+			}
+		})
+	}
+}
+
+type trackingReadCloser struct {
+	reader io.Reader
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Read(p []byte) (int, error) {
+	return r.reader.Read(p)
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	if closer, ok := r.reader.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+type errReader struct {
+	err error
+}
+
+func (r errReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestMiniMaxChatBaseRespErrorStreamingAndBodyLimits(t *testing.T) {
+	t.Run("text/event-stream returns immediately without reading or closing body", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		body := &trackingReadCloser{reader: pr}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}},
+			Body:       body,
+		}
+		done := make(chan *types.NewAPIError, 1)
+		go func() {
+			done <- miniMaxChatBaseRespError(resp)
+		}()
+		select {
+		case apiErr := <-done:
+			require.Nil(t, apiErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("miniMaxChatBaseRespError blocked on text/event-stream body")
+		}
+		assert.False(t, body.closed.Load())
+		assert.Same(t, body, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("empty content-type SSE passes through without waiting for EOF", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		body := &trackingReadCloser{reader: pr}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       body,
+		}
+		const firstChunk = "data: {\"choices\":[]}\n\n"
+		const secondChunk = "data: [DONE]\n\n"
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			_, _ = io.WriteString(pw, firstChunk)
+		}()
+		done := make(chan *types.NewAPIError, 1)
+		go func() {
+			done <- miniMaxChatBaseRespError(resp)
+		}()
+		select {
+		case apiErr := <-done:
+			require.Nil(t, apiErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("miniMaxChatBaseRespError blocked waiting for EOF on SSE stream without Content-Type")
+		}
+		<-writerDone
+		assert.False(t, body.closed.Load())
+		go func() {
+			_, _ = io.WriteString(pw, secondChunk)
+			_ = pw.Close()
+		}()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, firstChunk+secondChunk, string(got))
+		require.NoError(t, resp.Body.Close())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("streaming request with application/json base_resp error rejects and closes original body", func(t *testing.T) {
+		body := &trackingReadCloser{reader: strings.NewReader(`{"base_resp":{"status_code":2013,"status_msg":"unknown model"}}`)}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			Body:       body,
+		}
+		apiErr := miniMaxChatBaseRespError(resp)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+		assert.Contains(t, apiErr.Err.Error(), "unknown model")
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("oversized body passes through untruncated and closes only with downstream close", func(t *testing.T) {
+		payload := `{"choices":[{"message":{"content":"` + strings.Repeat("a", maxMiniMaxErrorProbeBytes+128) + `"}}]}`
+		body := &trackingReadCloser{reader: strings.NewReader(payload)}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       body,
+		}
+		apiErr := miniMaxChatBaseRespError(resp)
+		require.Nil(t, apiErr)
+		assert.False(t, body.closed.Load())
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, payload, string(got))
+		require.NoError(t, resp.Body.Close())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("read error closes original body", func(t *testing.T) {
+		body := &trackingReadCloser{reader: errReader{err: errors.New("boom")}}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       body,
+		}
+		apiErr := miniMaxChatBaseRespError(resp)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeReadResponseBodyFailed, apiErr.GetErrorCode())
+		assert.True(t, body.closed.Load())
+	})
+
+	t.Run("normal JSON closes original body and remains readable", func(t *testing.T) {
+		payload := `{"choices":[{"message":{"content":"ok"}}],"base_resp":{"status_code":0}}`
+		body := &trackingReadCloser{reader: strings.NewReader(payload)}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       body,
+		}
+		apiErr := miniMaxChatBaseRespError(resp)
+		require.Nil(t, apiErr)
+		assert.True(t, body.closed.Load())
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, payload, string(got))
+	})
+}
 
 func TestGetRequestURLForImageGeneration(t *testing.T) {
 	t.Parallel()

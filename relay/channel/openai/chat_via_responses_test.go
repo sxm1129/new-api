@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -769,8 +770,12 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 	assert.Equal(t, "function", chatRequest.Tools[0].Type)
 	assert.Equal(t, "exec", chatRequest.Tools[0].Function.Name)
 
-	_, err := OaiChatToResponsesStreamHandler(c, info, resp)
+	usage, err := OaiChatToResponsesStreamHandler(c, info, resp)
 	require.Nil(t, err)
+	completed := completedResponseUsage(t, recorder.Body.String())
+	assert.Equal(t, usage.CompletionTokens, completed.OutputTokens)
+	assert.Equal(t, usage.TotalTokens, completed.TotalTokens)
+	assert.Positive(t, usage.CompletionTokens)
 
 	got := recorder.Body.String()
 	assert.NotContains(t, got, `event: response.function_call_arguments`)
@@ -787,6 +792,27 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 	)
 }
 
+func completedResponseUsage(t *testing.T, body string) dto.Usage {
+	t.Helper()
+	marker := "event: response.completed"
+	index := strings.Index(body, marker)
+	require.NotEqual(t, -1, index)
+	rest := body[index+len(marker):]
+	dataIndex := strings.Index(rest, "data: ")
+	require.NotEqual(t, -1, dataIndex)
+	line := rest[dataIndex+len("data: "):]
+	if end := strings.Index(line, "\n"); end >= 0 {
+		line = line[:end]
+	}
+	var payload struct {
+		Response struct {
+			Usage dto.Usage `json:"usage"`
+		} `json:"response"`
+	}
+	require.NoError(t, common.Unmarshal([]byte(line), &payload))
+	return payload.Response.Usage
+}
+
 func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 	t.Helper()
 
@@ -796,4 +822,277 @@ func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {
 		require.NotEqualf(t, -1, idx, "missing %q after byte offset %d", part, offset)
 		offset += idx + len(part)
 	}
+}
+
+func TestOaiChatToResponsesStreamHandlerCutoffsDoNotFabricateCompleted(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	roleOnly := "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1710000000,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+	textDelta := "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"created\":1710000000,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n"
+
+	for _, tc := range []struct {
+		name          string
+		body          io.ReadCloser
+		cancelCtx     bool
+		wantSkipRetry bool
+		wantBilled    bool
+		wantErrEvent  bool
+	}{
+		{
+			name: "empty EOF",
+			body: io.NopCloser(strings.NewReader("")),
+		},
+		{
+			name: "role-only EOF without output delta",
+			body: io.NopCloser(strings.NewReader(roleOnly)),
+		},
+		{
+			name: "role-only scanner error without output delta",
+			body: io.NopCloser(&responsesLifecycleBody{
+				data:     strings.NewReader(roleOnly),
+				waiting:  make(chan struct{}),
+				closed:   make(chan struct{}),
+				readErr:  io.ErrUnexpectedEOF,
+				closeErr: io.ErrUnexpectedEOF,
+			}),
+		},
+		{
+			name:          "role-only client cancel does not bill prompt",
+			body:          io.NopCloser(strings.NewReader(roleOnly)),
+			cancelCtx:     true,
+			wantSkipRetry: true,
+		},
+		{
+			name:         "partial text EOF emits error without completed",
+			body:         io.NopCloser(strings.NewReader(textDelta)),
+			wantBilled:   true,
+			wantErrEvent: true,
+		},
+		{
+			name: "partial text scanner error emits error without completed",
+			body: io.NopCloser(&responsesLifecycleBody{
+				data:     strings.NewReader(textDelta),
+				waiting:  make(chan struct{}),
+				closed:   make(chan struct{}),
+				readErr:  io.ErrUnexpectedEOF,
+				closeErr: io.ErrUnexpectedEOF,
+			}),
+			wantBilled:   true,
+			wantErrEvent: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			if tc.cancelCtx {
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				req = req.WithContext(ctx)
+			}
+			c.Request = req
+			c.Set(common.RequestIdKey, "responses-cutoff-test")
+			info := &relaycommon.RelayInfo{
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+				IsStream:           true,
+				RelayFormat:        types.RelayFormatOpenAIResponses,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				StartTime:          time.Now(),
+			}
+			info.SetEstimatePromptTokens(17)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       tc.body,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			}
+
+			usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+			got := recorder.Body.String()
+			assert.NotContains(t, got, "event: response.completed")
+			require.NotNil(t, info.StreamStatus)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+			require.True(t, ok)
+			assert.True(t, ctxStatus.ResponseFailed())
+			if tc.wantBilled {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 17, usage.PromptTokens)
+				assert.Positive(t, usage.CompletionTokens)
+				if tc.wantErrEvent {
+					assert.Contains(t, got, "event: error")
+				}
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Nil(t, usage)
+			assert.Equal(t, tc.wantSkipRetry, types.IsSkipRetryError(apiErr))
+		})
+	}
+
+	t.Run("finish_reason without DONE completes normally", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`,
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			``,
+		}, "\n")
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info.SetEstimatePromptTokens(7)
+
+		usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Contains(t, recorder.Body.String(), "event: response.completed")
+		assert.False(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("post-scan finalResults write failure marks failed", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1710000000,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "response.completed"}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set(common.RequestIdKey, "responses-final-fail")
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:           true,
+			RelayFormat:        types.RelayFormatOpenAIResponses,
+			ShouldIncludeUsage: true,
+			DisablePing:        true,
+			StartTime:          time.Now(),
+		}
+		info.SetEstimatePromptTokens(7)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Positive(t, usage.CompletionTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+}
+
+func TestOaiResponsesToChatCutoffAndTerminalHandling(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	t.Run("stream empty EOF does not emit DONE or bill prompt", func(t *testing.T) {
+		c, recorder, resp, info := newResponsesChatTestContext(t, "", true)
+		info.SetEstimatePromptTokens(21)
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.False(t, types.IsSkipRetryError(apiErr))
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+		assert.NotContains(t, recorder.Body.String(), `"finish_reason"`)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("stream response.completed without DONE completes normally", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","created_at":1710000000}}`,
+			`data: {"type":"response.output_text.delta","delta":"ok"}`,
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`,
+			``,
+		}, "\n")
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 5, usage.TotalTokens)
+		assert.Contains(t, recorder.Body.String(), "data: [DONE]")
+		assert.False(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("stream client cancel before output sets skip retry", func(t *testing.T) {
+		c, _, resp, info := newResponsesChatTestContext(t, `data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n", true)
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		cancel()
+		c.Request = c.Request.WithContext(ctx)
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("stream final usage write failure before body start returns error", func(t *testing.T) {
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: `"usage"`}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.RequestIdKey, "responses-usage-fail")
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"},
+			IsStream:           true,
+			RelayFormat:        types.RelayFormatOpenAI,
+			ShouldIncludeUsage: true,
+			DisablePing:        true,
+			StartTime:          time.Now(),
+		}
+		info.SetEstimatePromptTokens(9)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("buffered handler rejects clean EOF without terminal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "empty EOF", body: ""},
+			{name: "partial delta EOF", body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, recorder, resp, info := newResponsesChatTestContext(t, tc.body, false)
+
+				usage, apiErr := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+				require.Nil(t, usage)
+				require.NotNil(t, apiErr)
+				assert.Empty(t, recorder.Body.String())
+				require.NotNil(t, info.StreamStatus)
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, ctxStatus.ResponseFailed())
+			})
+		}
+	})
 }
