@@ -154,6 +154,9 @@ func (k *ProjectKey) SetScopes(scopes []KeyModelScope) error {
 	if err != nil {
 		return fmt.Errorf("encode project key scopes: %w", err)
 	}
+	if len(encoded) > ledgerMaxTextBytes {
+		return fmt.Errorf("project key scopes exceed %d bytes", ledgerMaxTextBytes)
+	}
 	k.Scopes = string(encoded)
 	return nil
 }

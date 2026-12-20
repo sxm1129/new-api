@@ -715,6 +715,9 @@ func (s *CatalogService) CreateProduct(ctx context.Context, input CreateProductI
 	if !IsValidCatalogStatus(status) {
 		return nil, fmt.Errorf("%w: invalid status %q", ErrCatalogInvalidInput, status)
 	}
+	if len(input.Description) > ledgerMaxTextBytes {
+		return nil, fmt.Errorf("%w: description exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+	}
 
 	pubID, err := NewPublicID(PrefixModelProduct)
 	if err != nil {
@@ -785,6 +788,9 @@ func (s *CatalogService) UpdateProduct(ctx context.Context, productPublicID stri
 			updates["developer_key"] = dev
 		}
 		if input.Description != nil {
+			if len(*input.Description) > ledgerMaxTextBytes {
+				return fmt.Errorf("%w: description exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+			}
 			updates["description"] = *input.Description
 		}
 		if input.Status != nil {
@@ -1537,6 +1543,9 @@ func (s *CatalogService) CreateBinding(ctx context.Context, revisionPublicID str
 		if err != nil {
 			return nil, fmt.Errorf("%w: canonicalize execution_config: %v", ErrCatalogInvalidInput, err)
 		}
+		if len(encodedExecConfig) > ledgerMaxTextBytes {
+			return nil, fmt.Errorf("%w: execution_config exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+		}
 	}
 
 	fingerprint, err := ComputeBindingFingerprint(BindingFingerprintInput{
@@ -1776,6 +1785,9 @@ func (s *CatalogService) UpdateBinding(ctx context.Context, bindingPublicID stri
 				if err != nil {
 					return fmt.Errorf("%w: canonicalize execution_config: %v", ErrCatalogInvalidInput, err)
 				}
+				if len(encodedExecConfig) > ledgerMaxTextBytes {
+					return fmt.Errorf("%w: execution_config exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+				}
 			} else {
 				encodedExecConfig = ""
 			}
@@ -1901,6 +1913,9 @@ func (s *CatalogService) AppendManualAttestation(ctx context.Context, bindingPub
 	}
 	if input.ActorUserID <= 0 {
 		return nil, fmt.Errorf("%w: actor_user_id must be > 0", ErrCatalogInvalidInput)
+	}
+	if len(input.EvidenceRef) > ledgerMaxTextBytes {
+		return nil, fmt.Errorf("%w: evidence_ref exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
 	}
 
 	var binding EndpointBinding
@@ -2828,11 +2843,10 @@ func (s *CatalogService) ListPublicModels(ctx context.Context, filter PublicMode
 	revIDs := make([]int64, 0, len(visibleModels))
 	for _, m := range visibleModels {
 		productIDs = append(productIDs, m.ProductID)
-		if principal == nil {
-			if m.ActiveRevisionID > 0 {
-				revIDs = append(revIDs, m.ActiveRevisionID)
-			}
-		} else if m.PreviewRevisionID > 0 {
+		if m.ActiveRevisionID > 0 {
+			revIDs = append(revIDs, m.ActiveRevisionID)
+		}
+		if principal != nil && m.PreviewRevisionID > 0 {
 			revIDs = append(revIDs, m.PreviewRevisionID)
 		}
 	}
@@ -2856,7 +2870,7 @@ func (s *CatalogService) ListPublicModels(ctx context.Context, filter PublicMode
 			var batch []ModelRevision
 			q := db.Where("id IN ?", chunk)
 			if principal != nil {
-				q = q.Where("lifecycle = ?", RevisionLifecycleValidated)
+				q = q.Where("lifecycle IN ?", []string{RevisionLifecyclePublished, RevisionLifecycleValidated})
 			}
 			if err := q.Find(&batch).Error; err != nil {
 				return nil, fmt.Errorf("%w: load public model revisions: %v", ErrMaaSUnavailable, err)
@@ -2917,31 +2931,39 @@ func (s *CatalogService) ListPublicModels(ctx context.Context, filter PublicMode
 
 		ops := []string{}
 		mods := []string{}
-		var targetRevID int64
-		if principal == nil {
-			targetRevID = m.ActiveRevisionID
-		} else if _, allowed := allowedModelIDs[m.ID]; allowed {
-			targetRevID = m.PreviewRevisionID
+		var targetRev ModelRevision
+		hasTargetRev := false
+		if m.ActiveRevisionID > 0 {
+			if rev, ok := revByID[m.ActiveRevisionID]; ok && rev.CatalogModelID == m.ID && (principal == nil || rev.Lifecycle == RevisionLifecyclePublished) {
+				targetRev = rev
+				hasTargetRev = true
+			}
 		}
-		if targetRevID > 0 {
-			if rev, ok := revByID[targetRevID]; ok && rev.CatalogModelID == m.ID && (principal == nil || rev.Lifecycle == RevisionLifecycleValidated) {
-				if parsed, err := ValidateCapabilitySchema(rev.SchemaVersion, rev.CapabilitySchema); err == nil {
-					scopedSet := allowedKeyScenarios[m.ID]
-					opSet := make(map[string]struct{}, len(parsed.OperationScenarios))
-					for _, sc := range parsed.OperationScenarios {
-						if scopedSet != nil {
-							if _, inScope := scopedSet[sc]; !inScope {
-								continue
-							}
-						}
-						opSet[sc.Operation] = struct{}{}
-					}
-					for op := range opSet {
-						ops = append(ops, op)
-					}
-					slices.Sort(ops)
-					mods = parsed.Modalities
+		if !hasTargetRev && principal != nil {
+			if _, allowed := allowedModelIDs[m.ID]; allowed && m.PreviewRevisionID > 0 {
+				if rev, ok := revByID[m.PreviewRevisionID]; ok && rev.CatalogModelID == m.ID && rev.Lifecycle == RevisionLifecycleValidated {
+					targetRev = rev
+					hasTargetRev = true
 				}
+			}
+		}
+		if hasTargetRev {
+			if parsed, err := ValidateCapabilitySchema(targetRev.SchemaVersion, targetRev.CapabilitySchema); err == nil {
+				scopedSet := allowedKeyScenarios[m.ID]
+				opSet := make(map[string]struct{}, len(parsed.OperationScenarios))
+				for _, sc := range parsed.OperationScenarios {
+					if scopedSet != nil {
+						if _, inScope := scopedSet[sc]; !inScope {
+							continue
+						}
+					}
+					opSet[sc.Operation] = struct{}{}
+				}
+				for op := range opSet {
+					ops = append(ops, op)
+				}
+				slices.Sort(ops)
+				mods = parsed.Modalities
 			}
 		}
 
@@ -3342,12 +3364,16 @@ func evaluateProjectModelAccess(
 		return nil, err
 	}
 	policyActive := policy != nil && policy.Status == PolicyStatusActive
-	catalogVisible := model.Visibility == VisibilityPublic || policyActive
+	projectAllowed := policyActive
+	if projectAllowed && applyKeyScope {
+		_, projectAllowed = intersectPolicyWithKeyScope(policy, MaaSPrincipal{Kind: PrincipalKindProjectKey, Scopes: keyScopes}, model.PublicID)
+	}
+	catalogVisible := model.Visibility == VisibilityPublic || projectAllowed
 	if !catalogVisible {
 		return nil, ErrCatalogNotFound
 	}
 
-	if !policyActive {
+	if !projectAllowed {
 		return &ModelCapabilitiesView{
 			ModelID:            model.PublicID,
 			RevisionID:         "",

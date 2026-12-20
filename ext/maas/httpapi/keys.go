@@ -91,6 +91,11 @@ func (h *keyHandler) createProjectKey(c *gin.Context) {
 			return
 		}
 	}
+	var scopeCheck maas.ProjectKey
+	if err := scopeCheck.SetScopes(input.Scopes); err != nil {
+		writeError(c, fmt.Errorf("%w: %v", maas.ErrInvalidInput, err))
+		return
+	}
 	if len(input.Scopes) > 0 {
 		seenModels := make(map[string]struct{}, len(input.Scopes))
 		for _, scope := range input.Scopes {

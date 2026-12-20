@@ -2,6 +2,7 @@ package maas
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1323,10 +1324,17 @@ func TestCatalogAndPolicyHardeningRegressions(t *testing.T) {
 
 	_, err = catalogSvc.GetCatalogModelDetail(ctx, privModel.PublicID, zeroScopeKey)
 	assert.ErrorIs(t, err, ErrCatalogNotFound)
+	_, err = catalogSvc.GetModelCapabilities(ctx, privModel.PublicID, zeroScopeKey, testClockNow)
+	assert.ErrorIs(t, err, ErrCatalogNotFound)
 	pubDetailZero, err := catalogSvc.GetCatalogModelDetail(ctx, pubModel.PublicID, zeroScopeKey)
 	require.NoError(t, err)
 	assert.False(t, pubDetailZero.ProjectAllowed)
 	assert.Empty(t, pubDetailZero.PreviewRevision)
+	pubCapZero, err := catalogSvc.GetModelCapabilities(ctx, pubModel.PublicID, zeroScopeKey, testClockNow)
+	require.NoError(t, err)
+	assert.False(t, pubCapZero.ProjectAllowed)
+	assert.Empty(t, pubCapZero.RevisionID)
+	assert.Empty(t, pubCapZero.OperationScenarios)
 
 	c02Restricted, err := catalogSvc.ListPublicModels(ctx, PublicModelFilter{}, restrictedKey)
 	require.NoError(t, err)
@@ -1336,12 +1344,14 @@ func TestCatalogAndPolicyHardeningRegressions(t *testing.T) {
 
 	_, err = catalogSvc.GetCatalogModelDetail(ctx, privModel.PublicID, restrictedKey)
 	assert.ErrorIs(t, err, ErrCatalogNotFound)
+	_, err = catalogSvc.GetModelCapabilities(ctx, privModel.PublicID, restrictedKey, testClockNow)
+	assert.ErrorIs(t, err, ErrCatalogNotFound)
 	pubDetailRestricted, err := catalogSvc.GetCatalogModelDetail(ctx, pubModel.PublicID, restrictedKey)
 	require.NoError(t, err)
 	assert.True(t, pubDetailRestricted.ProjectAllowed)
 	assert.Equal(t, pubRev.PublicID, pubDetailRestricted.PreviewRevision)
 
-	// 5. C04 anonymous path respects model.ActiveRevisionID.
+	// 5. C04 anonymous path respects model.ActiveRevisionID, and C02 authenticated path honors published ActiveRevisionID.
 	require.NoError(t, db.Model(&CatalogModel{}).Where("id = ?", pubModel.ID).Update("active_revision_id", pubRev.ID).Error)
 	anonCap, err := catalogSvc.GetModelCapabilities(ctx, pubModel.PublicID, nil, testClockNow)
 	require.NoError(t, err)
@@ -1350,6 +1360,67 @@ func TestCatalogAndPolicyHardeningRegressions(t *testing.T) {
 		{Operation: OperationVideoGenerate, Scenario: "image_to_video"},
 		{Operation: OperationVideoGenerate, Scenario: "text_to_video"},
 	}, anonCap.OperationScenarios)
+
+	sessionPrincipal := &MaaSPrincipal{
+		Kind:           PrincipalKindSession,
+		ActorUserID:    env.viewerUser,
+		OrganizationID: env.org.ID,
+		ProjectID:      env.projectA.ID,
+	}
+	require.NoError(t, db.Model(&ModelRevision{}).Where("id = ?", pubRev.ID).Update("lifecycle", RevisionLifecyclePublished).Error)
+	require.NoError(t, db.Model(&CatalogModel{}).Where("id = ?", pubModel.ID).Update("preview_revision_id", 0).Error)
+	c02AuthPublished, err := catalogSvc.ListPublicModels(ctx, PublicModelFilter{Operation: OperationVideoGenerate}, sessionPrincipal)
+	require.NoError(t, err)
+	require.Len(t, c02AuthPublished.Items, 2)
+	assert.Equal(t, pubModel.PublicID, c02AuthPublished.Items[0].ModelID)
+	assert.Equal(t, []string{OperationVideoGenerate}, c02AuthPublished.Items[0].Operations)
+	assert.Equal(t, privModel.PublicID, c02AuthPublished.Items[1].ModelID)
+	require.NoError(t, db.Model(&ModelRevision{}).Where("id = ?", pubRev.ID).Update("lifecycle", RevisionLifecycleValidated).Error)
+	require.NoError(t, db.Model(&CatalogModel{}).Where("id = ?", pubModel.ID).Update("preview_revision_id", pubRev.ID).Error)
+
+	// 5b. MySQL TEXT 65,535-byte cap enforced across all 5 write paths.
+	oversizedText := strings.Repeat("x", ledgerMaxTextBytes+1)
+	_, err = catalogSvc.CreateProduct(ctx, CreateProductInput{
+		ProductKey: "oversized-prod", Name: "Oversized", DeveloperKey: "acme", Description: oversizedText,
+	})
+	assert.ErrorIs(t, err, ErrCatalogInvalidInput)
+	_, err = catalogSvc.UpdateProduct(ctx, pubProd.PublicID, UpdateProductInput{
+		ExpectedVersion: pubProd.Version, Description: &oversizedText,
+	})
+	assert.ErrorIs(t, err, ErrCatalogInvalidInput)
+	_, err = catalogSvc.CreateBinding(ctx, pubRev.PublicID, CreateBindingInput{
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		ChannelID:          1, UpstreamModel: "m", Protocol: "openai_video",
+		ExecutionConfig: map[string]any{"blob": oversizedText},
+	})
+	assert.ErrorIs(t, err, ErrCatalogInvalidInput)
+	_, err = catalogSvc.UpdateBinding(ctx, binding.PublicID, UpdateBindingInput{
+		ExpectedVersion: updatedBinding.Version,
+		ExecutionConfig: map[string]any{"blob": oversizedText},
+	})
+	assert.ErrorIs(t, err, ErrCatalogInvalidInput)
+	_, err = catalogSvc.AppendManualAttestation(ctx, binding.PublicID, AppendManualAttestationInput{
+		Operation: OperationVideoGenerate, Scenario: "text_to_video", Result: VerificationResultPassed,
+		ActorUserID: env.ownerUser, EvidenceRef: oversizedText,
+	})
+	assert.ErrorIs(t, err, ErrCatalogInvalidInput)
+	_, err = policySvc.UpsertProjectModelPolicy(ctx, env.ownerUser, UpsertProjectModelPolicyInput{
+		OrganizationID:     env.org.ID,
+		ProjectID:          env.projectA.ID,
+		ModelPublicID:      pubModel.PublicID,
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		Limits:             `{"blob":"` + oversizedText + `"}`,
+	})
+	assert.ErrorIs(t, err, ErrPolicyInvalidInput)
+	oversizedScopes := make([]KeyModelScope, 0, 900)
+	for i := range 900 {
+		oversizedScopes = append(oversizedScopes, KeyModelScope{
+			ModelID:            fmt.Sprintf("mdl_%04d_%s", i, strings.Repeat("a", 40)),
+			OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		})
+	}
+	var pkCheck ProjectKey
+	assert.ErrorContains(t, pkCheck.SetScopes(oversizedScopes), "exceed")
 
 	// 6. Tampered SchemaHash fails readiness and evaluateProjectModelAccess with schema_not_validated.
 	tamperedHash := strings.Repeat("0", 64)
@@ -1360,12 +1431,6 @@ func TestCatalogAndPolicyHardeningRegressions(t *testing.T) {
 	assert.Equal(t, ReadinessStatusNotReady, readiness.Checks["schema"].Status)
 	assert.Contains(t, readiness.NotReadyReasons, ReasonSchemaNotValidated)
 
-	sessionPrincipal := &MaaSPrincipal{
-		Kind:           PrincipalKindSession,
-		ActorUserID:    env.viewerUser,
-		OrganizationID: env.org.ID,
-		ProjectID:      env.projectA.ID,
-	}
 	tamperedCap, err := catalogSvc.GetModelCapabilities(ctx, pubModel.PublicID, sessionPrincipal, testClockNow)
 	require.NoError(t, err)
 	assert.Contains(t, tamperedCap.NotReadyReasons, ReasonSchemaNotValidated)

@@ -194,6 +194,9 @@ func (s *PolicyService) UpsertProjectModelPolicy(ctx context.Context, actorUserI
 		if err != nil {
 			return nil, fmt.Errorf("%w: canonicalize limits: %v", ErrPolicyInvalidInput, err)
 		}
+		if len(canonicalLimits) > ledgerMaxTextBytes {
+			return nil, fmt.Errorf("%w: limits exceeds %d bytes", ErrPolicyInvalidInput, ledgerMaxTextBytes)
+		}
 		limits = canonicalLimits
 	}
 

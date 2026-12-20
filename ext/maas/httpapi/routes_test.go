@@ -885,6 +885,24 @@ func TestStepUpChecksAuthorizationBeforeProof(t *testing.T) {
 	assert.Equal(t, "conflict", envResp.Code)
 
 	require.NoError(t, env.db.Model(&maas.Project{}).Where("id = ?", proj.ID).Update("status", maas.StatusActive).Error)
+	oversizedScopes := make([]map[string]any, 0, 900)
+	for i := range 900 {
+		oversizedScopes = append(oversizedScopes, map[string]any{
+			"model_id": fmt.Sprintf("mdl_%04d_%s", i, strings.Repeat("a", 40)),
+			"operation_scenarios": []map[string]any{
+				{"operation": maas.OperationVideoGenerate, "scenario": "text_to_video"},
+			},
+		})
+	}
+	rec, envResp = env.doJSON(t, http.MethodPost, "/api/maas/v1/projects/"+proj.PublicID+"/keys", ownerToken, map[string]string{
+		"X-Security-Proof": keyProof,
+	}, map[string]any{
+		"name":   "reusable-proof-key",
+		"scopes": oversizedScopes,
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "invalid_input", envResp.Code)
+
 	rec, _ = env.doJSON(t, http.MethodPost, "/api/maas/v1/projects/"+proj.PublicID+"/keys", ownerToken, map[string]string{
 		"X-Security-Proof": keyProof,
 	}, map[string]any{
