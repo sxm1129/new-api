@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
 	waffo "github.com/waffo-com/waffo-go"
 	"github.com/waffo-com/waffo-go/config"
@@ -55,8 +56,8 @@ func getWaffoUserEmail(user *model.User) string {
 }
 
 func getWaffoCurrency() string {
-	if setting.WaffoCurrency != "" {
-		return setting.WaffoCurrency
+	if currency := strings.TrimSpace(setting.WaffoCurrency); currency != "" {
+		return strings.ToUpper(currency)
 	}
 	return "USD"
 }
@@ -73,10 +74,11 @@ func buildWaffoTopUpGoodsInfo(amount int64) *order.GoodsInfo {
 }
 
 func formatWaffoAmount(amount float64, currency string) string {
+	scale := int32(2)
 	if model.IsZeroDecimalCurrency(currency) {
-		return fmt.Sprintf("%.0f", amount)
+		scale = 0
 	}
-	return fmt.Sprintf("%.2f", amount)
+	return decimal.NewFromFloat(amount).StringFixed(scale)
 }
 
 // getWaffoPayMoney converts the user-facing amount to USD for Waffo payment.
@@ -136,7 +138,7 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": formatWaffoAmount(payMoney, getWaffoCurrency())})
 }
 
 // RequestWaffoPay 创建 Waffo 支付订单

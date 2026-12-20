@@ -169,6 +169,62 @@ func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, covered)
 	assert.Equal(t, "150", formatWaffoAmount(150, "jpy"))
+
+	// Half-way rounding must match model.PaidAmountCovers (half-away-from-zero).
+	setting.WaffoCurrency = "USD"
+	assert.Equal(t, "2.63", formatWaffoAmount(2.625, "USD"))
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 2.625, TradeNo: "waffo-usd-half", Amount: 3,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-usd-half", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: formatWaffoAmount(2.625, "USD"),
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+
+	setting.WaffoCurrency = " jpy "
+	assert.Equal(t, "JPY", getWaffoCurrency())
+	assert.Equal(t, "151", formatWaffoAmount(150.5, getWaffoCurrency()))
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 150.5, TradeNo: "waffo-jpy-half", Amount: 1,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-jpy-half", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: formatWaffoAmount(150.5, getWaffoCurrency()),
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+
+	setting.WaffoCurrency = "   "
+	assert.Equal(t, "USD", getWaffoCurrency())
+
+	// RequestWaffoAmount formats with the configured currency scale and rounding.
+	origUnitPrice, origMinTopUp := setting.WaffoUnitPrice, setting.WaffoMinTopUp
+	origDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
+	origRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		setting.WaffoUnitPrice = origUnitPrice
+		setting.WaffoMinTopUp = origMinTopUp
+		operation_setting.GetGeneralSetting().QuotaDisplayType = origDisplayType
+		common.RedisEnabled = origRedis
+	})
+	setting.WaffoCurrency = " jpy "
+	setting.WaffoUnitPrice = 150.5
+	setting.WaffoMinTopUp = 1
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	common.RedisEnabled = false
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "waffo_user", Group: "default", Status: common.UserStatusEnabled}).Error)
+	amountRec := httptest.NewRecorder()
+	amountCtx, _ := gin.CreateTestContext(amountRec)
+	amountCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/waffo/amount", strings.NewReader(`{"amount":1}`))
+	amountCtx.Request.Header.Set("Content-Type", "application/json")
+	amountCtx.Set("id", 1)
+	RequestWaffoAmount(amountCtx)
+	require.Equal(t, http.StatusOK, amountRec.Code)
+	assert.Contains(t, amountRec.Body.String(), `"data":"151"`)
+
 	setting.WaffoCurrency = "USD"
 
 	// Transient DB lookup errors return an error so handleWaffoPayment replies 500

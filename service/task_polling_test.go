@@ -1026,13 +1026,14 @@ func TestTaskPollingGatewayResponseIdentity(t *testing.T) {
 
 func TestTaskPollingGatewaySuccessHonorsPluginFailureOnEmptyArtifact(t *testing.T) {
 	testCases := []struct {
-		name       string
-		body       string
-		parsed     *relaycommon.TaskInfo
-		wantStatus model.TaskStatus
-		wantURL    string
-		wantReason string
-		wantRefund bool
+		name             string
+		body             string
+		parsed           *relaycommon.TaskInfo
+		wantStatus       model.TaskStatus
+		wantURL          string
+		wantReason       string
+		wantRefund       bool
+		wantPollFailures int
 	}{
 		{
 			name:       "empty result_url with plugin FAILURE marks failed and refunds",
@@ -1041,6 +1042,19 @@ func TestTaskPollingGatewaySuccessHonorsPluginFailureOnEmptyArtifact(t *testing.
 			wantStatus: model.TaskStatusFailure,
 			wantReason: "video operation completed without a video",
 			wantRefund: true,
+		},
+		{
+			name:             "empty result_url with non-empty data and plugin UNKNOWN records poll failure instead of settling",
+			body:             `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","data":{"status":"Success","file_id":""}}}`,
+			parsed:           &relaycommon.TaskInfo{Status: model.TaskStatusUnknown, Reason: "upstream reported success without output url"},
+			wantStatus:       model.TaskStatusInProgress,
+			wantPollFailures: 1,
+		},
+		{
+			name:       "empty result_url with omitted data ignores plugin UNKNOWN for legacy inline responses",
+			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS"}}`,
+			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusUnknown, Reason: "unrecognized operation state"},
+			wantStatus: model.TaskStatusSuccess,
 		},
 		{
 			name:       "non-empty result_url ignores plugin FAILURE on redacted payload",
@@ -1090,9 +1104,10 @@ func TestTaskPollingGatewaySuccessHonorsPluginFailureOnEmptyArtifact(t *testing.
 			var persisted model.Task
 			require.NoError(t, model.DB.First(&persisted, task.ID).Error)
 			assert.EqualValues(t, tc.wantStatus, persisted.Status)
+			assert.Equal(t, tc.wantPollFailures, persisted.PrivateData.PollFailures)
 			if tc.wantURL != "" {
 				assert.Equal(t, tc.wantURL, persisted.GetResultURL())
-			} else {
+			} else if tc.wantStatus != model.TaskStatusSuccess {
 				assert.Empty(t, persisted.PrivateData.ResultURL)
 			}
 			if tc.wantReason != "" {

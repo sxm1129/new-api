@@ -444,6 +444,15 @@ func TestVertexAIOmniQueryAndParse(t *testing.T) {
 		{"running", map[string]any{"id": "int_1", "status": "in_progress"}, map[string]any{"status": "IN_PROGRESS", "progress": "50%"}},
 		{"completed inline", inline, map[string]any{"status": "SUCCESS", "progress": "100%"}},
 		{"completed uri", stored, map[string]any{"status": "SUCCESS", "progress": "100%", "remoteUrl": "gs://b/v.mp4"}},
+		{"completed empty data and whitespace uri", map[string]any{"id": "int_1", "object": "interaction", "status": "completed", "steps": []any{
+			map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "video", "mime_type": "video/mp4", "data": "", "uri": "   "}}},
+		}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "interaction completed without a video"}},
+		{"completed empty part before valid inline video", map[string]any{"id": "int_1", "object": "interaction", "status": "completed", "steps": []any{
+			map[string]any{"type": "model_output", "content": []any{
+				map[string]any{"type": "video", "mime_type": "video/mp4", "data": "   "},
+				map[string]any{"type": "video", "mime_type": "video/mp4", "data": "AAAA"},
+			}},
+		}}, map[string]any{"status": "SUCCESS", "progress": "100%"}},
 		{"completed without video", map[string]any{"id": "int_1", "status": "completed", "steps": []any{}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "interaction completed without a video"}},
 		{"failed", map[string]any{"id": "int_1", "status": "failed"}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "failed"}},
 		{"blocked", map[string]any{"id": "int_1", "status": "failed", "errors": []any{map[string]any{"code": "content_blocked", "message": "Request blocked for an unspecified policy reason."}}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "content_blocked: Request blocked for an unspecified policy reason."}},

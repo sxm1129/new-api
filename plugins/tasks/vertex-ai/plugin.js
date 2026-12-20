@@ -215,7 +215,7 @@ function isInteraction(body) {
 // step holds it inline (data) or at a Cloud Storage uri. Like an inline Veo
 // video, the stored interaction keeps its media type only, so the path
 // addresses the bytes for a download that fetches the interaction again.
-function omniVideo(body) {
+function omniVideo(body, requirePayload) {
   const steps = Array.isArray(body.steps) ? body.steps : [];
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -223,7 +223,9 @@ function omniVideo(body) {
     for (let j = 0; j < step.content.length; j++) {
       const part = step.content[j];
       if (!plainObject(part) || part.type !== "video") continue;
-      return { path: ["steps", i, "content", j, "data"], mimeType: trimmed(part.mime_type) || "video/mp4", uri: trimmed(part.uri) };
+      const uri = trimmed(part.uri);
+      if (requirePayload && !uri && !trimmed(part.data)) continue;
+      return { path: ["steps", i, "content", j, "data"], mimeType: trimmed(part.mime_type) || "video/mp4", uri: uri };
     }
   }
   return null;
@@ -239,7 +241,7 @@ function omniTaskResult(body) {
     return { status: "FAILURE", progress: "100%", reason: reason || status };
   }
   if (status !== "completed") return { status: "UNKNOWN", reason: "unrecognized interaction state" };
-  const video = omniVideo(body);
+  const video = omniVideo(body, true);
   if (!video) return { status: "FAILURE", progress: "100%", reason: "interaction completed without a video" };
   const result = { status: "SUCCESS", progress: "100%" };
   if (video.uri) result.remoteUrl = video.uri;

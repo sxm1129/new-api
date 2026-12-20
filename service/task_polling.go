@@ -686,7 +686,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		// measurements, preserving the gateway's public result when available.
 		if dto.Status == model.TaskStatusSuccess {
 			payload := dto.Data
-			if len(payload) == 0 || string(payload) == "null" {
+			trimmedData := strings.TrimSpace(string(dto.Data))
+			hasDTOData := trimmedData != "" && trimmedData != "null"
+			if !hasDTOData {
 				payload = responseBody
 			}
 			parsed, parseErr := adaptor.ParseTaskResult(task, resp, payload)
@@ -700,7 +702,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			if taskResult.Url == "" && (strings.HasPrefix(dto.FailReason, "https://") || strings.HasPrefix(dto.FailReason, "http://")) {
 				taskResult.Url = dto.FailReason
 			}
-			if taskResult.Url == "" && parseErr == nil && parsed != nil && parsed.Status == model.TaskStatusFailure {
+			if taskResult.Url == "" && parseErr == nil && parsed != nil &&
+				(parsed.Status == model.TaskStatusFailure || (hasDTOData && parsed.Status == model.TaskStatusUnknown)) {
 				taskResult = parsed
 			}
 		}
