@@ -1517,14 +1517,17 @@ func loadExistingOutputAssetPublicIDs(ctx context.Context, db *gorm.DB, opID int
 	for _, l := range links {
 		assetIDs = append(assetIDs, l.AssetID)
 	}
-	var assets []Asset
-	if err := db.WithContext(ctx).Select("id", "public_id").Where("id IN ?", assetIDs).Find(&assets).Error; err != nil {
-		return nil
-	}
-	pubIDs := make([]string, 0, len(assets))
-	for _, a := range assets {
-		if id := strings.TrimSpace(a.PublicID); id != "" {
-			pubIDs = append(pubIDs, id)
+	assetIDs = dedupeSortedInt64s(assetIDs)
+	pubIDs := make([]string, 0, len(assetIDs))
+	for chunk := range slices.Chunk(assetIDs, maxSQLInChunkSize) {
+		var assets []Asset
+		if err := db.WithContext(ctx).Select("id", "public_id").Where("id IN ?", chunk).Find(&assets).Error; err != nil {
+			return nil
+		}
+		for _, a := range assets {
+			if id := strings.TrimSpace(a.PublicID); id != "" {
+				pubIDs = append(pubIDs, id)
+			}
 		}
 	}
 	return pubIDs

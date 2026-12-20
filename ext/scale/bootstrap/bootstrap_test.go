@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -23,9 +24,11 @@ import (
 	"github.com/QuantumNous/new-api/ext/scale/rediscluster"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestInitDisabledLeavesUpstreamHooksUntouched(t *testing.T) {
@@ -36,6 +39,7 @@ func TestInitDisabledLeavesUpstreamHooksUntouched(t *testing.T) {
 	assert.Nil(t, model.QuotaStatsSink)
 	assert.Nil(t, model.BatchRecordHook)
 	assert.Nil(t, model.BatchFlushHook)
+	assert.Nil(t, model.BatchDrainHook)
 	assert.Nil(t, common.FastRedisHGetObj)
 	assert.Nil(t, common.FastRedisHSetObj)
 	require.NoError(t, bootstrap.Shutdown(context.Background()))
@@ -91,6 +95,8 @@ func TestShutdownRunsHooksInLIFOOrder(t *testing.T) {
 	assert.Equal(t, []string{"second", "first"}, order)
 	assert.Nil(t, common.FastRedisHGetObj)
 	assert.Nil(t, model.BatchRecordHook)
+	assert.Nil(t, model.BatchFlushHook)
+	assert.Nil(t, model.BatchDrainHook)
 }
 
 func TestDorisDDLGenerators(t *testing.T) {
@@ -206,6 +212,68 @@ func TestBatchSQLShardedAccumulationAndOverflowSaturation(t *testing.T) {
 	assert.Empty(t, flushed)
 }
 
+func TestFlushBatchUpdateDrainsScaleUpdaterShards(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "scale-drain.db")
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+
+	origDB := model.DB
+	origDBType := common.MainDatabaseType()
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = origDB
+		common.SetMainDatabaseType(origDBType)
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	user := model.User{
+		Username:     "drain-test",
+		Quota:        1000,
+		UsedQuota:    10,
+		RequestCount: 1,
+	}
+	require.NoError(t, db.Create(&user).Error)
+
+	t.Setenv("SCALE_MODE", "true")
+	t.Setenv("LOG_SINK_MODE", scaleconfig.LogSinkModeSQL)
+	t.Setenv("REDIS_CLUSTER_ADDRS", "")
+	t.Setenv("SQL_READ_REPLICA_DSNS", "")
+	t.Setenv("DORIS_DSN", "")
+	t.Setenv("SCALE_BATCH_INTERVAL_SECONDS", "3600")
+
+	require.NoError(t, bootstrap.Init())
+	t.Cleanup(func() { _ = bootstrap.Shutdown(context.Background()) })
+	require.NotNil(t, model.BatchRecordHook)
+	require.NotNil(t, model.BatchDrainHook)
+
+	assert.True(t, model.BatchRecordHook(model.BatchUpdateTypeUserQuota, user.Id, 250))
+	assert.True(t, model.BatchRecordHook(model.BatchUpdateTypeUsedQuota, user.Id, 50))
+	assert.True(t, model.BatchRecordHook(model.BatchUpdateTypeRequestCount, user.Id, 2))
+
+	var before model.User
+	require.NoError(t, db.First(&before, user.Id).Error)
+	assert.Equal(t, 1000, before.Quota)
+	assert.Equal(t, 10, before.UsedQuota)
+	assert.Equal(t, 1, before.RequestCount)
+
+	model.FlushBatchUpdate()
+
+	var after model.User
+	require.NoError(t, db.First(&after, user.Id).Error)
+	assert.Equal(t, 1250, after.Quota)
+	assert.Equal(t, 60, after.UsedQuota)
+	assert.Equal(t, 3, after.RequestCount)
+
+	require.NoError(t, bootstrap.Shutdown(context.Background()))
+	assert.Nil(t, model.BatchRecordHook)
+	assert.Nil(t, model.BatchFlushHook)
+	assert.Nil(t, model.BatchDrainHook)
+}
+
 func TestKafkaLogEventAndSinkModes(t *testing.T) {
 	in := &model.Log{
 		UserId:            42,
@@ -270,6 +338,10 @@ func TestKafkaLogEventAndSinkModes(t *testing.T) {
 	require.NoError(t, kafkaOnlySink(in))
 	assert.Equal(t, 1, sqlCalls)
 	assert.Equal(t, 2, kafkaCalls)
+
+	// Nil producer stays closed error; nil log on open producer is a safe no-op.
+	require.Error(t, (*kafkalog.Producer)(nil).Publish(nil))
+	require.NoError(t, (&kafkalog.Producer{}).Publish(nil))
 }
 
 func TestDorisParseDSN(t *testing.T) {
@@ -620,6 +692,7 @@ func TestInitPartialFailureRollsBackStateAndGoroutines(t *testing.T) {
 	assert.Nil(t, common.FastRedisHSetObj)
 	assert.Nil(t, model.BatchRecordHook)
 	assert.Nil(t, model.BatchFlushHook)
+	assert.Nil(t, model.BatchDrainHook)
 	assert.Nil(t, model.LogSink)
 	assert.Nil(t, model.LogQueryAllHook)
 	assert.Nil(t, model.LogQueryUserHook)
@@ -673,6 +746,7 @@ func TestInitReentrancyGuardAndConcurrentDorisShutdown(t *testing.T) {
 		require.NoError(t, bootstrap.Shutdown(context.Background()))
 		assert.Nil(t, bootstrap.DorisClient())
 		assert.Nil(t, model.BatchRecordHook)
+		assert.Nil(t, model.BatchDrainHook)
 		require.NoError(t, bootstrap.Init())
 		assert.NotNil(t, bootstrap.DorisClient())
 	}

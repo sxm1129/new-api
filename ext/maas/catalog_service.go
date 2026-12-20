@@ -3695,15 +3695,18 @@ func loadRevisionBindingsAndVerifications(
 	for i, b := range bindings {
 		bindingIDs[i] = b.ID
 	}
-	var verifs []CapabilityVerification
-	if err := db.WithContext(ctx).
-		Where("binding_id IN ?", bindingIDs).
-		Order("verified_at ASC, id ASC").
-		Find(&verifs).Error; err != nil {
-		return nil, nil, fmt.Errorf("%w: list capability verifications: %v", ErrMaaSUnavailable, err)
-	}
-	for _, v := range verifs {
-		verifByBinding[v.BindingID] = append(verifByBinding[v.BindingID], v)
+	bindingIDs = dedupeSortedInt64s(bindingIDs)
+	for chunk := range slices.Chunk(bindingIDs, maxSQLInChunkSize) {
+		var verifs []CapabilityVerification
+		if err := db.WithContext(ctx).
+			Where("binding_id IN ?", chunk).
+			Order("verified_at ASC, id ASC").
+			Find(&verifs).Error; err != nil {
+			return nil, nil, fmt.Errorf("%w: list capability verifications: %v", ErrMaaSUnavailable, err)
+		}
+		for _, v := range verifs {
+			verifByBinding[v.BindingID] = append(verifByBinding[v.BindingID], v)
+		}
 	}
 	return bindings, verifByBinding, nil
 }

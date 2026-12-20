@@ -119,14 +119,19 @@ func Init() error {
 	updater := batchsql.NewUpdater(flushInterval)
 	prevRecordHook := model.BatchRecordHook
 	prevFlushHook := model.BatchFlushHook
+	prevDrainHook := model.BatchDrainHook
 	model.BatchRecordHook = updater.Record
 	model.BatchFlushHook = func(stores []map[int]int) bool {
 		return updater.FlushStores(model.DB, stores)
+	}
+	model.BatchDrainHook = func() {
+		updater.Flush(model.DB)
 	}
 	updater.Start()
 	hooks = append(hooks, func(ctx context.Context) error {
 		model.BatchRecordHook = prevRecordHook
 		model.BatchFlushHook = prevFlushHook
+		model.BatchDrainHook = prevDrainHook
 		return updater.Shutdown(ctx)
 	})
 

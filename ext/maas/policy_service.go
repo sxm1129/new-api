@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,13 +115,16 @@ func (s *PolicyService) ListProjectModelPolicies(ctx context.Context, actorUserI
 	for i, pol := range policies {
 		modelIDs[i] = pol.CatalogModelID
 	}
-	var models []CatalogModel
-	if err := db.Where("id IN ?", modelIDs).Find(&models).Error; err != nil {
-		return nil, fmt.Errorf("%w: load policy catalog models: %v", ErrMaaSUnavailable, err)
-	}
-	modelByID := make(map[int64]CatalogModel, len(models))
-	for _, m := range models {
-		modelByID[m.ID] = m
+	modelIDs = dedupeSortedInt64s(modelIDs)
+	modelByID := make(map[int64]CatalogModel, len(modelIDs))
+	for chunk := range slices.Chunk(modelIDs, maxSQLInChunkSize) {
+		var batch []CatalogModel
+		if err := db.Where("id IN ?", chunk).Find(&batch).Error; err != nil {
+			return nil, fmt.Errorf("%w: load policy catalog models: %v", ErrMaaSUnavailable, err)
+		}
+		for _, m := range batch {
+			modelByID[m.ID] = m
+		}
 	}
 
 	views := make([]ProjectModelPolicyView, 0, len(policies))

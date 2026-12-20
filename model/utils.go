@@ -27,9 +27,13 @@ var batchUpdateLocks []sync.Mutex
 // Optional extension seams (ext/scale) for sharded batch SQL / durable ledger.
 var BatchRecordHook func(type_ int, id int, value int) bool
 var BatchFlushHook func(stores []map[int]int) bool
+var BatchDrainHook func()
 
 // FlushBatchUpdate synchronously drains all pending in-memory quota deltas.
 func FlushBatchUpdate() {
+	if drain := BatchDrainHook; drain != nil {
+		drain()
+	}
 	batchUpdate()
 }
 

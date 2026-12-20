@@ -153,6 +153,9 @@ func (p *Producer) Publish(log *model.Log) error {
 	if p == nil || p.closed.Load() {
 		return errors.New("kafka log producer is closed")
 	}
+	if log == nil {
+		return nil
+	}
 	payload, err := common.Marshal(FromModelLog(log))
 	if err != nil {
 		return fmt.Errorf("marshal kafka log event: %w", err)

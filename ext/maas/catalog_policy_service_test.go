@@ -1697,3 +1697,196 @@ func TestPolicyListAllowedOnSuspendedOrgAndDisabledProject(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrPolicyNotFound)
 }
+
+func TestBatchedINQueriesExceedChunkLimit(t *testing.T) {
+	ctx := context.Background()
+	db, catalogSvc, policySvc, env := setupCatalogPolicyTestEnv(t)
+
+	const total = maxSQLInChunkSize + 5
+	const opID int64 = 4242
+
+	recordedChunkLens := make(map[string][]int)
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:check_in_batch", func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "maas_catalog_models", "maas_capability_verifications", "maas_assets":
+			if strings.Contains(tx.Statement.SQL.String(), "IN (") {
+				recordedChunkLens[tx.Statement.Table] = append(recordedChunkLens[tx.Statement.Table], len(tx.Statement.Vars))
+			}
+		}
+	}))
+
+	prod, err := catalogSvc.CreateProduct(ctx, CreateProductInput{
+		ProductKey:   "batch-in-prod",
+		Name:         "Batch IN Product",
+		DeveloperKey: "acme",
+	})
+	require.NoError(t, err)
+
+	models := make([]CatalogModel, 0, total)
+	for i := range total {
+		pubID := fmt.Sprintf("mdl_batch_%04d", i)
+		publicModelID := fmt.Sprintf("acme/batch-model-%04d", i)
+		models = append(models, CatalogModel{
+			PublicID:      pubID,
+			PublicModelID: publicModelID,
+			ModelKeyHash:  SHA256Hex(publicModelID),
+			ProductID:     prod.ID,
+			Visibility:    VisibilityPublic,
+			Status:        CatalogStatusActive,
+			Version:       1,
+			CreatedAt:     testClockNow,
+			UpdatedAt:     testClockNow,
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&models, 200).Error)
+
+	scenariosJSON, err := MarshalOperationScenarios([]OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}})
+	require.NoError(t, err)
+	policies := make([]ProjectModelPolicy, 0, total)
+	for _, m := range models {
+		policies = append(policies, ProjectModelPolicy{
+			OrganizationID:     env.org.ID,
+			ProjectID:          env.projectA.ID,
+			CatalogModelID:     m.ID,
+			OperationScenarios: scenariosJSON,
+			Status:             PolicyStatusActive,
+			Version:            1,
+			CreatedAt:          testClockNow,
+			UpdatedAt:          testClockNow,
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&policies, 200).Error)
+
+	rev := ModelRevision{
+		PublicID:         "rev_batch_0001",
+		CatalogModelID:   models[0].ID,
+		Revision:         "v1",
+		CapabilitySchema: videoSingleScenarioSchema,
+		SchemaVersion:    1,
+		SchemaHash:       SHA256Hex("batch-schema"),
+		Lifecycle:        RevisionLifecycleDraft,
+		Version:          1,
+		CreatedAt:        testClockNow,
+		UpdatedAt:        testClockNow,
+	}
+	require.NoError(t, db.Create(&rev).Error)
+
+	bindings := make([]EndpointBinding, 0, total)
+	for i := range total {
+		bindings = append(bindings, EndpointBinding{
+			PublicID:           fmt.Sprintf("bnd_batch_%04d", i),
+			RevisionID:         rev.ID,
+			OperationScenarios: scenariosJSON,
+			ChannelID:          1,
+			UpstreamModel:      fmt.Sprintf("upstream-%04d", i),
+			Protocol:           "openai",
+			ConfigFingerprint:  SHA256Hex(fmt.Sprintf("fp-%04d", i)),
+			Status:             CatalogStatusActive,
+			Version:            1,
+			CreatedAt:          testClockNow,
+			UpdatedAt:          testClockNow,
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&bindings, 200).Error)
+
+	verifs := make([]CapabilityVerification, 0, total+1)
+	for i, b := range bindings {
+		verifs = append(verifs, CapabilityVerification{
+			BindingID:         b.ID,
+			Operation:         OperationVideoGenerate,
+			Scenario:          "text_to_video",
+			ContractHash:      rev.SchemaHash,
+			ConfigFingerprint: b.ConfigFingerprint,
+			EvidenceKind:      EvidenceKindManualAttestation,
+			EvidenceRef:       fmt.Sprintf("manual://batch/%04d", i),
+			Result:            VerificationResultPassed,
+			VerifiedAt:        testClockNow + int64(i),
+			ExpiresAt:         testClockNow + 3600,
+			CreatedAt:         testClockNow,
+		})
+	}
+	// Second verification row on the first binding verifies ordering stays preserved per binding.
+	verifs = append(verifs, CapabilityVerification{
+		BindingID:         bindings[0].ID,
+		Operation:         OperationVideoGenerate,
+		Scenario:          "text_to_video",
+		ContractHash:      rev.SchemaHash,
+		ConfigFingerprint: bindings[0].ConfigFingerprint,
+		EvidenceKind:      EvidenceKindManualAttestation,
+		EvidenceRef:       "manual://batch/0000-second",
+		Result:            VerificationResultPassed,
+		VerifiedAt:        testClockNow - 10,
+		ExpiresAt:         testClockNow + 3600,
+		CreatedAt:         testClockNow,
+	})
+	require.NoError(t, db.CreateInBatches(&verifs, 200).Error)
+
+	assets := make([]Asset, 0, total)
+	for i := range total {
+		assets = append(assets, Asset{
+			PublicID:        fmt.Sprintf("ast_batch_%04d", i),
+			OrganizationID:  env.org.ID,
+			ProjectID:       env.projectA.ID,
+			OwnerUserID:     env.ownerUser,
+			Kind:            "video",
+			Source:          "generated",
+			StorageBackend:  "local",
+			StorageKey:      fmt.Sprintf("k/%04d", i),
+			MimeType:        "video/mp4",
+			SHA256:          SHA256Hex(fmt.Sprintf("asset-%04d", i)),
+			ValidationState: "valid",
+			DeliveryState:   "ready",
+			Version:         1,
+			CreatedAt:       testClockNow,
+			UpdatedAt:       testClockNow,
+		})
+	}
+	require.NoError(t, db.CreateInBatches(&assets, 200).Error)
+
+	links := make([]OperationAsset, 0, total+1)
+	for i, a := range assets {
+		links = append(links, OperationAsset{
+			OperationID: opID,
+			AssetID:     a.ID,
+			Role:        OperationAssetRoleOutput,
+			Position:    i,
+			CreatedAt:   testClockNow,
+		})
+	}
+	// Duplicate asset link at a different position verifies deduplication before chunking.
+	links = append(links, OperationAsset{
+		OperationID: opID,
+		AssetID:     assets[0].ID,
+		Role:        OperationAssetRoleOutput,
+		Position:    total,
+		CreatedAt:   testClockNow,
+	})
+	require.NoError(t, db.CreateInBatches(&links, 200).Error)
+
+	// 1. PolicyService.ListProjectModelPolicies
+	polViews, err := policySvc.ListProjectModelPolicies(ctx, env.ownerUser, env.org.ID, env.projectA.ID)
+	require.NoError(t, err)
+	require.Len(t, polViews, total)
+	assert.Equal(t, models[0].PublicID, polViews[0].ModelID)
+	assert.Equal(t, models[total-1].PublicID, polViews[total-1].ModelID)
+
+	// 2. loadRevisionBindingsAndVerifications
+	loadedBindings, verifByBinding, err := loadRevisionBindingsAndVerifications(ctx, db, rev.ID)
+	require.NoError(t, err)
+	require.Len(t, loadedBindings, total)
+	require.Len(t, verifByBinding[bindings[0].ID], 2)
+	assert.Equal(t, "manual://batch/0000-second", verifByBinding[bindings[0].ID][0].EvidenceRef)
+	assert.Equal(t, "manual://batch/0000", verifByBinding[bindings[0].ID][1].EvidenceRef)
+	assert.Len(t, verifByBinding[bindings[total-1].ID], 1)
+
+	// 3. loadExistingOutputAssetPublicIDs
+	pubIDs := loadExistingOutputAssetPublicIDs(ctx, db, opID)
+	require.Len(t, pubIDs, total)
+	assert.Contains(t, pubIDs, assets[0].PublicID)
+	assert.Contains(t, pubIDs, assets[total-1].PublicID)
+
+	for _, tbl := range []string{"maas_catalog_models", "maas_capability_verifications", "maas_assets"} {
+		lens := recordedChunkLens[tbl]
+		assert.Equal(t, []int{maxSQLInChunkSize, 5}, lens, "table %s should query in deduplicated <=%d chunks", tbl, maxSQLInChunkSize)
+	}
+}
