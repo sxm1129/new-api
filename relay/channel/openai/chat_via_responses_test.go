@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1132,6 +1133,40 @@ func TestOaiResponsesToChatCutoffAndTerminalHandling(t *testing.T) {
 				ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 				require.True(t, ok)
 				assert.True(t, ctxStatus.ResponseFailed())
+			})
+		}
+	})
+
+	t.Run("buffered handler records client gone and skip retry on canceled context", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body io.Reader
+		}{
+			{
+				name: "scanner error with canceled context",
+				body: iotest.ErrReader(context.Canceled),
+			},
+			{
+				name: "clean EOF without terminal with canceled context",
+				body: strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, recorder, resp, info := newResponsesChatTestContext(t, "", false)
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(ctx)
+				resp.Body = io.NopCloser(tc.body)
+
+				usage, apiErr := OaiResponsesToChatBufferedStreamHandler(c, info, resp)
+				require.Nil(t, usage)
+				require.NotNil(t, apiErr)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				assert.Empty(t, recorder.Body.String())
+				require.NotNil(t, info.StreamStatus)
+				assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+				assert.True(t, info.StreamStatus.ResponseFailed())
 			})
 		}
 	})

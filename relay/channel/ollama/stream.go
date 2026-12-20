@@ -250,6 +250,7 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				return writeFailureResult(err)
 			}
 			if hasPayload {
+				info.SetFirstResponseTime()
 				appendOllamaDeliveredText(&deliveredText, &chunk)
 			}
 			continue
@@ -270,6 +271,7 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if err := helper.StringData(c, string(data)); err != nil {
 				return writeFailureResult(err)
 			}
+			info.SetFirstResponseTime()
 			appendOllamaDeliveredText(&deliveredText, &chunk)
 		}
 		sawDone = true
@@ -313,15 +315,25 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		break
 	}
 	if err := scanner.Err(); err != nil && err != io.EOF {
-		logger.LogError(c, common.LogText("ollama stream scan error: %s", err.Error()))
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+		clientGone := isClientGone()
+		if clientGone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+		} else {
+			logger.LogError(c, common.LogText("ollama stream scan error: %s", err.Error()))
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+		}
 		markFailed()
 		if deliveredText.Len() > 0 || usage.TotalTokens > 0 {
 			if usage.TotalTokens == 0 {
 				usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
 			}
-			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			if !clientGone {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			}
 			return usage, nil
+		}
+		if clientGone {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
 	}

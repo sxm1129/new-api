@@ -265,6 +265,32 @@ func (r *errAfterReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+type cancelAfterFlushWriter struct {
+	*httptest.ResponseRecorder
+	needle    string
+	sawNeedle bool
+	cancel    context.CancelFunc
+}
+
+func (w *cancelAfterFlushWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.needle) {
+		w.sawNeedle = true
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *cancelAfterFlushWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func (w *cancelAfterFlushWriter) Flush() {
+	w.ResponseRecorder.Flush()
+	if w.sawNeedle && w.cancel != nil {
+		w.cancel()
+		w.cancel = nil
+	}
+}
+
 func TestOllamaStreamDisconnectBeforeDoneBillsDeliveredText(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -449,7 +475,8 @@ func TestOllamaStreamCutoffAndErrorHandling(t *testing.T) {
 		ctx, cancel := context.WithCancel(req.Context())
 		cancel()
 		c.Request = req.WithContext(ctx)
-		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}}
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
 
 		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
 			StatusCode: http.StatusOK,
@@ -461,6 +488,118 @@ func TestOllamaStreamCutoffAndErrorHandling(t *testing.T) {
 		assert.True(t, types.IsSkipRetryError(apiErr))
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		assert.False(t, info.HasSendResponse())
+	})
+
+	t.Run("scanner error with canceled context records client gone and skip retry", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		c.Request = req.WithContext(ctx)
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(&errAfterReader{err: context.Canceled}),
+		})
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		assert.False(t, info.HasSendResponse())
+	})
+
+	t.Run("scanner error with canceled context after output bills delivered text without error event", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		writer := &cancelAfterFlushWriter{ResponseRecorder: rec, needle: "hello", cancel: cancel}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = req.WithContext(ctx)
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
+		info.SetEstimatePromptTokens(9)
+		body := &errAfterReader{
+			data: []byte("{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},\"done\":false}\n"),
+			err:  context.Canceled,
+		}
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(body),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 9, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 0)
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.True(t, info.HasSendResponse())
+		assert.NotContains(t, rec.Body.String(), `"error"`)
+	})
+
+	t.Run("first response time is set only after a payload chunk flushes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			body     string
+			needle   string
+			wantSent bool
+		}{
+			{
+				name:     "empty EOF",
+				body:     "",
+				wantSent: false,
+			},
+			{
+				name:     "empty done frame",
+				body:     `{"model":"qwen","done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":0}` + "\n",
+				wantSent: false,
+			},
+			{
+				name:     "write error on first payload chunk",
+				body:     `{"message":{"role":"assistant","content":"FIRST"},"done":false}` + "\n",
+				needle:   "FIRST",
+				wantSent: false,
+			},
+			{
+				name:     "streaming content chunk",
+				body:     `{"message":{"role":"assistant","content":"hello"},"done":false}` + "\n" + `{"model":"qwen","done":true,"done_reason":"stop"}` + "\n",
+				wantSent: true,
+			},
+			{
+				name:     "single done chunk with tool call",
+				body:     `{"model":"qwen","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"ping","arguments":{}}}]},"done":true,"done_reason":"stop"}` + "\n",
+				wantSent: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				var c *gin.Context
+				if tc.needle != "" {
+					c, _ = gin.CreateTestContext(&ollamaFailOnNeedleWriter{ResponseRecorder: rec, needle: tc.needle})
+				} else {
+					c, _ = gin.CreateTestContext(rec)
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := relaycommon.GenRelayInfoOpenAI(c, nil)
+				info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
+				info.StartTime = time.Now().Add(-time.Millisecond)
+				require.False(t, info.HasSendResponse())
+
+				_, _ = ollamaStreamHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				})
+				assert.Equal(t, tc.wantSent, info.HasSendResponse())
+			})
+		}
 	})
 
 	t.Run("midstream invalid json and scanner error mark failed", func(t *testing.T) {

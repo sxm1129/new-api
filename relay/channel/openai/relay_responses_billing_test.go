@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -197,6 +198,9 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			if tc.failWrite > 0 || tc.failFlush || tc.cancelBeforeFlush {
 				require.NotNil(t, apiErr)
 				assert.Nil(t, usage)
+				if tc.cancelBeforeFlush {
+					assert.True(t, types.IsSkipRetryError(apiErr))
+				}
 			} else {
 				require.Nil(t, apiErr)
 				require.NotNil(t, usage)
@@ -776,5 +780,21 @@ func TestOaiResponsesStreamHandlerPingIsNotAReceivedBody(t *testing.T) {
 		got := recorder.Body.String()
 		assert.Contains(t, got, "hello")
 		assert.NotContains(t, got, "[DONE]")
+	})
+
+	t.Run("client cancel before any event returns skip retry", func(t *testing.T) {
+		c, _, resp, info := newResponsesStream(t, "")
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		cancel()
+		c.Request = c.Request.WithContext(ctx)
+		resp.Body = io.NopCloser(iotest.ErrReader(context.Canceled))
+
+		usage, err := OaiResponsesStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, err)
+		assert.True(t, types.IsSkipRetryError(err))
+		assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
 	})
 }

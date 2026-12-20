@@ -143,6 +143,12 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	if finalResponse == nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			reqErr := c.Request.Context().Err()
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, reqErr)
+			markFailed()
+			return nil, types.NewOpenAIError(reqErr, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 		}
@@ -361,12 +367,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return usage, nil
 	}
 	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		clientGone := c != nil && c.Request != nil && c.Request.Context().Err() != nil
 		markFailed()
 		usage := deliveredUsage()
 		if usage == nil {
+			if clientGone {
+				return nil, types.NewOpenAIError(c.Request.Context().Err(), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
 			return nil, helper.UpstreamStreamCutOffError()
 		}
-		helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+		if !clientGone {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
+		}
 		return usage, nil
 	}
 

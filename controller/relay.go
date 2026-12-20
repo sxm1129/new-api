@@ -63,7 +63,7 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
+	if strings.Contains(strings.ToLower(c.Request.URL.Path), "embed") {
 		err = relay.GeminiEmbeddingHandler(c, info)
 	} else {
 		err = relay.GeminiHelper(c, info)
@@ -368,8 +368,18 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	alreadyFailed := status.ResponseFailed()
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
 	upstreamURLs := common.UpstreamAddresses(c)
-	if format == types.RelayFormatClaude {
+	switch format {
+	case types.RelayFormatClaude:
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	case types.RelayFormatOpenAIResponses:
+		payload, err := common.Marshal(gin.H{"type": "error", "error": apiError.ToOpenAIError(upstreamURLs...)})
+		if err != nil {
+			return
+		}
+		c.Render(-1, common.CustomEvent{Data: "event: error\n"})
+		c.Render(-1, common.CustomEvent{Data: "data: " + string(payload)})
+		_ = helper.FlushWriter(c)
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})

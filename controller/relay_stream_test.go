@@ -280,7 +280,7 @@ func TestRelayKeepAliveHonorsStreamSettings(t *testing.T) {
 }
 
 func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
-	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAI} {
+	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses} {
 		t.Run(string(format), func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
@@ -290,19 +290,40 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://provider.example")
 			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, "https://provider.example")
 			apiError := types.NewErrorWithStatusCode(errors.New("upstream rejected input at https://provider.example/v1/messages"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+			if format == types.RelayFormatOpenAIResponses {
+				c.Set(common.RequestIdKey, "req-responses-1")
+				apiError.SetMessage(common.MessageWithRequestId(apiError.Error(), "req-responses-1"))
+			}
 			writeRelayStreamError(c, format, apiError)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
-			require.Contains(t, recorder.Body.String(), "upstream rejected input")
-			require.NotContains(t, recorder.Body.String(), "provider.example")
+			body := recorder.Body.String()
+			require.Contains(t, body, "upstream rejected input")
+			require.NotContains(t, body, "provider.example")
 			status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			require.True(t, ok)
 			require.True(t, status.ResponseFailed(), "stream errors must not consume the successful-request rate limit")
 			require.Equal(t, http.StatusBadRequest, status.OutcomeSnapshot().ErrorStatus)
-			if format == types.RelayFormatClaude {
-				require.Contains(t, recorder.Body.String(), "event: error\n")
-			} else {
-				require.Contains(t, recorder.Body.String(), "data: [DONE]")
+			switch format {
+			case types.RelayFormatClaude:
+				require.Contains(t, body, "event: error\n")
+			case types.RelayFormatOpenAIResponses:
+				require.Contains(t, body, "event: error\n")
+				require.NotContains(t, body, "data: [DONE]")
+				require.Equal(t, 1, strings.Count(body, "request id: req-responses-1"))
+				_, dataLine, found := strings.Cut(body, "event: error\ndata: ")
+				require.True(t, found)
+				payloadText, _, _ := strings.Cut(dataLine, "\n\n")
+				var payload struct {
+					Type  string            `json:"type"`
+					Error types.OpenAIError `json:"error"`
+				}
+				require.NoError(t, common.Unmarshal([]byte(payloadText), &payload))
+				assert.Equal(t, "error", payload.Type)
+				assert.Contains(t, payload.Error.Message, "upstream rejected input")
+				assert.NotContains(t, payload.Error.Message, "provider.example")
+			default:
+				require.Contains(t, body, "data: [DONE]")
 			}
 		})
 	}
