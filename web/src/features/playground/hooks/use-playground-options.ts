@@ -134,6 +134,11 @@ export function usePlaygroundOptions({
     if (!modelsData) return
 
     setModels(modelsData)
+  }, [modelsData, setModels])
+
+  useEffect(() => {
+    if (!modelsData || capabilitiesData === undefined) return
+
     const fallback = getModelFallback(
       modelsData,
       currentModel,
@@ -148,7 +153,7 @@ export function usePlaygroundOptions({
     if (shouldClearModelForGroup(modelsData, currentModel)) {
       updateConfig('model', '')
     }
-  }, [modelsData, capabilitiesData, currentModel, setModels, updateConfig])
+  }, [modelsData, capabilitiesData, currentModel, updateConfig])
 
   useEffect(() => {
     if (!groupsData) return

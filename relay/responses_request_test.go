@@ -25,6 +25,8 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -943,6 +945,10 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 	prevRegistry := jsplugin.DefaultRegistry
 	prevDB := model.DB
 	prevCache := common.MemoryCacheEnabled
+	prevCountToken := constant.CountToken
+	prevGroupRatios := ratio_setting.GroupRatio2JSONString()
+	quotaSetting := operation_setting.GetQuotaSetting()
+	prevFreePreConsume := quotaSetting.EnableFreeModelPreConsume
 	db, err := gorm.Open(sqlite.Open("file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
@@ -951,14 +957,25 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 		Name: "hailuo", Group: "video", Models: "MiniMax-Hailuo-2.3",
 	}).Error)
 	require.NoError(t, db.Create(&model.Ability{Group: "video", Model: "MiniMax-Hailuo-2.3", ChannelId: 1, Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 2, Type: constant.ChannelTypeOpenAI, Key: "sk-chat", Status: common.ChannelStatusEnabled,
+		Name: "chat", Group: "default", Models: "MiniMax-Hailuo-2.3",
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "default", Model: "MiniMax-Hailuo-2.3", ChannelId: 2, Enabled: true}).Error)
 
 	jsplugin.DefaultRegistry = registry
 	model.DB = db
 	common.MemoryCacheEnabled = false
+	constant.CountToken = false
+	quotaSetting.EnableFreeModelPreConsume = false
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"video":0,"default":0}`))
 	t.Cleanup(func() {
 		jsplugin.DefaultRegistry = prevRegistry
 		model.DB = prevDB
 		common.MemoryCacheEnabled = prevCache
+		constant.CountToken = prevCountToken
+		quotaSetting.EnableFreeModelPreConsume = prevFreePreConsume
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(prevGroupRatios))
 		if sqlDB, closeErr := db.DB(); closeErr == nil {
 			_ = sqlDB.Close()
 		}
@@ -967,8 +984,6 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 	newCtx := func() *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		// Short-circuit downstream billing estimation once the capability guard passes.
-		c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
 		return c
 	}
 
@@ -979,7 +994,72 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 		OriginModelName: "MiniMax-Hailuo-2.3",
 		RelayMode:       relayconstant.RelayModeResponses,
 	}
+	respInfo.UserSetting.AcceptUnsetRatioModel = true
 	assert.Nil(t, PrepareRequestBilling(respCtx, respInfo))
+
+	// MaaS-admitted chat already passed capability validation and must bypass the group video-only guard.
+	maasCtx := newCtx()
+	maasCtx.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
+	maasCtx.Set("maas_estimated_prompt_tokens", int64(42))
+	maasInfo := &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	}
+	assert.Nil(t, PrepareRequestBilling(maasCtx, maasInfo))
+	assert.Equal(t, 42, maasInfo.GetEstimatePromptTokens())
+
+	// Pinned chat channel bypasses a video-only UsingGroup guard.
+	pinnedChatCtx := newCtx()
+	service.GetChannelConstraints(pinnedChatCtx).AddPin(taskdto.ChannelPin{
+		ChannelId: 2,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	pinnedChatInfo := &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	}
+	pinnedChatInfo.UserSetting.AcceptUnsetRatioModel = true
+	assert.Nil(t, PrepareRequestBilling(pinnedChatCtx, pinnedChatInfo))
+
+	// Pinned video-only channel still rejects chat with HTTP 400 and SkipRetry.
+	pinnedVideoCtx := newCtx()
+	service.GetChannelConstraints(pinnedVideoCtx).AddPin(taskdto.ChannelPin{
+		ChannelId: 1,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	pinnedVideoErr := PrepareRequestBilling(pinnedVideoCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "default",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	})
+	require.NotNil(t, pinnedVideoErr)
+	assert.Equal(t, http.StatusBadRequest, pinnedVideoErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeInvalidRequest, pinnedVideoErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(pinnedVideoErr))
+
+	// Pinned channel lookup failure returns sanitized database error.
+	pinnedMissingCtx := newCtx()
+	service.GetChannelConstraints(pinnedMissingCtx).AddPin(taskdto.ChannelPin{
+		ChannelId: 999,
+		Source:    taskdto.PinSourceToken,
+		Rank:      taskdto.PinRankToken,
+		RetryMode: taskdto.PinRetrySingleAttempt,
+	})
+	pinnedMissingErr := PrepareRequestBilling(pinnedMissingCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "default",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayMode:       relayconstant.RelayModeChatCompletions,
+	})
+	require.NotNil(t, pinnedMissingErr)
+	assert.Equal(t, types.ErrorCodeQueryDataError, pinnedMissingErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(pinnedMissingErr))
+	assert.Equal(t, i18n.T(pinnedMissingCtx, i18n.MsgDatabaseError), pinnedMissingErr.Error())
 
 	// Chat mode rejects video-only model with HTTP 400 and SkipRetry.
 	chatCtx := newCtx()

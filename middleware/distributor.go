@@ -105,6 +105,20 @@ func Distribute() func(c *gin.Context) {
 		}
 		if (pinned || shouldSelectChannel) && !deferOriginChannelCheck {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+			if !pinned && shouldSelectChannel && !service.HasMaaSAdmittedOperation(c) {
+				if mode := relayconstant.Path2RelayMode(c.Request.URL.Path); mode == relayconstant.RelayModeChatCompletions || mode == relayconstant.RelayModeCompletions {
+					available, capabilityErr := service.ChatOperationAvailableForRequest(c, usingGroup, common.GetContextKeyString(c, constant.ContextKeyUserGroup), modelRequest.Model)
+					if capabilityErr != nil {
+						logger.LogError(c, common.LogText("failed to check chat operation availability for group %s model %s: %s", usingGroup, modelRequest.Model, capabilityErr.Error()))
+						abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgDatabaseError), types.ErrorCodeQueryDataError)
+						return
+					}
+					if !available {
+						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgRelayVideoModelChatUnsupported, map[string]any{"Model": modelRequest.Model}), types.ErrorCodeInvalidRequest)
+						return
+					}
+				}
+			}
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {

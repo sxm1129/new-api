@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -24,17 +25,6 @@ import (
 // provide the current request body through BodyStorage or BillingRequestInput;
 // channel retries retain the resulting billing session and pricing snapshot.
 func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	if info != nil && info.UsingGroup != "" && info.OriginModelName != "" &&
-		(info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions) {
-		available, capabilityErr := service.ChatOperationAvailableForRequest(c, info.UsingGroup, info.UserGroup, info.OriginModelName)
-		if capabilityErr != nil {
-			logger.LogError(c, common.LogText("failed to check chat operation availability for group %s model %s: %s", info.UsingGroup, info.OriginModelName, capabilityErr.Error()))
-			return types.NewError(errors.New(i18n.T(c, i18n.MsgDatabaseError)), types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
-		}
-		if !available {
-			return types.NewError(errors.New(i18n.T(c, i18n.MsgRelayVideoModelChatUnsupported, map[string]any{"Model": info.OriginModelName})), types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
-		}
-	}
 	if service.HasMaaSAdmittedOperation(c) {
 		if c != nil {
 			if est := c.GetInt64("maas_estimated_prompt_tokens"); est > 0 {
@@ -45,6 +35,28 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 			}
 		}
 		return nil
+	}
+	if info != nil && info.OriginModelName != "" &&
+		(info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions) {
+		if pin, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned {
+			ch, err := model.ChannelForRelay(pin.ChannelId)
+			if err != nil {
+				logger.LogError(c, common.LogText("failed to load pinned channel %d for chat capability check: %s", pin.ChannelId, err.Error()))
+				return types.NewError(errors.New(i18n.T(c, i18n.MsgDatabaseError)), types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+			}
+			if !service.ChannelSupportsChatForModel(ch, info.OriginModelName) {
+				return types.NewError(errors.New(i18n.T(c, i18n.MsgRelayVideoModelChatUnsupported, map[string]any{"Model": info.OriginModelName})), types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+			}
+		} else if info.UsingGroup != "" {
+			available, capabilityErr := service.ChatOperationAvailableForRequest(c, info.UsingGroup, info.UserGroup, info.OriginModelName)
+			if capabilityErr != nil {
+				logger.LogError(c, common.LogText("failed to check chat operation availability for group %s model %s: %s", info.UsingGroup, info.OriginModelName, capabilityErr.Error()))
+				return types.NewError(errors.New(i18n.T(c, i18n.MsgDatabaseError)), types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+			}
+			if !available {
+				return types.NewError(errors.New(i18n.T(c, i18n.MsgRelayVideoModelChatUnsupported, map[string]any{"Model": info.OriginModelName})), types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+			}
+		}
 	}
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
 	if info.Request != nil && constant.CountToken {

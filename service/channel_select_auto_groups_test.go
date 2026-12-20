@@ -2,14 +2,18 @@ package service
 
 import (
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -126,4 +130,188 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, 2102, second.Id)
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
+}
+
+func TestSelectChannelMixedGroupExcludesVideoOnlyChannelAndAffinity(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	registry := jsplugin.NewRegistry()
+	_, err := registry.Register(`export const meta = {
+		apiVersion: 1, key: "mixed-select-video", name: "Mixed Select Video", version: "1.0.0", author: { name: "Test" },
+		channelTypes: [35], models: ["MiniMax-Hailuo-2.3"], fetchMode: "per_task",
+		protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { method: "POST", path: "/submit", body: {} }; }
+	export function parseSubmitResponse() { return { taskId: "t1", taskData: {} }; }
+	export function buildQueryRequest() { return { method: "GET", path: "/query" }; }
+	export function parseTaskResult() { return { status: "IN_PROGRESS", taskData: {} }; }
+	export function listArtifacts() { return []; }
+	export function buildContentRequest() { return { method: "GET", path: "/content" }; }
+	export const protocols = {
+		openai_video: {
+			decodeRequest() { return { model: "MiniMax-Hailuo-2.3", prompt: "p" }; },
+			render() { return { id: "t1", status: "in_progress" }; },
+		},
+	};`, jsplugin.Options{})
+	require.NoError(t, err)
+
+	prevRegistry := jsplugin.DefaultRegistry
+	smartSetting := operation_setting.GetSmartRoutingSetting()
+	prevExcludeFailed := smartSetting.ExcludeFailedChannels
+	affinitySetting := operation_setting.GetChannelAffinitySetting()
+	prevAffinity := *affinitySetting
+	jsplugin.DefaultRegistry = registry
+	smartSetting.ExcludeFailedChannels = true
+	t.Cleanup(func() {
+		jsplugin.DefaultRegistry = prevRegistry
+		smartSetting.ExcludeFailedChannels = prevExcludeFailed
+		*affinitySetting = prevAffinity
+	})
+
+	const modelName = "MiniMax-Hailuo-2.3"
+	videoPrio := int64(10)
+	chatPrio := int64(0)
+	weight := uint(100)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 2201, Type: constant.ChannelTypeMiniMax, Key: "video-key", Status: common.ChannelStatusEnabled,
+		Name: "mixed-video", Weight: &weight, Models: modelName, Group: "default", Priority: &videoPrio,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: modelName, ChannelId: 2201, Enabled: true, Priority: &videoPrio, Weight: weight,
+	}).Error)
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 2202, Type: constant.ChannelTypeOpenAI, Key: "chat-key", Status: common.ChannelStatusEnabled,
+		Name: "mixed-chat", Weight: &weight, Models: modelName, Group: "default", Priority: &chatPrio,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: modelName, ChannelId: 2202, Enabled: true, Priority: &chatPrio, Weight: weight,
+	}).Error)
+	createChannelSelectAutoGroupsChannel(t, db, 2203, "vip", modelName)
+
+	rule := operation_setting.ChannelAffinityRule{
+		Name:             "mixed-video-affinity",
+		ModelRegex:       []string{"^MiniMax-Hailuo-2\\.3$"},
+		PathRegex:        []string{"/chat/completions"},
+		KeySources:       []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Affinity-Key"}},
+		IncludeRuleName:  true,
+		IncludeModelName: true,
+	}
+	affinitySetting.Enabled = true
+	affinitySetting.Rules = append([]operation_setting.ChannelAffinityRule{rule}, prevAffinity.Rules...)
+
+	for _, cacheEnabled := range []bool{false, true} {
+		mode := "db"
+		if cacheEnabled {
+			mode = "cache"
+			common.MemoryCacheEnabled = true
+			require.NoError(t, model.ReloadChannelCache())
+		} else {
+			common.MemoryCacheEnabled = false
+		}
+
+		t.Run(mode, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			for _, path := range []string{"/v1/chat/completions", "/pg/chat/completions"} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, path, nil)
+				retry := 0
+				ch, group, selectErr := SelectChannelForRequest(ctx, modelName, &RetryParam{
+					Ctx: ctx, TokenGroup: "default", ModelName: modelName, RequestPath: path, Retry: &retry,
+				})
+				require.Nil(t, selectErr, path)
+				require.NotNil(t, ch, path)
+				assert.Equal(t, 2202, ch.Id, path)
+				assert.Equal(t, "default", group, path)
+			}
+
+			// When the sole chat channel in a non-auto mixed group was already tried,
+			// retry must never fall back to the video-only channel.
+			retryCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			retryCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			retryCtx.Set("use_channel", []string{"2202"})
+			retryNum := 1
+			retryCh, retryGroup, retryErr := SelectChannelForRequest(retryCtx, modelName, &RetryParam{
+				Ctx: retryCtx, TokenGroup: "default", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &retryNum,
+			})
+			require.Nil(t, retryErr)
+			require.NotNil(t, retryCh)
+			assert.Equal(t, 2202, retryCh.Id)
+			assert.Equal(t, "default", retryGroup)
+
+			// Auto group selects chat channel from mixed first group, and advances
+			// to the next group rather than picking video-only once chat failed.
+			autoCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			autoCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			common.SetContextKey(autoCtx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(autoCtx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+			autoRetry := 0
+			autoCh, autoGroup, autoErr := SelectChannelForRequest(autoCtx, modelName, &RetryParam{
+				Ctx: autoCtx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &autoRetry,
+			})
+			require.Nil(t, autoErr)
+			require.NotNil(t, autoCh)
+			assert.Equal(t, 2202, autoCh.Id)
+			assert.Equal(t, "default", autoGroup)
+
+			autoRetryCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			autoRetryCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			autoRetryCtx.Set("use_channel", []string{"2202"})
+			common.SetContextKey(autoRetryCtx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(autoRetryCtx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+			autoRetryNum := 1
+			autoRetryCh, autoRetryGroup, autoRetryErr := SelectChannelForRequest(autoRetryCtx, modelName, &RetryParam{
+				Ctx: autoRetryCtx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &autoRetryNum,
+			})
+			require.Nil(t, autoRetryErr)
+			require.NotNil(t, autoRetryCh)
+			assert.Equal(t, 2203, autoRetryCh.Id)
+			assert.Equal(t, "vip", autoRetryGroup)
+
+			// Sticky affinity pointing to the video-only channel must be ignored
+			// for both non-auto and auto chat requests.
+			for _, tokenGroup := range []string{"default", "auto"} {
+				affinityValue := fmt.Sprintf("mixed-%s-%s-%d", mode, tokenGroup, time.Now().UnixNano())
+				cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, tokenGroup, affinityValue)
+				affinityCache := getChannelAffinityCache()
+				require.NoError(t, affinityCache.SetWithTTL(cacheKeySuffix, 2201, time.Minute))
+				t.Cleanup(func() {
+					_, _ = affinityCache.DeleteMany([]string{cacheKeySuffix})
+				})
+
+				affCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				affCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				affCtx.Request.Header.Set("X-Affinity-Key", affinityValue)
+				common.SetContextKey(affCtx, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(affCtx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+				affRetry := 0
+				affCh, affGroup, affErr := SelectChannelForRequest(affCtx, modelName, &RetryParam{
+					Ctx: affCtx, TokenGroup: tokenGroup, ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &affRetry,
+				})
+				require.Nil(t, affErr, tokenGroup)
+				require.NotNil(t, affCh, tokenGroup)
+				assert.Equal(t, 2202, affCh.Id, tokenGroup)
+				assert.Equal(t, "default", affGroup, tokenGroup)
+			}
+
+			// Single mixed auto group retry when chat channel already failed:
+			// must preserve Retry (avoid 0->1->0 loop) and still fall back to chat
+			// even when wrap-around selects the higher-priority video-only channel
+			// (e.g. affinity retry offset resets priorityRetry to 0).
+			singleAutoCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			singleAutoCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			singleAutoCtx.Set("use_channel", []string{"2202"})
+			singleAutoCtx.Set(ginKeyChannelAffinityRetryOffset, 1)
+			common.SetContextKey(singleAutoCtx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(singleAutoCtx, constant.ContextKeyTokenAutoGroups, []string{"default"})
+			singleRetryNum := 1
+			singleRetryParam := &RetryParam{
+				Ctx: singleAutoCtx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &singleRetryNum,
+			}
+			singleCh, singleGroup, singleErr := SelectChannelForRequest(singleAutoCtx, modelName, singleRetryParam)
+			require.Nil(t, singleErr)
+			require.NotNil(t, singleCh)
+			assert.Equal(t, 2202, singleCh.Id)
+			assert.Equal(t, "default", singleGroup)
+			assert.Equal(t, 1, singleRetryParam.GetRetry(), "fallback into mixed auto group must preserve retry count")
+		})
+	}
 }

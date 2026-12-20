@@ -258,6 +258,42 @@ func TestTaskPluginChannelResponsesWebSocket(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestProviderChannelServesPlaygroundPath(t *testing.T) {
+	for key, relay := range map[string]string{
+		"pg-chat":  `[{incoming_path: "/v1/chat/completions", upstream_path: "/chat", models: ["m1"]}]`,
+		"pg-image": `[{incoming_path: "/v1/images/generations", upstream_path: "/images", models: ["img1"]}]`,
+	} {
+		source := `export const meta = {apiVersion: 1, key: "` + key + `", name: "PG", version: "1.0.0", author: {name: "Test"}, relay: ` + relay + `};`
+		_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(key) })
+	}
+	chatCh := &Channel{Id: 1, Type: constant.ChannelTypeTaskPlugin}
+	chatCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "pg-chat"})
+	imageCh := &Channel{Id: 2, Type: constant.ChannelTypeTaskPlugin}
+	imageCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "pg-image"})
+
+	assert.True(t, providerChannelServes(chatCh, "/pg/chat/completions", "m1"))
+	assert.True(t, providerChannelServes(chatCh, "/v1/chat/completions", "m1"))
+	assert.False(t, providerChannelServes(chatCh, "/pg/chat/completions", "m2"))
+	assert.False(t, providerChannelServes(imageCh, "/pg/chat/completions", "img1"))
+
+	ok, kind := ChannelSatisfiesFilters(chatCh, "m1", []dto.ChannelFilter{{
+		Kind:        dto.FilterTaskPluginIdentity,
+		RequestPath: "/pg/chat/completions",
+	}})
+	assert.True(t, ok)
+	assert.Equal(t, dto.ChannelFilterKind(""), kind)
+
+	ok, kind = ChannelSatisfiesFilters(imageCh, "img1", []dto.ChannelFilter{{
+		Kind:           dto.FilterTaskPluginEndpoint,
+		RequestPath:    "/pg/chat/completions",
+		TaskPluginKeys: []string{"other"},
+	}})
+	assert.False(t, ok)
+	assert.Equal(t, dto.FilterTaskPluginEndpoint, kind)
+}
+
 func TestChannelConstraintMalformedSettingsReadOnlyConcurrent(t *testing.T) {
 	previousDB := DB
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

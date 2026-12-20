@@ -65,6 +65,10 @@ func GroupModelCapabilities(group string) ([]GroupModelCapability, error) {
 }
 
 func routeOperations(generation *jsplugin.RoutingGeneration, route model.GroupModelRoute) []string {
+	effectiveModel := route.Model
+	if route.ModelMapping != nil && *route.ModelMapping != "" {
+		effectiveModel = model.FollowChannelModelMapping(*route.ModelMapping, route.Model)
+	}
 	switch route.ChannelType {
 	case constant.ChannelTypeTaskPlugin:
 		if generation == nil || route.Setting == nil || *route.Setting == "" {
@@ -79,10 +83,10 @@ func routeOperations(generation *jsplugin.RoutingGeneration, route model.GroupMo
 			return nil
 		}
 		var operations []string
-		if pluginClaimsVideo(plugin, route.Model) {
+		if pluginClaimsVideo(plugin, effectiveModel) {
 			operations = append(operations, VideoOperationOpenAIVideo)
 		}
-		if pluginRelaysModel(plugin, route.Model) {
+		if pluginRelaysModel(plugin, effectiveModel) {
 			operations = append(operations, VideoOperationChat)
 		}
 		return operations
@@ -97,24 +101,24 @@ func routeOperations(generation *jsplugin.RoutingGeneration, route model.GroupMo
 		var matched []*jsplugin.LoadedPlugin
 		for _, key := range setting.TaskPluginBindings() {
 			plugin, ok := generation.Get(key)
-			if !ok || plugin == nil || !plugin.Meta.SupportsUpstream(jsplugin.UpstreamKindNewAPI) || !pluginDeclaresModel(plugin, route.Model) {
+			if !ok || plugin == nil || !plugin.Meta.SupportsUpstream(jsplugin.UpstreamKindNewAPI) || !pluginDeclaresModel(plugin, effectiveModel) {
 				continue
 			}
 			matched = append(matched, plugin)
 		}
-		return projectChannelPluginOperations(matched, route.Model)
+		return projectChannelPluginOperations(matched, effectiveModel)
 	default:
 		if generation == nil {
 			return []string{VideoOperationChat}
 		}
 		var matched []*jsplugin.LoadedPlugin
 		for _, plugin := range generation.PluginsByChannelType(route.ChannelType) {
-			if plugin == nil || !plugin.Meta.HasTaskPart() || !pluginDeclaresModel(plugin, route.Model) {
+			if plugin == nil || !plugin.Meta.HasTaskPart() || !pluginDeclaresModel(plugin, effectiveModel) {
 				continue
 			}
 			matched = append(matched, plugin)
 		}
-		return projectChannelPluginOperations(matched, route.Model)
+		return projectChannelPluginOperations(matched, effectiveModel)
 	}
 }
 
@@ -186,10 +190,17 @@ func pluginClaimsVideo(plugin *jsplugin.LoadedPlugin, modelName string) bool {
 }
 
 func pluginRelaysModel(plugin *jsplugin.LoadedPlugin, modelName string) bool {
-	if plugin == nil {
+	if plugin == nil || !plugin.Meta.HasProviderPart() {
 		return false
 	}
-	if plugin.Meta.RelaysModel(modelName) {
+	relaysChat := func(name string) bool {
+		if _, ok := plugin.Meta.RelayRoute("/v1/chat/completions", name); ok {
+			return true
+		}
+		_, ok := plugin.Meta.RelayRoute("/v1/completions", name)
+		return ok
+	}
+	if relaysChat(modelName) {
 		return true
 	}
 	folded := jsplugin.ASCIIFold(modelName)
@@ -200,7 +211,7 @@ func pluginRelaysModel(plugin *jsplugin.LoadedPlugin, modelName string) bool {
 	}
 	for _, declared := range plugin.Meta.Models {
 		foldedDeclared := jsplugin.ASCIIFold(declared)
-		if (foldedDeclared == folded || (foldedNormalized != "" && foldedDeclared == foldedNormalized)) && plugin.Meta.RelaysModel(declared) {
+		if (foldedDeclared == folded || (foldedNormalized != "" && foldedDeclared == foldedNormalized)) && relaysChat(declared) {
 			return true
 		}
 	}
@@ -211,12 +222,50 @@ func generationHasVideoClaimForModel(generation *jsplugin.RoutingGeneration, mod
 	if generation == nil || modelName == "" {
 		return false
 	}
+	targetModel := ""
+	if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok && target.Declared != "" {
+		targetModel = target.Declared
+	} else if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		if target, ok := model.ResolveTaskModelAlias(generation, normalized); ok && target.Declared != "" {
+			targetModel = target.Declared
+		}
+	}
 	for _, plugin := range generation.Plugins() {
-		if pluginClaimsVideo(plugin, modelName) {
+		if pluginClaimsVideo(plugin, modelName) || (targetModel != "" && pluginClaimsVideo(plugin, targetModel)) {
 			return true
 		}
 	}
 	return false
+}
+
+// ChannelSupportsChatForModel reports whether ch can execute ordinary chat for modelName.
+func ChannelSupportsChatForModel(ch *model.Channel, modelName string) bool {
+	if ch == nil || modelName == "" {
+		return false
+	}
+	generation := jsplugin.DefaultRegistry.Generation()
+	route := model.GroupModelRoute{
+		Model:        modelName,
+		ChannelType:  ch.Type,
+		ChannelID:    ch.Id,
+		Setting:      ch.Setting,
+		ModelMapping: ch.ModelMapping,
+	}
+	return slices.Contains(routeOperations(generation, route), VideoOperationChat)
+}
+
+func videoOnlyChannelIDs(generation *jsplugin.RoutingGeneration, routes []model.GroupModelRoute) map[int]bool {
+	var excluded map[int]bool
+	for _, route := range routes {
+		ops := routeOperations(generation, route)
+		if len(ops) > 0 && !slices.Contains(ops, VideoOperationChat) {
+			if excluded == nil {
+				excluded = make(map[int]bool)
+			}
+			excluded[route.ChannelID] = true
+		}
+	}
+	return excluded
 }
 
 // ChatOperationAvailable reports whether ordinary chat may proceed in group.

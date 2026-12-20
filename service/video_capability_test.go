@@ -418,3 +418,185 @@ func insertCapabilityRoute(t *testing.T, database *gorm.DB, channelID, channelTy
 		Enabled:   true,
 	}).Error)
 }
+
+func TestVideoCapabilityAliasesAndNonChatPlugins(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	specs := []string{
+		`export const meta = {
+			apiVersion: 1, key: "hailuo-alias-cap", name: "Hailuo Alias", version: "1.0.0", author: { name: "Test" },
+			channelTypes: [35], models: ["MiniMax-Hailuo-2.3"], fetchMode: "per_task",
+			upstreams: ["vendor", "new_api"],
+			protocols: ["openai_video"],
+		};` + capabilityTaskHooks,
+		`export const meta = {
+			apiVersion: 1, key: "vendor-video-alias-cap", name: "Vendor Video Alias", version: "1.0.0", author: { name: "Test" },
+			models: ["vendor-video-target"], fetchMode: "per_task",
+			protocols: ["openai_video"],
+		};` + capabilityTaskHooks,
+		// Image/TTS-only provider plugin (must NOT be classified as chat).
+		`export const meta = {
+			apiVersion: 1, key: "nonchat-relay-cap", name: "Non-Chat Relay", version: "1.0.0", author: { name: "Test" },
+			models: ["provider-image", "provider-tts"],
+			relay: [
+				{ incoming_path: "/v1/images/generations", upstream_path: "/images", models: ["provider-image"] },
+				{ incoming_path: "/v1/audio/speech", upstream_path: "/speech", models: ["provider-tts"] }
+			],
+		};`,
+		// Video task plugin that also relays only image generation (still video-only for chat).
+		`export const meta = {
+			apiVersion: 1, key: "video-plus-image-cap", name: "Video Plus Image", version: "1.0.0", author: { name: "Test" },
+			models: ["video-with-image"], fetchMode: "per_task",
+			protocols: ["openai_video"],
+			relay: [{ incoming_path: "/v1/images/generations", upstream_path: "/images", models: ["video-with-image"] }],
+		};` + capabilityTaskHooks,
+		// Legacy /v1/completions-only provider plugin (still counts as chat).
+		`export const meta = {
+			apiVersion: 1, key: "comp-only-cap", name: "Completions Only", version: "1.0.0", author: { name: "Test" },
+			models: ["provider-comp"],
+			relay: [{ incoming_path: "/v1/completions", upstream_path: "/completions" }],
+		};`,
+	}
+	for _, src := range specs {
+		_, err := registry.Register(src, jsplugin.Options{})
+		require.NoError(t, err)
+	}
+
+	prevRegistry := jsplugin.DefaultRegistry
+	prevDB := model.DB
+	prevCache := common.MemoryCacheEnabled
+	database := openCapabilityDB(t)
+	jsplugin.DefaultRegistry = registry
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	t.Cleanup(func() {
+		jsplugin.DefaultRegistry = prevRegistry
+		model.DB = prevDB
+		common.MemoryCacheEnabled = prevCache
+		if prevCache && prevDB != nil &&
+			prevDB.Migrator().HasTable(&model.Channel{}) && prevDB.Migrator().HasTable(&model.Ability{}) {
+			model.InitChannelCache()
+		}
+		if sqlDB, err := database.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	insertMappedRoute := func(channelID, channelType int, group, modelName, settingJSON, mappingJSON string) *model.Channel {
+		t.Helper()
+		var settingPtr, mappingPtr *string
+		if settingJSON != "" {
+			s := settingJSON
+			settingPtr = &s
+		}
+		if mappingJSON != "" {
+			m := mappingJSON
+			mappingPtr = &m
+		}
+		ch := &model.Channel{
+			Id:           channelID,
+			Type:         channelType,
+			Key:          "test-key",
+			Status:       common.ChannelStatusEnabled,
+			Name:         modelName,
+			Group:        group,
+			Models:       modelName,
+			Setting:      settingPtr,
+			ModelMapping: mappingPtr,
+		}
+		require.NoError(t, database.Create(ch).Error)
+		require.NoError(t, database.Create(&model.Ability{
+			Group:     group,
+			Model:     modelName,
+			ChannelId: channelID,
+			Enabled:   true,
+		}).Error)
+		return ch
+	}
+
+	// Alias-only routes across native vendor, type-61, type-60, and chained mapping.
+	chNativeAlias := insertMappedRoute(101, constant.ChannelTypeMiniMax, "alias", "hailuo-fast", "", `{"hailuo-fast":"MiniMax-Hailuo-2.3"}`)
+	chPluginAlias := insertMappedRoute(102, constant.ChannelTypeTaskPlugin, "alias", "plugin-video-alias", `{"task_plugin_key":"vendor-video-alias-cap"}`, `{"plugin-video-alias":"hop-1","hop-1":"vendor-video-target"}`)
+	chNewAPIAlias := insertMappedRoute(103, constant.ChannelTypeNewAPI, "alias", "newapi-hailuo-alias", `{"task_extend_plugin_keys":["hailuo-alias-cap"]}`, `{"newapi-hailuo-alias":"MiniMax-Hailuo-2.3"}`)
+	// Mixed alias: channel A maps alias -> video, channel B maps alias -> chat.
+	chMixedVideo := insertMappedRoute(104, constant.ChannelTypeMiniMax, "mixed-alias", "shared-alias", "", `{"shared-alias":"MiniMax-Hailuo-2.3"}`)
+	chMixedChat := insertMappedRoute(105, constant.ChannelTypeOpenAI, "mixed-alias", "shared-alias", "", `{"shared-alias":"gpt-4o"}`)
+	// Cyclic mapping fails safe back to the route model name (non-video).
+	chCycle := insertMappedRoute(106, constant.ChannelTypeMiniMax, "alias", "cycle-alias", "", `{"cycle-alias":"cycle-b","cycle-b":"cycle-alias"}`)
+
+	// Non-chat relay plugin routes.
+	chImageOnly := insertMappedRoute(110, constant.ChannelTypeTaskPlugin, "relay", "provider-image", `{"task_plugin_key":"nonchat-relay-cap"}`, "")
+	chTTSOnly := insertMappedRoute(111, constant.ChannelTypeTaskPlugin, "relay", "provider-tts", `{"task_plugin_key":"nonchat-relay-cap"}`, "")
+	chVideoPlusImage := insertMappedRoute(112, constant.ChannelTypeTaskPlugin, "relay", "video-with-image", `{"task_plugin_key":"video-plus-image-cap"}`, "")
+	chCompOnly := insertMappedRoute(113, constant.ChannelTypeTaskPlugin, "relay", "provider-comp", `{"task_plugin_key":"comp-only-cap"}`, "")
+
+	// Refresh task alias view for DB mode as well as cache mode.
+	require.NoError(t, model.ReloadChannelCache())
+
+	verify := func(t *testing.T, mode string) {
+		t.Helper()
+		aliasCaps, err := GroupModelCapabilities("alias")
+		require.NoError(t, err, mode)
+		byAlias := capabilitiesByModel(aliasCaps)
+		assert.Equal(t, []string{VideoOperationOpenAIVideo}, byAlias["hailuo-fast"].Operations, mode)
+		assert.Equal(t, []string{VideoOperationOpenAIVideo}, byAlias["plugin-video-alias"].Operations, mode)
+		assert.Equal(t, []string{VideoOperationOpenAIVideo}, byAlias["newapi-hailuo-alias"].Operations, mode)
+		assert.Equal(t, []string{VideoOperationChat}, byAlias["cycle-alias"].Operations, mode)
+
+		for _, name := range []string{"hailuo-fast", "hailuo-fast@thinking:off", "HAILUO-FAST", "plugin-video-alias", "newapi-hailuo-alias"} {
+			allowed, capErr := ChatOperationAvailable("alias", name)
+			require.NoError(t, capErr, "%s %s", mode, name)
+			assert.False(t, allowed, "%s %s", mode, name)
+		}
+
+		mixedCaps, err := GroupModelCapabilities("mixed-alias")
+		require.NoError(t, err, mode)
+		byMixed := capabilitiesByModel(mixedCaps)
+		assert.Equal(t, []string{VideoOperationChat, VideoOperationOpenAIVideo}, byMixed["shared-alias"].Operations, mode)
+		mixedAllowed, err := ChatOperationAvailable("mixed-alias", "shared-alias")
+		require.NoError(t, err, mode)
+		assert.True(t, mixedAllowed, mode)
+
+		mixedRoutes, err := model.GetGroupModelRoutesForModel("mixed-alias", "shared-alias")
+		require.NoError(t, err, mode)
+		require.Len(t, mixedRoutes, 2, mode)
+		assert.Equal(t, map[int]bool{chMixedVideo.Id: true}, videoOnlyChannelIDs(registry.Generation(), mixedRoutes), mode)
+
+		relayCaps, err := GroupModelCapabilities("relay")
+		require.NoError(t, err, mode)
+		byRelay := capabilitiesByModel(relayCaps)
+		assert.Empty(t, byRelay["provider-image"].Operations, mode)
+		assert.False(t, byRelay["provider-image"].Available, mode)
+		assert.Empty(t, byRelay["provider-tts"].Operations, mode)
+		assert.Equal(t, []string{VideoOperationOpenAIVideo}, byRelay["video-with-image"].Operations, mode)
+		assert.Equal(t, []string{VideoOperationChat}, byRelay["provider-comp"].Operations, mode)
+
+		videoImgAllowed, err := ChatOperationAvailable("relay", "video-with-image")
+		require.NoError(t, err, mode)
+		assert.False(t, videoImgAllowed, mode)
+
+		relayRoutes, err := model.GetGroupModelRoutesForModel("relay", "video-with-image")
+		require.NoError(t, err, mode)
+		assert.Equal(t, map[int]bool{chVideoPlusImage.Id: true}, videoOnlyChannelIDs(registry.Generation(), relayRoutes), mode)
+
+		// Direct ChannelSupportsChatForModel checks.
+		assert.False(t, ChannelSupportsChatForModel(nil, "gpt-4o"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chMixedChat, ""), mode)
+		assert.False(t, ChannelSupportsChatForModel(chNativeAlias, "hailuo-fast"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chNativeAlias, "hailuo-fast@thinking:off"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chPluginAlias, "plugin-video-alias"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chNewAPIAlias, "newapi-hailuo-alias"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chMixedVideo, "shared-alias"), mode)
+		assert.True(t, ChannelSupportsChatForModel(chMixedChat, "shared-alias"), mode)
+		assert.True(t, ChannelSupportsChatForModel(chCycle, "cycle-alias"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chImageOnly, "provider-image"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chTTSOnly, "provider-tts"), mode)
+		assert.False(t, ChannelSupportsChatForModel(chVideoPlusImage, "video-with-image"), mode)
+		assert.True(t, ChannelSupportsChatForModel(chCompOnly, "provider-comp"), mode)
+	}
+
+	verify(t, "db")
+
+	common.MemoryCacheEnabled = true
+	require.NoError(t, model.ReloadChannelCache())
+	verify(t, "cache")
+}

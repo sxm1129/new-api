@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -51,13 +52,40 @@ func GetGroupEnabledModels(group string) []string {
 }
 
 // GroupModelRoute is one enabled channel route behind a group model. Channel
-// secrets and upstream addresses are intentionally absent; Setting is used
-// internally to inspect task-plugin bindings and is never returned to clients.
+// secrets and upstream addresses are intentionally absent; Setting and
+// ModelMapping are used internally to inspect task-plugin bindings and channel
+// aliases and are never returned to clients.
 type GroupModelRoute struct {
-	Model       string
-	ChannelType int
-	ChannelID   int
-	Setting     *string
+	Model        string
+	ChannelType  int
+	ChannelID    int
+	Setting      *string
+	ModelMapping *string
+}
+
+// FollowChannelModelMapping resolves modelName through a channel's JSON
+// model_mapping chain, returning modelName when mappingJSON is empty,
+// invalid, unmapped, or cyclic.
+func FollowChannelModelMapping(mappingJSON, modelName string) string {
+	if modelName == "" || mappingJSON == "" || mappingJSON == "{}" {
+		return modelName
+	}
+	modelMap := make(map[string]string)
+	if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
+		return modelName
+	}
+	tail, cyclic := followChannelModelMapping(modelMap, modelName)
+	if cyclic || tail == "" {
+		return modelName
+	}
+	if mapped := modelMap[modelName]; mapped == "" {
+		if baseModel := hostreasoning.BaseModelName(modelName); baseModel != "" && baseModel != modelName {
+			if baseTail, baseCyclic := followChannelModelMapping(modelMap, baseModel); !baseCyclic && baseTail != "" && baseTail != baseModel {
+				return baseTail
+			}
+		}
+	}
+	return tail
 }
 
 func GetGroupModelRoutes(group string) ([]GroupModelRoute, error) {
@@ -71,7 +99,7 @@ func GetGroupModelRoutes(group string) ([]GroupModelRoute, error) {
 	}
 	var routes []GroupModelRoute
 	err := DB.Table("abilities").
-		Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting").
+		Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting, channels.model_mapping as model_mapping").
 		Joins("join channels on channels.id = abilities.channel_id").
 		Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ? AND channels.status = ?", group, true, common.ChannelStatusEnabled).
 		Scan(&routes).Error
@@ -95,7 +123,7 @@ func GetGroupModelRoutesForModel(group, modelName string) ([]GroupModelRoute, er
 	queryRoutes := func(condition string, args ...any) ([]GroupModelRoute, error) {
 		var routes []GroupModelRoute
 		err := DB.Table("abilities").
-			Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting").
+			Select("abilities.model as model, channels.type as channel_type, abilities.channel_id as channel_id, channels.setting as setting, channels.model_mapping as model_mapping").
 			Joins("join channels on channels.id = abilities.channel_id").
 			Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ? AND channels.status = ? AND "+condition, append([]any{group, true, common.ChannelStatusEnabled}, args...)...).
 			Scan(&routes).Error
@@ -158,10 +186,11 @@ func getGroupModelRoutesFromCache(group, modelName string) ([]GroupModelRoute, b
 				continue
 			}
 			dst = append(dst, GroupModelRoute{
-				Model:       name,
-				ChannelType: ch.Type,
-				ChannelID:   ch.Id,
-				Setting:     ch.Setting,
+				Model:        name,
+				ChannelType:  ch.Type,
+				ChannelID:    ch.Id,
+				Setting:      ch.Setting,
+				ModelMapping: ch.ModelMapping,
 			})
 		}
 		return dst

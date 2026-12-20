@@ -155,6 +155,9 @@ func providerChannelServes(ch *Channel, requestPath, modelName string) bool {
 	if ch.Type != constant.ChannelTypeTaskPlugin || requestPath == "" {
 		return false
 	}
+	if requestPath == "/pg/chat/completions" {
+		requestPath = "/v1/chat/completions"
+	}
 	plugin, ok := jsplugin.DefaultRegistry.Get(ch.GetSetting().TaskPluginKey)
 	if !ok || !plugin.Meta.HasProviderPart() {
 		return false
