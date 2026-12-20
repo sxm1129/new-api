@@ -244,4 +244,18 @@ func TestSunoResponsesProtocol(t *testing.T) {
 		require.NoError(t, common.Unmarshal(events.Events[0].Data, &text))
 		assert.Contains(t, text, "Sea lyrics")
 	})
+
+	t.Run("parses a single task result via parseBatchResult", func(t *testing.T) {
+		value, callErr := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{
+			"task_id": "task-123",
+			"action":  "MUSIC",
+			"status":  "SUCCESS",
+			"data":    []any{map[string]any{"id": "song-1"}},
+		})
+		require.NoError(t, callErr)
+		decoded := decodeMap(t, value)
+		assert.Equal(t, "task-123", decoded["taskId"])
+		assert.Equal(t, "MUSIC", decoded["action"])
+		assert.Equal(t, "SUCCESS", decoded["status"])
+	})
 }

@@ -1,10 +1,10 @@
 package controller
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -288,7 +288,7 @@ func SendPasswordResetEmail(c *gin.Context) {
 	if user, lookupErr := model.GetUniqueUserByEmail(email); lookupErr == nil {
 		code := common.GenerateVerificationCode(0)
 		if common.RegisterVerificationCodeWithKey(email, code, common.PasswordResetPurpose) == nil {
-			link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.ServerAddress, email, code)
+			link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.ServerAddress, url.QueryEscape(email), code)
 			lang := user.GetSetting().Language
 			if lang == "" {
 				lang = i18n.StatedLang(c)
@@ -325,9 +325,9 @@ type PasswordResetRequest struct {
 
 func ResetPassword(c *gin.Context) {
 	var req PasswordResetRequest
-	err := json.NewDecoder(c.Request.Body).Decode(&req)
+	err := common.DecodeJson(c.Request.Body, &req)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	req.Email = model.NormalizeEmail(req.Email)

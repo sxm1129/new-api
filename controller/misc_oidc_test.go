@@ -528,3 +528,39 @@ func sendPasswordResetEmail(email string) *httptest.ResponseRecorder {
 	SendPasswordResetEmail(ctx)
 	return response
 }
+
+func TestSendPasswordResetEmailEscapesPlusInResetLink(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	_, user, _ := setupPasswordResetFixture(t)
+	mailbox := newSecurityMailbox(t)
+	previousAddress := system_setting.ServerAddress
+	system_setting.ServerAddress = "https://gateway.example.com"
+	t.Cleanup(func() { system_setting.ServerAddress = previousAddress })
+
+	const plusEmail = "alice+prod@example.com"
+	require.NoError(t, model.DB.Model(user).Update("email", plusEmail).Error)
+
+	response := sendPasswordResetEmail(plusEmail)
+	body := readPasswordReset(t, response)
+	assert.True(t, body.Success)
+
+	mailbox.mutex.Lock()
+	messages := append([]string(nil), mailbox.mail[plusEmail]...)
+	mailbox.mutex.Unlock()
+	require.Len(t, messages, 1)
+	assert.Contains(t, messages[0], "email=alice%2Bprod%40example.com&token=")
+	assert.NotContains(t, messages[0], "email=alice+prod@example.com&token=")
+}
+
+func TestResetPasswordInvalidJSONReturnsFixedMessage(t *testing.T) {
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(`{invalid`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ResetPassword(ctx)
+
+	body := readPasswordReset(t, response)
+	assert.False(t, body.Success)
+	assert.Equal(t, "Invalid parameters", body.Message)
+	assert.NotContains(t, response.Body.String(), "invalid character")
+}

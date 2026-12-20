@@ -243,6 +243,9 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
 	}
+	if err := operation_setting.ValidateCheckinOption(key, value); err != nil {
+		return err
+	}
 	if err := operation_setting.ValidateEpaySignOption(key, value); err != nil {
 		return err
 	}
@@ -339,6 +342,15 @@ func UpdateOptionsBulk(values map[string]string) error {
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err
+		}
+	}
+	if minRaw, hasMin := values[operation_setting.CheckinMinQuotaOptionKey]; hasMin {
+		if maxRaw, hasMax := values[operation_setting.CheckinMaxQuotaOptionKey]; hasMax {
+			minQuota, _ := strconv.Atoi(minRaw)
+			maxQuota, _ := strconv.Atoi(maxRaw)
+			if err := operation_setting.ValidateCheckinQuotaRange(minQuota, maxQuota); err != nil {
+				return err
+			}
 		}
 	}
 	var policySnapshot *RequestPolicySnapshot

@@ -126,3 +126,38 @@ func TestLinuxDOExchangeTokenUsesRequestHostWhenServerAddressIsEmpty(t *testing.
 	require.NotNil(t, posted)
 	assert.Equal(t, "https://gateway.example.com/oauth/linuxdo", posted.Get("redirect_uri"))
 }
+
+func TestLinuxDODecodeJsonRejectsMalformedResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousAddress := system_setting.ServerAddress
+	previousClientID := common.LinuxDOClientId
+	previousClientSecret := common.LinuxDOClientSecret
+	system_setting.ServerAddress = "https://gateway.example.com"
+	common.LinuxDOClientId = "linuxdo-client"
+	common.LinuxDOClientSecret = "linuxdo-secret"
+	t.Cleanup(func() {
+		system_setting.ServerAddress = previousAddress
+		common.LinuxDOClientId = previousClientID
+		common.LinuxDOClientSecret = previousClientSecret
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{invalid`))
+	}))
+	t.Cleanup(upstream.Close)
+	t.Setenv("LINUX_DO_TOKEN_ENDPOINT", upstream.URL+"/token")
+	t.Setenv("LINUX_DO_USER_ENDPOINT", upstream.URL+"/user")
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "https://gateway.example.com/api/oauth/linuxdo", nil)
+
+	token, err := (&LinuxDOProvider{}).ExchangeToken(context.Background(), "test-auth-code", ctx)
+	assert.Nil(t, token)
+	require.Error(t, err)
+
+	user, err := (&LinuxDOProvider{}).GetUserInfo(context.Background(), &OAuthToken{AccessToken: "token"})
+	assert.Nil(t, user)
+	require.Error(t, err)
+}

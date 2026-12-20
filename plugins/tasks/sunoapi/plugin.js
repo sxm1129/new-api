@@ -176,7 +176,7 @@ export function parseBatchResult(ctx, body) {
 }
 
 export function parseTaskResult(ctx, body) {
-  const results = parseBatchResult(ctx, { code: 200, data: [body] });
+  const results = parseBatchResult(ctx, { code: "success", data: [body] });
   return results.length ? results[0] : { status: "UNKNOWN" };
 }
 

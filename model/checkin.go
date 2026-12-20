@@ -1,6 +1,8 @@
 package model
 
 import (
+	"fmt"
+	"math"
 	"math/rand"
 	"time"
 
@@ -65,10 +67,21 @@ func UserCheckin(userId int) (*Checkin, error) {
 		return nil, common.NewMessage("Already checked in today")
 	}
 
+	// Snapshot the check-in range once so concurrent option updates cannot
+	// invert min/max between validation and rand.Intn.
+	minQuota, maxQuota := operation_setting.GetCheckinQuotaRange()
+	if err := operation_setting.ValidateCheckinQuotaRange(minQuota, maxQuota); err != nil {
+		return nil, err
+	}
+
 	// 计算随机额度奖励
-	quotaAwarded := setting.MinQuota
-	if setting.MaxQuota > setting.MinQuota {
-		quotaAwarded = setting.MinQuota + rand.Intn(setting.MaxQuota-setting.MinQuota+1)
+	quotaAwarded := minQuota
+	if maxQuota > minQuota {
+		diff := maxQuota - minQuota
+		if diff >= math.MaxInt {
+			return nil, fmt.Errorf("check-in quota range overflows")
+		}
+		quotaAwarded = minQuota + rand.Intn(diff+1)
 	}
 
 	today := time.Now().Format("2006-01-02")

@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -206,4 +208,94 @@ func TestUserCheckinRollsBackRecordWhenQuotaUpdateFails(t *testing.T) {
 	assert.Nil(t, checkin)
 	assert.Equal(t, 50, storedQuota(t, user.Id))
 	assert.Equal(t, int64(0), checkinCount(t, user.Id))
+}
+
+func TestUserCheckinRejectsInvalidQuotaRanges(t *testing.T) {
+	tests := []struct {
+		name     string
+		minQuota int
+		maxQuota int
+	}{
+		{name: "negative range", minQuota: -1000, maxQuota: -500},
+		{name: "negative min", minQuota: -1, maxQuota: 100},
+		{name: "inverted range", minQuota: 1000, maxQuota: 500},
+		{name: "max exceeds wallet limit", minQuota: 0, maxQuota: common.MaxWalletQuota + 1},
+		{name: "max int overflow", minQuota: 0, maxQuota: math.MaxInt},
+		{name: "min int underflow", minQuota: math.MinInt, maxQuota: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			user := setupCheckinTest(t, 50, 0)
+			setting := operation_setting.GetCheckinSetting()
+			setting.MinQuota = tc.minQuota
+			setting.MaxQuota = tc.maxQuota
+
+			require.NotPanics(t, func() {
+				checkin, err := UserCheckin(user.Id)
+				require.Error(t, err)
+				assert.Nil(t, checkin)
+			})
+			assert.Equal(t, 50, storedQuota(t, user.Id))
+			assert.Equal(t, int64(0), checkinCount(t, user.Id))
+		})
+	}
+}
+
+func TestCheckinOptionValidation(t *testing.T) {
+	require.NoError(t, DB.AutoMigrate(&Option{}, &SystemTask{}))
+	require.NoError(t, DB.Exec("DELETE FROM options").Error)
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	common.OptionMapRWMutex.Unlock()
+	setting := operation_setting.GetCheckinSetting()
+	previous := *setting
+	setting.MinQuota = 1000
+	setting.MaxQuota = 10000
+	t.Cleanup(func() {
+		*setting = previous
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+		DB.Exec("DELETE FROM options")
+	})
+
+	for _, tc := range []struct {
+		name, key, value string
+		wantErr          bool
+	}{
+		{name: "zero min", key: operation_setting.CheckinMinQuotaOptionKey, value: "0"},
+		{name: "max wallet quota", key: operation_setting.CheckinMaxQuotaOptionKey, value: strconv.Itoa(common.MaxWalletQuota)},
+		{name: "negative min", key: operation_setting.CheckinMinQuotaOptionKey, value: "-1", wantErr: true},
+		{name: "negative max", key: operation_setting.CheckinMaxQuotaOptionKey, value: "-500", wantErr: true},
+		{name: "above wallet limit", key: operation_setting.CheckinMaxQuotaOptionKey, value: strconv.Itoa(common.MaxWalletQuota + 1), wantErr: true},
+		{name: "non integer", key: operation_setting.CheckinMinQuotaOptionKey, value: "12.5", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := UpdateOption(tc.key, tc.value)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+
+	// Sequential saves can raise min_quota before max_quota without being rejected.
+	setting.MinQuota = 1000
+	setting.MaxQuota = 10000
+	require.NoError(t, UpdateOption(operation_setting.CheckinMinQuotaOptionKey, "20000"))
+	require.NoError(t, UpdateOption(operation_setting.CheckinMaxQuotaOptionKey, "50000"))
+	assert.Equal(t, 20000, setting.MinQuota)
+	assert.Equal(t, 50000, setting.MaxQuota)
+
+	// Bulk saves containing both keys reject inverted ranges atomically.
+	err := UpdateOptionsBulk(map[string]string{
+		operation_setting.CheckinMinQuotaOptionKey: "60000",
+		operation_setting.CheckinMaxQuotaOptionKey: "50000",
+	})
+	require.Error(t, err)
+	assert.Equal(t, 20000, setting.MinQuota)
+	assert.Equal(t, 50000, setting.MaxQuota)
 }

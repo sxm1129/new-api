@@ -112,7 +112,8 @@ func GenerateOAuthCode(c *gin.Context) {
 	request.Provider = strings.TrimSpace(request.Provider)
 	request.Intent = strings.TrimSpace(request.Intent)
 	request.Aff = strings.TrimSpace(request.Aff)
-	if oauth.GetProvider(request.Provider) == nil ||
+	provider := oauth.GetProvider(request.Provider)
+	if provider == nil ||
 		(request.Intent != model.AuthFlowIntentLogin && request.Intent != model.AuthFlowIntentBind && request.Intent != model.AuthFlowIntentVerify) ||
 		len(request.Aff) > 32 ||
 		(request.Intent != model.AuthFlowIntentLogin && request.Aff != "") ||
@@ -144,6 +145,10 @@ func GenerateOAuthCode(c *gin.Context) {
 			defer func() {
 				recordUserSecurityAudit(c, userID, "user.binding_start", map[string]any{"provider": request.Provider, "success": bindingStarted})
 			}()
+			if !provider.IsEnabled() {
+				common.ApiErrorT(c, "{{provider}} login and registration has not been enabled by administrator", providerParams(provider.GetName()))
+				return
+			}
 			context, err := common.Marshal(service.AccountBindingContext{Provider: request.Provider})
 			if err != nil {
 				writeSecurityOperationError(c, err)

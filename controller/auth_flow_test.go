@@ -731,6 +731,27 @@ func TestGenerateOAuthCodeBindsFlowToAuthenticatedSession(t *testing.T) {
 	assert.Equal(t, identity.SessionID, flow.SessionId)
 }
 
+func TestGenerateOAuthCodeDisabledProviderDoesNotConsumeProof(t *testing.T) {
+	_, identity := setupSecurityEnrollmentTest(t)
+	provider := &enrollmentOAuthProvider{disabled: true}
+	oauth.Register("disabled-bind-test", provider)
+	t.Cleanup(func() { oauth.Unregister("disabled-bind-test") })
+	proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccountBind, Context: []byte(`{"provider":"disabled-bind-test"}`)}, service.VerificationMethodPassword)
+
+	response := securityEnrollmentRequest(http.MethodPost, "/api/oauth/state", `{"provider":"disabled-bind-test","intent":"bind"}`, proof, identity, GenerateOAuthCode)
+	var failed securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &failed))
+	assert.False(t, failed.Success)
+	assert.Contains(t, failed.Message, "has not been enabled by administrator")
+
+	// Enabling the provider lets the same unconsumed single-use proof succeed.
+	provider.disabled = false
+	retry := securityEnrollmentRequest(http.MethodPost, "/api/oauth/state", `{"provider":"disabled-bind-test","intent":"bind"}`, proof, identity, GenerateOAuthCode)
+	var succeeded securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(retry.Body.Bytes(), &succeeded))
+	require.True(t, succeeded.Success, retry.Body.String())
+}
+
 func TestOAuthLoginConsumesFlowOnlyAfterProviderIdentity(t *testing.T) {
 	provider := setupAuthFlowControllerTest(t)
 
