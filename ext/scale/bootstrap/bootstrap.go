@@ -32,6 +32,18 @@ func DorisClient() *doris.Client {
 	return activeDoris
 }
 
+func sanitizeDorisError(err error, fallbackKey string) error {
+	if err == nil {
+		return nil
+	}
+	var msg *common.Message
+	if errors.As(err, &msg) {
+		return msg
+	}
+	common.SysError(common.LogText("doris query error: %s", err.Error()))
+	return common.NewMessage(fallbackKey)
+}
+
 // Init wires optional high-scale extensions (Redis Cluster + reflection-free
 // hash codecs, 64-shard batched SQL updater, PostgreSQL/MySQL read replicas)
 // when SCALE_MODE=true. When SCALE_MODE is false (default), Init is a strict
@@ -39,6 +51,10 @@ func DorisClient() *doris.Client {
 func Init() error {
 	mu.Lock()
 	defer mu.Unlock()
+
+	if initialized {
+		return nil
+	}
 
 	cfg := scaleconfig.Load()
 	if !cfg.Enabled {
@@ -50,6 +66,31 @@ func Init() error {
 		return err
 	}
 
+	var (
+		hooks            []func(context.Context) error
+		prevRDB          = common.RDB
+		prevRedisEnabled = common.RedisEnabled
+		swappedRDB       bool
+		newDorisClient   *doris.Client
+		succeeded        bool
+	)
+	defer func() {
+		if succeeded {
+			return
+		}
+		if swappedRDB {
+			common.RDB = prevRDB
+			common.RedisEnabled = prevRedisEnabled
+		}
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for i := len(hooks) - 1; i >= 0; i-- {
+			if err := hooks[i](rollbackCtx); err != nil {
+				common.SysError(common.LogText("scale extension rollback error: %s", err.Error()))
+			}
+		}
+	}()
+
 	// 1. Optional Redis Cluster upgrade.
 	if len(cfg.RedisClusterAddrs) > 0 {
 		client, err := rediscluster.NewClient(cfg.RedisClusterAddrs)
@@ -57,12 +98,10 @@ func Init() error {
 			return err
 		}
 		if client != nil {
-			if prev := common.RDB; prev != nil {
-				_ = prev.Close()
-			}
 			common.RDB = client
 			common.RedisEnabled = true
-			shutdownHooks = append(shutdownHooks, func(context.Context) error {
+			swappedRDB = true
+			hooks = append(hooks, func(context.Context) error {
 				return client.Close()
 			})
 		}
@@ -70,7 +109,7 @@ func Init() error {
 
 	// 2. Reflection-free Redis hash codecs for UserBase and Token.
 	uninstallCodecs := rediscluster.InstallFastCodecs()
-	shutdownHooks = append(shutdownHooks, func(context.Context) error {
+	hooks = append(hooks, func(context.Context) error {
 		uninstallCodecs()
 		return nil
 	})
@@ -85,7 +124,7 @@ func Init() error {
 		return updater.FlushStores(model.DB, stores)
 	}
 	updater.Start()
-	shutdownHooks = append(shutdownHooks, func(ctx context.Context) error {
+	hooks = append(hooks, func(ctx context.Context) error {
 		model.BatchRecordHook = prevRecordHook
 		model.BatchFlushHook = prevFlushHook
 		return updater.Shutdown(ctx)
@@ -98,7 +137,7 @@ func Init() error {
 			return err
 		}
 		if closeReplica != nil {
-			shutdownHooks = append(shutdownHooks, closeReplica)
+			hooks = append(hooks, closeReplica)
 		}
 	}
 
@@ -118,7 +157,7 @@ func Init() error {
 			},
 		)
 		kafkaActive = true
-		shutdownHooks = append(shutdownHooks, func(ctx context.Context) error {
+		hooks = append(hooks, func(ctx context.Context) error {
 			model.LogSink = prevLogSink
 			return producer.Shutdown(ctx)
 		})
@@ -132,10 +171,9 @@ func Init() error {
 		if err != nil {
 			return err
 		}
-		activeDoris = dorisClient
+		newDorisClient = dorisClient
 		dorisActive = true
-		shutdownHooks = append(shutdownHooks, func(context.Context) error {
-			activeDoris = nil
+		hooks = append(hooks, func(context.Context) error {
 			return dorisClient.Close()
 		})
 
@@ -167,30 +205,35 @@ func Init() error {
 			model.LogQueryAllHook = func(filter model.LogFilter, startIdx int, num int) ([]*model.Log, int64, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return dorisClient.QueryLogs(ctx, toDorisFilter(0, filter, startIdx, num))
+				logs, total, err := dorisClient.QueryLogs(ctx, toDorisFilter(0, filter, startIdx, num))
+				return logs, total, sanitizeDorisError(err, "Failed to query logs")
 			}
 			model.LogQueryUserHook = func(userId int, filter model.LogFilter, startIdx int, num int) ([]*model.Log, int64, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return dorisClient.QueryLogs(ctx, toDorisFilter(userId, filter, startIdx, num))
+				logs, total, err := dorisClient.QueryLogs(ctx, toDorisFilter(userId, filter, startIdx, num))
+				return logs, total, sanitizeDorisError(err, "Failed to query logs")
 			}
 			model.LogStatHook = func(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (model.Stat, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return dorisClient.SumUsedQuota(ctx, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+				stat, err := dorisClient.SumUsedQuota(ctx, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+				return stat, sanitizeDorisError(err, "Failed to query statistics")
 			}
 			model.QuotaDataByUserHook = func(userId int, username string, startTime int64, endTime int64) ([]*model.QuotaData, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return dorisClient.QueryQuotaDataForDashboard(ctx, userId, username, startTime, endTime)
+				data, err := dorisClient.QueryQuotaDataForDashboard(ctx, userId, username, startTime, endTime)
+				return data, sanitizeDorisError(err, "Failed to query statistics")
 			}
 			model.QuotaDataAllHook = func(startTime int64, endTime int64) ([]*model.QuotaData, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				return dorisClient.QueryQuotaDataForDashboard(ctx, 0, "", startTime, endTime)
+				data, err := dorisClient.QueryQuotaDataForDashboard(ctx, 0, "", startTime, endTime)
+				return data, sanitizeDorisError(err, "Failed to query statistics")
 			}
 			dorisReadActive = true
-			shutdownHooks = append(shutdownHooks, func(context.Context) error {
+			hooks = append(hooks, func(context.Context) error {
 				model.LogQueryAllHook = prevLogAll
 				model.LogQueryUserHook = prevLogUser
 				model.LogStatHook = prevLogStat
@@ -201,8 +244,14 @@ func Init() error {
 		}
 	}
 
+	if swappedRDB && prevRDB != nil {
+		_ = prevRDB.Close()
+	}
+	shutdownHooks = append(shutdownHooks, hooks...)
+	activeDoris = newDorisClient
 	activeConfig = cfg
 	initialized = true
+	succeeded = true
 	common.SysLog(common.LogText(
 		"scale extension enabled: log_sink_mode=%s kafka_sink=%v doris_connected=%v doris_read=%v doris_retention=%dd/%dd ranking_retention=%dd redis_cluster=%v read_replicas=%d",
 		cfg.LogSinkMode, kafkaActive, dorisActive, dorisReadActive, cfg.DorisLogHotDays, cfg.DorisLogTotalDays, cfg.DorisRankingDays,
@@ -231,6 +280,7 @@ func Shutdown(ctx context.Context) error {
 	}
 	hooks := shutdownHooks
 	shutdownHooks = nil
+	activeDoris = nil
 	initialized = false
 	mu.Unlock()
 

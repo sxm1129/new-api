@@ -126,7 +126,7 @@ func sanitizeLikePattern(input string) (string, error) {
 	input = strings.ReplaceAll(input, "!", "!!")
 	input = strings.ReplaceAll(input, `_`, `!_`)
 
-	if err := validateLikePattern(input); err != nil {
+	if err := ValidateLikePattern(input); err != nil {
 		return "", err
 	}
 
@@ -134,7 +134,9 @@ func sanitizeLikePattern(input string) (string, error) {
 	return input, nil
 }
 
-func validateLikePattern(input string) error {
+// ValidateLikePattern checks user-supplied LIKE search patterns against
+// unbounded wildcard scans (no consecutive %, at most 2 %, and >=2 non-% chars).
+func ValidateLikePattern(input string) error {
 	// 1. 连续的 % 直接拒绝
 	if strings.Contains(input, "%%") {
 		return common.NewMessage("The search pattern cannot contain consecutive % wildcards")

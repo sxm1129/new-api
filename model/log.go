@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 	input = strings.ReplaceAll(input, `\`, `\\`)
 	input = strings.ReplaceAll(input, `_`, `\_`)
 
-	if err := validateLikePattern(input); err != nil {
+	if err := ValidateLikePattern(input); err != nil {
 		return "", err
 	}
 	return input, nil
@@ -631,6 +632,10 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if LogQueryUserHook != nil {
 		logs, total, err = LogQueryUserHook(userId, filter, startIdx, num)
 		if err != nil {
+			var msg *common.Message
+			if errors.As(err, &msg) {
+				return nil, 0, msg
+			}
 			common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 			return nil, 0, common.NewMessage("Failed to query logs")
 		}

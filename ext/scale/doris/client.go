@@ -117,16 +117,25 @@ type LogQueryFilter struct {
 	Limit             int
 }
 
-func appendDorisTextFilter(whereParts *[]string, args *[]any, column, value string) {
+func appendDorisTextFilter(whereParts *[]string, args *[]any, column, value string) error {
 	if value == "" {
-		return
+		return nil
 	}
 	if strings.Contains(value, "%") {
+		if err := model.ValidateLikePattern(value); err != nil {
+			return err
+		}
+		// Validate before escaping so patterns like "_%" or "\%" cannot satisfy
+		// the minimum keyword length using added escape characters.
+		escaped := strings.ReplaceAll(value, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `_`, `\_`)
 		*whereParts = append(*whereParts, column+" LIKE ?")
-	} else {
-		*whereParts = append(*whereParts, column+" = ?")
+		*args = append(*args, escaped)
+		return nil
 	}
+	*whereParts = append(*whereParts, column+" = ?")
 	*args = append(*args, value)
+	return nil
 }
 
 // QueryLogs reads usage logs from Doris with explicit event_time partition
@@ -154,8 +163,12 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 		whereParts = append(whereParts, "type = ?")
 		args = append(args, f.Type)
 	}
-	appendDorisTextFilter(&whereParts, &args, "username", f.Username)
-	appendDorisTextFilter(&whereParts, &args, "model_name", f.ModelName)
+	if err := appendDorisTextFilter(&whereParts, &args, "username", f.Username); err != nil {
+		return nil, 0, err
+	}
+	if err := appendDorisTextFilter(&whereParts, &args, "model_name", f.ModelName); err != nil {
+		return nil, 0, err
+	}
 	if f.TokenName != "" {
 		whereParts = append(whereParts, "token_name = ?")
 		args = append(args, f.TokenName)
@@ -254,12 +267,16 @@ func (c *Client) SumUsedQuota(ctx context.Context, _ int, startUnix, endUnix int
 	}
 	baseWhere := []string{"type = ?"}
 	baseArgs := []any{model.LogTypeConsume}
-	appendDorisTextFilter(&baseWhere, &baseArgs, "username", username)
+	if err := appendDorisTextFilter(&baseWhere, &baseArgs, "username", username); err != nil {
+		return model.Stat{}, err
+	}
 	if tokenName != "" {
 		baseWhere = append(baseWhere, "token_name = ?")
 		baseArgs = append(baseArgs, tokenName)
 	}
-	appendDorisTextFilter(&baseWhere, &baseArgs, "model_name", modelName)
+	if err := appendDorisTextFilter(&baseWhere, &baseArgs, "model_name", modelName); err != nil {
+		return model.Stat{}, err
+	}
 	if channelID != 0 {
 		baseWhere = append(baseWhere, "channel_id = ?")
 		baseArgs = append(baseArgs, channelID)
