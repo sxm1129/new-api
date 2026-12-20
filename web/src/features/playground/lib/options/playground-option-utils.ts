@@ -24,6 +24,12 @@ import type {
 
 const CHAT_OPERATION = 'chat'
 
+function asciiFold(value: string): string {
+  return value.replaceAll(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32)
+  )
+}
+
 export function isModelChatUnsupported(
   modelName: string,
   capabilities?: PlaygroundModelCapability[]
@@ -32,27 +38,18 @@ export function isModelChatUnsupported(
     return false
   }
 
-  const exact = capabilities.find((cap) => cap?.model === modelName)
-  if (exact) {
-    return (
-      Array.isArray(exact.operations) &&
-      exact.operations.length > 0 &&
-      !exact.operations.includes(CHAT_OPERATION)
-    )
-  }
-
-  const lowerName = modelName.toLowerCase()
-  const folded = capabilities.filter(
+  const foldedName = asciiFold(modelName)
+  const matches = capabilities.filter(
     (cap) =>
       typeof cap?.model === 'string' &&
-      cap.model.toLowerCase() === lowerName &&
+      asciiFold(cap.model) === foldedName &&
       Array.isArray(cap.operations)
   )
-  if (folded.length === 0) {
+  if (matches.length === 0) {
     return false
   }
 
-  return folded.every(
+  return matches.every(
     (cap) =>
       cap.operations.length > 0 && !cap.operations.includes(CHAT_OPERATION)
   )

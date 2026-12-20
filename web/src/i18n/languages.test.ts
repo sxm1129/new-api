@@ -20,6 +20,13 @@ import { describe, expect, test } from 'vitest'
 
 import { resources } from './config'
 import { convertDetectedLanguage } from './languages'
+import enOverlay from './overlays/en.json'
+import frOverlay from './overlays/fr.json'
+import jaOverlay from './overlays/ja.json'
+import ruOverlay from './overlays/ru.json'
+import viOverlay from './overlays/vi.json'
+import zhTWOverlay from './overlays/zh-TW.json'
+import zhOverlay from './overlays/zh.json'
 
 describe('convertDetectedLanguage', () => {
   test('maps browser BCP-47 Chinese tags onto interface codes', () => {
@@ -68,6 +75,28 @@ describe('i18n locale overlays', () => {
         bundle.translation['New API Project Repository:'],
         `${lang} repo label`
       ).not.toMatch(/hmaas|lfmaas/i)
+    }
+  })
+
+  test('keeps identical key sets across all 7 overlay files with no upstream attribution overrides', () => {
+    const overlays = {
+      en: enOverlay.translation,
+      fr: frOverlay.translation,
+      ja: jaOverlay.translation,
+      ru: ruOverlay.translation,
+      vi: viOverlay.translation,
+      'zh-TW': zhTWOverlay.translation,
+      zh: zhOverlay.translation,
+    }
+    const expectedKeys = Object.keys(overlays.en).sort()
+
+    for (const [locale, translation] of Object.entries(overlays)) {
+      expect(Object.keys(translation).sort(), `${locale} overlay keys`).toEqual(
+        expectedKeys
+      )
+      expect(translation).not.toHaveProperty('New API')
+      expect(translation).not.toHaveProperty('NewAPI')
+      expect(translation).not.toHaveProperty('New API Project Repository:')
     }
   })
 })

@@ -70,7 +70,7 @@ func SetRelayRouter(router *gin.Engine) {
 	playgroundRouter.Use(middleware.SystemPerformanceCheck())
 	playgroundRouter.Use(middleware.UserAuth())
 	{
-		playgroundRouter.GET("/capabilities", controller.GetPlaygroundCapabilities)
+		playgroundRouter.GET("/capabilities", globalAPIRateLimit(), middleware.DisableCache(), controller.GetPlaygroundCapabilities)
 		playgroundWriteRouter := playgroundRouter.Group("")
 		playgroundWriteRouter.Use(middleware.PlaygroundSessionOriginGuard(), middleware.ResolveVolcAssetAffinity(), middleware.Distribute())
 		playgroundWriteRouter.POST("/chat/completions", controller.Playground)

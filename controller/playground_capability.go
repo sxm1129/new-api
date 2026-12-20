@@ -46,10 +46,11 @@ func GetPlaygroundCapabilities(c *gin.Context) {
 				return
 			}
 			for _, cap := range groupCaps {
-				merged := byModel[cap.Model]
+				key := jsplugin.ASCIIFold(cap.Model)
+				merged := byModel[key]
 				if merged == nil {
 					merged = &service.GroupModelCapability{Model: cap.Model}
-					byModel[cap.Model] = merged
+					byModel[key] = merged
 				}
 				for _, op := range cap.Operations {
 					if !slices.Contains(merged.Operations, op) {

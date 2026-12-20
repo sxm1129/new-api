@@ -106,7 +106,7 @@ func Distribute() func(c *gin.Context) {
 		if (pinned || shouldSelectChannel) && !deferOriginChannelCheck {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			if !pinned && shouldSelectChannel && !service.HasMaaSAdmittedOperation(c) {
-				if mode := relayconstant.Path2RelayMode(c.Request.URL.Path); mode == relayconstant.RelayModeChatCompletions || mode == relayconstant.RelayModeCompletions {
+				if service.IsChatCapabilityPath(c.Request.URL.Path) {
 					available, capabilityErr := service.ChatOperationAvailableForRequest(c, usingGroup, common.GetContextKeyString(c, constant.ContextKeyUserGroup), modelRequest.Model)
 					if capabilityErr != nil {
 						logger.LogError(c, common.LogText("failed to check chat operation availability for group %s model %s: %s", usingGroup, modelRequest.Model, capabilityErr.Error()))

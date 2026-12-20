@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -36,8 +37,7 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		}
 		return nil
 	}
-	if info != nil && info.OriginModelName != "" &&
-		(info.RelayMode == relayconstant.RelayModeChatCompletions || info.RelayMode == relayconstant.RelayModeCompletions) {
+	if info != nil && info.OriginModelName != "" && isChatCapabilityGuardRequest(c, info) {
 		if pin, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned {
 			ch, err := model.ChannelForRelay(pin.ChannelId)
 			if err != nil {
@@ -95,6 +95,26 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	// Capped subscriptions must hold the possible completion before the upstream
 	// request is sent. The max-token fields are already bounded by validation.
 	return ReserveSelectedGroupCompletion(c, info)
+}
+
+func isChatCapabilityGuardRequest(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info.RelayMode == relayconstant.RelayModeChatCompletions ||
+		info.RelayMode == relayconstant.RelayModeCompletions ||
+		info.RelayFormat == types.RelayFormatClaude {
+		return true
+	}
+	if info.RelayFormat == types.RelayFormatGemini || info.RelayMode == relayconstant.RelayModeGemini {
+		path := info.RequestURLPath
+		if path == "" && c != nil && c.Request != nil && c.Request.URL != nil {
+			path = c.Request.URL.Path
+		}
+		cleanPath, _, _ := strings.Cut(path, "?")
+		lowerPath := strings.ToLower(cleanPath)
+		return !strings.Contains(lowerPath, "embed") &&
+			!strings.HasSuffix(cleanPath, ":predictLongRunning") &&
+			!strings.HasSuffix(cleanPath, ":predict")
+	}
+	return false
 }
 
 // ReserveSelectedGroupCompletion holds a capped subscription's possible

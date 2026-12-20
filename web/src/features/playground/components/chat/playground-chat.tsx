@@ -170,7 +170,8 @@ export function PlaygroundChat({
               errorActions={
                 isError ? (
                   <MessageErrorActions
-                    disabled={isGenerating || isChatUnsupported}
+                    disabled={isGenerating}
+                    retryDisabled={isGenerating || isChatUnsupported}
                     onRetry={
                       onRegenerateMessage
                         ? () => onRegenerateMessage(message)

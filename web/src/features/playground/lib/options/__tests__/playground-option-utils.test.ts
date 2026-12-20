@@ -79,6 +79,22 @@ describe('playground capability options', () => {
       ])
     ).toBe(false)
     expect(isModelChatUnsupported('FOLDED-MODEL', capabilities)).toBe(false)
+    expect(isModelChatUnsupported('folded-model', capabilities)).toBe(false)
+    expect(isModelChatUnsupported('Folded-Model', capabilities)).toBe(false)
+    expect(
+      isModelChatUnsupported('MiniMax-Hailuo-2.3', [
+        {
+          model: 'MiniMax-Hailuo-2.3',
+          operations: ['openai_video.create'],
+          available: true,
+        },
+        {
+          model: 'minimax-hailuo-2.3',
+          operations: ['chat'],
+          available: true,
+        },
+      ])
+    ).toBe(false)
   })
 
   test('prefers the first chat-capable model when falling back on group switch', () => {

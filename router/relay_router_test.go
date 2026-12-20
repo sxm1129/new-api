@@ -629,14 +629,21 @@ func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) 
 	prevUsable := setting.UserUsableGroups2JSONString()
 	prevAutoGroups := setting.AutoGroups2JsonString()
 	prevGroupRatios := ratio_setting.GroupRatio2JSONString()
+	prevRateEnable := common.GlobalApiRateLimitEnable
+	prevRateNum := common.GlobalApiRateLimitNum
+	prevRateDuration := common.GlobalApiRateLimitDuration
 	common.SessionCookieSecure = true
 	common.MemoryCacheEnabled = false
+	common.GlobalApiRateLimitEnable = false
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","video":"Video","chat":"Chat","auto":"Auto"}`))
 	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["video","chat"]`))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"video":1,"chat":1}`))
 	t.Cleanup(func() {
 		common.SessionCookieSecure = prevSecure
 		common.MemoryCacheEnabled = prevCache
+		common.GlobalApiRateLimitEnable = prevRateEnable
+		common.GlobalApiRateLimitNum = prevRateNum
+		common.GlobalApiRateLimitDuration = prevRateDuration
 		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(prevUsable))
 		require.NoError(t, setting.UpdateAutoGroupsByJsonString(prevAutoGroups))
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(prevGroupRatios))
@@ -691,8 +698,8 @@ func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) 
 	require.NoError(t, model.DB.Create(&model.Channel{Id: 2, Type: constant.ChannelTypeMiniMax, Key: "sk", Status: common.ChannelStatusEnabled, Name: "video-ch", Group: "video", Models: "MiniMax-Hailuo-2.3,alpha-video"}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "video", Model: "MiniMax-Hailuo-2.3", ChannelId: 2, Enabled: true}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "video", Model: "alpha-video", ChannelId: 2, Enabled: true}).Error)
-	require.NoError(t, model.DB.Create(&model.Channel{Id: 3, Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Name: "chat-ch", Group: "chat", Models: "MiniMax-Hailuo-2.3,gpt-test"}).Error)
-	require.NoError(t, model.DB.Create(&model.Ability{Group: "chat", Model: "MiniMax-Hailuo-2.3", ChannelId: 3, Enabled: true}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 3, Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Name: "chat-ch", Group: "chat", Models: "minimax-hailuo-2.3,gpt-test"}).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "chat", Model: "minimax-hailuo-2.3", ChannelId: 3, Enabled: true}).Error)
 	require.NoError(t, model.DB.Create(&model.Ability{Group: "chat", Model: "gpt-test", ChannelId: 3, Enabled: true}).Error)
 
 	engine := gin.New()
@@ -705,6 +712,8 @@ func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) 
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Header().Get("Cache-Control"), "no-store")
+	assert.Contains(t, rec.Header().Get("Cache-Control"), "private")
 	var payload map[string]any
 	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payload))
 	assert.Equal(t, true, payload["success"])
@@ -750,6 +759,28 @@ func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) 
 	engine.ServeHTTP(postRec, postReq)
 	assert.Equal(t, http.StatusForbidden, postRec.Code, postRec.Body.String())
 	assert.Contains(t, postRec.Body.String(), "AUTH_ORIGIN_FORBIDDEN")
+
+	// GET /pg/capabilities enforces GlobalAPIRateLimit dynamically.
+	common.GlobalApiRateLimitEnable = true
+	common.GlobalApiRateLimitNum = 1
+	common.GlobalApiRateLimitDuration = 60
+	rlEngine := gin.New()
+	SetRelayRouter(rlEngine)
+	rlFirst := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=default", nil)
+	rlFirst.Host = "panel.example.com"
+	rlFirst.Header.Set("Authorization", "Bearer "+jwt)
+	rlFirst.RemoteAddr = "203.0.113.77:12345"
+	rlFirstRec := httptest.NewRecorder()
+	rlEngine.ServeHTTP(rlFirstRec, rlFirst)
+	require.Equal(t, http.StatusOK, rlFirstRec.Code, rlFirstRec.Body.String())
+	rlSecond := httptest.NewRequest(http.MethodGet, "https://panel.example.com/pg/capabilities?group=default", nil)
+	rlSecond.Host = "panel.example.com"
+	rlSecond.Header.Set("Authorization", "Bearer "+jwt)
+	rlSecond.RemoteAddr = "203.0.113.77:12345"
+	rlSecondRec := httptest.NewRecorder()
+	rlEngine.ServeHTTP(rlSecondRec, rlSecond)
+	assert.Equal(t, http.StatusTooManyRequests, rlSecondRec.Code, rlSecondRec.Body.String())
+	common.GlobalApiRateLimitEnable = false
 
 	// DB failure on /pg/capabilities returns HTTP 500 with sanitized error message (no raw SQL text).
 	require.NoError(t, model.DB.Migrator().DropTable(&model.Ability{}))

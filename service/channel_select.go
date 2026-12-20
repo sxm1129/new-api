@@ -408,11 +408,31 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	return channel, selectGroup, nil
 }
 
+// IsChatCapabilityPath reports whether a relay request path targets an ordinary
+// chat/generation endpoint governed by the video-only chat guard.
+func IsChatCapabilityPath(requestPath string) bool {
+	path, _, _ := strings.Cut(requestPath, "?")
+	mode := relayconstant.Path2RelayMode(path)
+	if mode == relayconstant.RelayModeChatCompletions || mode == relayconstant.RelayModeCompletions {
+		return true
+	}
+	if path == "/v1/messages" || (strings.HasPrefix(path, "/v1/messages/") && !strings.HasSuffix(path, "/count_tokens")) {
+		return true
+	}
+	if mode == relayconstant.RelayModeGemini {
+		lowerPath := strings.ToLower(path)
+		return !strings.Contains(lowerPath, "embed") &&
+			!strings.HasSuffix(path, ":predictLongRunning") &&
+			!strings.HasSuffix(path, ":predict")
+	}
+	return false
+}
+
 func chatVideoCapabilityGeneration(c *gin.Context, requestPath, modelName string) *jsplugin.RoutingGeneration {
 	if requestPath == "" && c != nil && c.Request != nil && c.Request.URL != nil {
 		requestPath = c.Request.URL.Path
 	}
-	if mode := relayconstant.Path2RelayMode(requestPath); mode != relayconstant.RelayModeChatCompletions && mode != relayconstant.RelayModeCompletions {
+	if !IsChatCapabilityPath(requestPath) {
 		return nil
 	}
 	gen := jsplugin.DefaultRegistry.Generation()

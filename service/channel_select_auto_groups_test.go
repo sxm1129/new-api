@@ -314,4 +314,26 @@ func TestSelectChannelMixedGroupExcludesVideoOnlyChannelAndAffinity(t *testing.T
 			assert.Equal(t, 1, singleRetryParam.GetRetry(), "fallback into mixed auto group must preserve retry count")
 		})
 	}
+
+	// IsChatCapabilityPath covers Claude /v1/messages and non-embedding Gemini generation paths.
+	chatPaths := []struct {
+		path string
+		want bool
+	}{
+		{"/v1/chat/completions", true},
+		{"/v1/completions", true},
+		{"/pg/chat/completions", true},
+		{"/v1/messages", true},
+		{"/v1/messages/count_tokens", false},
+		{"/v1beta/models/MiniMax-Hailuo-2.3:generateContent", true},
+		{"/v1beta/models/MiniMax-Hailuo-2.3:streamGenerateContent?alt=sse", true},
+		{"/v1beta/models/MiniMax-Hailuo-2.3:embedContent", false},
+		{"/v1beta/models/MiniMax-Hailuo-2.3:batchEmbedContents", false},
+		{"/v1/engines/MiniMax-Hailuo-2.3/embeddings", false},
+		{"/v1beta/models/MiniMax-Hailuo-2.3:predictLongRunning?alt=sse", false},
+		{"/v1beta/models/imagen-3:predict", false},
+	}
+	for _, tc := range chatPaths {
+		assert.Equal(t, tc.want, IsChatCapabilityPath(tc.path), tc.path)
+	}
 }

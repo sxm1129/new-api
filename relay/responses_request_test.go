@@ -1085,6 +1085,60 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, autoErr.StatusCode)
 	assert.True(t, types.IsSkipRetryError(autoErr))
 
+	// Claude /v1/messages and non-embedding Gemini generation endpoints also reject video-only models with HTTP 400.
+	claudeCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	claudeCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	claudeErr := PrepareRequestBilling(claudeCtx, &relaycommon.RelayInfo{
+		UsingGroup:      "video",
+		OriginModelName: "MiniMax-Hailuo-2.3",
+		RelayFormat:     types.RelayFormatClaude,
+		RelayMode:       relayconstant.RelayModeUnknown,
+		RequestURLPath:  "/v1/messages",
+	})
+	require.NotNil(t, claudeErr)
+	assert.Equal(t, http.StatusBadRequest, claudeErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeInvalidRequest, claudeErr.GetErrorCode())
+	assert.True(t, types.IsSkipRetryError(claudeErr))
+
+	for _, geminiPath := range []string{
+		"/v1beta/models/MiniMax-Hailuo-2.3:generateContent",
+		"/v1beta/models/MiniMax-Hailuo-2.3:streamGenerateContent?alt=sse",
+	} {
+		gCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		gCtx.Request = httptest.NewRequest(http.MethodPost, geminiPath, nil)
+		gErr := PrepareRequestBilling(gCtx, &relaycommon.RelayInfo{
+			UsingGroup:      "video",
+			OriginModelName: "MiniMax-Hailuo-2.3",
+			RelayFormat:     types.RelayFormatGemini,
+			RelayMode:       relayconstant.RelayModeGemini,
+			RequestURLPath:  geminiPath,
+		})
+		require.NotNil(t, gErr, geminiPath)
+		assert.Equal(t, http.StatusBadRequest, gErr.StatusCode, geminiPath)
+		assert.Equal(t, types.ErrorCodeInvalidRequest, gErr.GetErrorCode(), geminiPath)
+		assert.True(t, types.IsSkipRetryError(gErr), geminiPath)
+	}
+
+	// Gemini embedding and predict endpoints bypass the chat-only video guard.
+	for _, nonChatGeminiPath := range []string{
+		"/v1beta/models/MiniMax-Hailuo-2.3:embedContent",
+		"/v1beta/models/MiniMax-Hailuo-2.3:batchEmbedContents",
+		"/v1/engines/MiniMax-Hailuo-2.3/embeddings",
+		"/v1beta/models/MiniMax-Hailuo-2.3:predictLongRunning?alt=sse",
+	} {
+		gCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		gCtx.Request = httptest.NewRequest(http.MethodPost, nonChatGeminiPath, nil)
+		gInfo := &relaycommon.RelayInfo{
+			UsingGroup:      "video",
+			OriginModelName: "MiniMax-Hailuo-2.3",
+			RelayFormat:     types.RelayFormatGemini,
+			RelayMode:       relayconstant.RelayModeGemini,
+			RequestURLPath:  nonChatGeminiPath,
+		}
+		gInfo.UserSetting.AcceptUnsetRatioModel = true
+		assert.Nil(t, PrepareRequestBilling(gCtx, gInfo), nonChatGeminiPath)
+	}
+
 	// DB error returns sanitized database error message (no raw SQL/driver text).
 	require.NoError(t, db.Migrator().DropTable(&model.Ability{}))
 	dbErrCtx := newCtx()

@@ -40,7 +40,7 @@ export type TopNavLink = {
  *   pricing: { enabled: true, requireAuth: false },
  *   rankings: { enabled: true, requireAuth: false },
  *   docs: true,
- *   about: true
+ *   about: false
  * }
  */
 export function useTopNavLinks(): TopNavLink[] {
@@ -93,6 +93,11 @@ export function useTopNavLinks(): TopNavLink[] {
     } else {
       links.push({ title: t('Docs'), href: '/docs' })
     }
+  }
+
+  // About (disabled by default; shown only when explicitly enabled in settings)
+  if (modules?.about === true) {
+    links.push({ title: t('About'), href: '/about' })
   }
 
   return links

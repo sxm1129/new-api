@@ -839,6 +839,7 @@
     "Update project name and status.": "Update project name and status.",
     "Update project name, status, and budget caps.": "Update project name, status, and budget caps.",
     "Update sale price revision for validated revision {{rev}}. Capability schema is read-only.": "Update sale price revision for validated revision {{rev}}. Capability schema is read-only.",
+    "Update the API key by providing necessary info.": "Update the API key by providing necessary info.",
     "Update upstream routing and status for channel #{{channelId}}.": "Update upstream routing and status for channel #{{channelId}}.",
     "Update visibility and lifecycle status for {{model}}.": "Update visibility and lifecycle status for {{model}}.",
     "Upload Asset": "Upload Asset",
