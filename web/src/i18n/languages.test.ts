@@ -53,8 +53,21 @@ describe('i18n locale overlays', () => {
   test('merges refact_main overlay additions and overrides on top of upstream locales', () => {
     expect(resources.en.translation['Adaptive EWMA']).toBe('Adaptive EWMA')
     expect(resources.en.translation['e.g. New API Console']).toBe(
-      'e.g. HMaas Console'
+      'e.g. LFMaas Console'
     )
     expect(resources.zhCN.translation['Adaptive EWMA']).toBeTruthy()
+  })
+
+  test('preserves upstream New API attribution keys across all 7 locales', () => {
+    for (const [lang, bundle] of Object.entries(resources)) {
+      expect(bundle.translation['NewAPI'], `${lang} NewAPI`).toBe('NewAPI')
+      expect(bundle.translation['New API'], `${lang} New API`).not.toMatch(
+        /hmaas|lfmaas/i
+      )
+      expect(
+        bundle.translation['New API Project Repository:'],
+        `${lang} repo label`
+      ).not.toMatch(/hmaas|lfmaas/i)
+    }
   })
 })

@@ -80,7 +80,7 @@ export function RoutingVisualizer() {
             <span className='relative inline-flex size-2 rounded-full bg-emerald-500' />
           </span>
           <span className='text-foreground/90 font-mono text-xs font-medium tracking-tight'>
-            HMaas Intelligent Routing Fabric
+            LFMaas Intelligent Routing Fabric
           </span>
         </div>
         <div className='text-muted-foreground flex items-center gap-2 font-mono text-[11px]'>
@@ -174,7 +174,7 @@ export function RoutingVisualizer() {
               </div>
               <div className='border-l border-zinc-800 pl-2 text-zinc-400'>
                 <span className='text-amber-300/90'>data:</span>{' '}
-                &#123;&quot;id&quot;: &quot;chatcmpl-hmaas-{activeNodeIndex}
+                &#123;&quot;id&quot;: &quot;chatcmpl-lfmaas-{activeNodeIndex}
                 &quot;, &quot;model&quot;: &quot;{currentNode.name}&quot;,
                 &quot;delta&quot;: &#123;&quot;content&quot;: &quot;Optimizing
                 enterprise inference at scale...&quot;&#125;&#125;

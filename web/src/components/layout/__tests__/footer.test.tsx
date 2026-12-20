@@ -74,3 +74,24 @@ test('custom footer keeps formatted links and attribution while removing active 
   )
   expect(footer.querySelector('script')).toBeNull()
 })
+
+test('default footer shows LFMaas brand while keeping New API attribution', async () => {
+  const client = new QueryClient()
+  client.setQueryData(STATUS_QUERY_KEY, {})
+  useSystemConfigStore.getState().setConfig({ systemName: '', footerHtml: '' })
+  const router = createRouter({
+    routeTree: createRootRoute({ component: () => <Footer /> }),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+  await screen.findByRole('contentinfo')
+  expect(screen.getByText('LFMaas')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'New API' })).toHaveAttribute(
+    'href',
+    'https://github.com/QuantumNous/new-api'
+  )
+})

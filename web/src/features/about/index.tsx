@@ -65,7 +65,7 @@ function EmptyAboutState() {
               rel='noopener noreferrer'
               className='text-primary hover:underline'
             >
-              {t('NewAPI')}
+              NewAPI
             </a>{' '}
             © {currentYear}{' '}
             <a

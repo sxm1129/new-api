@@ -26,7 +26,7 @@ import {
 
 const defaultSiteSettings: SiteSettings = {
   Notice: '',
-  SystemName: 'HMaas',
+  SystemName: 'LFMaas',
   Logo: '',
   Footer: '',
   About: '',

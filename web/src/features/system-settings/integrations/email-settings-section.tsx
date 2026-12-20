@@ -317,7 +317,7 @@ export function EmailSettingsSection({
                         {...field}
                         autoComplete='off'
                         disabled={isSaving}
-                        placeholder='HMaas'
+                        placeholder='LFMaas'
                       />
                     </FormControl>
                     <FormDescription>
