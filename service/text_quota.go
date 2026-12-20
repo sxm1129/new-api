@@ -456,22 +456,20 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
-	// fixed() ignores token counts. A failed stream that never reached the
-	// client keeps the zero quota and refunds the pre-consume. A terminal
-	// failure the client already received, including fixed() with no tokens,
-	// still settles once. A successful zero-usage request also pays the
-	// request price. A cutoff before any frame is not HasSendResponse.
+	// fixed() ignores token counts. A failed stream with no delivered billable
+	// usage keeps the zero quota and refunds the pre-consume, even when an
+	// upstream metadata or error frame already reached the client. Delivered
+	// tokens or explicit tool calls still settle once, and a successful
+	// zero-usage request still pays the request price.
 	// The inferred search-preview fee is not usage the client received.
-	undeliveredFailure := relayInfo.StreamStatus != nil &&
-		relayInfo.StreamStatus.ResponseFailed() &&
-		!relayInfo.HasSendResponse()
-	if undeliveredFailure && !summary.hasNonToolBillableUsage() {
+	responseFailed := relayInfo.StreamStatus != nil && relayInfo.StreamStatus.ResponseFailed()
+	if responseFailed && !summary.hasNonToolBillableUsage() {
 		summary.dropInferredSearchPreview(relayInfo)
 		if !summary.hasBillableUsage() {
 			summary.Quota = 0
 		}
 	}
-	failedWithoutDelivery := undeliveredFailure && !summary.hasBillableUsage()
+	failedWithoutDelivery := responseFailed && !summary.hasBillableUsage()
 
 	var tieredResult *billingexpr.TieredResult
 	var tieredTokens billingexpr.TokenParams

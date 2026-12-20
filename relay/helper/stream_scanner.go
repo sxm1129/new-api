@@ -278,6 +278,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				dataHandler(data, sr)
+				if !info.StreamStatus.ResponseFailed() && !info.StreamStatus.HasErrors() && ResponseBodyStarted(c) {
+					info.SetFirstResponseTime()
+				}
 			}()
 			if sr.IsStopped() {
 				return
@@ -322,7 +325,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
-				info.SetFirstResponseTime()
 				info.ReceivedResponseCount++
 
 				select {

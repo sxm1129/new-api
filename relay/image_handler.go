@@ -247,11 +247,17 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		return nil
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
+	imgUsage, _ := usage.(*dto.Usage)
+	if imgUsage == nil {
+		imgUsage = &dto.Usage{}
 	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
+	if info.StreamStatus == nil || !info.StreamStatus.ResponseFailed() {
+		if imgUsage.TotalTokens == 0 {
+			imgUsage.TotalTokens = 1
+		}
+		if imgUsage.PromptTokens == 0 {
+			imgUsage.PromptTokens = 1
+		}
 	}
 
 	quality := request.Quality
@@ -271,6 +277,6 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+	service.PostTextConsumeQuota(c, info, imgUsage, logContent)
 	return nil
 }

@@ -1072,13 +1072,53 @@ func TestOaiResponsesToChatCutoffAndTerminalHandling(t *testing.T) {
 		assert.True(t, info.StreamStatus.ResponseFailed())
 	})
 
-	t.Run("buffered handler rejects clean EOF without terminal", func(t *testing.T) {
+	t.Run("stream type error before output fails without DONE or billing", func(t *testing.T) {
+		body := "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"overloaded\"}\n\n"
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		info.SetEstimatePromptTokens(21)
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.Contains(t, apiErr.Error(), "overloaded")
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+		assert.NotContains(t, recorder.Body.String(), `"finish_reason"`)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("stream type error after delta bills delivered text and emits error without DONE", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"type":"response.output_text.delta","delta":"hello"}`,
+			`data: {"type":"error","code":"server_error","message":"overloaded"}`,
+			``,
+		}, "\n")
+		c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+		info.SetEstimatePromptTokens(12)
+
+		usage, apiErr := OaiResponsesToChatStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 12, usage.PromptTokens)
+		assert.Positive(t, usage.CompletionTokens)
+		got := recorder.Body.String()
+		assert.Contains(t, got, "hello")
+		assert.Contains(t, got, "overloaded")
+		assert.NotContains(t, got, "[DONE]")
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
+
+	t.Run("buffered handler rejects clean EOF, bare DONE, type error, and cancelled without terminal", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			body string
 		}{
 			{name: "empty EOF", body: ""},
 			{name: "partial delta EOF", body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"},
+			{name: "bare DONE without terminal", body: "data: [DONE]\n\n"},
+			{name: "partial delta then DONE without terminal", body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\ndata: [DONE]\n\n"},
+			{name: "top-level type error", body: "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"overloaded\"}\n\n"},
+			{name: "response cancelled", body: "data: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"resp_1\",\"status\":\"cancelled\"}}\n\n"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				c, recorder, resp, info := newResponsesChatTestContext(t, tc.body, false)

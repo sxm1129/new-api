@@ -741,3 +741,43 @@ func TestKeepAlivePingDoesNotCountAsResponseBody(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ResponseBodyStarted(c))
 }
+
+func TestStreamScannerHandler_FirstResponseTimeRequiresDeliveredNonErrorFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		writeBody bool
+		fail      bool
+		wantSent  bool
+	}{
+		{name: "unread error frame does not mark response sent", writeBody: false, fail: true, wantSent: false},
+		{name: "written error frame with ResponseFailed does not mark response sent", writeBody: true, fail: true, wantSent: false},
+		{name: "written non-error frame marks response sent", writeBody: true, fail: false, wantSent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := relaycommon.GenRelayInfoOpenAI(c, nil)
+			info.ChannelMeta = &relaycommon.ChannelMeta{}
+			info.DisablePing = true
+			info.StartTime = time.Now().Add(-time.Millisecond)
+			info.FirstResponseTime = info.StartTime.Add(-time.Second)
+			require.False(t, info.HasSendResponse())
+
+			resp := &http.Response{
+				Body: io.NopCloser(strings.NewReader("data: {\"id\":\"1\"}\n\ndata: [DONE]\n\n")),
+			}
+			StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+				if tc.writeBody {
+					require.NoError(t, StringData(c, data))
+				}
+				if tc.fail {
+					info.StreamStatus.MarkResponseFailed()
+					sr.Stop(fmt.Errorf("upstream failed"))
+				}
+			})
+
+			assert.Equal(t, tc.wantSent, info.HasSendResponse())
+		})
+	}
+}

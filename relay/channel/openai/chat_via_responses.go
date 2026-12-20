@@ -104,6 +104,10 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
+			if info.StreamStatus.ResponseFailed() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+				streamErr = responsesStreamEventError(&streamResp, data)
+				break
+			}
 			finalResponse = streamResp.Response
 			if streamResp.Type == "response.incomplete" {
 				if finalResponse == nil {
@@ -113,14 +117,12 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 					finalResponse.Status = []byte(`"incomplete"`)
 				}
 			}
-		case "response.failed", "response.error":
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					break
-				}
+		case "error", "response.failed", "response.error", "response.cancelled", "response.canceled":
+			streamErr = responsesStreamEventError(&streamResp, data)
+		default:
+			if info.StreamStatus.ResponseFailed() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+				streamErr = responsesStreamEventError(&streamResp, data)
 			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 		if streamErr != nil || finalResponse != nil {
 			break
@@ -131,23 +133,23 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		return nil, streamErr
 	}
 	if err := scanner.Err(); err != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+			markFailed()
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
 		markFailed()
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	if finalResponse == nil {
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
-		// Clean EOF without a terminal event (or [DONE]) must not fabricate a completed response.
-		if info.StreamStatus.CutOff() {
-			markFailed()
-			return nil, helper.UpstreamStreamCutOffError()
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 		}
-		finalResponse = &dto.OpenAIResponsesResponse{
-			ID:        helper.GetResponseID(c),
-			CreatedAt: dto.IntValue(time.Now().Unix()),
-			Model:     info.UpstreamModelName,
-			Status:    []byte(`"completed"`),
-		}
+		// Never fabricate a completed response when no terminal event arrived
+		// (including bare EOF, [DONE] without terminal, or missing response payload).
+		markFailed()
+		return nil, helper.UpstreamStreamCutOffError()
 	}
 	accumulator.SupplementResponseOutput(finalResponse)
 
@@ -313,15 +315,10 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
 		service.ObserveResponsesOutcome(info, &streamResp)
-		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					stopStream(sr, streamErr)
-					return
-				}
-			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		if streamResp.Type == "error" || streamResp.Type == "response.error" || streamResp.Type == "response.failed" ||
+			streamResp.Type == "response.cancelled" || streamResp.Type == "response.canceled" ||
+			info.StreamStatus.ResponseFailed() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+			streamErr = responsesStreamEventError(&streamResp, data)
 			stopStream(sr, streamErr)
 			return
 		}
@@ -457,6 +454,46 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		helper.Done(c)
 	}
 	return usage, nil
+}
+
+func responsesStreamEventError(streamResp *dto.ResponsesStreamResponse, rawData string) *types.NewAPIError {
+	if streamResp != nil && streamResp.Response != nil {
+		if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
+			return types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+		}
+	}
+	if streamResp != nil && streamResp.Type == "error" {
+		if streamResp.Message != "" || streamResp.Code != "" {
+			msg := streamResp.Message
+			if msg == "" {
+				msg = fmt.Sprintf("responses stream error: %s", streamResp.Code)
+			}
+			return types.WithOpenAIError(types.OpenAIError{
+				Message: msg,
+				Type:    "server_error",
+				Param:   streamResp.Param,
+				Code:    streamResp.Code,
+			}, http.StatusInternalServerError)
+		}
+		if rawData != "" {
+			var envelope struct {
+				Error any `json:"error"`
+			}
+			if err := common.UnmarshalJsonStr(rawData, &envelope); err == nil {
+				if oaiErr := dto.GetOpenAIError(envelope.Error); oaiErr != nil && (oaiErr.Message != "" || oaiErr.Type != "") {
+					if oaiErr.Type == "" {
+						oaiErr.Type = "server_error"
+					}
+					return types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+				}
+			}
+		}
+	}
+	eventType := ""
+	if streamResp != nil {
+		eventType = streamResp.Type
+	}
+	return types.NewOpenAIError(fmt.Errorf("responses stream error: %s", eventType), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 }
 
 func noteDeliveredChatText(dst *strings.Builder, chunk *dto.ChatCompletionsStreamResponse) {

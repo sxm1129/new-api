@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -141,13 +142,16 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	usage := &dto.Usage{}
 	var lastStreamData []byte
 	var completedImages int64
+	hasUpstreamError := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		raw := common.StringToByteSlice(data)
 		lastStreamData = raw
 		if isOpenAIImageStreamErrorEvent(raw) {
 			// Record the error as a soft error; the scanner drives the final
-			// EndReason. HasErrors() flags the failure for logging/handling.
+			// EndReason. hasUpstreamError separates upstream error events from
+			// client write failures so client aborts cannot trigger a refund.
+			hasUpstreamError = true
 			sr.Error(fmt.Errorf("%s", extractOpenAIImageStreamErrorMessage(raw)))
 		}
 		var chunk struct {
@@ -164,6 +168,11 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			}
 		}
 		if err := writeOpenaiImageStreamChunk(c, raw); err != nil {
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+				sr.Stop(nil)
+				return
+			}
 			sr.Stop(err)
 		}
 	})
@@ -183,8 +192,27 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	// guard only blocks lowering the charge: if completed events already
 	// exceed the recorded n, bill the higher actual count regardless.
 	if info.StreamStatus != nil {
-		if completedImages == 0 && info.StreamStatus.HasErrors() {
+		if completedImages > 0 {
+			info.StreamStatus.MarkCompleted()
+		}
+		info.StreamStatus.RequireTerminal()
+		streamCutOff := info.StreamStatus.CutOff()
+		if completedImages == 0 && (hasUpstreamError || streamCutOff) {
+			if streamCutOff && !hasUpstreamError && !helper.ResponseBodyStarted(c) {
+				info.StreamStatus.MarkFailed("upstream_stream_cutoff", "upstream_error", http.StatusBadGateway)
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+				return nil, helper.UpstreamStreamCutOffError()
+			}
 			info.StreamStatus.MarkFailed("upstream_error", "upstream_error", http.StatusBadGateway)
+			if streamCutOff && !hasUpstreamError && helper.ResponseBodyStarted(c) {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, helper.UpstreamStreamCutOffError())
+			}
+			usage = &dto.Usage{}
+		}
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
 		upstreamFinished := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
 			info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF

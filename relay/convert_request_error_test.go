@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -28,7 +30,9 @@ import (
 )
 
 type imageReservation struct {
-	held, limit int
+	held, limit   int
+	settled       int
+	settledCalled bool
 }
 
 func (s *imageReservation) Reserve(quota int) error {
@@ -39,9 +43,13 @@ func (s *imageReservation) Reserve(quota int) error {
 	return nil
 }
 func (s *imageReservation) GetPreConsumedQuota() int { return s.held }
-func (*imageReservation) Settle(int) error           { return nil }
-func (*imageReservation) Refund(*gin.Context)        {}
-func (*imageReservation) NeedsRefund() bool          { return false }
+func (s *imageReservation) Settle(quota int) error {
+	s.settled = quota
+	s.settledCalled = true
+	return nil
+}
+func (*imageReservation) Refund(*gin.Context) {}
+func (*imageReservation) NeedsRefund() bool   { return false }
 
 func (s *imageReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
 
@@ -419,6 +427,107 @@ func TestImageHelperLocalFailuresAreRequestErrors(t *testing.T) {
 			assert.False(t, types.IsChannelError(apiErr))
 			assert.True(t, types.IsSkipRetryError(apiErr), "the same request fails the same way on every channel")
 			assert.Equal(t, "local", service.RelayErrorSource(apiErr))
+		})
+	}
+}
+
+func TestImageHelperRefundsZeroImageFailedStream(t *testing.T) {
+	service.InitHttpClient()
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Log{}, &model.User{}, &model.Token{}))
+	previousLogDB := model.LOG_DB
+	previousLogType := common.LogDatabaseType()
+	previousRedis := common.RedisEnabled
+	previousBatch := common.BatchUpdateEnabled
+	model.LOG_DB = database
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	common.RedisEnabled = false
+	common.BatchUpdateEnabled = false
+	t.Cleanup(func() {
+		model.LOG_DB = previousLogDB
+		common.SetLogDatabaseType(previousLogType)
+		common.RedisEnabled = previousRedis
+		common.BatchUpdateEnabled = previousBatch
+	})
+
+	for _, tc := range []struct {
+		name   string
+		sse    string
+		tiered bool
+	}{
+		{
+			name: "legacy per-image refunds 0-image upstream_error stream",
+			sse: "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n" +
+				"data: {\"type\":\"upstream_error\",\"error\":{\"message\":\"INTERNAL_ERROR\"}}\n\n",
+		},
+		{
+			name:   "tiered fixed() expression refunds 0-image upstream_error stream",
+			tiered: true,
+			sse: "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n" +
+				"data: {\"type\":\"upstream_error\",\"error\":{\"message\":\"INTERNAL_ERROR\"}}\n\n",
+		},
+		{
+			name:   "tiered fixed() expression refunds 0-image abrupt EOF cutoff stream",
+			tiered: true,
+			sse:    "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.sse)
+			}))
+			t.Cleanup(upstream.Close)
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			reqBody := `{"model":"gpt-image-2","prompt":"a cat","n":3,"stream":true}`
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(reqBody))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "fixture-key")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-image-2")
+
+			request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+			require.NoError(t, err)
+			reservation := &imageReservation{held: 60000, limit: 500000}
+			info := &relaycommon.RelayInfo{
+				Request:         request,
+				OriginModelName: "gpt-image-2",
+				RelayMode:       relayconstant.RelayModeImagesGenerations,
+				RequestURLPath:  c.Request.URL.Path,
+				IsStream:        true,
+				DisablePing:     true,
+				StartTime:       time.Now().Add(-time.Millisecond),
+				Billing:         reservation,
+				PriceData:       hosttypes.PriceData{UsePrice: !tc.tiered, ModelPrice: 0.04, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			if tc.tiered {
+				expr := `tier("image", fixed(0.04)) * image_count`
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+					BillingMode:              "tiered_expr",
+					ExprString:               expr,
+					ExprHash:                 billingexpr.ExprHashString(expr),
+					GroupRatio:               1,
+					QuotaPerUnit:             common.QuotaPerUnit,
+					EstimatedImageCount:      common.GetPointer(3),
+					EstimatedBillingUnit:     billingexpr.BillingUnitRequest,
+					EstimatedQuotaAfterGroup: 60000,
+				}
+				info.BillingRequestInput = &billingexpr.RequestInput{Body: []byte(reqBody), ImageCount: common.GetPointer(3)}
+			}
+
+			apiErr := ImageHelper(c, info)
+			require.Nil(t, apiErr)
+			require.NotNil(t, info.StreamStatus)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.True(t, reservation.settledCalled)
+			assert.Zero(t, reservation.settled, "0-image failed stream must settle zero quota and refund full pre-consume")
 		})
 	}
 }

@@ -60,7 +60,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			return false
 		}
 		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, string(data)); err != nil {
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+				if info.StreamStatus != nil {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+				}
+				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			} else {
+				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			}
 			return false
 		}
 		return true
@@ -124,16 +131,12 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 			maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
 		}
-		if claudeResponse.Type == "message_stop" {
-			info.StreamStatus.MarkCompleted()
-		}
 		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 			info.ObserveResponseModel(claudeResponse.Message.Model)
-			info.UpstreamModelName = claudeResponse.Message.Model
+			if claudeResponse.Message.Model != "" {
+				info.UpstreamModelName = claudeResponse.Message.Model
+			}
 		}
-		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
-		chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
-		countClaudeStreamBillableTools(info, &claudeResponse)
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
 		if err != nil {
 			convertAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
@@ -151,10 +154,16 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 				return
 			}
 		}
-		if chunkDeliversOutput && len(hostedEvents) > 0 {
-			hasDeliveredOutput = true
-		}
 		if consumed {
+			FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
+			chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
+			countClaudeStreamBillableTools(info, &claudeResponse)
+			if claudeResponse.Type == "message_stop" {
+				info.StreamStatus.MarkCompleted()
+			}
+			if chunkDeliversOutput && len(hostedEvents) > 0 {
+				hasDeliveredOutput = true
+			}
 			return
 		}
 
@@ -175,6 +184,12 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 				return
 			}
 		}
+		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
+		chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
+		countClaudeStreamBillableTools(info, &claudeResponse)
+		if claudeResponse.Type == "message_stop" {
+			info.StreamStatus.MarkCompleted()
+		}
 		if chunkDeliversOutput && len(results) > 0 {
 			hasDeliveredOutput = true
 		}
@@ -184,6 +199,10 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
 	if streamErr != nil {
+		if hasDeliveredOutput && info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+			FinalizeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
+		}
 		markStreamFailed(c, info, streamErr)
 		// Output already sent to the client must be settled. An error return
 		// skips settlement and refunds the whole pre-consume.
@@ -211,6 +230,15 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 		FinalizeStreamUsage(c, info, claudeInfo)
 		helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, cutOffErr)
+		return claudeInfo.Usage, nil
+	}
+	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		if !hasDeliveredOutput {
+			cancelErr := types.NewOpenAIError(fmt.Errorf("client disconnected before response output"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			markStreamFailed(c, info, cancelErr)
+			return nil, cancelErr
+		}
+		FinalizeStreamUsage(c, info, claudeInfo)
 		return claudeInfo.Usage, nil
 	}
 
@@ -244,6 +272,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			if streamErr == nil {
 				streamErr = types.NewOpenAIError(fmt.Errorf("failed to write the responses stream"), types.ErrorCodeBadResponse, http.StatusBadGateway)
 			}
+			markStreamFailed(c, info, streamErr)
 			return nil, streamErr
 		}
 	}

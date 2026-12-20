@@ -338,6 +338,7 @@ func runFixedPriceResponseFailedCases(t *testing.T, db, logDB *gorm.DB) {
 		want     int
 	}{
 		{name: "failed empty usage refunds pre-consume", usage: &dto.Usage{}, failed: true},
+		{name: "failed empty usage refunds after metadata or error frame", usage: &dto.Usage{}, failed: true, sent: true},
 		{name: "failed nil usage refunds pre-consume", failed: true},
 		{name: "failed completion tokens still charge once", usage: &dto.Usage{CompletionTokens: 20, TotalTokens: 20}, failed: true, want: charged},
 		{name: "successful stream status with zero usage charges once", usage: &dto.Usage{}, want: charged},
@@ -346,6 +347,7 @@ func runFixedPriceResponseFailedCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "failed audio completion tokens still charge once", usage: &dto.Usage{CompletionTokens: 20, TotalTokens: 20}, audio: true, failed: true, want: charged},
 		{name: "failed audio empty usage charges once after a frame", usage: &dto.Usage{}, audio: true, failed: true, sent: true, want: charged},
 		{name: "failed search-preview without a frame refunds inferred search", usage: &dto.Usage{}, failed: true, model: "gpt-4o-search-preview"},
+		{name: "failed search-preview after metadata or error frame refunds inferred search", usage: &dto.Usage{}, failed: true, sent: true, model: "gpt-4o-search-preview"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			user := model.User{Username: fmt.Sprintf("fixed_failed_%d", index), Quota: startingQuota, Status: common.UserStatusEnabled}

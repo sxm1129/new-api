@@ -1,6 +1,8 @@
 package claude
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -828,4 +830,121 @@ func TestHandleStreamResponseMessageStartEmptyModelPreservesUpstreamModel(t *tes
 	apiErr = HandleStreamResponseData(c, info, state, `{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6-20260101","usage":{"input_tokens":10,"output_tokens":1}}}`)
 	require.Nil(t, apiErr)
 	assert.Equal(t, "claude-sonnet-4-6-20260101", info.UpstreamModelName)
+}
+
+type claudeFailWriteRecorder struct {
+	*httptest.ResponseRecorder
+	needle string
+}
+
+func (w *claudeFailWriteRecorder) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.needle) {
+		return 0, errors.New("client write failed")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *claudeFailWriteRecorder) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestClaudeStreamHandlerWriteErrorsAndClientCancel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	sse := strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"msg_wf","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"UNSENT_OUTPUT"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20,"server_tool_use":{"web_search_requests":2}}}`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAI, types.RelayFormatGemini} {
+		t.Run(fmt.Sprintf("write error on first output stops and does not bill (%s)", format), func(t *testing.T) {
+			writer := &claudeFailWriteRecorder{ResponseRecorder: httptest.NewRecorder(), needle: "UNSENT_OUTPUT"}
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				IsStream:           true,
+				RelayFormat:        format,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(80)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+			assert.Nil(t, usage)
+			require.NotNil(t, apiErr)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.NotContains(t, writer.Body.String(), "UNSENT_OUTPUT")
+			if info.ResponsesUsageInfo != nil {
+				assert.Empty(t, info.ResponsesUsageInfo.BuiltInTools)
+			}
+		})
+
+		t.Run(fmt.Sprintf("zero-output client cancel refunds with SkipRetry (%s)", format), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx, cancel := context.WithCancel(req.Context())
+			cancel()
+			c.Request = req.WithContext(ctx)
+			info := &relaycommon.RelayInfo{
+				IsStream:           true,
+				RelayFormat:        format,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(80)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+			assert.Nil(t, usage)
+			require.NotNil(t, apiErr)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.True(t, info.StreamStatus.ResponseFailed())
+		})
+	}
+
+	t.Run("responses stream zero-output client cancel refunds with SkipRetry", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		c.Request = req.WithContext(ctx)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+		}
+		info.SetEstimatePromptTokens(80)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}
+
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
 }
