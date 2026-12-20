@@ -223,10 +223,10 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			return true
 		}
-		if cohereResp.FinishReason == "ERROR" || (cohereResp.Message != "" && cohereResp.Text == "") {
+		if strings.HasPrefix(cohereResp.FinishReason, "ERROR") || (cohereResp.Message != "" && cohereResp.Text == "") {
 			errMsg := cohereResp.Message
 			if errMsg == "" {
-				errMsg = "cohere stream finished with ERROR"
+				errMsg = "cohere stream finished with " + cohereResp.FinishReason
 			}
 			streamErr = errors.New(errMsg)
 			apiErr := types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
@@ -235,6 +235,9 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
 			}
 			return false
+		}
+		if !cohereResp.IsFinished && cohereResp.Text == "" {
+			return true
 		}
 		var openaiResp dto.ChatCompletionsStreamResponse
 		openaiResp.Id = responseId

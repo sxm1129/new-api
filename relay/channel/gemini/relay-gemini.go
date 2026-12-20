@@ -679,6 +679,10 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		return usage, nil
 	}
 	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
 		if helper.ResponseBodyStarted(c) {
 			helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
 			return usage, nil

@@ -1,6 +1,7 @@
 package dify
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,6 +163,48 @@ func TestDifyStreamFailureStopsBeforeMessageEnd(t *testing.T) {
 		assert.Equal(t, 9, usage.PromptTokens)
 		assert.Greater(t, usage.CompletionTokens, 0)
 		assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
+
+	t.Run("workflow_started only EOF marks ResponseFailed and returns retryable cutoff", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "dify"}}
+		info.SetEstimatePromptTokens(12)
+
+		usage, apiErr := difyStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("data: {\"event\":\"workflow_started\",\"data\":{\"workflow_id\":\"wf_1\"}}\n\n")),
+		})
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.False(t, types.IsSkipRetryError(apiErr))
+		assert.Empty(t, recorder.Body.String())
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
+
+	t.Run("zero-output client cancel marks ResponseFailed and sets SkipRetry", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(reqCtx)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "dify"}}
+		info.SetEstimatePromptTokens(12)
+
+		usage, apiErr := difyStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("data: {\"event\":\"message\",\"answer\":\"ignored\"}\n\n")),
+		})
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 		require.True(t, ok)

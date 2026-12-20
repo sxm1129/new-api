@@ -144,6 +144,7 @@ func TestZeroOutputOpenAIAndResponsesStreamFailuresMarkFailedAndReturnZeroUsage(
 				require.NotNil(t, err)
 				assert.False(t, types.IsSkipRetryError(err))
 				assert.NotContains(t, rec.Body.String(), "[DONE]")
+				assert.Empty(t, rec.Body.String(), "zero-output cutoff must not write metadata frames that block retry")
 				return
 			}
 			require.Nil(t, err)
@@ -642,6 +643,120 @@ func TestRealtimeSocketFailureRefundsUnsettledPreConsume(t *testing.T) {
 	var logs int64
 	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ?", user.Id).Count(&logs).Error)
 	assert.Zero(t, logs)
+}
+
+func TestOaiStreamHandlerLastFrameOrderingAndCacheIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	t.Run("include_usage false preserves tool_calls and finish_reason while stripping usage", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName:    "gpt-4o",
+			RelayFormat:        types.RelayFormatOpenAI,
+			RelayMode:          relayconstant.RelayModeChatCompletions,
+			IsStream:           true,
+			DisablePing:        true,
+			ShouldIncludeUsage: false,
+			StartTime:          time.Now(),
+			ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o", ChannelType: constant.ChannelTypeOpenAI},
+		}
+		sse := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" +
+			"data: [DONE]\n\n"
+		usage, apiErr := OaiStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 10, usage.PromptTokens)
+		assert.Equal(t, 5, usage.CompletionTokens)
+		body := rec.Body.String()
+		assert.Contains(t, body, `"get_weather"`)
+		assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+		assert.NotContains(t, body, `"usage"`)
+		assert.Contains(t, body, "[DONE]")
+		require.NotNil(t, info.StreamStatus)
+		assert.Equal(t, "completed", info.StreamStatus.ResponseOutcome())
+	})
+
+	t.Run("include_usage false drops pure usage-only frame without committing it", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName:    "gpt-4o",
+			RelayFormat:        types.RelayFormatOpenAI,
+			RelayMode:          relayconstant.RelayModeChatCompletions,
+			IsStream:           true,
+			DisablePing:        true,
+			ShouldIncludeUsage: false,
+			StartTime:          time.Now(),
+			ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o", ChannelType: constant.ChannelTypeOpenAI},
+		}
+		sse := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n" +
+			"data: [DONE]\n\n"
+		usage, apiErr := OaiStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 12, usage.PromptTokens)
+		assert.Equal(t, 3, usage.CompletionTokens)
+		assert.Contains(t, rec.Body.String(), `"content":"hi"`)
+		assert.NotContains(t, rec.Body.String(), `"usage"`)
+		assert.Contains(t, rec.Body.String(), "[DONE]")
+	})
+
+	t.Run("deferred format cutoff does not leak cached_tokens from unsent last frame into local estimate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			lastFrame string
+		}{
+			{
+				name:      "unsent frame with valid usage and cached_tokens",
+				lastFrame: `{"id":"chat_1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"tail"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":900}}}`,
+			},
+			{
+				name:      "unsent frame with partial usage and cached_tokens",
+				lastFrame: `{"id":"chat_1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"tail"}}],"usage":{"prompt_tokens_details":{"cached_tokens":900}}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gpt-4o",
+					RelayFormat:     types.RelayFormatClaude,
+					RelayMode:       relayconstant.RelayModeChatCompletions,
+					IsStream:        true,
+					DisablePing:     true,
+					StartTime:       time.Now(),
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o", ChannelType: constant.ChannelTypeOpenAI},
+				}
+				info.SetEstimatePromptTokens(100)
+				sse := "data: {\"id\":\"chat_1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+					"data: " + tc.lastFrame + "\n\n"
+				usage, apiErr := OaiStreamHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(sse)),
+				})
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 100, usage.PromptTokens)
+				assert.Zero(t, usage.PromptTokensDetails.CachedTokens, "unsent frame cached_tokens must not leak into local estimate")
+				require.NotNil(t, info.StreamStatus)
+				assert.True(t, info.StreamStatus.ResponseFailed())
+			})
+		}
+	})
 }
 
 // An empty response.done must not discard usage already written to the client.

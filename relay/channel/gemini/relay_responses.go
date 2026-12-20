@@ -201,7 +201,11 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	if info.StreamStatus != nil && (!info.StreamStatus.IsNormalEnd() || info.StreamStatus.ResponseFailed()) {
 		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone && !deliveredOutput {
-			return nil, helper.UpstreamStreamCutOffError()
+			info.StreamStatus.MarkResponseFailed()
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+			return nil, types.NewOpenAIError(errors.New("client disconnected before the response was written"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
 		if info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
 			info.StreamStatus.MarkResponseFailed()

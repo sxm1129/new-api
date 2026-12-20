@@ -2,6 +2,7 @@ package coze
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,24 +107,34 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		return nil, types.NewError(errors.New("invalid response"), types.ErrorCodeBadResponseBody)
 	}
 	defer service.CloseResponseBodyGracefully(resp)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 	helper.SetEventStreamHeaders(c)
 	id := helper.GetResponseID(c)
 	var responseText string
 	var eventErr error
+	sawCompleted := false
+	clientCanceled := c != nil && c.Request != nil && c.Request.Context().Err() != nil
 
 	var currentEvent string
 	var currentData string
 	var usage = &dto.Usage{}
 
-	for scanner.Scan() {
+	for !clientCanceled && scanner.Scan() {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			clientCanceled = true
+			break
+		}
 		line := scanner.Text()
 
 		if line == "" {
 			if currentEvent != "" && currentData != "" {
 				// handle last event
-				if err := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info); err != nil {
+				if err := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info, &sawCompleted); err != nil {
 					eventErr = err
 					break
 				}
@@ -144,9 +155,13 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		}
 	}
 
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		clientCanceled = true
+	}
+
 	// Last event
-	if eventErr == nil && currentEvent != "" && currentData != "" {
-		if err := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info); err != nil {
+	if !clientCanceled && eventErr == nil && currentEvent != "" && currentData != "" {
+		if err := handleCozeEvent(c, currentEvent, currentData, &responseText, usage, id, info, &sawCompleted); err != nil {
 			eventErr = err
 		}
 	}
@@ -156,27 +171,60 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		promptTokens = info.GetEstimatePromptTokens()
 	}
 
-	if err := scanner.Err(); err != nil && eventErr == nil {
-		eventErr = err
+	scanErr := scanner.Err()
+	if scanErr != nil && eventErr == nil {
+		eventErr = scanErr
 	}
-	if eventErr != nil {
-		apiErr := types.NewError(eventErr, types.ErrorCodeBadResponseBody)
-		if info.StreamStatus == nil {
-			info.StreamStatus = relaycommon.NewStreamStatus()
+	if clientCanceled || (c != nil && c.Request != nil && c.Request.Context().Err() != nil) {
+		clientCanceled = true
+		if eventErr == nil {
+			eventErr = c.Request.Context().Err()
+		}
+		if eventErr == nil {
+			eventErr = context.Canceled
+		}
+	}
+	if eventErr != nil || !sawCompleted {
+		var apiErr *types.NewAPIError
+		switch {
+		case clientCanceled:
+			apiErr = types.NewOpenAIError(eventErr, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, eventErr)
+		case eventErr != nil:
+			apiErr = types.NewError(eventErr, types.ErrorCodeBadResponseBody)
+			if scanErr != nil && errors.Is(eventErr, scanErr) {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+			} else {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, eventErr)
+			}
+			info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+		default:
+			apiErr = helper.UpstreamStreamCutOffError()
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 		}
 		info.StreamStatus.MarkResponseFailed()
-		info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
 		if c != nil {
 			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
-		if responseText != "" || usage.TotalTokens > 0 || helper.ResponseBodyStarted(c) {
-			if usage.TotalTokens == 0 {
-				usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, promptTokens)
+		if responseText == "" && usage.TotalTokens == 0 {
+			if clientCanceled || !helper.ResponseBodyStarted(c) {
+				return nil, apiErr
 			}
 			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
-			return usage, nil
+			return &dto.Usage{}, nil
 		}
-		return nil, apiErr
+		if usage.TotalTokens == 0 {
+			usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, promptTokens)
+		}
+		if !clientCanceled {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
+		}
+		return usage, nil
+	}
+	info.StreamStatus.MarkCompleted()
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
 	helper.Done(c)
 
@@ -187,7 +235,7 @@ func cozeChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 	return usage, nil
 }
 
-func handleCozeEvent(c *gin.Context, event string, data string, responseText *string, usage *dto.Usage, id string, info *relaycommon.RelayInfo) error {
+func handleCozeEvent(c *gin.Context, event string, data string, responseText *string, usage *dto.Usage, id string, info *relaycommon.RelayInfo, sawCompleted *bool) error {
 	switch event {
 	case "conversation.chat.completed":
 		// 将 data 解析为 CozeChatResponseData
@@ -213,6 +261,9 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 		usage.PromptTokens = chatData.Usage.InputCount
 		usage.CompletionTokens = chatData.Usage.OutputCount
 		usage.TotalTokens = chatData.Usage.TokenCount
+		if sawCompleted != nil {
+			*sawCompleted = true
+		}
 		return nil
 
 	case "conversation.chat.failed", "conversation.chat.canceled", "conversation.chat.requires_action":
@@ -240,6 +291,9 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 		if err != nil {
 			common.SysLog(common.LogText("error_unmarshalling_stream_response: %s", err.Error()))
 			return err
+		}
+		if content == "" {
+			return nil
 		}
 
 		openaiResponse := dto.ChatCompletionsStreamResponse{

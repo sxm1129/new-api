@@ -307,26 +307,65 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 	})
 
 	t.Run("finish_reason ERROR fails stream without DONE or billed_units", func(t *testing.T) {
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		payload := "{\"text\":\"hi\"}\n" +
-			"{\"is_finished\":true,\"finish_reason\":\"ERROR\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
-		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
-		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
-		info.SetEstimatePromptTokens(6)
+		for _, reason := range []string{"ERROR", "ERROR_TOXIC", "ERROR_LIMIT"} {
+			t.Run(reason, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
+				payload := "{\"text\":\"hi\"}\n" +
+					"{\"is_finished\":true,\"finish_reason\":\"" + reason + "\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
+				info.SetEstimatePromptTokens(6)
 
-		usage, apiErr := cohereStreamHandler(ctx, info, resp)
-		require.Nil(t, apiErr)
-		require.NotNil(t, usage)
-		assert.Equal(t, 6, usage.PromptTokens)
-		assert.NotEqual(t, 300, usage.CompletionTokens)
-		assert.Contains(t, recorder.Body.String(), "error")
-		assert.NotContains(t, recorder.Body.String(), "[DONE]")
-		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](ctx, constant.ContextKeyResponseStreamStatus)
-		require.True(t, ok)
-		assert.True(t, status.ResponseFailed())
+				usage, apiErr := cohereStreamHandler(ctx, info, resp)
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 6, usage.PromptTokens)
+				assert.NotEqual(t, 300, usage.CompletionTokens)
+				assert.Contains(t, recorder.Body.String(), "error")
+				assert.NotContains(t, recorder.Body.String(), "[DONE]")
+				status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](ctx, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, status.ResponseFailed())
+			})
+		}
+	})
+
+	t.Run("stream-start metadata frame does not write chunk or bill zero-text failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "stream-start then EOF",
+				payload: "{\"event_type\":\"stream-start\",\"generation_id\":\"gen_1\",\"is_finished\":false}\n",
+			},
+			{
+				name:    "stream-start then ERROR_TOXIC",
+				payload: "{\"event_type\":\"stream-start\",\"generation_id\":\"gen_1\",\"is_finished\":false}\n{\"event_type\":\"stream-end\",\"is_finished\":true,\"finish_reason\":\"ERROR_TOXIC\"}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.payload))}
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
+				info.SetEstimatePromptTokens(25)
+
+				usage, apiErr := cohereStreamHandler(ctx, info, resp)
+				assert.Nil(t, usage)
+				require.NotNil(t, apiErr)
+				assert.Empty(t, recorder.Body.String())
+				assert.True(t, info.FirstResponseTime.IsZero())
+				status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](ctx, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, status.ResponseFailed())
+			})
+		}
 	})
 
 	t.Run("error message JSON fails stream before output", func(t *testing.T) {

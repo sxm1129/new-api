@@ -273,8 +273,13 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
 		var chunkText string
+		hasReasoning := false
 		if len(openaiResponse.Choices) != 0 {
 			chunkText = openaiResponse.Choices[0].Delta.GetContentString()
+			hasReasoning = openaiResponse.Choices[0].Delta.ReasoningContent != nil
+		}
+		if chunkText == "" && !hasReasoning {
+			return
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
@@ -288,19 +293,30 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			return
 		}
 		responseText += chunkText
-		if len(openaiResponse.Choices) != 0 && openaiResponse.Choices[0].Delta.ReasoningContent != nil {
+		if hasReasoning {
 			nodeToken += 1
 		}
 	})
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
+	clientCanceled := (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone) ||
+		(c != nil && c.Request != nil && c.Request.Context().Err() != nil)
 	failed := info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed())
 	cutoff := info.StreamStatus != nil && info.StreamStatus.CutOff()
-	if failed || cutoff {
-		if helper.ResponseBodyStarted(c) {
+	if failed || cutoff || (clientCanceled && responseText == "" && nodeToken == 0) {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+		}
+		if clientCanceled && responseText == "" && nodeToken == 0 {
+			return nil, types.NewOpenAIError(fmt.Errorf("client disconnected before the response was written"), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		if !clientCanceled && helper.ResponseBodyStarted(c) {
 			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
-		} else {
+		} else if !clientCanceled {
 			return nil, helper.UpstreamStreamCutOffError()
 		}
 		if responseText == "" && nodeToken == 0 {
@@ -311,7 +327,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		return usage, nil
 	}
-	if info.StreamStatus == nil || info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
+	if !clientCanceled {
 		helper.EndOpenAIStream(c, info, nil)
 	}
 	usage := deliveredUsage

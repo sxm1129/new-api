@@ -113,6 +113,10 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	// Chat completions append the protocol error in their wrapper. Native
 	// Gemini has to do the same, or the client sees a normal end.
 	if info != nil && info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
 		if helper.ResponseBodyStarted(c) {
 			format := info.RelayFormat
 			if format == "" {

@@ -1010,6 +1010,39 @@ func TestGeminiNativeStreamCutoffAfterFrameWritesProtocolError(t *testing.T) {
 	assert.Greater(t, usage.CompletionTokens, 0)
 	assert.Contains(t, rec.Body.String(), "hello")
 	assert.Contains(t, rec.Body.String(), "error")
+	require.NotNil(t, info.StreamStatus)
+	assert.True(t, info.StreamStatus.ResponseFailed())
+	ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	require.True(t, ok)
+	assert.True(t, ctxStatus.ResponseFailed())
+
+	recChat := httptest.NewRecorder()
+	cChat, _ := gin.CreateTestContext(recChat)
+	cChat.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	infoChat := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	infoChat.SetEstimatePromptTokens(20)
+	usageChat, apiErrChat := GeminiChatStreamHandler(cChat, infoChat, &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(&errAfterReader{
+			data: []byte("data: " + string(chunk) + "\n\n"),
+			err:  io.ErrUnexpectedEOF,
+		}),
+	})
+	require.Nil(t, apiErrChat)
+	require.NotNil(t, usageChat)
+	assert.Greater(t, usageChat.CompletionTokens, 0)
+	assert.Contains(t, recChat.Body.String(), "error")
+	require.NotNil(t, infoChat.StreamStatus)
+	assert.True(t, infoChat.StreamStatus.ResponseFailed())
+	ctxChatStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](cChat, constant.ContextKeyResponseStreamStatus)
+	require.True(t, ok)
+	assert.True(t, ctxChatStatus.ResponseFailed())
 }
 
 type errAfterReader struct {

@@ -263,6 +263,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	// 处理最后的响应。先解析是否要发出最后一帧，写出成功后再把这帧算进用量。
 	shouldSendLastResp := true
 	lastFrameHasFinish := false
+	lastFrameCommitted := false
 	savedUsage := usage
 	savedContainStreamUsage := containStreamUsage
 	isDeferredFinalFormat := info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini
@@ -272,8 +273,25 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			logger.LogError(c, common.LogText("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
 		}
 	}
+	lastFrameCutOff := info.StreamStatus.CutOff() && !(isDeferredFinalFormat && lastFrameHasFinish &&
+		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF || info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone))
+	lastDelivered, _ := inspectOpenAIStreamFrame(info, lastStreamData)
+	if lastFrameCutOff && !hasDeliveredOutput && !lastDelivered {
+		markFailed()
+		return nil, helper.UpstreamStreamCutOffError()
+	}
+	if !hasDeliveredOutput && !lastDelivered && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		markFailed()
+		return nil, types.NewOpenAIError(fmt.Errorf("client disconnected before the response was written"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}
 	if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp && lastStreamData != "" {
-		if err := sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+		frameToSend := lastStreamData
+		if !info.ShouldIncludeUsage && containStreamUsage {
+			if stripped, err := ojson.Delete(lastStreamData, "usage"); err == nil {
+				frameToSend = stripped
+			}
+		}
+		if err := sendStreamData(c, info, frameToSend, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 			usage = savedUsage
 			containStreamUsage = savedContainStreamUsage
 			if !hasDeliveredOutput {
@@ -285,12 +303,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		} else {
 			commitWritten(lastStreamData)
+			lastFrameCommitted = true
 		}
-	} else if info.RelayFormat == types.RelayFormatOpenAI && lastStreamData != "" {
-		commitWritten(lastStreamData)
 	}
-	lastFrameCutOff := info.StreamStatus.CutOff() && !(isDeferredFinalFormat && lastFrameHasFinish &&
-		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF || info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone))
 	if lastFrameCutOff && !hasDeliveredOutput {
 		markFailed()
 		return nil, helper.UpstreamStreamCutOffError()
@@ -357,6 +372,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		return &dto.Usage{}, nil
 	}
 
+	usageFrameBytes := func() []byte {
+		if !containStreamUsage && !lastFrameCommitted {
+			return nil
+		}
+		return common.StringToByteSlice(usageFrame)
+	}
+
 	if isDeferredFinalFormat {
 		if lastFrameCutOff {
 			if !usedSecondLastUsage {
@@ -367,7 +389,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 				usage.CompletionTokens += toolCount * 7
 			}
-			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			applyUsagePostProcessing(info, usage, usageFrameBytes())
 			for _, name := range streamFunctionCallNames {
 				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 			}
@@ -384,7 +406,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 				usage.CompletionTokens += toolCount * 7
 			}
-			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			applyUsagePostProcessing(info, usage, usageFrameBytes())
 			for _, name := range streamFunctionCallNames {
 				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 			}
@@ -416,7 +438,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			estimated.CompletionTokens += previewToolCount * 7
 			finalUsage = *estimated
 		}
-		applyUsagePostProcessing(info, &finalUsage, common.StringToByteSlice(usageFrame))
+		applyUsagePostProcessing(info, &finalUsage, usageFrameBytes())
 
 		hadPriorWrite := helper.ResponseBodyStarted(c)
 		if anyFinalWritten, err := handleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, &finalUsage, containStreamUsage); err != nil {
@@ -447,7 +469,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 				usage.CompletionTokens += toolCount * 7
 			}
-			applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+			applyUsagePostProcessing(info, usage, usageFrameBytes())
 			for _, name := range streamFunctionCallNames {
 				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 			}
@@ -458,11 +480,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 
 		commitWritten(lastStreamData)
+		lastFrameCommitted = true
 		if !containStreamUsage {
 			usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 			usage.CompletionTokens += toolCount * 7
 		}
-		applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+		applyUsagePostProcessing(info, usage, usageFrameBytes())
 		for _, name := range streamFunctionCallNames {
 			info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 		}
@@ -477,7 +500,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		usage.CompletionTokens += toolCount * 7
 	}
 
-	applyUsagePostProcessing(info, usage, common.StringToByteSlice(usageFrame))
+	applyUsagePostProcessing(info, usage, usageFrameBytes())
 
 	for _, name := range streamFunctionCallNames {
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
