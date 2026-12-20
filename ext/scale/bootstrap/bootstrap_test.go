@@ -2,8 +2,14 @@ package bootstrap_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"math"
+	"net"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -278,4 +284,406 @@ func TestDorisParseDSN(t *testing.T) {
 	require.Error(t, err)
 	_, err = doris.ParseDSN("doris://172.27.216.249:9030")
 	require.Error(t, err)
+}
+
+type fakeMySQLServer struct {
+	ln      net.Listener
+	mu      sync.Mutex
+	queries []string
+	conns   []net.Conn
+	errMsg  string
+}
+
+func startFakeMySQLServer(t *testing.T, errMsg string) *fakeMySQLServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := &fakeMySQLServer{ln: ln, errMsg: errMsg}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.conns = append(s.conns, conn)
+			s.mu.Unlock()
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				s.serveConn(c)
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.mu.Lock()
+		for _, c := range s.conns {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
+		wg.Wait()
+	})
+	return s
+}
+
+func (s *fakeMySQLServer) addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *fakeMySQLServer) resetQueries() {
+	s.mu.Lock()
+	s.queries = nil
+	s.mu.Unlock()
+}
+
+func (s *fakeMySQLServer) recordedQueries() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.queries))
+	copy(out, s.queries)
+	return out
+}
+
+func writeMySQLPacket(w io.Writer, seq byte, payload []byte) error {
+	header := []byte{byte(len(payload)), byte(len(payload) >> 8), byte(len(payload) >> 16), seq}
+	if _, err := w.Write(header); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func readMySQLPacket(r io.Reader) (byte, []byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return 0, nil, err
+	}
+	length := int(header[0]) | int(header[1])<<8 | int(header[2])<<16
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	return header[3], payload, nil
+}
+
+func (s *fakeMySQLServer) serveConn(c net.Conn) {
+	// Initial Handshake v10 with mysql_native_password.
+	handshake := []byte{0x0a}
+	handshake = append(handshake, "8.0.0-doris\x00"...)
+	handshake = append(handshake, 1, 0, 0, 0)                     // connection id
+	handshake = append(handshake, 1, 2, 3, 4, 5, 6, 7, 8, 0)      // auth-plugin-data-part-1 + filler
+	handshake = append(handshake, 0x09, 0x82)                     // capability flags (lower)
+	handshake = append(handshake, 0x21)                           // charset
+	handshake = append(handshake, 0x02, 0x00)                     // status flags (autocommit)
+	handshake = append(handshake, 0x08, 0x00)                     // capability flags (upper: PLUGIN_AUTH)
+	handshake = append(handshake, 21)                             // auth-plugin-data len
+	handshake = append(handshake, make([]byte, 10)...)            // reserved
+	handshake = append(handshake, 9, 10, 11, 12, 13, 14, 15, 16)  // auth-plugin-data-part-2 (12 bytes + NUL)
+	handshake = append(handshake, 17, 18, 19, 20, 0)              // auth-plugin-data-part-2 tail
+	handshake = append(handshake, "mysql_native_password\x00"...) // plugin name
+	if err := writeMySQLPacket(c, 0, handshake); err != nil {
+		return
+	}
+
+	seq, _, err := readMySQLPacket(c)
+	if err != nil {
+		return
+	}
+	okPacket := []byte{0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+	if err := writeMySQLPacket(c, seq+1, okPacket); err != nil {
+		return
+	}
+
+	for {
+		_, payload, err := readMySQLPacket(c)
+		if err != nil || len(payload) == 0 {
+			return
+		}
+		switch payload[0] {
+		case 0x01: // COM_QUIT
+			return
+		case 0x0e: // COM_PING
+			if err := writeMySQLPacket(c, 1, okPacket); err != nil {
+				return
+			}
+		case 0x03: // COM_QUERY
+			query := string(payload[1:])
+			upper := strings.ToUpper(strings.TrimSpace(query))
+			if strings.HasPrefix(upper, "SET ") {
+				if err := writeMySQLPacket(c, 1, okPacket); err != nil {
+					return
+				}
+				continue
+			}
+			if strings.HasPrefix(upper, "SELECT ") && !strings.Contains(upper, "FROM ") {
+				// Reply with a minimal 1-column, 1-row result set for driver probes (e.g. SELECT 1 / @@max_allowed_packet).
+				colCount := []byte{0x01}
+				colDef := []byte{
+					0x03, 'd', 'e', 'f', // catalog
+					0x00,      // schema
+					0x00,      // table
+					0x00,      // org_table
+					0x01, 'c', // name
+					0x00,       // org_name
+					0x0c,       // length of fixed fields
+					0x21, 0x00, // charset
+					0x14, 0x00, 0x00, 0x00, // column length
+					0x08,       // type LONGLONG
+					0x00, 0x00, // flags
+					0x00,       // decimals
+					0x00, 0x00, // filler
+				}
+				eof := []byte{0xfe, 0x00, 0x00, 0x02, 0x00}
+				row := []byte{0x01, '1'}
+				if writeMySQLPacket(c, 1, colCount) != nil ||
+					writeMySQLPacket(c, 2, colDef) != nil ||
+					writeMySQLPacket(c, 3, eof) != nil ||
+					writeMySQLPacket(c, 4, row) != nil ||
+					writeMySQLPacket(c, 5, eof) != nil {
+					return
+				}
+				continue
+			}
+			s.mu.Lock()
+			s.queries = append(s.queries, query)
+			s.mu.Unlock()
+			errPkt := make([]byte, 9+len(s.errMsg))
+			errPkt[0] = 0xff
+			binary.LittleEndian.PutUint16(errPkt[1:3], 2003)
+			errPkt[3] = '#'
+			copy(errPkt[4:9], "HY000")
+			copy(errPkt[9:], s.errMsg)
+			if err := writeMySQLPacket(c, 1, errPkt); err != nil {
+				return
+			}
+		default:
+			if err := writeMySQLPacket(c, 1, okPacket); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func TestDorisHooksSanitizeErrorsAndValidateLikePatterns(t *testing.T) {
+	const rawLeak = "dial tcp 172.27.99.9:9030: connection refused"
+	srv := startFakeMySQLServer(t, rawLeak)
+
+	t.Setenv("SCALE_MODE", "true")
+	t.Setenv("LOG_SINK_MODE", scaleconfig.LogSinkModeSQL)
+	t.Setenv("REDIS_CLUSTER_ADDRS", "")
+	t.Setenv("SQL_READ_REPLICA_DSNS", "")
+	t.Setenv("DORIS_DSN", "doris://u:p@"+srv.addr()+"/newapi")
+	t.Setenv("DORIS_READ_ENABLED", "true")
+
+	require.NoError(t, bootstrap.Init())
+	t.Cleanup(func() { _ = bootstrap.Shutdown(context.Background()) })
+	require.NotNil(t, bootstrap.DorisClient())
+
+	// 1. Invalid LIKE patterns are rejected before touching Doris.
+	invalidCases := []struct {
+		name     string
+		username string
+		model    string
+		wantMsg  string
+	}{
+		{name: "bare wildcard", model: "%", wantMsg: "Fuzzy search keywords must be at least 2 characters long"},
+		{name: "underscore wildcard does not pad length", model: "_%", wantMsg: "Fuzzy search keywords must be at least 2 characters long"},
+		{name: "backslash wildcard does not pad length", username: `\%`, wantMsg: "Fuzzy search keywords must be at least 2 characters long"},
+		{name: "consecutive wildcards", model: "%%ab", wantMsg: "The search pattern cannot contain consecutive % wildcards"},
+		{name: "too many wildcards", model: "a%b%c%", wantMsg: "The search pattern can contain at most 2 % wildcards"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv.resetQueries()
+			filter := model.LogFilter{Username: tc.username, ModelName: tc.model}
+
+			_, _, err := model.GetAllLogs(filter, 0, 20)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantMsg, err.Error())
+			var msg *common.Message
+			assert.ErrorAs(t, err, &msg)
+
+			_, _, err = model.GetUserLogs(7, filter, 0, 20)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantMsg, err.Error())
+			assert.ErrorAs(t, err, &msg)
+
+			_, err = model.SumUsedQuota(model.LogTypeConsume, 0, 0, tc.model, tc.username, "", 0, "")
+			require.Error(t, err)
+			assert.Equal(t, tc.wantMsg, err.Error())
+			assert.ErrorAs(t, err, &msg)
+
+			assert.Empty(t, srv.recordedQueries())
+		})
+	}
+
+	// 2. Valid LIKE escapes "\" and "_", while exact values stay unescaped with "=".
+	srv.resetQueries()
+	_, _, err := model.GetAllLogs(model.LogFilter{Username: "alice_1%", ModelName: `gpt\4%`}, 0, 20)
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query logs", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+	queries := srv.recordedQueries()
+	require.Len(t, queries, 1)
+	assert.Contains(t, queries[0], `username LIKE 'alice\\_1%'`)
+	assert.Contains(t, queries[0], `model_name LIKE 'gpt\\\\4%'`)
+
+	srv.resetQueries()
+	_, _, err = model.GetAllLogs(model.LogFilter{ModelName: "gpt_4"}, 0, 20)
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query logs", err.Error())
+	queries = srv.recordedQueries()
+	require.Len(t, queries, 1)
+	assert.Contains(t, queries[0], `model_name = 'gpt_4'`)
+
+	// 3. All 5 Doris read hooks redact raw driver/SQL errors.
+	_, _, err = model.GetUserLogs(7, model.LogFilter{}, 0, 20)
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query logs", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+
+	_, err = model.SumUsedQuota(model.LogTypeConsume, 100, 200, "", "", "", 0, "")
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query statistics", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+
+	srv.resetQueries()
+	_, err = model.GetQuotaDataByUsername("alice", 100, 200)
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query statistics", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+	queries = srv.recordedQueries()
+	require.Len(t, queries, 1)
+	assert.Contains(t, queries[0], `username = 'alice'`)
+
+	_, err = model.GetQuotaDataByUserId(7, 100, 200)
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query statistics", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+
+	_, err = model.GetAllQuotaDates(100, 200, "")
+	require.Error(t, err)
+	assert.Equal(t, "Failed to query statistics", err.Error())
+	assert.NotContains(t, err.Error(), rawLeak)
+}
+
+func TestInitPartialFailureRollsBackStateAndGoroutines(t *testing.T) {
+	mr := miniredis.RunT(t)
+	prevRDB := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = prevRDB.Close() })
+
+	origRDB := common.RDB
+	origRedisEnabled := common.RedisEnabled
+	common.RDB = prevRDB
+	common.RedisEnabled = true
+	t.Cleanup(func() {
+		common.RDB = origRDB
+		common.RedisEnabled = origRedisEnabled
+	})
+
+	// Bind and immediately close a local port so doris.Open fails deterministically.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedAddr := closedLn.Addr().String()
+	require.NoError(t, closedLn.Close())
+
+	t.Setenv("SCALE_MODE", "true")
+	t.Setenv("LOG_SINK_MODE", scaleconfig.LogSinkModeSQL)
+	t.Setenv("REDIS_CLUSTER_ADDRS", mr.Addr())
+	t.Setenv("REDIS_POOL_SIZE", "1")
+	t.Setenv("REDIS_MIN_IDLE_CONNS", "0")
+	t.Setenv("SQL_READ_REPLICA_DSNS", "")
+	t.Setenv("DORIS_DSN", "doris://u:p@"+closedAddr+"/newapi")
+	t.Setenv("DORIS_READ_ENABLED", "true")
+
+	err = bootstrap.Init()
+	require.Error(t, err)
+
+	// Previous Redis client is restored and background updater goroutine exited
+	// before we open a new connection via prevRDB.Ping.
+	assert.Same(t, prevRDB, common.RDB)
+	assert.True(t, common.RedisEnabled)
+	assert.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		return !strings.Contains(stacks, "batchsql.(*Updater).Start")
+	}, 2*time.Second, 20*time.Millisecond, "batchsql updater goroutine should exit on rollback")
+	require.NoError(t, prevRDB.Ping(context.Background()).Err())
+
+	// All hooks and Doris client remain clean.
+	assert.Nil(t, common.FastRedisHGetObj)
+	assert.Nil(t, common.FastRedisHSetObj)
+	assert.Nil(t, model.BatchRecordHook)
+	assert.Nil(t, model.BatchFlushHook)
+	assert.Nil(t, model.LogSink)
+	assert.Nil(t, model.LogQueryAllHook)
+	assert.Nil(t, model.LogQueryUserHook)
+	assert.Nil(t, model.LogStatHook)
+	assert.Nil(t, model.QuotaDataByUserHook)
+	assert.Nil(t, model.QuotaDataAllHook)
+	assert.Nil(t, bootstrap.DorisClient())
+}
+
+func TestInitReentrancyGuardAndConcurrentDorisShutdown(t *testing.T) {
+	srv := startFakeMySQLServer(t, "boom")
+	t.Setenv("SCALE_MODE", "true")
+	t.Setenv("LOG_SINK_MODE", scaleconfig.LogSinkModeSQL)
+	t.Setenv("REDIS_CLUSTER_ADDRS", "")
+	t.Setenv("SQL_READ_REPLICA_DSNS", "")
+	t.Setenv("DORIS_DSN", "doris://u:p@"+srv.addr()+"/newapi")
+	t.Setenv("DORIS_READ_ENABLED", "true")
+
+	require.NoError(t, bootstrap.Init())
+	firstDoris := bootstrap.DorisClient()
+	require.NotNil(t, firstDoris)
+	firstBatchHook := reflect.ValueOf(model.BatchRecordHook).Pointer()
+
+	// Re-calling Init while initialized is a no-op (even if SCALE_MODE flips to false).
+	require.NoError(t, bootstrap.Init())
+	assert.Same(t, firstDoris, bootstrap.DorisClient())
+	assert.Equal(t, firstBatchHook, reflect.ValueOf(model.BatchRecordHook).Pointer())
+
+	t.Setenv("SCALE_MODE", "false")
+	require.NoError(t, bootstrap.Init())
+	assert.Same(t, firstDoris, bootstrap.DorisClient())
+	assert.Equal(t, firstBatchHook, reflect.ValueOf(model.BatchRecordHook).Pointer())
+
+	// Exercise concurrent DorisClient reads against repeated Shutdown / Init cycles under -race.
+	t.Setenv("SCALE_MODE", "true")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = bootstrap.DorisClient()
+				}
+			}
+		})
+	}
+	for range 5 {
+		require.NoError(t, bootstrap.Shutdown(context.Background()))
+		assert.Nil(t, bootstrap.DorisClient())
+		assert.Nil(t, model.BatchRecordHook)
+		require.NoError(t, bootstrap.Init())
+		assert.NotNil(t, bootstrap.DorisClient())
+	}
+	require.NoError(t, bootstrap.Shutdown(context.Background()))
+	close(stop)
+	wg.Wait()
+
+	assert.Nil(t, bootstrap.DorisClient())
+	assert.Nil(t, model.LogQueryAllHook)
+	assert.Nil(t, model.LogQueryUserHook)
+	assert.Nil(t, model.LogStatHook)
+	assert.Nil(t, model.QuotaDataByUserHook)
+	assert.Nil(t, model.QuotaDataAllHook)
 }
