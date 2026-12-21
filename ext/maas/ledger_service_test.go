@@ -1556,13 +1556,20 @@ func TestLedgerGA11_ReversalCeilingFailedZeroRecoveryRefundBudgetAndOrphanExpiry
 	assert.Equal(t, ExecStateFailed, dispOp.ExecutionState)
 	assert.Equal(t, FundingStateReleased, dispOp.FundingState)
 
+	// In-flight submitting attempt without provider_task_id must NOT release funds or mark failed;
+	// past the 1h grace window it must escalate to outcome_unknown / reconciliation_required.
 	require.NoError(t, db.First(&crashedOp, crashedCancelOpID).Error)
-	assert.Equal(t, ExecStateFailed, crashedOp.ExecutionState)
-	assert.Equal(t, FundingStateReleased, crashedOp.FundingState)
+	assert.Equal(t, ExecStateOutcomeUnknown, crashedOp.ExecutionState)
+	assert.Equal(t, FundingStateReconciliationRequired, crashedOp.FundingState)
+	assert.Equal(t, "submitting_expired", crashedOp.ErrorCode)
 
 	var crashedAtt OperationAttempt
 	require.NoError(t, db.Where("operation_id = ?", crashedCancelOpID).First(&crashedAtt).Error)
-	assert.Equal(t, AttemptSubmitFailed, crashedAtt.SubmitState)
+	assert.Equal(t, AttemptSubmitUnknown, crashedAtt.SubmitState)
+
+	var crashedRes FundReservation
+	require.NoError(t, db.Where("operation_id = ?", crashedCancelOpID).First(&crashedRes).Error)
+	assert.Equal(t, ReservationStateReserved, crashedRes.State, "held funds must remain reserved for operator reconciliation")
 
 	require.NoError(t, db.First(&submittedOp, submittedCancelOpID).Error)
 	assert.Equal(t, ExecStateCancelRequested, submittedOp.ExecutionState, "submitted cancel_requested op with provider_task_id must remain untouched")

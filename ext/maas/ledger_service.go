@@ -2126,8 +2126,9 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 			}
 			scannedCount++
 
-			// Fast read pre-check: preserve held funds for outcome_unknown / reconciliation_required ops
-			// without contending on BillingAccount row locks. Re-verified inside the transaction below.
+			// Fast read pre-check: preserve held funds for outcome_unknown / reconciliation_required
+			// or in-flight submitting ops without contending on BillingAccount row locks.
+			// Re-verified inside the transaction below.
 			if candidate.OperationID > 0 {
 				var opState Operation
 				opCheckErr := db.Select("id", "execution_state", "funding_state").
@@ -2138,6 +2139,21 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 				}
 				if opCheckErr != nil && !errors.Is(opCheckErr, gorm.ErrRecordNotFound) {
 					errs = append(errs, fmt.Errorf("check operation %d state for expired reservation: %w", candidate.OperationID, opCheckErr))
+					errorCount++
+					continue
+				}
+				var attState OperationAttempt
+				attCheckErr := db.Select("id", "submit_state", "provider_task_id").
+					Where("operation_id = ?", candidate.OperationID).
+					Order("attempt_no DESC, id DESC").
+					First(&attState).Error
+				if attCheckErr == nil && attState.SubmitState == AttemptSubmitSubmitting && strings.TrimSpace(attState.ProviderTaskID) == "" {
+					if candidate.ExpiresAt > now-orphanAdmittedGraceSeconds {
+						continue
+					}
+				}
+				if attCheckErr != nil && !errors.Is(attCheckErr, gorm.ErrRecordNotFound) {
+					errs = append(errs, fmt.Errorf("check attempt state for operation %d expired reservation: %w", candidate.OperationID, attCheckErr))
 					errorCount++
 					continue
 				}
@@ -2240,9 +2256,29 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 					}
 					if opErr == nil {
 						hasOp = true
-						// Never silently release funds while an operation is in outcome_unknown
-						// or reconciliation_required; operator reconciliation owns these funds.
+						// Never silently release funds while an operation is in outcome_unknown,
+						// reconciliation_required, or has an in-flight submitting attempt without
+						// a recorded provider_task_id; operator reconciliation owns these funds.
 						if lockedOp.ExecutionState == ExecStateOutcomeUnknown || lockedOp.FundingState == FundingStateReconciliationRequired {
+							return nil
+						}
+						var latestAtt OperationAttempt
+						attErr := lockForUpdate(tx).
+							Select("id", "submit_state", "provider_task_id").
+							Where("operation_id = ?", lockedOp.ID).
+							Order("attempt_no DESC, id DESC").
+							First(&latestAtt).Error
+						if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
+							return fmt.Errorf("%w: lock latest attempt for op %d reservation expiry: %v", ErrMaaSUnavailable, lockedOp.ID, attErr)
+						}
+						if attErr == nil && latestAtt.SubmitState == AttemptSubmitSubmitting && strings.TrimSpace(latestAtt.ProviderTaskID) == "" {
+							// Keep funds held; after the grace window, escalate to outcome_unknown
+							// so operators reconcile without unlocking a blind retry.
+							if res.ExpiresAt <= now-orphanAdmittedGraceSeconds {
+								if _, escErr := convergeExpiredOrphanOperationTx(tx, &lockedOp, now); escErr != nil {
+									return escErr
+								}
+							}
 							return nil
 						}
 					}
@@ -2503,8 +2539,11 @@ func (s *LedgerService) ExpireStaleReservations(ctx context.Context, limit int) 
 }
 
 // convergeExpiredOrphanOperationTx converges an orphaned operation past the 1h reservation-expiry grace
-// window to ExecStateFailed / FundingStateReleased. Global lock order: Operation is already locked by
-// caller; any OperationAttempt lock is acquired strictly after Operation.
+// window to ExecStateFailed / FundingStateReleased — except when the latest attempt is still
+// `submitting` without a provider_task_id, which may already have issued a billable upstream RPC
+// and must escalate to ExecStateOutcomeUnknown / FundingStateReconciliationRequired instead.
+// Global lock order: Operation is already locked by caller; any OperationAttempt lock is acquired
+// strictly after Operation.
 func convergeExpiredOrphanOperationTx(tx *gorm.DB, op *Operation, now int64) (bool, error) {
 	if op == nil || op.FundingState == FundingStateReconciliationRequired {
 		return false, nil
@@ -2544,6 +2583,37 @@ func convergeExpiredOrphanOperationTx(tx *gorm.DB, op *Operation, now int64) (bo
 		latestAttempt = &att
 	default:
 		return false, nil
+	}
+
+	// Never mark an in-flight submitting attempt failed/released (that unlocks RetryJob
+	// and risks double-charging an already-sent upstream RPC).
+	if latestAttempt != nil && latestAttempt.SubmitState == AttemptSubmitSubmitting {
+		upd := tx.Model(&Operation{}).
+			Where("id = ? AND execution_state = ? AND version = ?", op.ID, op.ExecutionState, op.Version).
+			Updates(map[string]any{
+				"execution_state": ExecStateOutcomeUnknown,
+				"funding_state":   FundingStateReconciliationRequired,
+				"error_code":      "submitting_expired",
+				"version":         op.Version + 1,
+				"updated_at":      now,
+			})
+		if upd.Error != nil {
+			return false, fmt.Errorf("%w: escalate submitting orphan operation %d: %v", ErrMaaSUnavailable, op.ID, upd.Error)
+		}
+		if upd.RowsAffected == 0 {
+			return false, nil
+		}
+		if attUpdErr := tx.Model(&OperationAttempt{}).
+			Where("id = ? AND lease_version = ?", latestAttempt.ID, latestAttempt.LeaseVersion).
+			Updates(map[string]any{
+				"submit_state":  AttemptSubmitUnknown,
+				"next_run_at":   int64(0),
+				"lease_version": latestAttempt.LeaseVersion + 1,
+				"updated_at":    now,
+			}).Error; attUpdErr != nil {
+			return false, fmt.Errorf("%w: mark submitting attempt %d unknown for orphan operation %d: %v", ErrMaaSUnavailable, latestAttempt.ID, op.ID, attUpdErr)
+		}
+		return true, nil
 	}
 
 	upd := tx.Model(&Operation{}).

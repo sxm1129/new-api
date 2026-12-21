@@ -861,8 +861,9 @@ func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+	const maxTaskRefreshResponseBytes = 16 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTaskRefreshResponseBytes+1))
+	if err != nil || int64(len(body)) > maxTaskRefreshResponseBytes {
 		return
 	}
 

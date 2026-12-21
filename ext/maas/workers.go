@@ -1168,11 +1168,68 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			OutputURLs:            res.OutputURLs,
 			Body:                  []byte(req.RequestBody),
 		})
-		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
-			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+		if settleErr != nil {
+			shouldEscalate := !errors.Is(settleErr, ErrConflict)
+			if errors.Is(settleErr, ErrConflict) {
+				var curOp Operation
+				if loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error; loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown {
+					shouldEscalate = true
+				}
 			}
-			return false, fmt.Errorf("settle video operation %d: %w", req.OperationID, settleErr)
+			if shouldEscalate {
+				retryCtx, retryCancel := newPostRPCSettleContext(ctx)
+				_, retryErr := jobSvc.SettleVideoOperation(retryCtx, SettleVideoInput{
+					OrganizationID:        req.OrganizationID,
+					OperationID:           req.OperationID,
+					AttemptID:             req.AttemptID,
+					ProviderRequestID:     res.ProviderRequestID,
+					HTTPStatus:            res.HTTPStatus,
+					LatencyMs:             res.LatencyMs,
+					ActualDurationSeconds: res.ActualDurationSeconds,
+					OutputURLs:            res.OutputURLs,
+					Body:                  []byte(req.RequestBody),
+				})
+				retryCancel()
+				if retryErr == nil || (errors.Is(retryErr, ErrConflict) && func() bool {
+					var curOp Operation
+					return db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error == nil && curOp.ExecutionState != ExecStateOutcomeUnknown
+				}()) {
+					settleErr = nil
+					shouldEscalate = false
+				} else {
+					settleErr = retryErr
+				}
+			}
+			if shouldEscalate {
+				capturedUsage := map[string]any{
+					"actual_duration_seconds": res.ActualDurationSeconds,
+					"output_urls":             res.OutputURLs,
+					"output_asset_ids":        loadExistingOutputAssetPublicIDs(settleCtx, db, req.OperationID),
+				}
+				if finErr := finalizePostRPCSettlementFailure(
+					settleCtx,
+					db,
+					op,
+					req.AttemptID,
+					res.ProviderRequestID,
+					res.HTTPStatus,
+					max(res.LatencyMs, int64(0)),
+					"video",
+					capturedUsage,
+					settleErr,
+				); finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+					combinedErr := fmt.Sprintf("%s; finalize: %s", settleErr.Error(), finErr.Error())
+					if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, combinedErr, 0); failErr != nil {
+						return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+					}
+					return false, fmt.Errorf("settle video operation %d: %w", req.OperationID, settleErr)
+				}
+				InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+				if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
+					return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+				}
+				return true, nil
+			}
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 
@@ -1452,11 +1509,44 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			OutputURLs:            res.OutputURLs,
 			Body:                  jobSvc.loadOriginalJobRequestBody(settleCtx, db, op.ID),
 		})
-		if settleErr != nil && !errors.Is(settleErr, ErrConflict) {
-			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, settleErr.Error(), 0); failErr != nil {
-				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+		if settleErr != nil {
+			shouldEscalate := !errors.Is(settleErr, ErrConflict)
+			if errors.Is(settleErr, ErrConflict) {
+				var curOp Operation
+				if loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error; loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown {
+					shouldEscalate = true
+				}
 			}
-			return false, fmt.Errorf("settle late-completed video operation %d: %w", op.ID, settleErr)
+			if shouldEscalate {
+				capturedUsage := map[string]any{
+					"actual_duration_seconds": res.ActualDurationSeconds,
+					"output_urls":             res.OutputURLs,
+					"output_asset_ids":        loadExistingOutputAssetPublicIDs(settleCtx, db, op.ID),
+				}
+				if finErr := finalizePostRPCSettlementFailure(
+					settleCtx,
+					db,
+					op,
+					req.AttemptID,
+					"",
+					res.HTTPStatus,
+					max(res.LatencyMs, int64(0)),
+					"video_cancel",
+					capturedUsage,
+					settleErr,
+				); finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+					combinedErr := fmt.Sprintf("%s; finalize: %s", settleErr.Error(), finErr.Error())
+					if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, combinedErr, 0); failErr != nil {
+						return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+					}
+					return false, fmt.Errorf("settle late-completed video operation %d: %w", op.ID, settleErr)
+				}
+				InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+				if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
+					return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+				}
+				return true, nil
+			}
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 		if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -1564,8 +1654,20 @@ func finalizePostRPCSettlementFailure(
 		payloadMap["captured_usage"] = capturedUsage
 	}
 	payloadBytes, _ := common.Marshal(payloadMap)
+	if len(payloadBytes) > maxOperationTextBytes && len(capturedUsage) > 0 {
+		trimmedUsage := make(map[string]any, len(capturedUsage))
+		for k, v := range capturedUsage {
+			if k == "output_urls" {
+				continue
+			}
+			trimmedUsage[k] = v
+		}
+		trimmedUsage["output_urls_truncated"] = true
+		payloadMap["captured_usage"] = trimmedUsage
+		payloadBytes, _ = common.Marshal(payloadMap)
+	}
 
-	_, _, finErr := NewOperationService(db).FinalizeOperationAndEnqueueOutbox(ctx, FinalizeOperationInput{
+	_, _, finErr := NewOperationService(db).finalizeOperationAndEnqueueOutboxWithHook(ctx, FinalizeOperationInput{
 		OperationID:     op.ID,
 		ExecutionState:  ExecStateOutcomeUnknown,
 		DeliveryState:   deliveryState,
@@ -1574,11 +1676,10 @@ func finalizePostRPCSettlementFailure(
 		ErrorCode:       "settlement_failed",
 		OutboxEventType: OutboxEventTypeReconciliationRequired,
 		OutboxPayload:   string(payloadBytes),
-	})
-	if finErr != nil {
-		return finErr
-	}
-	if attemptID > 0 {
+	}, func(tx *gorm.DB, finalizedOp *Operation) error {
+		if attemptID <= 0 {
+			return nil
+		}
 		updates := map[string]any{
 			"submit_state":  AttemptSubmitUnknown,
 			"error_message": truncateText(fmt.Sprintf("post-RPC %s settlement failed: %v", kind, settleErr), workerErrorMessageMaxBytes),
@@ -1590,9 +1691,15 @@ func finalizePostRPCSettlementFailure(
 		if httpStatus > 0 {
 			updates["http_status"] = httpStatus
 		}
-		_ = db.WithContext(ctx).Model(&OperationAttempt{}).
-			Where("id = ? AND operation_id = ?", attemptID, op.ID).
-			Updates(updates).Error
+		if err := tx.Model(&OperationAttempt{}).
+			Where("id = ? AND operation_id = ?", attemptID, finalizedOp.ID).
+			Updates(updates).Error; err != nil {
+			return fmt.Errorf("%w: update attempt %d after settlement failure: %v", ErrMaaSUnavailable, attemptID, err)
+		}
+		return nil
+	})
+	if finErr != nil {
+		return finErr
 	}
 	common.SysError(common.LogText("maas %s post-RPC settlement failed for operation %d; preserved output assets and escalated to reconciliation_required: %v", kind, op.ID, settleErr))
 	return nil
@@ -1648,7 +1755,11 @@ func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operati
 
 		if attemptID > 0 {
 			var lockedAttempt OperationAttempt
-			if err := lockForUpdate(tx).Where("id = ? AND operation_id = ?", attemptID, lockedOp.ID).First(&lockedAttempt).Error; err == nil {
+			attErr := lockForUpdate(tx).Where("id = ? AND operation_id = ?", attemptID, lockedOp.ID).First(&lockedAttempt).Error
+			if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: lock attempt %d for cancel release: %v", ErrMaaSUnavailable, attemptID, attErr)
+			}
+			if attErr == nil {
 				attUpdates := map[string]any{
 					"next_run_at":   int64(0),
 					"lease_version": lockedAttempt.LeaseVersion + 1,
@@ -1658,9 +1769,11 @@ func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operati
 					attUpdates["submit_state"] = AttemptSubmitFailed
 					attUpdates["error_message"] = releaseReason
 				}
-				_ = tx.Model(&OperationAttempt{}).
+				if err := tx.Model(&OperationAttempt{}).
 					Where("id = ? AND lease_version = ?", lockedAttempt.ID, lockedAttempt.LeaseVersion).
-					Updates(attUpdates).Error
+					Updates(attUpdates).Error; err != nil {
+					return fmt.Errorf("%w: update attempt %d for cancel release: %v", ErrMaaSUnavailable, lockedAttempt.ID, err)
+				}
 			}
 		}
 		return nil
@@ -1703,7 +1816,10 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 		for _, cand := range candidates {
 			var op Operation
 			if err := tx.Where("id = ?", cand.OperationID).First(&op).Error; err != nil {
-				continue
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue
+				}
+				return fmt.Errorf("%w: load operation %d for video poll: %v", ErrMaaSUnavailable, cand.OperationID, err)
 			}
 			if op.OperationType != OperationVideoGenerate {
 				continue
@@ -1712,13 +1828,15 @@ func RunVideoPollTick(ctx context.Context, db *gorm.DB, limit int) (int, error) 
 				op.ExecutionState != ExecStateRunning &&
 				op.ExecutionState != ExecStateCancelRequested {
 				// Operation already reached terminal state; stop scheduling this attempt.
-				_ = tx.Model(&OperationAttempt{}).
+				if err := tx.Model(&OperationAttempt{}).
 					Where("id = ? AND lease_version = ?", cand.ID, cand.LeaseVersion).
 					Updates(map[string]any{
 						"next_run_at":   int64(0),
 						"lease_version": cand.LeaseVersion + 1,
 						"updated_at":    now,
-					}).Error
+					}).Error; err != nil {
+					return fmt.Errorf("%w: clear due video attempt %d: %v", ErrMaaSUnavailable, cand.ID, err)
+				}
 				continue
 			}
 

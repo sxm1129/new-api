@@ -776,6 +776,10 @@ func (s *OperationService) RecordUsageEvent(ctx context.Context, input RecordUsa
 // FinalizeOperationAndEnqueueOutbox atomically updates Operation terminal states via CAS Version,
 // optionally appends a UsageEvent, and inserts a transactional OutboxEvent in the same transaction.
 func (s *OperationService) FinalizeOperationAndEnqueueOutbox(ctx context.Context, input FinalizeOperationInput) (*Operation, *OutboxEvent, error) {
+	return s.finalizeOperationAndEnqueueOutboxWithHook(ctx, input, nil)
+}
+
+func (s *OperationService) finalizeOperationAndEnqueueOutboxWithHook(ctx context.Context, input FinalizeOperationInput, afterTx func(tx *gorm.DB, op *Operation) error) (*Operation, *OutboxEvent, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -959,6 +963,12 @@ func (s *OperationService) FinalizeOperationAndEnqueueOutbox(ctx context.Context
 				return ErrConflict
 			}
 			return fmt.Errorf("%w: create outbox event: %v", ErrMaaSUnavailable, err)
+		}
+
+		if afterTx != nil {
+			if err := afterTx(tx, &op); err != nil {
+				return err
+			}
 		}
 
 		resultOp = op

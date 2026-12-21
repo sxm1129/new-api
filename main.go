@@ -257,8 +257,10 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    net.JoinHostPort(host, port),
-		Handler: middleware.ProtectChannelSearchURLs(server),
+		Addr:              net.JoinHostPort(host, port),
+		Handler:           middleware.ProtectChannelSearchURLs(server),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {

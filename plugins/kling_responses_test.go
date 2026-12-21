@@ -602,4 +602,21 @@ func TestKlingTerminalSuccessWithoutDownloadURL(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, usage)
 	})
+	t.Run("zero reported deduction keeps reservation or falls back to duration estimate", func(t *testing.T) {
+		kling4 := map[string]any{"taskId": "kling_4", "state": map[string]any{"resolution": "1080p"}}
+		zeroBillingReply := map[string]any{"code": 0, "data": []any{map[string]any{
+			"id":      "kling_4",
+			"status":  "succeeded",
+			"outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/out.mp4", "duration": "10"}},
+			"billing": []any{map[string]any{"charge_type": "unit", "amount": "0"}},
+		}}}
+		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", kling4, map[string]any{"status": "SUCCESS"}, zeroBillingReply)
+		require.NoError(t, err)
+		assert.InDelta(t, 15.0, alibabaObject(t, usage)["units"], 1e-9)
+
+		legacyZero, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"taskId": "t1"}, map[string]any{"status": "SUCCESS"},
+			map[string]any{"data": map[string]any{"task_id": "t1", "task_status": "succeed", "final_unit_deduction": "0"}})
+		require.NoError(t, err)
+		assert.Nil(t, legacyZero)
+	})
 }

@@ -781,3 +781,29 @@ func TestStreamScannerHandler_FirstResponseTimeRequiresDeliveredNonErrorFrame(t 
 		})
 	}
 }
+
+func TestNullRequestBodiesAndNonPositiveStreamingTimeoutDoNotPanic(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader("null"))
+	c.Request.Header.Set("Content-Type", "application/json")
+	require.NotPanics(t, func() {
+		_, err := GetAndValidateRerankRequest(c)
+		require.Error(t, err)
+	})
+
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader("null"))
+	c2.Request.Header.Set("Content-Type", "application/json")
+	require.NotPanics(t, func() {
+		_, err := GetAndValidateEmbeddingRequest(c2, 0)
+		require.Error(t, err)
+	})
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 0
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	c3, resp, info := setupStreamTest(t, strings.NewReader("data: [DONE]\n\n"))
+	require.NotPanics(t, func() {
+		StreamScannerHandler(c3, resp, info, func(string, *StreamResult) {})
+	})
+}

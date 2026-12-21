@@ -1076,7 +1076,11 @@ func (s *JobService) CancelJob(ctx context.Context, input CancelJobInput) (*JobV
 		if err := tx.Where("operation_id = ?", op.ID).Order("attempt_no DESC").First(&attempt).Error; err == nil {
 			if attempt.BindingID > 0 {
 				var binding EndpointBinding
-				if bErr := tx.Where("id = ?", attempt.BindingID).First(&binding).Error; bErr == nil {
+				bErr := tx.Where("id = ?", attempt.BindingID).First(&binding).Error
+				if bErr != nil && !errors.Is(bErr, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: load binding %d for cancel: %v", ErrMaaSUnavailable, attempt.BindingID, bErr)
+				}
+				if bErr == nil {
 					upstreamModel = binding.UpstreamModel
 				}
 			}

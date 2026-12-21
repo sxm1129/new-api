@@ -29,6 +29,7 @@ type shardBucket struct {
 // sorted, multi-row SQL batches (PostgreSQL VALUES / MySQL CASE WHEN / SQLite tx).
 type Updater struct {
 	shards    [defaultShardCount]shardBucket
+	flushMu   sync.Mutex
 	chunkSize int
 	workers   int
 	interval  time.Duration
@@ -93,32 +94,40 @@ func (u *Updater) Record(type_ int, id int, value int) bool {
 	if type_ < 0 || type_ >= model.BatchUpdateTypeCount || value == 0 {
 		return true
 	}
-	idx := id % defaultShardCount
-	if idx < 0 {
-		idx = -idx
-	}
-	b := &u.shards[idx]
+	b := &u.shards[shardIndex(id)]
 	b.mu.Lock()
-	old := b.stores[type_][id]
-	sum := old + value
-	if (value > 0 && sum < old) || (value < 0 && sum > old) {
-		common.SysError(common.LogText("scale batch update overflow: type=%d id=%d old=%d value=%d", type_, id, old, value))
-		if value > 0 {
-			sum = math.MaxInt
-		} else {
-			sum = math.MinInt
-		}
+	next, overflow := saturatingAddInt(b.stores[type_][id], value)
+	if overflow {
+		common.SysError(common.LogText("scale batch update overflow: type=%d id=%d old=%d value=%d", type_, id, b.stores[type_][id], value))
 	}
-	b.stores[type_][id] = sum
+	if next == 0 {
+		delete(b.stores[type_], id)
+	} else {
+		b.stores[type_][id] = next
+	}
 	b.mu.Unlock()
 	return true
 }
 
+func saturatingAddInt(old, delta int) (int, bool) {
+	if delta > 0 && old > math.MaxInt-delta {
+		return math.MaxInt, true
+	}
+	if delta < 0 && old < math.MinInt-delta {
+		return math.MinInt, true
+	}
+	return old + delta, false
+}
+
 // Flush swaps all 64 shards in O(1) per shard and applies batched SQL updates.
+// Any failed row is merged back into the shards with saturation so the next flush retries it.
 func (u *Updater) Flush(db *gorm.DB) {
 	if db == nil {
 		return
 	}
+	u.flushMu.Lock()
+	defer u.flushMu.Unlock()
+
 	merged := make([]map[int]int, model.BatchUpdateTypeCount)
 	for t := range model.BatchUpdateTypeCount {
 		merged[t] = make(map[int]int)
@@ -142,30 +151,96 @@ func (u *Updater) Flush(db *gorm.DB) {
 	if !hasData {
 		return
 	}
-	u.FlushStores(db, merged)
+	u.flushAndRequeueLocked(db, merged)
+}
+
+func (u *Updater) flushAndRequeueLocked(db *gorm.DB, stores []map[int]int) {
+	failed := u.flushStoresCollectingFailures(db, stores)
+	for _, entry := range failed {
+		for id, delta := range entry.deltas {
+			if delta == 0 {
+				continue
+			}
+			b := &u.shards[shardIndex(id)]
+			b.mu.Lock()
+			next, overflow := saturatingAddInt(b.stores[entry.storeType][id], delta)
+			if overflow {
+				common.SysError(common.LogText("scale batchsql requeue overflow type=%d id=%d delta=%d", entry.storeType, id, delta))
+			}
+			if next == 0 {
+				delete(b.stores[entry.storeType], id)
+			} else {
+				b.stores[entry.storeType][id] = next
+			}
+			b.mu.Unlock()
+		}
+	}
+}
+
+type failedBatchChunk struct {
+	storeType int
+	deltas    map[int]int
 }
 
 // FlushStores persists pre-merged batch maps using multi-row SQL and a bounded worker pool.
+// Once db and stores are valid, any failed rows are requeued internally and true is returned
+// so model.BatchFlushHook callers never replay already-committed chunks.
 func (u *Updater) FlushStores(db *gorm.DB, stores []map[int]int) bool {
 	if db == nil || len(stores) < model.BatchUpdateTypeCount {
 		return false
 	}
+	u.flushMu.Lock()
+	defer u.flushMu.Unlock()
+	u.flushAndRequeueLocked(db, stores)
+	return true
+}
+
+func (u *Updater) flushStoresCollectingFailures(db *gorm.DB, stores []map[int]int) []failedBatchChunk {
 	now := common.GetTimestamp()
 	dbType := common.MainDatabaseType()
 
 	type task struct {
-		fn func() error
+		fn        func() error
+		isolate   func() []failedBatchChunk
+		onFailure []failedBatchChunk
 	}
 	var tasks []task
+	snapshot := func(src map[int]int, ids []int) map[int]int {
+		out := make(map[int]int, len(ids))
+		for _, id := range ids {
+			if v := src[id]; v != 0 {
+				out[id] = v
+			}
+		}
+		return out
+	}
 
 	// 1. Token quota updates (sorted by ID to prevent lock deadlocks).
 	if tokenStore := stores[model.BatchUpdateTypeTokenQuota]; len(tokenStore) > 0 {
 		ids := sortedKeys(tokenStore)
 		for start := 0; start < len(ids); start += u.chunkSize {
 			chunk := ids[start:min(start+u.chunkSize, len(ids))]
-			tasks = append(tasks, task{fn: func() error {
-				return flushTokenChunk(db, dbType, chunk, tokenStore, now)
-			}})
+			tasks = append(tasks, task{
+				fn: func() error {
+					return flushTokenChunk(db, dbType, chunk, tokenStore, now)
+				},
+				isolate: func() []failedBatchChunk {
+					bad := make(map[int]int)
+					for _, id := range chunk {
+						if err := flushTokenChunk(db, dbType, []int{id}, tokenStore, now); err != nil {
+							common.SysError(common.LogText("scale batchsql isolated token row id=%d error=%v", id, err))
+							if v := tokenStore[id]; v != 0 {
+								bad[id] = v
+							}
+						}
+					}
+					if len(bad) == 0 {
+						return nil
+					}
+					return []failedBatchChunk{{storeType: model.BatchUpdateTypeTokenQuota, deltas: bad}}
+				},
+				onFailure: []failedBatchChunk{{storeType: model.BatchUpdateTypeTokenQuota, deltas: snapshot(tokenStore, chunk)}},
+			})
 		}
 	}
 
@@ -174,9 +249,27 @@ func (u *Updater) FlushStores(db *gorm.DB, stores []map[int]int) bool {
 		ids := sortedKeys(channelStore)
 		for start := 0; start < len(ids); start += u.chunkSize {
 			chunk := ids[start:min(start+u.chunkSize, len(ids))]
-			tasks = append(tasks, task{fn: func() error {
-				return flushChannelChunk(db, dbType, chunk, channelStore)
-			}})
+			tasks = append(tasks, task{
+				fn: func() error {
+					return flushChannelChunk(db, dbType, chunk, channelStore)
+				},
+				isolate: func() []failedBatchChunk {
+					bad := make(map[int]int)
+					for _, id := range chunk {
+						if err := flushChannelChunk(db, dbType, []int{id}, channelStore); err != nil {
+							common.SysError(common.LogText("scale batchsql isolated channel row id=%d error=%v", id, err))
+							if v := channelStore[id]; v != 0 {
+								bad[id] = v
+							}
+						}
+					}
+					if len(bad) == 0 {
+						return nil
+					}
+					return []failedBatchChunk{{storeType: model.BatchUpdateTypeChannelUsedQuota, deltas: bad}}
+				},
+				onFailure: []failedBatchChunk{{storeType: model.BatchUpdateTypeChannelUsedQuota, deltas: snapshot(channelStore, chunk)}},
+			})
 		}
 	}
 
@@ -202,14 +295,49 @@ func (u *Updater) FlushStores(db *gorm.DB, stores []map[int]int) bool {
 		slices.Sort(ids)
 		for start := 0; start < len(ids); start += u.chunkSize {
 			chunk := ids[start:min(start+u.chunkSize, len(ids))]
-			tasks = append(tasks, task{fn: func() error {
-				return flushUserChunk(db, dbType, chunk, userQuota, usedQuota, reqCount)
-			}})
+			tasks = append(tasks, task{
+				fn: func() error {
+					return flushUserChunk(db, dbType, chunk, userQuota, usedQuota, reqCount)
+				},
+				isolate: func() []failedBatchChunk {
+					badQ, badU, badR := make(map[int]int), make(map[int]int), make(map[int]int)
+					for _, id := range chunk {
+						if err := flushUserChunk(db, dbType, []int{id}, userQuota, usedQuota, reqCount); err != nil {
+							common.SysError(common.LogText("scale batchsql isolated user row id=%d error=%v", id, err))
+							if v := userQuota[id]; v != 0 {
+								badQ[id] = v
+							}
+							if v := usedQuota[id]; v != 0 {
+								badU[id] = v
+							}
+							if v := reqCount[id]; v != 0 {
+								badR[id] = v
+							}
+						}
+					}
+					var out []failedBatchChunk
+					if len(badQ) > 0 {
+						out = append(out, failedBatchChunk{storeType: model.BatchUpdateTypeUserQuota, deltas: badQ})
+					}
+					if len(badU) > 0 {
+						out = append(out, failedBatchChunk{storeType: model.BatchUpdateTypeUsedQuota, deltas: badU})
+					}
+					if len(badR) > 0 {
+						out = append(out, failedBatchChunk{storeType: model.BatchUpdateTypeRequestCount, deltas: badR})
+					}
+					return out
+				},
+				onFailure: []failedBatchChunk{
+					{storeType: model.BatchUpdateTypeUserQuota, deltas: snapshot(userQuota, chunk)},
+					{storeType: model.BatchUpdateTypeUsedQuota, deltas: snapshot(usedQuota, chunk)},
+					{storeType: model.BatchUpdateTypeRequestCount, deltas: snapshot(reqCount, chunk)},
+				},
+			})
 		}
 	}
 
 	if len(tasks) == 0 {
-		return true
+		return nil
 	}
 
 	// SQLite serializes writes; run sequentially on SQLite, bounded worker pool on PG/MySQL.
@@ -226,18 +354,40 @@ func (u *Updater) FlushStores(db *gorm.DB, stores []map[int]int) bool {
 	}
 	close(ch)
 
-	var wg sync.WaitGroup
+	var (
+		wg     sync.WaitGroup
+		failMu sync.Mutex
+		failed []failedBatchChunk
+	)
 	for range workerCount {
 		wg.Go(func() {
 			for t := range ch {
 				if err := t.fn(); err != nil {
 					common.SysError(common.LogText("scale batchsql flush error: %v", err))
+					// Fall back to single-row writes so one poison row never starves healthy siblings.
+					rowFailures := t.onFailure
+					if t.isolate != nil {
+						rowFailures = t.isolate()
+					}
+					if len(rowFailures) > 0 {
+						failMu.Lock()
+						failed = append(failed, rowFailures...)
+						failMu.Unlock()
+					}
 				}
 			}
 		})
 	}
 	wg.Wait()
-	return true
+	return failed
+}
+
+func shardIndex(id int) int {
+	idx := id % defaultShardCount
+	if idx < 0 {
+		idx = -idx
+	}
+	return idx
 }
 
 func sortedKeys(m map[int]int) []int {
@@ -309,21 +459,29 @@ func flushUserChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, quotaMap
 	}
 }
 
+func safeNegateInt64(v int64) int64 {
+	if v == math.MinInt64 {
+		return math.MaxInt64
+	}
+	return -v
+}
+
 func flushTokenChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, deltaMap map[int]int, now int64) error {
 	switch dbType {
 	case common.DatabaseTypePostgreSQL:
 		var sb strings.Builder
-		sb.WriteString("UPDATE tokens AS t SET remain_quota = t.remain_quota + v.dq, used_quota = t.used_quota - v.dq, accessed_time = ? FROM (VALUES ")
-		args := make([]any, 0, 1+len(ids)*2)
+		sb.WriteString("UPDATE tokens AS t SET remain_quota = t.remain_quota + v.dq, used_quota = t.used_quota + v.du, accessed_time = ? FROM (VALUES ")
+		args := make([]any, 0, 1+len(ids)*3)
 		args = append(args, now)
 		for i, id := range ids {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString("(?::int,?::bigint)")
-			args = append(args, id, int64(deltaMap[id]))
+			delta := int64(deltaMap[id])
+			sb.WriteString("(?::int,?::bigint,?::bigint)")
+			args = append(args, id, delta, safeNegateInt64(delta))
 		}
-		sb.WriteString(") AS v(id, dq) WHERE t.id = v.id")
+		sb.WriteString(") AS v(id, dq, du) WHERE t.id = v.id")
 		return db.Exec(sb.String(), args...).Error
 
 	case common.DatabaseTypeMySQL:
@@ -339,14 +497,14 @@ func flushTokenChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, deltaMa
 		}
 		for _, id := range ids {
 			uCase.WriteString(" WHEN ? THEN ?")
-			args = append(args, id, int64(deltaMap[id]))
+			args = append(args, id, safeNegateInt64(int64(deltaMap[id])))
 		}
 		args = append(args, now)
 		for _, id := range ids {
 			args = append(args, id)
 		}
 		query := fmt.Sprintf(
-			"UPDATE tokens SET remain_quota = remain_quota + CASE id%s ELSE 0 END, used_quota = used_quota - CASE id%s ELSE 0 END, accessed_time = ? WHERE id IN (%s)",
+			"UPDATE tokens SET remain_quota = remain_quota + CASE id%s ELSE 0 END, used_quota = used_quota + CASE id%s ELSE 0 END, accessed_time = ? WHERE id IN (%s)",
 			rCase.String(), uCase.String(), inList.String(),
 		)
 		return db.Exec(query, args...).Error
@@ -354,9 +512,10 @@ func flushTokenChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, deltaMa
 	default:
 		return db.Transaction(func(tx *gorm.DB) error {
 			for _, id := range ids {
+				delta := int64(deltaMap[id])
 				if err := tx.Model(&model.Token{}).Where("id = ?", id).Updates(map[string]any{
-					"remain_quota":  gorm.Expr("remain_quota + ?", deltaMap[id]),
-					"used_quota":    gorm.Expr("used_quota - ?", deltaMap[id]),
+					"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+					"used_quota":    gorm.Expr("used_quota + ?", safeNegateInt64(delta)),
 					"accessed_time": now,
 				}).Error; err != nil {
 					return err

@@ -896,15 +896,23 @@ func (s *VendorReconciliationService) ApproveVendorReconciliationItem(ctx contex
 						)
 						if item.OperationID > 0 {
 							var op Operation
-							if opErr := tx.Select("id, organization_id, project_id").Where("id = ?", item.OperationID).First(&op).Error; opErr == nil {
+							opErr := tx.Select("id, organization_id, project_id").Where("id = ?", item.OperationID).First(&op).Error
+							if opErr != nil && !errors.Is(opErr, gorm.ErrRecordNotFound) {
+								return fmt.Errorf("%w: load operation %d for procurement adjustment: %v", ErrMaaSUnavailable, item.OperationID, opErr)
+							}
+							if opErr == nil {
 								orgID = op.OrganizationID
 								projID = op.ProjectID
 							}
 							if item.AttemptID > 0 {
 								var origCost ChargeRecord
-								if cErr := tx.Select("id").
+								cErr := tx.Select("id").
 									Where("operation_id = ? AND attempt_id = ? AND record_type = ?", item.OperationID, item.AttemptID, ChargeTypeCost).
-									Order("id ASC").First(&origCost).Error; cErr == nil {
+									Order("id ASC").First(&origCost).Error
+								if cErr != nil && !errors.Is(cErr, gorm.ErrRecordNotFound) {
+									return fmt.Errorf("%w: load cost charge for operation %d attempt %d: %v", ErrMaaSUnavailable, item.OperationID, item.AttemptID, cErr)
+								}
+								if cErr == nil {
 									correctionOfID = origCost.ID
 								}
 							}

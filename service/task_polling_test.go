@@ -1916,3 +1916,55 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
 }
+
+func TestPollTaskBatchRedactsDataAndBoundsResponseSize(t *testing.T) {
+	truncate(t)
+	seedTaskPollingChannel(t, 121, true)
+	task := seedPollingTask(t, 121, "batch_pub_1", "batch_up_1")
+	baseURL := "https://vendor.example"
+	adaptor := &batchPollingTestAdaptor{
+		body: `{"ok":true}`,
+		items: map[string]*BatchTaskResult{
+			"batch_up_1": {
+				TaskInfo: relaycommon.TaskInfo{Status: string(model.TaskStatusSuccess)},
+				Data:     map[string]any{"response": map[string]any{"bytesBase64Encoded": "secret-inline-video", "videos": []any{map[string]any{"uri": "https://cdn.example/v.mp4"}}}},
+			},
+		},
+	}
+	require.NoError(t, pollTaskBatch(context.Background(), adaptor, 121, baseURL, "k", "", []*model.Task{task}))
+	var stored model.Task
+	require.NoError(t, model.DB.Where("id = ?", task.ID).First(&stored).Error)
+	assert.NotContains(t, string(stored.Data), "secret-inline-video")
+	assert.Contains(t, string(stored.Data), "https://cdn.example/v.mp4")
+
+	task2 := seedPollingTask(t, 121, "batch_pub_2", "batch_up_2")
+	oversized := &batchPollingTestAdaptor{body: strings.Repeat("x", (16<<20)+10)}
+	require.NoError(t, pollTaskBatch(context.Background(), oversized, 121, baseURL, "k", "", []*model.Task{task2}))
+	var reloaded model.Task
+	require.NoError(t, model.DB.Where("id = ?", task2.ID).First(&reloaded).Error)
+	assert.Equal(t, model.TaskStatus(model.TaskStatusInProgress), reloaded.Status)
+	assert.Equal(t, 1, reloaded.PrivateData.PollFailures)
+}
+
+type batchPollingTestAdaptor struct {
+	body  string
+	items map[string]*BatchTaskResult
+}
+
+func (a *batchPollingTestAdaptor) Init(*relaycommon.RelayInfo) {}
+func (a *batchPollingTestAdaptor) FetchTask(string, string, *model.Task, string) (*http.Response, error) {
+	return nil, io.EOF
+}
+func (a *batchPollingTestAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
+	return nil, nil
+}
+func (a *batchPollingTestAdaptor) AdjustBillingOnComplete(*model.Task, *relaycommon.TaskInfo) int {
+	return 0
+}
+func (a *batchPollingTestAdaptor) FetchMode() string { return "batch" }
+func (a *batchPollingTestAdaptor) FetchBatchTasks(string, string, []*model.Task, string) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(a.body))}, nil
+}
+func (a *batchPollingTestAdaptor) ParseBatchResult([]*model.Task, *http.Response, []byte) (map[string]*BatchTaskResult, error) {
+	return a.items, nil
+}

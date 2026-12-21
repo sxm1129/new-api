@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -419,10 +420,14 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 		return recordPollFailureForTasks(ctx, adaptor, tasks, pollClassTransport, 0, err.Error())
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	const maxTaskPollResponseBytes = 16 << 20
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTaskPollResponseBytes+1))
 	if err != nil {
 		common.SysLog(common.LogText("Get Suno Task parse body error: %v", err))
 		return recordPollFailureForTasks(ctx, adaptor, tasks, pollClassTransport, resp.StatusCode, err.Error())
+	}
+	if int64(len(responseBody)) > maxTaskPollResponseBytes {
+		return recordPollFailureForTasks(ctx, adaptor, tasks, pollClassTransport, resp.StatusCode, "upstream task batch response exceeds size limit")
 	}
 	switch classifyPollHTTP(resp.StatusCode) {
 	case pollClassNotFound:
@@ -494,7 +499,18 @@ func pollTaskBatch(ctx context.Context, adaptor BatchTaskPollingAdaptor, channel
 			task.Progress = "100%"
 		}
 		if responseItem.Data != nil {
-			task.SetData(responseItem.Data)
+			rawData, marshalErr := common.Marshal(responseItem.Data)
+			if marshalErr != nil {
+				logger.LogWarn(ctx, common.LogText("Batch task %s data marshal failed: %s", task.TaskID, marshalErr.Error()))
+			} else {
+				redactedData := redactVideoResponseBody(rawData)
+				const maxBatchTaskDataBytes = 4 << 20
+				if len(redactedData) > maxBatchTaskDataBytes {
+					logger.LogWarn(ctx, common.LogText("Batch task %s redacted data exceeds %d bytes; preserving existing task data", task.TaskID, maxBatchTaskDataBytes))
+				} else {
+					task.SetData(json.RawMessage(redactedData))
+				}
+			}
 		} else if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
 			logger.LogWarn(ctx, common.LogText(
 				"Batch task %s reached terminal status without data; preserving existing task data",
@@ -651,9 +667,13 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		return recordPollFailure(ctx, adaptor, task, from, pollClassTransport, 0, err.Error())
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	const maxTaskPollResponseBytes = 16 << 20
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTaskPollResponseBytes+1))
 	if err != nil {
 		return recordPollFailure(ctx, adaptor, task, from, pollClassTransport, resp.StatusCode, err.Error())
+	}
+	if int64(len(responseBody)) > maxTaskPollResponseBytes {
+		return recordPollFailure(ctx, adaptor, task, from, pollClassTransport, resp.StatusCode, "upstream task response exceeds size limit")
 	}
 
 	logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)

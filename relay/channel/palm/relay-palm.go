@@ -1,7 +1,6 @@
 package palm
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 
@@ -51,54 +50,73 @@ func streamResponsePaLM2OpenAI(palmResponse *PaLMChatResponse) *dto.ChatCompleti
 }
 
 func palmStreamHandler(c *gin.Context, resp *http.Response) (*types.NewAPIError, string) {
-	responseText := ""
 	responseId := helper.GetResponseID(c)
 	createdTime := common.GetTimestamp()
-	dataChan := make(chan string)
-	stopChan := make(chan bool)
+	defer service.CloseResponseBodyGracefully(resp)
+
+	type palmStreamResult struct {
+		data string
+		text string
+		err  *types.NewAPIError
+	}
+	resultChan := make(chan palmStreamResult, 1)
 	go func() {
 		responseBody, err := io.ReadAll(resp.Body)
 		if err != nil {
 			common.SysLog(common.LogText("error reading stream response: %s", err.Error()))
-			stopChan <- true
+			resultChan <- palmStreamResult{err: types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)}
 			return
 		}
-		service.CloseResponseBodyGracefully(resp)
 		var palmResponse PaLMChatResponse
-		err = json.Unmarshal(responseBody, &palmResponse)
+		err = common.Unmarshal(responseBody, &palmResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			stopChan <- true
+			resultChan <- palmStreamResult{err: types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)}
+			return
+		}
+		if palmResponse.Error.Code != 0 || len(palmResponse.Candidates) == 0 {
+			resultChan <- palmStreamResult{err: types.WithOpenAIError(types.OpenAIError{
+				Message: palmResponse.Error.Message,
+				Type:    palmResponse.Error.Status,
+				Code:    palmResponse.Error.Code,
+			}, http.StatusInternalServerError)}
 			return
 		}
 		fullTextResponse := streamResponsePaLM2OpenAI(&palmResponse)
 		fullTextResponse.Id = responseId
 		fullTextResponse.Created = createdTime
-		if len(palmResponse.Candidates) > 0 {
-			responseText = palmResponse.Candidates[0].Content
-		}
-		jsonResponse, err := json.Marshal(fullTextResponse)
+		text := palmResponse.Candidates[0].Content
+		jsonResponse, err := common.Marshal(fullTextResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
-			stopChan <- true
+			resultChan <- palmStreamResult{err: types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)}
 			return
 		}
-		dataChan <- string(jsonResponse)
-		stopChan <- true
+		resultChan <- palmStreamResult{data: string(jsonResponse), text: text}
 	}()
+
+	var res palmStreamResult
+	select {
+	case res = <-resultChan:
+	case <-c.Request.Context().Done():
+		return nil, ""
+	}
+	if res.err != nil {
+		return res.err, ""
+	}
+
 	helper.SetEventStreamHeaders(c)
+	sent := false
 	c.Stream(func(w io.Writer) bool {
-		select {
-		case data := <-dataChan:
-			c.Render(-1, common.CustomEvent{Data: "data: " + data})
+		if !sent {
+			sent = true
+			c.Render(-1, common.CustomEvent{Data: "data: " + res.data})
 			return true
-		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
 		}
+		c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
+		return false
 	})
-	service.CloseResponseBodyGracefully(resp)
-	return nil, responseText
+	return nil, res.text
 }
 
 func palmHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -108,7 +126,7 @@ func palmHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 	}
 	service.CloseResponseBodyGracefully(resp)
 	var palmResponse PaLMChatResponse
-	err = json.Unmarshal(responseBody, &palmResponse)
+	err = common.Unmarshal(responseBody, &palmResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}

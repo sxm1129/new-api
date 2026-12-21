@@ -1691,4 +1691,19 @@ func TestAlibabaOpenAIImageCountDerivationAndRender(t *testing.T) {
 		// metadata keeps the upstream body so clients still see DashScope usage.
 		assert.Equal(t, float64(2), rendered["metadata"].(map[string]any)["usage"].(map[string]any)["image_count"])
 	})
+	t.Run("zero reported video duration omits seconds fact to keep reservation", func(t *testing.T) {
+		facts, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete",
+			map[string]any{"model": "wan2.6-t2v", "taskId": "t_zero"},
+			map[string]any{"status": "SUCCESS"},
+			map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "video_url": "https://cdn.example/out.mp4"}, "usage": map[string]any{"duration": 0}})
+		require.NoError(t, err)
+		assert.NotContains(t, alibabaObject(t, facts), "seconds")
+
+		inputOnly, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete",
+			map[string]any{"model": "wan3.0-video", "taskId": "t_zero_out"},
+			map[string]any{"status": "SUCCESS"},
+			map[string]any{"output": map[string]any{"task_status": "SUCCEEDED", "video_url": "https://cdn.example/out.mp4"}, "usage": map[string]any{"input_video_duration": 2, "output_video_duration": 0}})
+		require.NoError(t, err)
+		assert.NotContains(t, alibabaObject(t, inputOnly), "seconds")
+	})
 }

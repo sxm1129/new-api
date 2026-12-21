@@ -419,7 +419,7 @@ function kling4CompletedUnits(ctx, body) {
     const units = Number.parseFloat(type === "unit" ? item.amount : type === "cash" ? item.list_price : "");
     return units >= 0 ? sum + units : Number.NaN;
   }, 0);
-  if (deductions.length && Number.isFinite(deducted)) return { units: deducted };
+  if (deductions.length && Number.isFinite(deducted) && deducted > 0) return { units: deducted };
   const videos = kling4Videos(entry);
   const output = reportedSeconds(videos.length ? videos[0].duration : "");
   if (!output) return null;
@@ -686,7 +686,7 @@ export function extractUsageOnComplete(ctx, _taskResult, body) {
     return null;
   }
   const units = Number.parseFloat(data.final_unit_deduction);
-  if (!Number.isFinite(units)) return null;
+  if (!Number.isFinite(units) || units <= 0) return null;
   return { units: units };
 }
 
