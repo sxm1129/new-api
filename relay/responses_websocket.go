@@ -492,11 +492,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				// a subsequent request on this persistent connection. Check it
 				// before any write, including frames whose stream_id belongs to
 				// that previous response.
-				responseID := ""
+				eventResponseID := ""
 				if event.Response != nil {
-					responseID = event.Response.ID
+					eventResponseID = event.Response.ID
 				}
-				if responsesWSRepeatsLastResponse(responseID, s.lastResponseID) {
+				if responsesWSRepeatsLastResponse(eventResponseID, s.lastResponseID) {
 					continue
 				}
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
