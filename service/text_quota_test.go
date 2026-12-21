@@ -345,7 +345,7 @@ func runFixedPriceResponseFailedCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "failed audio empty usage refunds pre-consume", usage: &dto.Usage{}, audio: true, failed: true},
 		{name: "failed audio nil usage ignores prompt estimate", audio: true, failed: true, estimate: 80},
 		{name: "failed audio completion tokens still charge once", usage: &dto.Usage{CompletionTokens: 20, TotalTokens: 20}, audio: true, failed: true, want: charged},
-		{name: "failed audio empty usage charges once after a frame", usage: &dto.Usage{}, audio: true, failed: true, sent: true, want: charged},
+		{name: "failed audio empty usage refunds after metadata or error frame", usage: &dto.Usage{}, audio: true, failed: true, sent: true},
 		{name: "failed search-preview without a frame refunds inferred search", usage: &dto.Usage{}, failed: true, model: "gpt-4o-search-preview"},
 		{name: "failed search-preview after metadata or error frame refunds inferred search", usage: &dto.Usage{}, failed: true, sent: true, model: "gpt-4o-search-preview"},
 	} {

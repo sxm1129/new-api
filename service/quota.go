@@ -408,10 +408,9 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		usage = &dto.Usage{}
 	}
 	// fixed() ignores token counts. A failed response with no delivered usage
-	// must keep the zero-usage refund. A terminal the client already received
-	// still settles once, matching the text path. Delivered tokens settle too.
+	// keeps the zero-usage refund, even when a metadata or error frame already
+	// reached the client. Delivered tokens still settle once, matching text.
 	failedWithoutDelivery := responseFailed &&
-		!relayInfo.HasSendResponse() &&
 		usage.PromptTokens == 0 && usage.CompletionTokens == 0 && usage.TotalTokens == 0 &&
 		usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.PromptTokensDetails.TextTokens == 0 && usage.PromptTokensDetails.AudioTokens == 0 &&
