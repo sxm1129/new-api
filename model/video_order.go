@@ -49,7 +49,7 @@ type VideoOrder struct {
 	UserID           int    `json:"user_id" gorm:"index"`
 	TokenID          int    `json:"token_id" gorm:"index"`
 	GroupName        string `json:"group_name" gorm:"column:group_name;type:varchar(64);index"`
-	ModelName        string `json:"model_name" gorm:"type:varchar(255);index"`
+	ModelName        string `json:"model_name" gorm:"type:varchar(191);index"`
 	Operation        string `json:"operation" gorm:"type:varchar(64)"`
 	IdempotencyScope string `json:"-" gorm:"type:varchar(64);uniqueIndex"`
 	RequestDigest    string `json:"-" gorm:"type:varchar(64)"`

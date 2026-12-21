@@ -1051,6 +1051,20 @@ func TestTaskPollingGatewaySuccessHonorsPluginFailureOnEmptyArtifact(t *testing.
 			wantPollFailures: 1,
 		},
 		{
+			name:             "empty result_url with non-empty data and empty plugin status records poll failure instead of settling",
+			body:             `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","data":[{"id":"song-1"}]}}`,
+			parsed:           &relaycommon.TaskInfo{Status: "", Reason: "missing inner status"},
+			wantStatus:       model.TaskStatusInProgress,
+			wantPollFailures: 1,
+		},
+		{
+			name:             "empty result_url with non-empty data and unrecognized plugin status records poll failure instead of settling",
+			body:             `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS","data":{"status":"BOGUS"}}}`,
+			parsed:           &relaycommon.TaskInfo{Status: "BOGUS", Reason: "unrecognized inner status"},
+			wantStatus:       model.TaskStatusInProgress,
+			wantPollFailures: 1,
+		},
+		{
 			name:       "empty result_url with omitted data ignores plugin UNKNOWN for legacy inline responses",
 			body:       `{"code":"success","data":{"task_id":"upstream","status":"SUCCESS"}}`,
 			parsed:     &relaycommon.TaskInfo{Status: model.TaskStatusUnknown, Reason: "unrecognized operation state"},

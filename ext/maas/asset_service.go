@@ -408,11 +408,12 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		if claimed.DeliveryState == DeliveryStateDeleted || claimed.DeliveryState == assetDeliveryStateDeleting || claimed.DeletedAt > 0 {
 			return ErrNotFound
 		}
-		if claimed.ExpiresAt > 0 && now >= claimed.ExpiresAt {
+		claimNow := s.nowUnix()
+		if claimed.ExpiresAt > 0 && claimNow >= claimed.ExpiresAt {
 			return fmt.Errorf("%w: asset upload intent expired", ErrConflict)
 		}
 		canClaim := claimed.DeliveryState == DeliveryStatePending ||
-			(claimed.DeliveryState == DeliveryStateTransferring && claimed.UpdatedAt > 0 && now-claimed.UpdatedAt >= staleUploadTransferSeconds)
+			(claimed.DeliveryState == DeliveryStateTransferring && claimed.UpdatedAt > 0 && claimNow-claimed.UpdatedAt >= staleUploadTransferSeconds)
 		if !canClaim {
 			return fmt.Errorf("%w: asset is not awaiting upload", ErrConflict)
 		}
@@ -421,7 +422,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 			Updates(map[string]any{
 				"delivery_state": DeliveryStateTransferring,
 				"version":        claimed.Version + 1,
-				"updated_at":     now,
+				"updated_at":     claimNow,
 			})
 		if res.Error != nil {
 			return res.Error
@@ -449,6 +450,29 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 			}).Error
 	}
 
+	// Renew our 120s transferring lease and bump version before deleting finalKey
+	// so MySQL (without clientFoundRows=true) still reports RowsAffected=1 on
+	// same-second failures while preventing a losing PUT from deleting a winner's object.
+	cleanupFinalIfOwned := func() bool {
+		leaseCtx, cancel := detachCleanupCtx()
+		defer cancel()
+		nextVersion := claimedVersion + 1
+		res := s.db.WithContext(leaseCtx).Model(&Asset{}).
+			Where("id = ? AND delivery_state = ? AND version = ?", claimed.ID, DeliveryStateTransferring, claimedVersion).
+			Updates(map[string]any{
+				"version":    nextVersion,
+				"updated_at": s.nowUnix(),
+			})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return false
+		}
+		claimedVersion = nextVersion
+		delCtx, delCancel := detachCleanupCtx()
+		defer delCancel()
+		_ = s.Storage().Delete(delCtx, finalKey)
+		return true
+	}
+
 	// Phase 2 (outside any DB transaction or row lock): promote staging object to finalKey.
 	var moveErr error
 	if renamer, ok := s.Storage().(assetStorageRenamer); ok {
@@ -471,10 +495,9 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		}
 	}
 	if moveErr != nil {
-		delCtx, cancel := detachCleanupCtx()
-		_ = s.Storage().Delete(delCtx, finalKey)
-		cancel()
-		revertPending()
+		if cleanupFinalIfOwned() {
+			revertPending()
+		}
 		return nil, moveErr
 	}
 
@@ -490,7 +513,8 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		if updated.DeliveryState == DeliveryStateDeleted || updated.DeliveryState == assetDeliveryStateDeleting || updated.DeletedAt > 0 {
 			return ErrNotFound
 		}
-		if updated.ExpiresAt > 0 && now >= updated.ExpiresAt {
+		finalizeNow := s.nowUnix()
+		if updated.ExpiresAt > 0 && finalizeNow >= updated.ExpiresAt {
 			return fmt.Errorf("%w: asset upload intent expired", ErrConflict)
 		}
 		if updated.DeliveryState != DeliveryStateTransferring || updated.Version != claimedVersion {
@@ -502,7 +526,7 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 			"validation_state": AssetValidationValidated,
 			"delivery_state":   DeliveryStateReady,
 			"version":          updated.Version + 1,
-			"updated_at":       now,
+			"updated_at":       finalizeNow,
 		}
 		if mimeType != "" {
 			updates["mime_type"] = mimeType
@@ -522,15 +546,14 @@ func (s *AssetService) PutSignedUpload(ctx context.Context, assetPublicID, token
 		updated.ValidationState = AssetValidationValidated
 		updated.DeliveryState = DeliveryStateReady
 		updated.Version++
-		updated.UpdatedAt = now
+		updated.UpdatedAt = finalizeNow
 		return nil
 	})
 	if err != nil {
-		delCtx, cancel := detachCleanupCtx()
-		_ = s.Storage().Delete(delCtx, finalKey)
-		cancel()
 		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) {
-			revertPending()
+			if cleanupFinalIfOwned() {
+				revertPending()
+			}
 		}
 		return nil, err
 	}

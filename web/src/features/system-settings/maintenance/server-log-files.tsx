@@ -16,22 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useCallback, useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -81,6 +71,8 @@ export function ServerLogFiles() {
   const [serverLogCleanupMode, setServerLogCleanupMode] = useState('by_count')
   const [serverLogCleanupValue, setServerLogCleanupValue] = useState(10)
   const [serverLogCleanupLoading, setServerLogCleanupLoading] = useState(false)
+  const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false)
+  const cleanupInFlightRef = useRef(false)
 
   const fetchServerLogInfo = useCallback(async () => {
     try {
@@ -97,15 +89,18 @@ export function ServerLogFiles() {
   }, [fetchServerLogInfo])
 
   const cleanupServerLogFiles = async () => {
+    if (cleanupInFlightRef.current || serverLogCleanupLoading) return
     if (
       !serverLogCleanupValue ||
       Number.isNaN(serverLogCleanupValue) ||
       serverLogCleanupValue < 1
     ) {
       toast.error(t('Please enter a valid number'))
+      setCleanupDialogOpen(false)
       return
     }
 
+    cleanupInFlightRef.current = true
     setServerLogCleanupLoading(true)
     try {
       const res = await api.delete(
@@ -126,7 +121,9 @@ export function ServerLogFiles() {
     } catch (error) {
       handleServerError(error, t('Cleanup failed'))
     } finally {
+      cleanupInFlightRef.current = false
       setServerLogCleanupLoading(false)
+      setCleanupDialogOpen(false)
     }
   }
 
@@ -229,53 +226,47 @@ export function ServerLogFiles() {
                   className='w-[120px]'
                 />
               </div>
-              <AlertDialog>
-                <AlertDialogTrigger
-                  render={
-                    <Button
-                      type='button'
-                      variant='destructive'
-                      size='sm'
-                      disabled={serverLogCleanupLoading}
-                    />
-                  }
-                >
-                  {serverLogCleanupLoading
+              <Button
+                type='button'
+                variant='destructive'
+                size='sm'
+                disabled={serverLogCleanupLoading}
+                onClick={() => setCleanupDialogOpen(true)}
+              >
+                {serverLogCleanupLoading
+                  ? t('Cleaning...')
+                  : t('Clean Up Log Files')}
+              </Button>
+              <ConfirmDialog
+                open={cleanupDialogOpen}
+                onOpenChange={(open) => {
+                  if (!serverLogCleanupLoading) setCleanupDialogOpen(open)
+                }}
+                title={t('Confirm log file cleanup?')}
+                desc={
+                  serverLogCleanupMode === 'by_count'
+                    ? t(
+                        'Only the last {{value}} log files will be retained; the rest will be deleted.',
+                        {
+                          value: serverLogCleanupValue,
+                        }
+                      )
+                    : t(
+                        'Log files older than {{value}} days will be deleted.',
+                        {
+                          value: serverLogCleanupValue,
+                        }
+                      )
+                }
+                confirmText={
+                  serverLogCleanupLoading
                     ? t('Cleaning...')
-                    : t('Clean Up Log Files')}
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>
-                      {t('Confirm log file cleanup?')}
-                    </AlertDialogTitle>
-                    <AlertDialogDescription>
-                      {serverLogCleanupMode === 'by_count'
-                        ? t(
-                            'Only the last {{value}} log files will be retained; the rest will be deleted.',
-                            {
-                              value: serverLogCleanupValue,
-                            }
-                          )
-                        : t(
-                            'Log files older than {{value}} days will be deleted.',
-                            {
-                              value: serverLogCleanupValue,
-                            }
-                          )}
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-                    <AlertDialogAction
-                      variant='destructive'
-                      onClick={cleanupServerLogFiles}
-                    >
-                      {t('Confirm Cleanup')}
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+                    : t('Confirm Cleanup')
+                }
+                destructive
+                isLoading={serverLogCleanupLoading}
+                handleConfirm={cleanupServerLogFiles}
+              />
             </div>
           </div>
         ) : (

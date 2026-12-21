@@ -257,5 +257,20 @@ func TestSunoResponsesProtocol(t *testing.T) {
 		assert.Equal(t, "task-123", decoded["taskId"])
 		assert.Equal(t, "MUSIC", decoded["action"])
 		assert.Equal(t, "SUCCESS", decoded["status"])
+
+		missingStatus, callErr := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{
+			"task_id": "task-124",
+			"action":  "MUSIC",
+			"data":    []any{map[string]any{"id": "song-1"}},
+		})
+		require.NoError(t, callErr)
+		assert.Equal(t, "UNKNOWN", decodeMap(t, missingStatus)["status"])
+
+		nullBody, callErr := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, nil)
+		require.NoError(t, callErr)
+		assert.Equal(t, "UNKNOWN", decodeMap(t, nullBody)["status"])
+
+		_, callErr = plugin.Engine.Call(t.Context(), "parseBatchResult", map[string]any{}, "<html>502 Bad Gateway</html>")
+		require.ErrorContains(t, callErr, "invalid batch response")
 	})
 }

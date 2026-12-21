@@ -703,7 +703,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 				taskResult.Url = dto.FailReason
 			}
 			if taskResult.Url == "" && parseErr == nil && parsed != nil &&
-				(parsed.Status == model.TaskStatusFailure || (hasDTOData && parsed.Status == model.TaskStatusUnknown)) {
+				(parsed.Status == model.TaskStatusFailure ||
+					(hasDTOData && (parsed.Status == model.TaskStatusUnknown || parsed.Status == "" || !knownPollStatus(model.TaskStatus(parsed.Status))))) {
 				taskResult = parsed
 			}
 		}

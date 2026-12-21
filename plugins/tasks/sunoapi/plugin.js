@@ -160,12 +160,18 @@ export function buildQueryRequest(ctx) {
 }
 
 export function parseBatchResult(ctx, body) {
+  if (!body || typeof body !== "object") {
+    throw new Error("invalid batch response");
+  }
   if (body.code !== "success") throw new Error(String(body.message || ""));
   return (body.data || []).map(function (item) {
+    if (!item || typeof item !== "object") {
+      return { status: "UNKNOWN" };
+    }
     return {
       taskId: item.task_id || "",
       action: item.action || "",
-      status: item.status || "",
+      status: item.status || "UNKNOWN",
       reason: item.fail_reason || "",
       submitTime: item.submit_time || 0,
       startTime: item.start_time || 0,
@@ -176,6 +182,9 @@ export function parseBatchResult(ctx, body) {
 }
 
 export function parseTaskResult(ctx, body) {
+  if (!body || typeof body !== "object") {
+    return { status: "UNKNOWN" };
+  }
   const results = parseBatchResult(ctx, { code: "success", data: [body] });
   return results.length ? results[0] : { status: "UNKNOWN" };
 }

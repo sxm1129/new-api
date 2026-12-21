@@ -968,3 +968,123 @@ func TestAssetGA11_TTLBoundsStaleRetryTmpCleanupStorageCacheAndDualStackDial(t *
 	})
 	require.ErrorIs(t, err, ErrForbidden)
 }
+
+type readerWithClockAdvance struct {
+	r       io.Reader
+	advance func()
+	done    bool
+}
+
+func (r *readerWithClockAdvance) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		r.advance()
+	}
+	return r.r.Read(p)
+}
+
+type postRenameHookStorage struct {
+	*LocalPrivateAssetStorage
+	afterRename func(srcKey, dstKey string)
+	deletedKeys []string
+	mu          sync.Mutex
+}
+
+func (s *postRenameHookStorage) Rename(ctx context.Context, srcKey, dstKey string) error {
+	if err := s.LocalPrivateAssetStorage.Rename(ctx, srcKey, dstKey); err != nil {
+		return err
+	}
+	if s.afterRename != nil {
+		s.afterRename(srcKey, dstKey)
+	}
+	return nil
+}
+
+func (s *postRenameHookStorage) Delete(ctx context.Context, key string) error {
+	s.mu.Lock()
+	s.deletedKeys = append(s.deletedKeys, key)
+	s.mu.Unlock()
+	return s.LocalPrivateAssetStorage.Delete(ctx, key)
+}
+
+func (s *postRenameHookStorage) snapshotDeleted() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.deletedKeys))
+	copy(out, s.deletedKeys)
+	return out
+}
+
+func TestPutSignedUploadRefreshesClockAndProtectsWinnerObjectOnConflict(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	require.NoError(t, MigrateMaaS(db))
+
+	baseStorage, err := NewLocalPrivateAssetStorage(t.TempDir())
+	require.NoError(t, err)
+	hookStore := &postRenameHookStorage{LocalPrivateAssetStorage: baseStorage}
+
+	curNow := time.Unix(1_760_000_000, 0).UTC()
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+	svc := NewAssetService(db, hookStore, nowFn)
+
+	intent, err := svc.CreateUploadIntent(ctx, CreateUploadIntentInput{
+		OrganizationID: 10,
+		ProjectID:      20,
+		OwnerUserID:    30,
+		MimeType:       "image/png",
+		TTL:            10 * time.Minute,
+	})
+	require.NoError(t, err)
+
+	// PUT #1 spends 130s streaming staging bytes, completes its Rename to finalKey,
+	// then stalls >120s before Phase 3 while PUT #2 reclaims the slot and commits DeliveryStateReady.
+	winnerBytes := []byte("winner-ready-bytes")
+	put1Reclaimed := false
+	var finalKey string
+	hookStore.afterRename = func(_, dst string) {
+		if put1Reclaimed {
+			return
+		}
+		put1Reclaimed = true
+		finalKey = dst
+		var row Asset
+		require.NoError(t, db.First(&row, intent.Asset.ID).Error)
+		// Phase 1 must have persisted the post-stream timestamp (+130s), not pre-stream t0.
+		assert.Equal(t, nowFn().Unix(), row.UpdatedAt)
+
+		advance(125 * time.Second)
+		hookStore.afterRename = nil
+		uploadedWinner, winErr := svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, bytes.NewReader(winnerBytes), "image/png")
+		require.NoError(t, winErr)
+		assert.Equal(t, DeliveryStateReady, uploadedWinner.DeliveryState)
+	}
+
+	slowBody := &readerWithClockAdvance{
+		r:       bytes.NewReader([]byte("loser-stale-bytes")),
+		advance: func() { advance(130 * time.Second) },
+	}
+	_, err = svc.PutSignedUpload(ctx, intent.Asset.PublicID, intent.UploadToken, slowBody, "image/png")
+	require.ErrorIs(t, err, ErrConflict)
+
+	assert.NotContains(t, hookStore.snapshotDeleted(), finalKey, "losing PUT must never delete the winner's finalKey")
+	var persisted Asset
+	require.NoError(t, db.First(&persisted, intent.Asset.ID).Error)
+	assert.Equal(t, DeliveryStateReady, persisted.DeliveryState)
+	rc, openErr := baseStorage.Open(ctx, persisted.StorageKey)
+	require.NoError(t, openErr, "losing PUT must never delete the winner's ready object")
+	defer rc.Close()
+	got, readErr := io.ReadAll(rc)
+	require.NoError(t, readErr)
+	assert.Equal(t, winnerBytes, got)
+}
