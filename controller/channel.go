@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -1786,11 +1787,18 @@ type fetchModelsRequest struct {
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
+	return buildAdvancedCustomModelPreviewChannelWithSaved(req, nil)
+}
+
+func buildAdvancedCustomModelPreviewChannelWithSaved(req fetchModelsRequest, savedChannel *model.Channel) (*model.Channel, error) {
 	var channel, source *model.Channel
 	if req.ChannelID > 0 {
-		savedChannel, err := model.GetChannelById(req.ChannelID, true)
-		if err != nil {
-			return nil, err
+		if savedChannel == nil {
+			var err error
+			savedChannel, err = model.GetChannelById(req.ChannelID, true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
 			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
@@ -1922,8 +1930,60 @@ func FetchModels(c *gin.Context) {
 
 	var channel *model.Channel
 	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
+		var savedChannel *model.Channel
+		if req.ChannelID > 0 {
+			var err error
+			savedChannel, err = model.GetChannelById(req.ChannelID, true)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
+				common.ApiError(c, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID))
+				return
+			}
+			overridesStoredEndpoint := false
+			if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != strings.TrimSpace(savedChannel.GetBaseURL()) {
+				overridesStoredEndpoint = true
+			}
+			if req.HeaderOverride != nil {
+				savedHeader := ""
+				if savedChannel.HeaderOverride != nil {
+					savedHeader = strings.TrimSpace(*savedChannel.HeaderOverride)
+				}
+				if strings.TrimSpace(*req.HeaderOverride) != savedHeader {
+					overridesStoredEndpoint = true
+				}
+			}
+			if req.Proxy != nil && strings.TrimSpace(*req.Proxy) != strings.TrimSpace(savedChannel.GetSetting().Proxy) {
+				overridesStoredEndpoint = true
+			}
+			if req.AdvancedCustom != nil {
+				var reqConfig dto.AdvancedCustomConfig
+				if err := common.UnmarshalJsonStr(strings.TrimSpace(*req.AdvancedCustom), &reqConfig); err != nil {
+					common.ApiError(c, err)
+					return
+				}
+				reqBytes, _ := common.Marshal(reqConfig)
+				savedBytes, _ := common.Marshal(savedChannel.GetOtherSettings().AdvancedCustom)
+				if !bytes.Equal(reqBytes, savedBytes) {
+					overridesStoredEndpoint = true
+				}
+			}
+			if overridesStoredEndpoint {
+				actorID := c.GetInt("id")
+				actorRole := c.GetInt("role")
+				patMissingSecretView := c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") &&
+					!service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(authz.ChannelSecretView))
+				if actorRole < common.RoleRootUser || !authz.Can(actorID, actorRole, authz.ChannelSecretView) || patMissingSecretView {
+					logger.LogWarn(c.Request.Context(), common.LogText("Blocked fetch_models stored-secret preview override actor_id=%d channel_id=%d pat_scope_denied=%t", actorID, req.ChannelID, patMissingSecretView))
+					common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+					return
+				}
+			}
+		}
 		var err error
-		channel, err = buildAdvancedCustomModelPreviewChannel(req)
+		channel, err = buildAdvancedCustomModelPreviewChannelWithSaved(req, savedChannel)
 		if err != nil {
 			common.ApiError(c, err)
 			return

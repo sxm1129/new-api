@@ -1391,10 +1391,13 @@ func UpdateUserSetting(c *gin.Context) {
 		}
 	}
 
-	// 如果是邮件类型，验证邮箱地址
+	// 禁止通知邮箱携带头控制字符，邮件通知模式严格校验地址列表
+	if strings.ContainsAny(req.NotificationEmail, "\r\n\x00") {
+		common.ApiErrorT(c, "Invalid email address")
+		return
+	}
 	if req.QuotaWarningType == dto.NotifyTypeEmail && req.NotificationEmail != "" {
-		// 验证邮箱格式
-		if !strings.Contains(req.NotificationEmail, "@") {
+		if _, err := common.ParseEmailAddressList(req.NotificationEmail); err != nil {
 			common.ApiErrorT(c, "Invalid email address")
 			return
 		}

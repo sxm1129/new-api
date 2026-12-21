@@ -1,10 +1,10 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"time"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -15,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 type SubscriptionEpayPayRequest struct {
@@ -103,7 +105,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,
 		Name:           fmt.Sprintf("SUB:%s", plan.Title),
-		Money:          strconv.FormatFloat(plan.PriceAmount, 'f', 2, 64),
+		Money:          decimal.NewFromFloat(plan.PriceAmount).StringFixed(2),
 		Device:         epay.PC,
 		NotifyUrl:      notifyUrl,
 		ReturnUrl:      returnUrl,
@@ -116,7 +118,35 @@ func SubscriptionRequestEpay(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri})
 }
 
+func epaySubscriptionPaidAmountCovers(c *gin.Context, verifyInfo *epay.VerifyRes) (bool, error) {
+	if model.DB == nil {
+		return true, nil
+	}
+	var order model.SubscriptionOrder
+	err := model.DB.Where("trade_no = ?", verifyInfo.ServiceTradeNo).First(&order).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if order.PaymentProvider != model.PaymentProviderEpay || order.Status != common.TopUpStatusPending {
+		return true, nil
+	}
+	covered, coverErr := model.PaidAmountCovers(verifyInfo.Money, order.Money, "")
+	if coverErr != nil || !covered {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay subscription paid amount is below the local order trade_no=%s callback_type=%s paid=%q expected=%.2f client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.Money, order.Money, c.ClientIP()))
+		return false, nil
+	}
+	return true, nil
+}
+
 func SubscriptionEpayNotify(c *gin.Context) {
+	if !isEpayWebhookEnabled() {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay subscription webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
 	var params map[string]string
 
 	if c.Request.Method == "POST" {
@@ -166,6 +196,11 @@ func SubscriptionEpayNotify(c *gin.Context) {
 	LockOrder(verifyInfo.ServiceTradeNo)
 	defer UnlockOrder(verifyInfo.ServiceTradeNo)
 
+	if covered, coverErr := epaySubscriptionPaidAmountCovers(c, verifyInfo); coverErr != nil || !covered {
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+
 	if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
@@ -177,6 +212,11 @@ func SubscriptionEpayNotify(c *gin.Context) {
 // SubscriptionEpayReturn handles browser return after payment.
 // It verifies the payload and completes the order, then redirects to console.
 func SubscriptionEpayReturn(c *gin.Context) {
+	if !isEpayWebhookEnabled() {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay subscription return rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
+		return
+	}
 	var params map[string]string
 
 	if c.Request.Method == "POST" {
@@ -220,6 +260,10 @@ func SubscriptionEpayReturn(c *gin.Context) {
 	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
 		LockOrder(verifyInfo.ServiceTradeNo)
 		defer UnlockOrder(verifyInfo.ServiceTradeNo)
+		if covered, coverErr := epaySubscriptionPaidAmountCovers(c, verifyInfo); coverErr != nil || !covered {
+			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
+			return
+		}
 		if err := model.CompleteSubscriptionOrder(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type); err != nil {
 			c.Redirect(http.StatusFound, paymentReturnPath("/wallet?pay=fail"))
 			return

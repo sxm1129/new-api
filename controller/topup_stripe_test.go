@@ -709,3 +709,141 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 		require.Equal(t, http.StatusOK, sendWebhook(refNoop).Code)
 	})
 }
+
+func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+
+	oldAPISecret := setting.StripeApiSecret
+	oldWebhookSecret := setting.StripeWebhookSecret
+	oldPriceID := setting.StripePriceId
+	oldUnitPrice := setting.StripeUnitPrice
+	oldDB := model.DB
+	oldLogDB := model.LOG_DB
+	oldQuotaPerUnit := common.QuotaPerUnit
+	oldRedisEnabled := common.RedisEnabled
+
+	const webhookSecret = "whsec_test_amount_guard"
+	setting.StripeApiSecret = "sk_test_amount_guard"
+	setting.StripeWebhookSecret = webhookSecret
+	setting.StripePriceId = "price_test_amount_guard"
+	setting.StripeUnitPrice = 1.0
+	common.QuotaPerUnit = 500000
+	common.RedisEnabled = false
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.Log{}))
+	require.NoError(t, maas.MigrateMaaS(db))
+	model.DB = db
+	model.LOG_DB = db
+
+	t.Cleanup(func() {
+		setting.StripeApiSecret = oldAPISecret
+		setting.StripeWebhookSecret = oldWebhookSecret
+		setting.StripePriceId = oldPriceID
+		setting.StripeUnitPrice = oldUnitPrice
+		model.DB = oldDB
+		model.LOG_DB = oldLogDB
+		common.QuotaPerUnit = oldQuotaPerUnit
+		common.RedisEnabled = oldRedisEnabled
+		_ = model.PurgeSubscriptionPlanCache()
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+	require.NoError(t, db.Create(&model.User{Id: 501, Username: "stripe_guard_user", Quota: 0, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10, Money: 10, TradeNo: "ref_zero_promo",
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	plan := &model.SubscriptionPlan{Title: "Pro", PriceAmount: 20, Currency: "USD", TotalAmount: 1000, Enabled: true}
+	require.NoError(t, db.Create(plan).Error)
+	require.NoError(t, db.Create(&model.SubscriptionOrder{
+		UserId: 501, PlanId: plan.Id, Money: 20, TradeNo: "sub_ref_underpaid",
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+
+	gin.SetMode(gin.TestMode)
+	send := func(payload string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(payload))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		ctx.Request.Header.Set("Stripe-Signature", signStripeWebhookPayload(payload, webhookSecret, time.Now().Unix()))
+		StripeWebhook(ctx)
+		return rec
+	}
+
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_zero","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":0,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_short","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
+	setting.StripeUnitPrice = 0.5
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_unit_price_drop","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_jpy_zero_dec","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":10,"currency":"jpy"}}}`).Code)
+	setting.StripeUnitPrice = 1.0
+	var topUp model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", "ref_zero_promo").First(&topUp).Error)
+	assert.Equal(t, common.TopUpStatusPending, topUp.Status)
+
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_cur","type":"checkout.session.completed","data":{"object":{"client_reference_id":"sub_ref_underpaid","status":"complete","payment_status":"paid","amount_total":2000,"currency":"eur"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_low","type":"checkout.session.completed","data":{"object":{"client_reference_id":"sub_ref_underpaid","status":"complete","payment_status":"paid","amount_total":100,"currency":"usd"}}}`).Code)
+	var subOrder model.SubscriptionOrder
+	require.NoError(t, db.Where("trade_no = ?", "sub_ref_underpaid").First(&subOrder).Error)
+	assert.Equal(t, common.TopUpStatusPending, subOrder.Status)
+
+	oldLookup := lookupStripeReversalTradeNo
+	lookedUpPI, lookedUpCharge := "", ""
+	lookupStripeReversalTradeNo = func(_ context.Context, piID, chID string) (string, error) {
+		lookedUpPI, lookedUpCharge = piID, chID
+		return "ref_zero_promo", nil
+	}
+	t.Cleanup(func() { lookupStripeReversalTradeNo = oldLookup })
+
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_rev_topup","type":"charge.dispute.created","data":{"object":{"id":"dp_non_maas","payment_intent":"pi_topup_1","charge":"ch_topup_1","amount":1000,"currency":"usd","metadata":{}}}}`).Code)
+	assert.Equal(t, "pi_topup_1", lookedUpPI)
+	assert.Equal(t, "ch_topup_1", lookedUpCharge)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_ref_topup_obj","type":"charge.refunded","data":{"object":{"id":"ch_refund_obj_1","amount":1000,"amount_refunded":1000,"currency":"usd","metadata":{}}}}`).Code)
+	assert.Empty(t, lookedUpPI)
+	assert.Equal(t, "ch_refund_obj_1", lookedUpCharge)
+	var logs []model.Log
+	require.NoError(t, db.Where("user_id = ? AND type = ?", 501, model.LogTypeSystem).Find(&logs).Error)
+	assert.Empty(t, logs, "internal Stripe reversal alerts must stay in server error logs, not end-user system logs")
+
+	// Large integer amount_total (>= 1e6) must not be rejected due to float64 "1e+06" formatting.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10000, Money: 10000, TradeNo: "ref_large_10k",
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_large_10k","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_large_10k","status":"complete","payment_status":"paid","amount_total":1000000,"currency":"usd"}}}`).Code)
+	var largeTopUp model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", "ref_large_10k").First(&largeTopUp).Error)
+	assert.Equal(t, common.TopUpStatusSuccess, largeTopUp.Status)
+
+	// Real fetchStripeReversalTradeNo falls back past a failing PaymentIntent lookup
+	// and resolves invoice -> subscription metadata.trade_no for subscription refunds.
+	stripeMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/payment_intents/pi_fail_1":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"boom"}}`))
+		case "/v1/charges/ch_sub_1":
+			_, _ = w.Write([]byte(`{"id":"ch_sub_1","invoice":"in_sub_1","metadata":{}}`))
+		case "/v1/invoices/in_sub_1":
+			_, _ = w.Write([]byte(`{"id":"in_sub_1","subscription":"sub_1"}`))
+		case "/v1/subscriptions/sub_1":
+			_, _ = w.Write([]byte(`{"id":"sub_1","metadata":{"trade_no":"sub_ref_underpaid"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+		}
+	}))
+	defer stripeMock.Close()
+	prevBackend := stripe.GetBackend(stripe.APIBackend)
+	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{URL: stripe.String(stripeMock.URL), MaxNetworkRetries: stripe.Int64(0)}))
+	t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, prevBackend) })
+
+	gotTradeNo, fetchErr := fetchStripeReversalTradeNo(context.Background(), "pi_fail_1", "ch_sub_1")
+	require.NoError(t, fetchErr)
+	assert.Equal(t, "sub_ref_underpaid", gotTradeNo)
+}

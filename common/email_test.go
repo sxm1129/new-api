@@ -561,3 +561,27 @@ func TestSendEmailExplicitStartTLSRejectsUntrustedCertificateByDefault(t *testin
 	require.Error(t, err)
 	require.Contains(t, fmt.Sprint(err), "certificate")
 }
+
+func TestSendEmailRejectsHeaderInjectionAndDoesNotMutateSMTPFrom(t *testing.T) {
+	withSMTPSettings(t)
+	SMTPServer = "127.0.0.1"
+	SMTPPort = 2525
+	SMTPAccount = "sender@example.com"
+	SMTPFrom = ""
+	SMTPToken = "secret"
+	SystemName = "New API"
+
+	_, err := ParseEmailAddressList("a@b.com\r\nBcc: victim@example.com")
+	require.Error(t, err)
+	_, err = ParseEmailAddressList("Display <a@b.com>")
+	require.Error(t, err)
+	_, err = ParseEmailAddressList("a@b.com;")
+	require.Error(t, err)
+	addrs, err := ParseEmailAddressList("a@b.com; b@c.com")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a@b.com", "b@c.com"}, addrs)
+
+	err = SendEmail("Verification", "a@b.com\r\nBcc: victim@example.com", "<p>123456</p>")
+	require.Error(t, err)
+	require.Empty(t, SMTPFrom, "SendEmail must not mutate global SMTPFrom")
+}

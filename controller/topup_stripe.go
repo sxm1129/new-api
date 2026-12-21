@@ -24,9 +24,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/stripe/stripe-go/v81"
+	"github.com/stripe/stripe-go/v81/charge"
 	"github.com/stripe/stripe-go/v81/checkout/session"
+	"github.com/stripe/stripe-go/v81/invoice"
+	"github.com/stripe/stripe-go/v81/paymentintent"
+	"github.com/stripe/stripe-go/v81/subscription"
 	"github.com/stripe/stripe-go/v81/webhook"
 	"github.com/thanhpk/randstr"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -286,6 +291,52 @@ func sessionAsyncPaymentFailed(ctx context.Context, event stripe.Event, callerIp
 	return nil
 }
 
+func stripeEventPaidAmountCovers(event stripe.Event, expectedMoney float64, expectedCurrency string) (bool, string) {
+	if math.IsNaN(expectedMoney) || math.IsInf(expectedMoney, 0) || expectedMoney < 0 {
+		return false, "invalid expected order amount"
+	}
+	if expectedMoney == 0 {
+		return true, ""
+	}
+	currency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
+	if currency == "" {
+		return false, "missing currency"
+	}
+	if expectedCurrency != "" && !strings.EqualFold(currency, strings.TrimSpace(expectedCurrency)) {
+		return false, fmt.Sprintf("currency mismatch got=%s want=%s", currency, strings.ToUpper(strings.TrimSpace(expectedCurrency)))
+	}
+	// Read amount_total directly from raw JSON so large integers (>= 1e6) are not
+	// converted to scientific notation (e.g. "1e+06") via float64 formatting.
+	amountTotalRaw := ""
+	if event.Data != nil && len(event.Data.Raw) > 0 {
+		rawAmount := gjson.GetBytes(event.Data.Raw, "amount_total")
+		if rawAmount.Exists() && rawAmount.Type == gjson.Number {
+			amountTotalRaw = strings.TrimSpace(rawAmount.Raw)
+		}
+	} else {
+		amountTotalRaw = strings.TrimSpace(event.GetObjectValue("amount_total"))
+	}
+	if amountTotalRaw == "" || len(amountTotalRaw) > 64 || strings.ContainsAny(amountTotalRaw, "eE") {
+		return false, fmt.Sprintf("invalid amount_total %q", amountTotalRaw)
+	}
+	amountMinor, err := decimal.NewFromString(amountTotalRaw)
+	if err != nil || !amountMinor.IsInteger() || !amountMinor.IsPositive() {
+		return false, fmt.Sprintf("non-positive or invalid amount_total %q", amountTotalRaw)
+	}
+	scale := int32(2)
+	divisor := decimal.NewFromInt(100)
+	if model.IsZeroDecimalCurrency(currency) {
+		scale = 0
+		divisor = decimal.NewFromInt(1)
+	}
+	majorStr := amountMinor.Div(divisor).StringFixed(scale)
+	covered, err := model.PaidAmountCovers(majorStr, expectedMoney, currency)
+	if err != nil || !covered {
+		return false, fmt.Sprintf("amount_total %s (%s %s) does not cover expected %.2f", amountTotalRaw, majorStr, currency, expectedMoney)
+	}
+	return true, ""
+}
+
 // fulfillOrder is the shared logic for crediting quota after payment is confirmed.
 func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, customerId string, callerIp string) error {
 	if event.Data != nil && event.Data.Object != nil {
@@ -305,11 +356,32 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
+	if model.DB != nil {
+		var subOrder model.SubscriptionOrder
+		subLookupErr := model.DB.Where("trade_no = ?", referenceId).First(&subOrder).Error
+		if subLookupErr != nil && !errors.Is(subLookupErr, gorm.ErrRecordNotFound) {
+			logger.LogError(ctx, common.LogText("Stripe subscription order lookup failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, subLookupErr.Error()))
+			return subLookupErr
+		}
+		if subLookupErr == nil && subOrder.PaymentProvider == model.PaymentProviderStripe && subOrder.Status == common.TopUpStatusPending {
+			expectedCurrency := ""
+			if plan, planErr := model.GetSubscriptionPlanById(subOrder.PlanId); planErr == nil && plan != nil {
+				expectedCurrency = plan.Currency
+			}
+			if ok, reason := stripeEventPaidAmountCovers(event, subOrder.Money, expectedCurrency); !ok {
+				logger.LogWarn(ctx, common.LogText("Stripe subscription order rejected due to payment mismatch trade_no=%s event_type=%s client_ip=%s reason=%q", referenceId, string(event.Type), callerIp, reason))
+				return nil
+			}
+		}
+	}
 	payload := map[string]any{
-		"customer":     customerId,
-		"amount_total": event.GetObjectValue("amount_total"),
-		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
-		"event_type":   string(event.Type),
+		"customer":       customerId,
+		"payment_intent": strings.TrimSpace(event.GetObjectValue("payment_intent")),
+		"subscription":   strings.TrimSpace(event.GetObjectValue("subscription")),
+		"invoice":        strings.TrimSpace(event.GetObjectValue("invoice")),
+		"amount_total":   event.GetObjectValue("amount_total"),
+		"currency":       strings.ToUpper(event.GetObjectValue("currency")),
+		"event_type":     string(event.Type),
 	}
 	if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err == nil {
 		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
@@ -320,6 +392,28 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 			return nil
 		}
 		return err
+	}
+
+	if model.DB != nil {
+		var topUpOrder model.TopUp
+		topUpLookupErr := model.DB.Where("trade_no = ?", referenceId).First(&topUpOrder).Error
+		if topUpLookupErr != nil && !errors.Is(topUpLookupErr, gorm.ErrRecordNotFound) {
+			logger.LogError(ctx, common.LogText("Stripe top-up order lookup failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, topUpLookupErr.Error()))
+			return topUpLookupErr
+		}
+		if topUpLookupErr == nil && topUpOrder.PaymentProvider == model.PaymentProviderStripe && topUpOrder.Status == common.TopUpStatusPending {
+			eventCurrency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
+			if model.IsZeroDecimalCurrency(eventCurrency) {
+				logger.LogWarn(ctx, common.LogText("Stripe top-up order rejected due to unsupported zero-decimal currency trade_no=%s currency=%s event_type=%s client_ip=%s", referenceId, eventCurrency, string(event.Type), callerIp))
+				return nil
+			}
+			// Always enforce topUpOrder.Money (never live StripeUnitPrice), because
+			// model.Recharge credits topUpOrder.Money * QuotaPerUnit.
+			if ok, reason := stripeEventPaidAmountCovers(event, topUpOrder.Money, ""); !ok {
+				logger.LogWarn(ctx, common.LogText("Stripe top-up order rejected due to payment mismatch trade_no=%s event_type=%s client_ip=%s reason=%q", referenceId, string(event.Type), callerIp, reason))
+				return nil
+			}
+		}
 	}
 
 	err := model.Recharge(referenceId, customerId, callerIp)
@@ -515,6 +609,81 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 	return nil
 }
 
+var lookupStripeReversalTradeNo = fetchStripeReversalTradeNo
+
+func fetchStripeReversalTradeNo(ctx context.Context, paymentIntentID, chargeID string) (string, error) {
+	secret := strings.TrimSpace(setting.StripeApiSecret)
+	if !strings.HasPrefix(secret, "sk_") && !strings.HasPrefix(secret, "rk_") {
+		return "", nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	backend := stripe.GetBackend(stripe.APIBackend)
+	params := stripe.Params{Context: lookupCtx}
+	var (
+		invoiceID string
+		firstErr  error
+	)
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
+	if paymentIntentID != "" {
+		piClient := &paymentintent.Client{B: backend, Key: secret}
+		pi, err := piClient.Get(paymentIntentID, &stripe.PaymentIntentParams{Params: params})
+		if err != nil {
+			recordErr(err)
+		} else if pi != nil {
+			if tn := strings.TrimSpace(pi.Metadata["trade_no"]); tn != "" {
+				return tn, nil
+			}
+			if pi.Invoice != nil && strings.TrimSpace(pi.Invoice.ID) != "" {
+				invoiceID = strings.TrimSpace(pi.Invoice.ID)
+			}
+		}
+	}
+	if chargeID != "" {
+		chClient := &charge.Client{B: backend, Key: secret}
+		ch, err := chClient.Get(chargeID, &stripe.ChargeParams{Params: params})
+		if err != nil {
+			recordErr(err)
+		} else if ch != nil {
+			if tn := strings.TrimSpace(ch.Metadata["trade_no"]); tn != "" {
+				return tn, nil
+			}
+			if invoiceID == "" && ch.Invoice != nil && strings.TrimSpace(ch.Invoice.ID) != "" {
+				invoiceID = strings.TrimSpace(ch.Invoice.ID)
+			}
+		}
+	}
+	if invoiceID != "" {
+		invClient := &invoice.Client{B: backend, Key: secret}
+		inv, err := invClient.Get(invoiceID, &stripe.InvoiceParams{Params: params})
+		if err != nil {
+			recordErr(err)
+		} else if inv != nil {
+			if inv.SubscriptionDetails != nil {
+				if tn := strings.TrimSpace(inv.SubscriptionDetails.Metadata["trade_no"]); tn != "" {
+					return tn, nil
+				}
+			}
+			if inv.Subscription != nil && strings.TrimSpace(inv.Subscription.ID) != "" {
+				subClient := &subscription.Client{B: backend, Key: secret}
+				sub, subErr := subClient.Get(strings.TrimSpace(inv.Subscription.ID), &stripe.SubscriptionParams{Params: params})
+				if subErr != nil {
+					recordErr(subErr)
+				} else if sub != nil {
+					if tn := strings.TrimSpace(sub.Metadata["trade_no"]); tn != "" {
+						return tn, nil
+					}
+				}
+			}
+		}
+	}
+	return "", firstErr
+}
+
 func extractMaaSOrgIDFromStripeEvent(event stripe.Event) string {
 	if event.Data == nil || event.Data.Object == nil {
 		return ""
@@ -571,7 +740,39 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		}
 	}
 	if maasOrgPublicID == "" {
-		logger.LogInfo(ctx, common.LogText("Stripe reversal event ignored (no maas_org_id metadata or matching deposit) event_type=%s event_id=%s client_ip=%s", string(event.Type), event.ID, callerIp))
+		tradeNo := ""
+		if event.Data != nil && event.Data.Object != nil {
+			if meta, ok := event.Data.Object["metadata"].(map[string]any); ok {
+				if rawTradeNo, ok := meta["trade_no"].(string); ok {
+					tradeNo = strings.TrimSpace(rawTradeNo)
+				}
+			}
+		}
+		lookupChargeID := chargeID
+		if lookupChargeID == "" && event.Type == stripe.EventTypeChargeRefunded {
+			lookupChargeID = objectID
+		}
+		if tradeNo == "" && (paymentIntentID != "" || lookupChargeID != "") {
+			resolved, lookupErr := lookupStripeReversalTradeNo(ctx, paymentIntentID, lookupChargeID)
+			if lookupErr != nil {
+				logger.LogError(ctx, common.LogText("Stripe reversal trade_no lookup failed event_type=%s event_id=%s payment_intent=%s charge_id=%s client_ip=%s error=%q", string(event.Type), event.ID, paymentIntentID, lookupChargeID, callerIp, lookupErr.Error()))
+			} else {
+				tradeNo = strings.TrimSpace(resolved)
+			}
+		}
+		if model.DB != nil && tradeNo != "" {
+			var topUp model.TopUp
+			if err := model.DB.WithContext(ctx).Where("trade_no = ? AND payment_provider = ?", tradeNo, model.PaymentProviderStripe).First(&topUp).Error; err == nil {
+				logger.LogError(ctx, common.LogText("Stripe top-up reversal requires manual review event_type=%s event_id=%s trade_no=%s user_id=%d object_id=%s client_ip=%s", string(event.Type), event.ID, tradeNo, topUp.UserId, objectID, callerIp))
+				return nil
+			}
+			var subOrder model.SubscriptionOrder
+			if err := model.DB.WithContext(ctx).Where("trade_no = ? AND payment_provider = ?", tradeNo, model.PaymentProviderStripe).First(&subOrder).Error; err == nil {
+				logger.LogError(ctx, common.LogText("Stripe subscription reversal requires manual review event_type=%s event_id=%s trade_no=%s user_id=%d object_id=%s client_ip=%s", string(event.Type), event.ID, tradeNo, subOrder.UserId, objectID, callerIp))
+				return nil
+			}
+		}
+		logger.LogError(ctx, common.LogText("Stripe reversal event unmatched (manual review required) event_type=%s event_id=%s trade_no=%s payment_intent=%s charge_id=%s object_id=%s client_ip=%s", string(event.Type), event.ID, tradeNo, paymentIntentID, chargeID, objectID, callerIp))
 		return nil
 	}
 	if model.DB == nil {
@@ -853,7 +1054,12 @@ func genStripeLink(referenceId string, customerId string, email string, amount i
 				Quantity: stripe.Int64(amount),
 			},
 		},
-		Mode:                stripe.String(string(stripe.CheckoutSessionModePayment)),
+		Mode: stripe.String(string(stripe.CheckoutSessionModePayment)),
+		PaymentIntentData: &stripe.CheckoutSessionPaymentIntentDataParams{
+			Metadata: map[string]string{
+				"trade_no": referenceId,
+			},
+		},
 		AllowPromotionCodes: stripe.Bool(setting.StripePromotionCodesEnabled),
 	}
 

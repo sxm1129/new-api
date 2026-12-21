@@ -133,6 +133,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 		},
 		ModelName:  modelName,
 		UsePrice:   relayInfo.UsePrice,
+		ModelPrice: relayInfo.PriceData.ModelPrice,
 		ModelRatio: modelRatio,
 		GroupRatio: actualGroupRatio,
 	}
@@ -292,6 +293,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		},
 		ModelName:  modelName,
 		UsePrice:   usePrice,
+		ModelPrice: modelPrice,
 		ModelRatio: modelRatio,
 		GroupRatio: groupRatio,
 	}
@@ -461,6 +463,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		},
 		ModelName:  billingModelName,
 		UsePrice:   usePrice,
+		ModelPrice: modelPrice,
 		ModelRatio: modelRatio,
 		GroupRatio: groupRatio,
 	}
@@ -489,7 +492,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	// record all the consume log even if quota is 0
-	recordUsage := totalTokens != 0 || fixedPriceBilling
+	recordUsage := totalTokens != 0 || usage.PromptTokens != 0 || usage.CompletionTokens != 0 ||
+		textInputTokens != 0 || textOutTokens != 0 || audioInputTokens != 0 || audioOutTokens != 0 || fixedPriceBilling
 	if !recordUsage {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota

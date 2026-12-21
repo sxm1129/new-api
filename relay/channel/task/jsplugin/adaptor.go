@@ -1504,6 +1504,7 @@ func taskArtifactContext(task *model.Task) (map[string]any, error) {
 	}
 	return map[string]any{
 		"taskId":          task.TaskID,
+		"upstreamTaskId":  task.GetUpstreamTaskID(),
 		"status":          string(task.Status),
 		"action":          task.Action,
 		"data":            data,

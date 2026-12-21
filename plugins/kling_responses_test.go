@@ -388,15 +388,27 @@ func TestKling4(t *testing.T) {
 		failed := call(t, "parseTaskResult", ctx, reply(map[string]any{"id": "kling_4", "status": "failed", "message": "content check failed"}), map[string]any{"status": 200})
 		assert.Equal(t, "content check failed", failed["reason"])
 
-		task := map[string]any{"status": "SUCCESS", "taskId": "kling_4", "state": map[string]any{"resolution": "1080p"},
+		task := map[string]any{"status": "SUCCESS", "taskId": "task_public", "upstreamTaskId": "kling_4", "state": map[string]any{"resolution": "1080p"},
 			"data": reply(map[string]any{"id": "kling_4", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/out.mp4"}}})}
 		artifacts, err := plugin.Engine.Call(t.Context(), "listArtifacts", task)
 		require.NoError(t, err)
 		encoded, err := common.Marshal(artifacts)
 		require.NoError(t, err)
 		assert.JSONEq(t, `[{"key":"video","type":"video"}]`, string(encoded))
-		content := call(t, "buildContentRequest", map[string]any{"artifactKey": "video", "taskId": "kling_4", "state": task["state"], "data": task["data"], "clientRequest": map[string]any{"method": "GET"}})
+		content := call(t, "buildContentRequest", map[string]any{"artifactKey": "video", "taskId": "task_public", "upstreamTaskId": "kling_4", "state": task["state"], "data": task["data"], "clientRequest": map[string]any{"method": "GET"}})
 		assert.Equal(t, "https://cdn.example/out.mp4", content["url"])
+
+		// Multi-entry list with wrong upstream id must not leak another task's artifact.
+		mismatched := map[string]any{"status": "SUCCESS", "taskId": "task_public", "upstreamTaskId": "kling_mine", "state": map[string]any{"resolution": "1080p"},
+			"data": map[string]any{"code": 0, "data": []any{
+				map[string]any{"id": "kling_other", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/other.mp4"}}},
+				map[string]any{"id": "kling_other_2", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/other2.mp4"}}},
+			}}}
+		none, err := plugin.Engine.Call(t.Context(), "listArtifacts", mismatched)
+		require.NoError(t, err)
+		encoded, err = common.Marshal(none)
+		require.NoError(t, err)
+		assert.JSONEq(t, `[]`, string(encoded))
 	})
 
 	// Settles on deducted units (package amount, cash list_price), else on the reported durations.
@@ -579,5 +591,15 @@ func TestKlingTerminalSuccessWithoutDownloadURL(t *testing.T) {
 		got = parse(kling4, map[string]any{"data": []any{map[string]any{"id": "kling_4", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/kling4.mp4"}}}}})
 		assert.Equal(t, "SUCCESS", got["status"])
 		assert.Equal(t, "https://cdn.example/kling4.mp4", got["url"])
+	})
+	t.Run("mismatched kling 4.0 list entry does not hijack data[0]", func(t *testing.T) {
+		kling4 := map[string]any{"taskId": "kling_mine", "state": map[string]any{"resolution": "1080p"}}
+		otherReply := map[string]any{"data": []any{map[string]any{"id": "kling_other", "status": "succeeded", "outputs": []any{map[string]any{"type": "video", "url": "https://cdn.example/other.mp4", "duration": "10"}}}}}
+		got := parse(kling4, otherReply)
+		assert.Equal(t, "UNKNOWN", got["status"])
+		assert.Empty(t, got["url"])
+		usage, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", kling4, map[string]any{"status": "SUCCESS"}, otherReply)
+		require.NoError(t, err)
+		assert.Nil(t, usage)
 	})
 }

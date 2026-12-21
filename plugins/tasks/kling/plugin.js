@@ -378,11 +378,14 @@ function kling4ReservedUnits(body) {
 function kling4Entry(reply, taskId) {
   const data = plainObject(reply).data;
   if (!Array.isArray(data)) return plainObject(data);
-  return (
-    data.find(function (entry) {
-      return entry && taskId && entry.id === taskId;
-    }) || plainObject(data[0])
-  );
+  if (taskId) {
+    return (
+      data.find(function (entry) {
+        return entry && entry.id === taskId;
+      }) || {}
+    );
+  }
+  return data.length === 1 ? plainObject(data[0]) : {};
 }
 
 // A Kling 4.0 reply carries the task as data, or as the only entry of the list
@@ -652,7 +655,7 @@ function artifactData(ctx) {
 
 function artifactVideoURL(ctx) {
   if (isKling4Task(ctx)) {
-    const videos = kling4Videos(kling4Entry(artifactData(ctx), ctx.taskId));
+    const videos = kling4Videos(kling4Entry(artifactData(ctx), ctx.upstreamTaskId));
     return videos.length ? String(videos[0].url || "").trim() : "";
   }
   const result = (artifactData(ctx).data || {}).task_result || {};

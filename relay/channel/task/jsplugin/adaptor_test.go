@@ -2379,6 +2379,14 @@ func TestTaskSubmitStreamRelaysToNativeClients(t *testing.T) {
 		assert.Empty(t, recorder.Body.String())
 	})
 
+	t.Run("keep-alive comment before data does not mark stream relayed", func(t *testing.T) {
+		_, _, recorder, _, taskErr := nativeSubmit(t, strings.NewReader(": keep-alive\n\n"))
+		require.NotNil(t, taskErr)
+		assert.True(t, taskErr.NoRetry)
+		assert.Empty(t, recorder.Body.String())
+		assert.False(t, recorder.Flushed)
+	})
+
 	// A downstream gateway relaying this gateway's stream must see the same
 	// end, so a stream that broke off reaches the client cut off.
 	for _, tc := range []struct {

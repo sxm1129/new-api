@@ -566,3 +566,62 @@ func TestCreemSubscriptionRejectsUnderpaidThreeDecimalCurrency(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, stored.Status)
 }
+
+func TestSubscriptionEpayCallbacksEnforceEnabledGateAndPaidAmount(t *testing.T) {
+	setupEpayCallbackTest(t)
+	paymentSetting := operation_setting.GetPaymentSetting()
+	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
+	operation_setting.EpayKey = "test-key"
+
+	previousLogDB := model.LOG_DB
+	previousMainType := common.MainDatabaseType()
+	db, err := gorm.Open(sqlite.Open("file:epay-sub-guard?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionOrder{}))
+	model.DB, model.LOG_DB = db, db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.LOG_DB = previousLogDB
+		common.SetMainDatabaseType(previousMainType)
+		_ = model.PurgeSubscriptionPlanCache()
+		_ = sqlDB.Close()
+	})
+	plan := &model.SubscriptionPlan{Title: "Pro", PriceAmount: 10, Currency: "CNY", TotalAmount: 100, Enabled: true}
+	require.NoError(t, db.Create(plan).Error)
+	order := &model.SubscriptionOrder{
+		UserId: 1, PlanId: plan.Id, Money: 10, TradeNo: "SUB_UNDERPAID_1",
+		PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending,
+	}
+	require.NoError(t, order.Insert())
+
+	underpaidSign := epay.MD5String("money=1.00&name=sub&out_trade_no=SUB_UNDERPAID_1&pid=epay_id&trade_status=TRADE_SUCCESS&type=alipay", "test-key")
+	query := "money=1.00&name=sub&out_trade_no=SUB_UNDERPAID_1&pid=epay_id&trade_status=TRADE_SUCCESS&type=alipay&sign=" + underpaidSign + "&sign_type=MD5"
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/subscription/epay/notify?"+query, nil)
+	SubscriptionEpayNotify(c)
+	assert.Equal(t, "fail", rec.Body.String())
+
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/subscription/epay/return?"+query, nil)
+	SubscriptionEpayReturn(c)
+	assert.Equal(t, http.StatusFound, rec.Code)
+	assert.Equal(t, "https://dashboard.example.com/wallet?pay=fail", rec.Header().Get("Location"))
+
+	operation_setting.PayMethods = nil
+	require.False(t, isEpayWebhookEnabled())
+	rec = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/subscription/epay/notify?"+query, nil)
+	SubscriptionEpayNotify(c)
+	assert.Equal(t, "fail", rec.Body.String())
+
+	stored, err := model.GetSubscriptionOrderByTradeNo(order.TradeNo)
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusPending, stored.Status)
+}

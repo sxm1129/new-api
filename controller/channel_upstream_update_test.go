@@ -312,6 +312,39 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set("id", 99)
+	ctx.Set("role", common.RoleAdminUser)
+	FetchModels(ctx)
+	require.Equal(t, http.StatusForbidden, recorder.Code, "non-root admin must not redirect stored channel secrets")
+	select {
+	case <-receivedHeaders:
+		t.Fatal("non-root override preview must not send outbound request with stored secret")
+	default:
+	}
+
+	recorder = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Set("use_access_token", true)
+	ctx.Set("access_token_legacy", false)
+	ctx.Set("access_token_scopes", []string{"channel:sensitive_write"})
+	FetchModels(ctx)
+	require.Equal(t, http.StatusForbidden, recorder.Code, "root scoped PAT without channel:secret_view must not redirect stored channel secrets")
+	select {
+	case <-receivedHeaders:
+		t.Fatal("scoped PAT without channel:secret_view must not send outbound request with stored secret")
+	default:
+	}
+
+	recorder = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
 	FetchModels(ctx)
 
 	var response struct {
