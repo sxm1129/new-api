@@ -121,16 +121,15 @@ func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
 //  4. 含 % 时（模糊搜索），去掉 % 后关键词长度必须 >= 2
 //  5. 不含 % 时按精确匹配
 func sanitizeLikePattern(input string) (string, error) {
-	// 1. 先转义 ESCAPE 字符 ! 自身，再转义 _
-	//    使用 ! 而非 \ 作为 ESCAPE 字符，避免 MySQL 中反斜杠的字符串转义问题
-	input = strings.ReplaceAll(input, "!", "!!")
-	input = strings.ReplaceAll(input, `_`, `!_`)
-
 	if err := ValidateLikePattern(input); err != nil {
 		return "", err
 	}
+	// 先转义 ESCAPE 字符 ! 自身，再转义 _
+	// 使用 ! 而非 \ 作为 ESCAPE 字符，避免 MySQL 中反斜杠的字符串转义问题
+	input = strings.ReplaceAll(input, "!", "!!")
+	input = strings.ReplaceAll(input, `_`, `!_`)
 
-	// 5. 无 % 时，精确全匹配
+	// 无 % 时，精确全匹配
 	return input, nil
 }
 

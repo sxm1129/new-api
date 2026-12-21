@@ -51,9 +51,10 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 	case types.RelayFormatOpenAI:
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
-		if strings.Contains(c.Request.URL.Path, ":embedContent") {
+		action := relayconstant.GeminiAction(c.Request.URL.Path)
+		if action == "embedcontent" {
 			request, err = GetAndValidateGeminiEmbeddingRequest(c)
-		} else if strings.Contains(c.Request.URL.Path, ":batchEmbedContents") {
+		} else if action == "batchembedcontents" {
 			request, err = GetAndValidateGeminiBatchEmbeddingRequest(c)
 		} else {
 			request, err = GetAndValidateGeminiRequest(c)
@@ -425,6 +426,9 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	}
 	if service.HasMaaSAdmittedOperation(c) && textRequest.N != nil && (*textRequest.N <= 0 || *textRequest.N > 16) {
 		return nil, errors.New("n must be an integer between 1 and 16")
+	}
+	if textRequest.N != nil && (*textRequest.N <= 0 || *textRequest.N > dto.MaxImageN) {
+		return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
 	}
 	if (relayMode == relayconstant.RelayModeChatCompletions || relayMode == relayconstant.RelayModeCompletions) &&
 		textRequest.MaxTokens == nil && textRequest.MaxCompletionTokens == nil {

@@ -24,14 +24,33 @@ const (
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
 
+var batchHooksMu sync.RWMutex
+
 // Optional extension seams (ext/scale) for sharded batch SQL / durable ledger.
 var BatchRecordHook func(type_ int, id int, value int) bool
 var BatchFlushHook func(stores []map[int]int) bool
 var BatchDrainHook func()
 
+// SetBatchHooks atomically replaces the optional batch-updater hooks and
+// returns a restore function that reverts them safely under batchHooksMu.
+func SetBatchHooks(record func(type_ int, id int, value int) bool, flush func(stores []map[int]int) bool, drain func()) func() {
+	batchHooksMu.Lock()
+	prevRecord, prevFlush, prevDrain := BatchRecordHook, BatchFlushHook, BatchDrainHook
+	BatchRecordHook, BatchFlushHook, BatchDrainHook = record, flush, drain
+	batchHooksMu.Unlock()
+	return func() {
+		batchHooksMu.Lock()
+		BatchRecordHook, BatchFlushHook, BatchDrainHook = prevRecord, prevFlush, prevDrain
+		batchHooksMu.Unlock()
+	}
+}
+
 // FlushBatchUpdate synchronously drains all pending in-memory quota deltas.
 func FlushBatchUpdate() {
-	if drain := BatchDrainHook; drain != nil {
+	batchHooksMu.RLock()
+	drain := BatchDrainHook
+	batchHooksMu.RUnlock()
+	if drain != nil {
 		drain()
 	}
 	batchUpdate()
@@ -54,7 +73,10 @@ func InitBatchUpdater() {
 }
 
 func addNewRecord(type_ int, id int, value int) {
-	if BatchRecordHook != nil && BatchRecordHook(type_, id, value) {
+	batchHooksMu.RLock()
+	recordHook := BatchRecordHook
+	batchHooksMu.RUnlock()
+	if recordHook != nil && recordHook(type_, id, value) {
 		return
 	}
 	batchUpdateLocks[type_].Lock()
@@ -103,7 +125,10 @@ func batchUpdate() {
 		batchUpdateLocks[i].Unlock()
 	}
 
-	if BatchFlushHook != nil && BatchFlushHook(stores) {
+	batchHooksMu.RLock()
+	flushHook := BatchFlushHook
+	batchHooksMu.RUnlock()
+	if flushHook != nil && flushHook(stores) {
 		common.SysLog(common.LogText("batch update finished"))
 		return
 	}

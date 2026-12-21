@@ -81,4 +81,22 @@ func TestXAIStreamHandlerEmptyFrameCutoffAndCancel(t *testing.T) {
 		require.NotNil(t, info.StreamStatus)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 	})
+
+	t.Run("total_tokens below prompt_tokens clamps completion_tokens to zero", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "grok-3"}}
+
+		body := "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"total_tokens\":6}}\n\n"
+		usage, apiErr := xAIStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 10, usage.PromptTokens)
+		assert.Equal(t, 0, usage.CompletionTokens)
+		assert.Contains(t, rec.Body.String(), "[DONE]")
+	})
 }

@@ -420,10 +420,12 @@ func IsChatCapabilityPath(requestPath string) bool {
 		return true
 	}
 	if mode == relayconstant.RelayModeGemini {
-		lowerPath := strings.ToLower(path)
-		return !strings.Contains(lowerPath, "embed") &&
-			!strings.HasSuffix(path, ":predictLongRunning") &&
-			!strings.HasSuffix(path, ":predict")
+		action := relayconstant.GeminiAction(path)
+		return action != "embedcontent" &&
+			action != "batchembedcontents" &&
+			action != "predictlongrunning" &&
+			action != "predict" &&
+			!strings.HasSuffix(strings.ToLower(path), "/embeddings")
 	}
 	return false
 }

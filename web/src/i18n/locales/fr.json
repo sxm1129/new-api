@@ -4264,7 +4264,7 @@
     "Never used an API Gateway?": "Vous n'avez jamais utilisé de passerelle API ?",
     "NEW": "NOUVEAU",
     "New API": "New API",
-    "New API &lt;noreply@example.com&gt;": "New API &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "New API <noreply@example.com>",
     "New API Project Repository:": "Dépôt du projet New API :",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "Le canal flexible de New API permet de configurer les adresses amont et l’authentification par interface, de choisir le transfert natif ou une conversion de protocole prise en charge, et de configurer séparément la liste des modèles et la consultation du solde",
     "New domain: {{domain}}": "Nouveau domaine : {{domain}}",

@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 )
 
 // TaskAliasTarget is one mapping-derived alias after cross-channel aggregation.
@@ -20,9 +21,10 @@ type TaskAliasTarget struct {
 }
 
 type taskAliasView struct {
-	generation uint64
-	expiresAt  time.Time
-	byFold     map[string]TaskAliasTarget
+	generation   uint64
+	expiresAt    time.Time
+	byFold       map[string]TaskAliasTarget
+	claimsByFold map[string][]TaskAliasTarget
 }
 
 const taskAliasViewTTL = 60 * time.Second
@@ -45,6 +47,20 @@ func ResolveTaskModelAlias(g *jsplugin.RoutingGeneration, name string) (TaskAlia
 	}
 	target, ok := view.byFold[jsplugin.ASCIIFold(name)]
 	return target, ok
+}
+
+// ResolveTaskModelAliasTargets returns every mapping-derived (plugin, declared)
+// candidate for name, including ambiguous multi-plugin or multi-target aliases
+// that ResolveTaskModelAlias drops from routing.
+func ResolveTaskModelAliasTargets(g *jsplugin.RoutingGeneration, name string) []TaskAliasTarget {
+	if g == nil || name == "" {
+		return nil
+	}
+	view := loadFreshTaskAliasView(g)
+	if view == nil {
+		return nil
+	}
+	return view.claimsByFold[jsplugin.ASCIIFold(name)]
 }
 
 // ResolveTaskPluginModel matches a client model name against a plugin's
@@ -105,9 +121,10 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		genNum = generation.Number
 	}
 	view := &taskAliasView{
-		generation: genNum,
-		expiresAt:  time.Now().Add(taskAliasViewTTL),
-		byFold:     make(map[string]TaskAliasTarget),
+		generation:   genNum,
+		expiresAt:    time.Now().Add(taskAliasViewTTL),
+		byFold:       make(map[string]TaskAliasTarget),
+		claimsByFold: make(map[string][]TaskAliasTarget),
 	}
 	if DB == nil {
 		return view
@@ -177,13 +194,24 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		}
 	}
 
-	for _, draft := range drafts {
+	for fold, draft := range drafts {
 		alias := draft.spellings[0]
 		for _, spelling := range draft.spellings[1:] {
 			if spelling < alias {
 				alias = spelling
 			}
 		}
+		candidates := make([]TaskAliasTarget, 0, len(draft.byPlugin))
+		for pluginKey, declareds := range draft.byPlugin {
+			for declared := range declareds {
+				candidates = append(candidates, TaskAliasTarget{
+					Alias:     alias,
+					Declared:  declared,
+					PluginKey: pluginKey,
+				})
+			}
+		}
+		view.claimsByFold[fold] = candidates
 		if len(draft.byPlugin) != 1 {
 			pluginKeys := make([]string, 0, len(draft.byPlugin))
 			for key := range draft.byPlugin {
@@ -201,7 +229,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				}
 			}
 		}
-		view.byFold[jsplugin.ASCIIFold(alias)] = TaskAliasTarget{
+		view.byFold[fold] = TaskAliasTarget{
 			Alias:     alias,
 			Declared:  declared,
 			PluginKey: pluginKey,
@@ -212,18 +240,33 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 
 // followChannelModelMapping walks one channel's mapping the same way
 // ModelMappedHelper does: visited-set cycle detection, self-map stops at
-// the current hop, a non-self cycle is reported to the caller.
+// the current hop, a non-self cycle is reported to the caller. Any hop whose
+// exact name is unmapped also retries after stripping an @modifier suffix.
 func followChannelModelMapping(modelMap map[string]string, start string) (string, bool) {
 	current := start
 	visited := map[string]bool{current: true}
 	for {
 		mapped, exists := modelMap[current]
+		lookup := current
 		if !exists || mapped == "" {
-			return current, false
+			baseModel := hostreasoning.BaseModelName(current)
+			if baseModel == "" || baseModel == current {
+				return current, false
+			}
+			baseMapped, baseExists := modelMap[baseModel]
+			if !baseExists || baseMapped == "" {
+				return current, false
+			}
+			lookup = baseModel
+			mapped = baseMapped
+			visited[baseModel] = true
 		}
 		if visited[mapped] {
 			if mapped == current {
 				return current, false
+			}
+			if mapped == lookup {
+				return lookup, false
 			}
 			return "", true
 		}

@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { toSidebarBoolean } from '@/lib/nav-modules'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   createMemoryHistory,
@@ -38,6 +39,7 @@ import { checkIsActive } from '@/components/layout/lib/url-utils'
 import { invalidateModelPricing } from '@/features/model-pricing/api'
 import {
   parseSidebarModulesAdmin,
+  parseHeaderNavModules,
   serializeSidebarModulesAdmin,
 } from '@/features/system-settings/maintenance/config'
 import {
@@ -318,5 +320,53 @@ describe('model pricing badge', () => {
     ).toBeInTheDocument()
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
     expect(badgedEntries()).toHaveLength(0)
+  })
+})
+
+describe('toSidebarBoolean and parseHeaderNavModules', () => {
+  it('normalizes legacy strings, numbers, booleans, and invalid values consistently', () => {
+    expect(toSidebarBoolean(true, false)).toBe(true)
+    expect(toSidebarBoolean(false, true)).toBe(false)
+    expect(toSidebarBoolean('true', false)).toBe(true)
+    expect(toSidebarBoolean('1', false)).toBe(true)
+    expect(toSidebarBoolean(1, false)).toBe(true)
+    expect(toSidebarBoolean('false', true)).toBe(false)
+    expect(toSidebarBoolean('0', true)).toBe(false)
+    expect(toSidebarBoolean(0, true)).toBe(false)
+    expect(toSidebarBoolean(2, true)).toBe(true)
+    expect(toSidebarBoolean(-1, true)).toBe(true)
+    expect(toSidebarBoolean(Number.NaN, true)).toBe(true)
+    expect(toSidebarBoolean(null, true)).toBe(true)
+    expect(toSidebarBoolean('invalid', true)).toBe(true)
+    expect(toSidebarBoolean('invalid', false)).toBe(false)
+  })
+
+  it('parses legacy HeaderNavModules objects, strings, and numbers without ReferenceError', () => {
+    const parsed = parseHeaderNavModules(
+      JSON.stringify({
+        pricing: { enabled: 'false', requireAuth: '1' },
+        rankings: 0,
+        docs: 'false',
+      })
+    )
+    expect(parsed.pricing).toEqual({ enabled: false, requireAuth: true })
+    expect(parsed.rankings.enabled).toBe(false)
+    expect(parsed.docs).toBe(false)
+  })
+
+  it('applies legacy non-boolean flags consistently across chat and chat-presets in useSidebarConfig', () => {
+    const hidden = sidebarFor({ chat: { enabled: 'false', chat: true } }, undefined)
+    expect(
+      hidden.result.current
+        .flatMap((group) => group.items)
+        .some((item) => ('type' in item && item.type === 'chat-presets') || item.url === '/playground')
+    ).toBe(false)
+
+    const visible = sidebarFor({ chat: { enabled: '1', chat: 'true' } }, { chat: { enabled: 1, chat: '1' } })
+    expect(
+      visible.result.current
+        .flatMap((group) => group.items)
+        .some((item) => 'type' in item && item.type === 'chat-presets')
+    ).toBe(true)
   })
 })

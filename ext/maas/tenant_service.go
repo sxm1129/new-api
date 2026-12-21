@@ -18,6 +18,8 @@ const (
 	DefaultPageSize = 20
 	// MaxPageSize is the maximum allowed pagination size for MaaS list APIs.
 	MaxPageSize = 100
+	// MaxPageNumber bounds 1-based page indices so (page-1)*size never overflows int.
+	MaxPageNumber = 1_000_000
 
 	maxTenantNameLen = 128
 )
@@ -30,7 +32,7 @@ type PageRequest struct {
 
 // NormalizePage normalizes a PageRequest into (page, size, offset) with safe defaults and upper bounds.
 func NormalizePage(req PageRequest) (page, size, offset int) {
-	page = max(req.Page, 1)
+	page = min(max(req.Page, 1), MaxPageNumber)
 	size = req.Size
 	if size <= 0 {
 		size = DefaultPageSize

@@ -175,7 +175,7 @@ func parsePageQuery(c *gin.Context) (maas.PageRequest, error) {
 	var req maas.PageRequest
 	if rawPage := strings.TrimSpace(c.Query("page")); rawPage != "" {
 		v, err := strconv.Atoi(rawPage)
-		if err != nil || v <= 0 {
+		if err != nil || v <= 0 || v > maas.MaxPageNumber {
 			return req, maas.ErrInvalidInput
 		}
 		req.Page = v

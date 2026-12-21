@@ -199,6 +199,10 @@ export async function getModuleAccessForGuard(
  * Fails open: an absent, blank, or unparsable configuration keeps every module
  * visible, so a status read that has not landed yet cannot blank the sidebar.
  */
+export function toSidebarBoolean(value: unknown, fallback: boolean): boolean {
+  return parseHeaderNavBoolean(value, fallback)
+}
+
 export function isSidebarModuleEnabled(
   section: string,
   module: string
@@ -212,12 +216,12 @@ export function isSidebarModuleEnabled(
   try {
     const parsed = JSON.parse(String(raw)) as Record<
       string,
-      Record<string, boolean>
+      Record<string, unknown>
     >
     const sectionConfig = parsed[section]
     if (!sectionConfig) return true
-    if (sectionConfig.enabled === false) return false
-    if (sectionConfig[module] === false) return false
+    if (!toSidebarBoolean(sectionConfig.enabled, true)) return false
+    if (!toSidebarBoolean(sectionConfig[module], true)) return false
     return true
   } catch {
     return true

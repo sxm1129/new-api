@@ -351,7 +351,9 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 			return nil, helper.UpstreamStreamCutOffError()
 		}
-		helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		if !clientGone {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		}
 		return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
 	}
 	return usage, nil

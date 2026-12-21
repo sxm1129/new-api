@@ -519,7 +519,7 @@
     "Net Sales": "淨消費額",
     "Never expires": "永不過期",
     "Never-expiring key warning": "永不過期金鑰警告",
-    "New API &lt;noreply@example.com&gt;": "LFMaas &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "LFMaas <noreply@example.com>",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "LFMaas 的靈活接入渠道，可依介面設定上游位址與驗證方式，選擇原生轉發或專案支援的協定轉換，並獨立設定模型清單和餘額查詢",
     "New billable operations are blocked while this account is frozen.": "帳戶凍結期間將拒絕新的計費呼叫。",
     "No active model policies available to scope this key.": "暫無可用的啟用模型原則用於設定此金鑰的作用域。",

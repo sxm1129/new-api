@@ -519,7 +519,7 @@
     "Net Sales": "純売上",
     "Never expires": "無期限",
     "Never-expiring key warning": "無期限キーに関する警告",
-    "New API &lt;noreply@example.com&gt;": "LFMaas &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "LFMaas <noreply@example.com>",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "LFMaas の柔軟な接続チャネルでは、エンドポイントごとに上流アドレスと認証方式を設定し、ネイティブ転送または対応するプロトコル変換を選択できます。モデル一覧と残高照会も個別に設定できます",
     "New billable operations are blocked while this account is frozen.": "アカウント凍結中は新しい課金操作がブロックされます。",
     "No active model policies available to scope this key.": "このキーのスコープに設定できる有効なモデルポリシーがありません。",

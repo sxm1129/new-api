@@ -1122,9 +1122,11 @@ func TestPrepareRequestBillingVideoModelGuard(t *testing.T) {
 	// Gemini embedding and predict endpoints bypass the chat-only video guard.
 	for _, nonChatGeminiPath := range []string{
 		"/v1beta/models/MiniMax-Hailuo-2.3:embedContent",
+		"/v1beta/models/MiniMax-Hailuo-2.3:EmbedContent",
 		"/v1beta/models/MiniMax-Hailuo-2.3:batchEmbedContents",
 		"/v1/engines/MiniMax-Hailuo-2.3/embeddings",
 		"/v1beta/models/MiniMax-Hailuo-2.3:predictLongRunning?alt=sse",
+		"/v1beta/models/MiniMax-Hailuo-2.3:PREDICT",
 	} {
 		gCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		gCtx.Request = httptest.NewRequest(http.MethodPost, nonChatGeminiPath, nil)

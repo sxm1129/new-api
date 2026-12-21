@@ -519,7 +519,7 @@
     "Net Sales": "Ventes nettes",
     "Never expires": "N'expire jamais",
     "Never-expiring key warning": "Avertissement de clé sans expiration",
-    "New API &lt;noreply@example.com&gt;": "LFMaas &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "LFMaas <noreply@example.com>",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "Le canal flexible de LFMaas permet de configurer les adresses amont et l’authentification par interface, de choisir le transfert natif ou une conversion de protocole prise en charge, et de configurer séparément la liste des modèles et la consultation du solde",
     "New billable operations are blocked while this account is frozen.": "Les nouvelles opérations facturables sont bloquées tant que le compte est gelé.",
     "No active model policies available to scope this key.": "Aucune politique de modèle active disponible pour définir la portée de cette clé.",

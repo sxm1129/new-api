@@ -738,6 +738,9 @@ func (s *OperationService) RecordUsageEvent(ctx context.Context, input RecordUsa
 	txErr := db.Transaction(func(tx *gorm.DB) error {
 		var existing UsageEvent
 		if err := tx.Where("event_key = ?", evt.EventKey).First(&existing).Error; err == nil {
+			if existing.OperationID != evt.OperationID {
+				return ErrConflict
+			}
 			result = existing
 			return nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -757,6 +760,9 @@ func (s *OperationService) RecordUsageEvent(ctx context.Context, input RecordUsa
 		var existing UsageEvent
 		if err := db.Where("event_key = ?", evt.EventKey).First(&existing).Error; err != nil {
 			return nil, fmt.Errorf("%w: resolve usage event race: %v", ErrMaaSUnavailable, err)
+		}
+		if existing.OperationID != evt.OperationID {
+			return nil, ErrConflict
 		}
 		return &existing, nil
 	}
@@ -898,6 +904,8 @@ func (s *OperationService) FinalizeOperationAndEnqueueOutbox(ctx context.Context
 				}
 			} else if err != nil {
 				return fmt.Errorf("%w: check usage event during finalize: %v", ErrMaaSUnavailable, err)
+			} else if existingUsage.OperationID != usageToCreate.OperationID {
+				return ErrConflict
 			}
 		}
 
@@ -1042,6 +1050,9 @@ func (s *OperationService) ListOperations(ctx context.Context, input ListOperati
 	}
 
 	page := max(input.Page, 1)
+	if page > MaxPageNumber {
+		return nil, 0, fmt.Errorf("%w: page exceeds maximum %d", ErrInvalidInput, MaxPageNumber)
+	}
 	pageSize := input.PageSize
 	if pageSize <= 0 {
 		pageSize = opDefaultPageSize

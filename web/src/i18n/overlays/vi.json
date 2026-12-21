@@ -519,7 +519,7 @@
     "Net Sales": "Doanh thu ròng",
     "Never expires": "Không bao giờ hết hạn",
     "Never-expiring key warning": "Cảnh báo khóa không hết hạn",
-    "New API &lt;noreply@example.com&gt;": "LFMaas &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "LFMaas <noreply@example.com>",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "Kênh kết nối linh hoạt của LFMaas cho phép cấu hình địa chỉ thượng nguồn và xác thực theo từng điểm cuối, chọn chuyển tiếp nguyên bản hoặc chuyển đổi giao thức được hỗ trợ, đồng thời cấu hình riêng danh sách mô hình và truy vấn số dư",
     "New billable operations are blocked while this account is frozen.": "Các thao tác tính phí mới bị chặn khi tài khoản đang bị đóng băng.",
     "No active model policies available to scope this key.": "Không có chính sách mô hình đang hoạt động để giới hạn phạm vi khóa này.",

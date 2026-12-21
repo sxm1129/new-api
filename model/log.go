@@ -47,12 +47,11 @@ func buildLogLikeCondition(column string, value string) (string, string, error) 
 }
 
 func sanitizeClickHouseLikePattern(input string) (string, error) {
-	input = strings.ReplaceAll(input, `\`, `\\`)
-	input = strings.ReplaceAll(input, `_`, `\_`)
-
 	if err := ValidateLikePattern(input); err != nil {
 		return "", err
 	}
+	input = strings.ReplaceAll(input, `\`, `\\`)
+	input = strings.ReplaceAll(input, `_`, `\_`)
 	return input, nil
 }
 

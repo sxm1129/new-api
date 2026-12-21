@@ -20,6 +20,7 @@ import { useMemo } from 'react'
 
 import type { NavGroup, NavItem } from '@/components/layout/types'
 import { useStatus } from '@/hooks/use-status'
+import { toSidebarBoolean } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
 type SidebarSectionConfig = {
@@ -183,7 +184,9 @@ function isModuleEnabled(
   const { section, module } = mapping
   const adminSection = adminConfig[section]
   const adminAllowed = Boolean(
-    adminSection && adminSection.enabled && adminSection[module] === true
+    adminSection &&
+      toSidebarBoolean(adminSection.enabled, true) &&
+      toSidebarBoolean(adminSection[module], true)
   )
   if (!adminAllowed) return false
 
@@ -191,8 +194,8 @@ function isModuleEnabled(
 
   const userSection = userConfig[section]
   if (!userSection) return true
-  if (userSection.enabled === false) return false
-  return userSection[module] !== false
+  if (!toSidebarBoolean(userSection.enabled, true)) return false
+  return toSidebarBoolean(userSection[module], true)
 }
 
 /**
@@ -206,13 +209,17 @@ function isNavItemVisible(
   // Handle dynamic chat presets type — also runs the admin × user AND gate
   if ('type' in item && item.type === 'chat-presets') {
     const adminChat = adminConfig.chat
-    const adminAllowed = Boolean(adminChat?.enabled && adminChat.chat === true)
+    const adminAllowed = Boolean(
+      adminChat &&
+        toSidebarBoolean(adminChat.enabled, true) &&
+        toSidebarBoolean(adminChat.chat, true)
+    )
     if (!adminAllowed) return false
     if (!userConfig) return true
     const userChat = userConfig.chat
     if (!userChat) return true
-    if (userChat.enabled === false) return false
-    return userChat.chat !== false
+    if (!toSidebarBoolean(userChat.enabled, true)) return false
+    return toSidebarBoolean(userChat.chat, true)
   }
 
   // Handle direct link type

@@ -101,6 +101,13 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 	}
 }
 
+func TestIsWaffoAmountTooLow(t *testing.T) {
+	assert.True(t, isWaffoAmountTooLow(0.009, "USD"))
+	assert.False(t, isWaffoAmountTooLow(0.01, "USD"))
+	assert.True(t, isWaffoAmountTooLow(0.4, "JPY"))
+	assert.False(t, isWaffoAmountTooLow(0.5, "JPY"))
+}
+
 func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
 	previousCurrency := setting.WaffoCurrency
 	previousDB, previousLogDB := model.DB, model.LOG_DB

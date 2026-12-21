@@ -109,10 +109,12 @@ func isChatCapabilityGuardRequest(c *gin.Context, info *relaycommon.RelayInfo) b
 			path = c.Request.URL.Path
 		}
 		cleanPath, _, _ := strings.Cut(path, "?")
-		lowerPath := strings.ToLower(cleanPath)
-		return !strings.Contains(lowerPath, "embed") &&
-			!strings.HasSuffix(cleanPath, ":predictLongRunning") &&
-			!strings.HasSuffix(cleanPath, ":predict")
+		action := relayconstant.GeminiAction(cleanPath)
+		return action != "embedcontent" &&
+			action != "batchembedcontents" &&
+			action != "predictlongrunning" &&
+			action != "predict" &&
+			!strings.HasSuffix(strings.ToLower(cleanPath), "/embeddings")
 	}
 	return false
 }

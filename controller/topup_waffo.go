@@ -73,6 +73,16 @@ func buildWaffoTopUpGoodsInfo(amount int64) *order.GoodsInfo {
 	}
 }
 
+func isWaffoAmountTooLow(payMoney float64, currency string) bool {
+	if payMoney < 0.01 {
+		return true
+	}
+	if model.IsZeroDecimalCurrency(currency) {
+		return decimal.NewFromFloat(payMoney).Round(0).LessThan(decimal.NewFromInt(1))
+	}
+	return decimal.NewFromFloat(payMoney).Round(2).LessThan(decimal.NewFromFloat(0.01))
+}
+
 func formatWaffoAmount(amount float64, currency string) string {
 	scale := int32(2)
 	if model.IsZeroDecimalCurrency(currency) {
@@ -133,12 +143,13 @@ func RequestWaffoAmount(c *gin.Context) {
 	}
 
 	payMoney := getWaffoPayMoney(float64(req.Amount), group)
-	if payMoney <= 0.01 {
+	currency := getWaffoCurrency()
+	if isWaffoAmountTooLow(payMoney, currency) {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": formatWaffoAmount(payMoney, getWaffoCurrency())})
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": formatWaffoAmount(payMoney, currency)})
 }
 
 // RequestWaffoPay 创建 Waffo 支付订单
@@ -203,7 +214,7 @@ func RequestWaffoPay(c *gin.Context) {
 
 	group, _ := model.GetUserGroup(id, true)
 	payMoney := getWaffoPayMoney(float64(req.Amount), group)
-	if payMoney < 0.01 {
+	if isWaffoAmountTooLow(payMoney, getWaffoCurrency()) {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}

@@ -10,6 +10,7 @@ import { Cpu, ShieldCheck, Zap } from 'lucide-react'
 import { useState, useEffect } from 'react'
 
 import { Badge } from '@/components/ui/badge'
+import { cn } from '@/lib/utils'
 
 import { GlassCard } from './glass-card'
 
@@ -104,14 +105,17 @@ export function RoutingVisualizer() {
           {NODES.map((node, idx) => {
             const isSelected = idx === activeNodeIndex
             return (
-              <div
+              <button
                 key={node.id}
+                type='button'
+                aria-pressed={isSelected}
                 onClick={() => setActiveNodeIndex(idx)}
-                className={`group relative cursor-pointer rounded-xl border p-3 transition-all duration-300 ${
+                className={cn(
+                  'group relative w-full cursor-pointer rounded-xl border p-3 text-left transition-all duration-300 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                   isSelected
                     ? 'border-primary/50 bg-primary/[0.04] dark:bg-primary/[0.08] shadow-xs'
                     : 'border-border/40 bg-muted/10 hover:border-border/80 hover:bg-muted/25 dark:border-white/[0.06]'
-                }`}
+                )}
               >
                 <div className='mb-1.5 flex items-center justify-between'>
                   <span className='text-muted-foreground font-mono text-[10px] tracking-wider uppercase'>
@@ -133,7 +137,7 @@ export function RoutingVisualizer() {
                 {isSelected && (
                   <div className='via-primary absolute right-4 -bottom-px left-4 h-0.5 bg-gradient-to-r from-transparent to-transparent' />
                 )}
-              </div>
+              </button>
             )
           })}
         </div>

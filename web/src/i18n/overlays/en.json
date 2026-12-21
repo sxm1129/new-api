@@ -519,7 +519,7 @@
     "Net Sales": "Net Sales",
     "Never expires": "Never expires",
     "Never-expiring key warning": "Never-expiring key warning",
-    "New API &lt;noreply@example.com&gt;": "LFMaas &lt;noreply@example.com&gt;",
+    "New API <noreply@example.com>": "LFMaas <noreply@example.com>",
     "New API's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently": "LFMaas's flexible channel lets you configure upstream addresses and authentication per endpoint, choose native forwarding or supported protocol conversions, and configure model listing and balance queries independently",
     "New billable operations are blocked while this account is frozen.": "New billable operations are blocked while this account is frozen.",
     "No active model policies available to scope this key.": "No active model policies available to scope this key.",

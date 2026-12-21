@@ -117,21 +117,18 @@ func Init() error {
 	// 3. 64-shard multi-row batch SQL updater (replaces serial per-ID loop).
 	flushInterval := time.Duration(common.GetEnvOrDefault("SCALE_BATCH_INTERVAL_SECONDS", 2)) * time.Second
 	updater := batchsql.NewUpdater(flushInterval)
-	prevRecordHook := model.BatchRecordHook
-	prevFlushHook := model.BatchFlushHook
-	prevDrainHook := model.BatchDrainHook
-	model.BatchRecordHook = updater.Record
-	model.BatchFlushHook = func(stores []map[int]int) bool {
-		return updater.FlushStores(model.DB, stores)
-	}
-	model.BatchDrainHook = func() {
-		updater.Flush(model.DB)
-	}
+	restoreBatchHooks := model.SetBatchHooks(
+		updater.Record,
+		func(stores []map[int]int) bool {
+			return updater.FlushStores(model.DB, stores)
+		},
+		func() {
+			updater.Flush(model.DB)
+		},
+	)
 	updater.Start()
 	hooks = append(hooks, func(ctx context.Context) error {
-		model.BatchRecordHook = prevRecordHook
-		model.BatchFlushHook = prevFlushHook
-		model.BatchDrainHook = prevDrainHook
+		restoreBatchHooks()
 		return updater.Shutdown(ctx)
 	})
 

@@ -344,13 +344,18 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
-	if minRaw, hasMin := values[operation_setting.CheckinMinQuotaOptionKey]; hasMin {
-		if maxRaw, hasMax := values[operation_setting.CheckinMaxQuotaOptionKey]; hasMax {
-			minQuota, _ := strconv.Atoi(minRaw)
-			maxQuota, _ := strconv.Atoi(maxRaw)
-			if err := operation_setting.ValidateCheckinQuotaRange(minQuota, maxQuota); err != nil {
-				return err
-			}
+	minRaw, hasMin := values[operation_setting.CheckinMinQuotaOptionKey]
+	maxRaw, hasMax := values[operation_setting.CheckinMaxQuotaOptionKey]
+	if hasMin || hasMax {
+		minQuota, maxQuota := operation_setting.GetCheckinQuotaRange()
+		if hasMin {
+			minQuota, _ = strconv.Atoi(minRaw)
+		}
+		if hasMax {
+			maxQuota, _ = strconv.Atoi(maxRaw)
+		}
+		if err := operation_setting.ValidateCheckinQuotaRange(minQuota, maxQuota); err != nil {
+			return err
 		}
 	}
 	var policySnapshot *RequestPolicySnapshot

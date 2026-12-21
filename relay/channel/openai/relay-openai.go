@@ -296,7 +296,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			containStreamUsage = savedContainStreamUsage
 			if !hasDeliveredOutput {
 				markFailed()
-				if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+				if (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone) ||
+					(c != nil && c.Request != nil && c.Request.Context().Err() != nil) {
 					return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 				}
 				return nil, helper.UpstreamStreamCutOffError()

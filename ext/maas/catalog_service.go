@@ -2933,7 +2933,8 @@ func (s *CatalogService) ListPublicModels(ctx context.Context, filter PublicMode
 		mods := []string{}
 		var targetRev ModelRevision
 		hasTargetRev := false
-		if m.ActiveRevisionID > 0 {
+		_, keyAllowed := allowedModelIDs[m.ID]
+		if m.ActiveRevisionID > 0 && (principal == nil || !principal.IsProjectKey() || keyAllowed) {
 			if rev, ok := revByID[m.ActiveRevisionID]; ok && rev.CatalogModelID == m.ID && (principal == nil || rev.Lifecycle == RevisionLifecyclePublished) {
 				targetRev = rev
 				hasTargetRev = true

@@ -64,7 +64,7 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if xAIResp.Usage != nil {
 			frameUsage.PromptTokens = xAIResp.Usage.PromptTokens
 			frameUsage.TotalTokens = xAIResp.Usage.TotalTokens
-			frameUsage.CompletionTokens = frameUsage.TotalTokens - frameUsage.PromptTokens
+			frameUsage.CompletionTokens = max(frameUsage.TotalTokens-frameUsage.PromptTokens, 0)
 			frameUsage.PromptTokensDetails = xAIResp.Usage.PromptTokensDetails
 			frameUsage.CompletionTokenDetails = xAIResp.Usage.CompletionTokenDetails
 		}
@@ -148,8 +148,8 @@ func xAIHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	if xaiResponse.Usage != nil {
-		xaiResponse.Usage.CompletionTokens = xaiResponse.Usage.TotalTokens - xaiResponse.Usage.PromptTokens
-		xaiResponse.Usage.CompletionTokenDetails.TextTokens = xaiResponse.Usage.CompletionTokens - xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens
+		xaiResponse.Usage.CompletionTokens = max(xaiResponse.Usage.TotalTokens-xaiResponse.Usage.PromptTokens, 0)
+		xaiResponse.Usage.CompletionTokenDetails.TextTokens = max(xaiResponse.Usage.CompletionTokens-xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens, 0)
 	}
 
 	// new body

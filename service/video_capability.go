@@ -194,11 +194,18 @@ func pluginRelaysModel(plugin *jsplugin.LoadedPlugin, modelName string) bool {
 		return false
 	}
 	relaysChat := func(name string) bool {
-		if _, ok := plugin.Meta.RelayRoute("/v1/chat/completions", name); ok {
-			return true
+		for _, p := range []string{
+			"/v1/chat/completions",
+			"/v1/completions",
+			"/v1/messages",
+			"/v1beta/models/" + name + ":generateContent",
+			"/v1beta/models/" + name + ":streamGenerateContent",
+		} {
+			if _, ok := plugin.Meta.RelayRoute(p, name); ok {
+				return true
+			}
 		}
-		_, ok := plugin.Meta.RelayRoute("/v1/completions", name)
-		return ok
+		return false
 	}
 	if relaysChat(modelName) {
 		return true
@@ -222,17 +229,20 @@ func generationHasVideoClaimForModel(generation *jsplugin.RoutingGeneration, mod
 	if generation == nil || modelName == "" {
 		return false
 	}
-	targetModel := ""
-	if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok && target.Declared != "" {
-		targetModel = target.Declared
-	} else if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
-		if target, ok := model.ResolveTaskModelAlias(generation, normalized); ok && target.Declared != "" {
-			targetModel = target.Declared
+	candidates := model.ResolveTaskModelAliasTargets(generation, modelName)
+	if len(candidates) == 0 {
+		if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+			candidates = model.ResolveTaskModelAliasTargets(generation, normalized)
 		}
 	}
 	for _, plugin := range generation.Plugins() {
-		if pluginClaimsVideo(plugin, modelName) || (targetModel != "" && pluginClaimsVideo(plugin, targetModel)) {
+		if pluginClaimsVideo(plugin, modelName) {
 			return true
+		}
+		for _, target := range candidates {
+			if target.Declared != "" && pluginClaimsVideo(plugin, target.Declared) {
+				return true
+			}
 		}
 	}
 	return false

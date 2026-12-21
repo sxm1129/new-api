@@ -197,8 +197,10 @@ export function PerformanceSection(props: Props) {
   const baselineSerializedRef = useRef<string>(
     JSON.stringify(props.defaultValues)
   )
+  const isSavingRef = useRef(false)
 
   useEffect(() => {
+    if (isSavingRef.current) return
     const serialized = JSON.stringify(props.defaultValues)
     if (serialized === baselineSerializedRef.current) return
     baselineRef.current = props.defaultValues
@@ -234,17 +236,26 @@ export function PerformanceSection(props: Props) {
       return
     }
 
-    for (const key of changedKeys) {
-      await updateOption.mutateAsync({
-        key,
-        value: normalized[key],
-      })
+    isSavingRef.current = true
+    try {
+      for (const key of changedKeys) {
+        await updateOption.mutateAsync({
+          key,
+          value: normalized[key],
+        })
+        baselineRef.current = {
+          ...baselineRef.current,
+          [key]: normalized[key],
+        }
+        baselineSerializedRef.current = JSON.stringify(baselineRef.current)
+      }
+      baselineRef.current = normalized
+      baselineSerializedRef.current = JSON.stringify(normalized)
+      form.reset(buildFormDefaults(normalized))
+      fetchStats()
+    } finally {
+      isSavingRef.current = false
     }
-
-    baselineRef.current = normalized
-    baselineSerializedRef.current = JSON.stringify(normalized)
-    form.reset(buildFormDefaults(normalized))
-    fetchStats()
   }
 
   const clearDiskCache = async () => {

@@ -602,6 +602,11 @@ func (s *AssetService) CompleteUpload(ctx context.Context, in CompleteUploadInpu
 		if asset.ExpiresAt > 0 && now >= asset.ExpiresAt {
 			return fmt.Errorf("%w: asset expired", ErrConflict)
 		}
+		if asset.DeliveryState != DeliveryStatePending &&
+			asset.DeliveryState != DeliveryStateTransferring &&
+			asset.DeliveryState != DeliveryStateReady {
+			return fmt.Errorf("%w: asset delivery_state %q cannot be completed", ErrConflict, asset.DeliveryState)
+		}
 		if asset.SizeBytes <= 0 || asset.SHA256 == "" {
 			return fmt.Errorf("%w: asset content has not been uploaded", ErrConflict)
 		}

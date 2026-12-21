@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { parseHeaderNavBoolean, toSidebarBoolean } from '@/lib/nav-modules'
+
 export type HeaderNavAccessConfig = {
   enabled: boolean
   requireAuth: boolean
@@ -85,17 +87,6 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
   },
 }
 
-const toBoolean = (value: unknown, fallback: boolean): boolean => {
-  if (typeof value === 'boolean') return value
-  if (typeof value === 'number') return value === 1
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase()
-    if (normalized === 'true' || normalized === '1') return true
-    if (normalized === 'false' || normalized === '0') return false
-  }
-  return fallback
-}
-
 const cloneHeaderNavDefault = (): HeaderNavModulesConfig => ({
   ...HEADER_NAV_DEFAULT,
   pricing: { ...HEADER_NAV_DEFAULT.pricing },
@@ -112,15 +103,18 @@ const parseAccessModule = (
     typeof raw === 'number'
   ) {
     return {
-      enabled: toBoolean(raw, fallback.enabled),
+      enabled: parseHeaderNavBoolean(raw, fallback.enabled),
       requireAuth: fallback.requireAuth,
     }
   }
   if (raw && typeof raw === 'object') {
     const record = raw as Record<string, unknown>
     return {
-      enabled: toBoolean(record.enabled, fallback.enabled),
-      requireAuth: toBoolean(record.requireAuth, fallback.requireAuth),
+      enabled: parseHeaderNavBoolean(record.enabled, fallback.enabled),
+      requireAuth: parseHeaderNavBoolean(
+        record.requireAuth,
+        fallback.requireAuth
+      ),
     }
   }
   return { ...fallback }
@@ -165,7 +159,7 @@ export function parseHeaderNavModules(
         return
       }
       if (typeof raw === 'string' || typeof raw === 'number') {
-        result[key] = toBoolean(raw, Boolean(base[key]))
+        result[key] = parseHeaderNavBoolean(raw, Boolean(base[key]))
         return
       }
     })
@@ -198,7 +192,7 @@ export function parseSidebarModulesAdmin(
 
       const defaultSection = defaults[sectionKey] ?? { enabled: true }
       const sectionConfig: SidebarSectionConfig = {
-        enabled: toBoolean(
+        enabled: toSidebarBoolean(
           (raw as Record<string, unknown>).enabled,
           defaultSection.enabled ?? true
         ),
@@ -207,7 +201,7 @@ export function parseSidebarModulesAdmin(
       Object.entries(raw as Record<string, unknown>).forEach(
         ([moduleKey, moduleValue]) => {
           if (moduleKey === 'enabled') return
-          sectionConfig[moduleKey] = toBoolean(
+          sectionConfig[moduleKey] = toSidebarBoolean(
             moduleValue,
             defaultSection[moduleKey] ?? true
           )

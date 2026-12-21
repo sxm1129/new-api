@@ -90,10 +90,11 @@ export function ServerLogFiles() {
 
   const cleanupServerLogFiles = async () => {
     if (cleanupInFlightRef.current || serverLogCleanupLoading) return
+    const maxValue = serverLogCleanupMode === 'by_count' ? 1000 : 3650
     if (
-      !serverLogCleanupValue ||
-      Number.isNaN(serverLogCleanupValue) ||
-      serverLogCleanupValue < 1
+      !Number.isInteger(serverLogCleanupValue) ||
+      serverLogCleanupValue < 1 ||
+      serverLogCleanupValue > maxValue
     ) {
       toast.error(t('Please enter a valid number'))
       setCleanupDialogOpen(false)

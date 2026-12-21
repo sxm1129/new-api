@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -77,13 +76,6 @@ func FollowChannelModelMapping(mappingJSON, modelName string) string {
 	tail, cyclic := followChannelModelMapping(modelMap, modelName)
 	if cyclic || tail == "" {
 		return modelName
-	}
-	if mapped := modelMap[modelName]; mapped == "" {
-		if baseModel := hostreasoning.BaseModelName(modelName); baseModel != "" && baseModel != modelName {
-			if baseTail, baseCyclic := followChannelModelMapping(modelMap, baseModel); !baseCyclic && baseTail != "" && baseTail != baseModel {
-				return baseTail
-			}
-		}
 	}
 	return tail
 }
