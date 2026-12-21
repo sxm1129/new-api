@@ -1,11 +1,13 @@
 package xai
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -36,10 +38,13 @@ func streamResponseXAI2OpenAI(xAIResp *dto.ChatCompletionsStreamResponse, usage 
 }
 
 func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	usage := &dto.Usage{}
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var containStreamUsage bool
+	var hasDeliveredOutput bool
+	var writeErr error
 
 	helper.SetEventStreamHeaders(c)
 	if info.StreamStatus == nil {
@@ -66,31 +71,67 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		openaiResponse := streamResponseXAI2OpenAI(xAIResp, &frameUsage)
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
-			sr.Error(err)
+			writeErr = err
+			sr.Stop(err)
 			return
 		}
 		*usage = frameUsage
 		if xAIResp.Usage != nil {
 			containStreamUsage = true
 		}
-		_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
+		if openaiResponse != nil {
+			for _, choice := range openaiResponse.Choices {
+				if choice.Delta.GetContentString() != "" ||
+					choice.Delta.GetReasoningContent() != "" ||
+					len(choice.Delta.ToolCalls) > 0 ||
+					len(choice.Delta.Annotations) > 0 {
+					hasDeliveredOutput = true
+				}
+				if choice.FinishReason != nil && *choice.FinishReason != "" {
+					info.StreamStatus.MarkCompleted()
+				}
+			}
+			_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
+		}
 	})
+
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
+	clientGone := reqCtxErr != nil || (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone)
+	failed := info.StreamStatus != nil && (info.StreamStatus.CutOff() || info.StreamStatus.HasErrors() || info.StreamStatus.EndReason == relaycommon.StreamEndReasonHandlerStop)
+	if clientGone || failed {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+		}
+		if !hasDeliveredOutput {
+			if clientGone {
+				if reqCtxErr == nil {
+					reqCtxErr = errors.New("client disconnected before response output")
+				}
+				return nil, types.NewError(reqCtxErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if writeErr != nil {
+				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+	}
 
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
 	}
-
-	if !helper.ResponseBodyStarted(c) && info.StreamStatus != nil &&
-		(info.StreamStatus.CutOff() || info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone) {
-		service.CloseResponseBodyGracefully(resp)
-		return nil, helper.UpstreamStreamCutOffError()
+	if clientGone || writeErr != nil {
+		return usage, nil
 	}
 	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
-		service.CloseResponseBodyGracefully(resp)
 		return nil, helper.UpstreamStreamCutOffError()
 	}
-	service.CloseResponseBodyGracefully(resp)
 	return usage, nil
 }
 

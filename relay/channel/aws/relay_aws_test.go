@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/ext/maas"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -1204,5 +1205,126 @@ func TestHandleNovaRequestEmptyContentReturnsErrorWithoutPanic(t *testing.T) {
 		require.NotNil(t, usage)
 		assert.Equal(t, 14, usage.TotalTokens)
 		assert.Contains(t, rec.Body.String(), "Nova reply")
+	})
+}
+
+func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	t.Cleanup(func() { common.RelayTimeout = originalRelayTimeout })
+
+	const (
+		msgStart  = `{"type":"message_start","message":{"id":"msg_aws_eof","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`
+		blkStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial aws output"}}`
+		errChunk  = `{"type":"error","error":{"type":"overloaded_error","message":"Bedrock overloaded"}}`
+	)
+
+	newTrackedInfo := func(c *gin.Context) *relaycommon.RelayInfo {
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.IsStream = true
+		info.OriginModelName = awsTestModel
+		info.ShouldIncludeUsage = true
+		info.ChannelMeta = &relaycommon.ChannelMeta{
+			UpstreamModelName: awsTestModel,
+		}
+		return info
+	}
+
+	t.Run("client disconnect before real output returns skip-retry error and leaves FirstResponseTime unset", func(t *testing.T) {
+		requestContext, cancelRequest := context.WithCancel(context.Background())
+		t.Cleanup(cancelRequest)
+
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			reader, writer := io.Pipe()
+			go func() {
+				defer writer.Close()
+				_ = writeAwsStreamEvent(writer, msgStart)
+				_ = writeAwsStreamEvent(writer, blkStart)
+				cancelRequest()
+			}()
+			return newAwsStreamResponse(request, reader), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, requestContext)
+		info := newTrackedInfo(c)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		assert.True(t, relaytypes.IsSkipRetryError(handlerErr))
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("bare EOF without message_stop before real output returns cutoff error without DONE", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Equal(t, helper.UpstreamStreamCutOffError().GetErrorCode(), handlerErr.GetErrorCode())
+		assert.Nil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("partial output EOF without message_stop marks failed, writes error frame, and bills partial usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, textDelta} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+		info.SetEstimatePromptTokens(80)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		assert.True(t, info.HasSendResponse())
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("error chunk alone does not set FirstResponseTime", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
 }

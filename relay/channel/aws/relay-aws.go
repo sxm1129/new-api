@@ -315,7 +315,6 @@ streamLoop:
 
 			switch v := event.(type) {
 			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
-				info.SetFirstResponseTime()
 				var chunkEnvelope struct {
 					Type string `json:"type"`
 				}
@@ -325,6 +324,7 @@ streamLoop:
 				delivered, respErr := claude.HandleStreamResponseChunk(c, info, claudeInfo, string(v.Value.Bytes))
 				if delivered {
 					hasDeliveredOutput = true
+					info.SetFirstResponseTime()
 				}
 				if respErr != nil {
 					streamErr = respErr
@@ -364,8 +364,28 @@ streamLoop:
 
 	if requestContext.Err() != nil {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
-	} else {
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		if !hasDeliveredOutput {
+			info.StreamStatus.MarkResponseFailed()
+			cancelErr := types.NewError(errors.New("client disconnected before response output"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			info.StreamStatus.MarkFailed(string(cancelErr.GetErrorCode()), cancelErr.ToOpenAIError().Type, cancelErr.StatusCode)
+			return cancelErr, nil
+		}
+		info.StreamStatus.MarkResponseFailed()
+		claude.FinalizeStreamUsage(c, info, claudeInfo)
+		return nil, claudeInfo.Usage
+	}
+
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	if info.StreamStatus.CutOff() {
+		cutOffErr := helper.UpstreamStreamCutOffError()
+		if !hasDeliveredOutput {
+			info.StreamStatus.MarkResponseFailed()
+			info.StreamStatus.MarkFailed(string(cutOffErr.GetErrorCode()), cutOffErr.ToOpenAIError().Type, cutOffErr.StatusCode)
+			return cutOffErr, nil
+		}
+		ensureSSEHeaders()
+		claude.HandleMidStreamError(c, info, claudeInfo, cutOffErr)
+		return nil, claudeInfo.Usage
 	}
 	ensureSSEHeaders()
 	claude.HandleStreamFinalResponse(c, info, claudeInfo)

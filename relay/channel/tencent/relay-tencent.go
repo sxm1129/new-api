@@ -91,14 +91,20 @@ func streamResponseTencent2OpenAI(TencentResponse *TencentChatResponse) *dto.Cha
 }
 
 func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText strings.Builder
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 
 	helper.SetEventStreamHeaders(c)
 	sawTerminal := false
+	hasDeliveredOutput := false
+	var writeErr error
 
 	for scanner.Scan() {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			break
+		}
 		data := scanner.Text()
 		if len(data) < 5 || !strings.HasPrefix(data, "data:") {
 			continue
@@ -116,13 +122,15 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		err = helper.ObjectData(c, response)
 		if err != nil {
 			common.SysLog(err.Error())
-			if !helper.ResponseBodyStarted(c) {
-				break
-			}
-			continue
+			writeErr = err
+			break
 		}
 		if len(response.Choices) != 0 {
-			responseText.WriteString(response.Choices[0].Delta.GetContentString())
+			if delta := response.Choices[0].Delta.GetContentString(); delta != "" {
+				responseText.WriteString(delta)
+				hasDeliveredOutput = true
+				info.SetFirstResponseTime()
+			}
 			if response.Choices[0].FinishReason != nil {
 				sawTerminal = true
 			}
@@ -137,21 +145,46 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		info.StreamStatus = relaycommon.NewStreamStatus()
 	}
 	info.StreamStatus.RequireTerminal()
-	if sawTerminal {
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
+	clientGone := reqCtxErr != nil
+	if clientGone {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, reqCtxErr)
+	} else if sawTerminal && writeErr == nil && scanErr == nil {
 		info.StreamStatus.MarkCompleted()
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	} else if writeErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, writeErr)
 	} else if scanErr != nil {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
 	} else {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	}
-	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
-		service.CloseResponseBodyGracefully(resp)
-		return nil, helper.UpstreamStreamCutOffError()
+
+	if clientGone || writeErr != nil || scanErr != nil || !sawTerminal {
+		info.StreamStatus.MarkResponseFailed()
+		if !hasDeliveredOutput {
+			if clientGone {
+				return nil, types.NewError(reqCtxErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if writeErr != nil {
+				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if !clientGone && writeErr == nil {
+			helper.EndOpenAIStream(c, info, scanErr)
+		}
+		return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 	}
 
-	service.CloseResponseBodyGracefully(resp)
-
+	helper.EndOpenAIStream(c, info, nil)
 	return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 }
 
