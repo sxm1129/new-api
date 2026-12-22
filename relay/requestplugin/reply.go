@@ -865,6 +865,7 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 			}
 			if mandatory != nil {
 				mandatory.action = "fail"
+				mandatory.rejected = string(types.ErrorCodeRequestPluginFailed)
 				mandatory.errClass = "response_too_large"
 				w.check.stop = &replyStop{
 					instance: mandatory.instance.ID,
@@ -873,6 +874,7 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 					class:    "response_too_large",
 				}
 				w.buffer, w.mode, w.stopped = nil, replyPassing, true
+				w.status = 0
 				w.sync()
 				apiErr := w.stopError()
 				encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
@@ -982,6 +984,9 @@ func (w *replyWriter) wholeComplete() bool {
 	if length, err := strconv.Atoi(w.ResponseWriter.Header().Get("Content-Length")); err == nil && length >= 0 {
 		return len(w.buffer) >= length
 	}
+	if w.jsonDepth < 0 {
+		return false
+	}
 	for ; w.jsonScanPos < len(w.buffer); w.jsonScanPos++ {
 		b := w.buffer[w.jsonScanPos]
 		if !w.jsonStarted {
@@ -1015,7 +1020,12 @@ func (w *replyWriter) wholeComplete() bool {
 			w.jsonDepth--
 			if w.jsonDepth == 0 {
 				w.jsonScanPos++
-				return gjson.ValidBytes(w.buffer)
+				if gjson.ValidBytes(w.buffer) {
+					return true
+				}
+				// Latch invalid terminal state so appended NDJSON/chunks cannot trigger O(N^2) re-scans.
+				w.jsonDepth = -1
+				return false
 			}
 		}
 	}

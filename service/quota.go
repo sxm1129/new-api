@@ -101,7 +101,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 		return 0, err
 	}
 
-	modelName := relayInfo.OriginModelName
+	modelName := relayInfo.GetBillingModelName()
 	textInputTokens := usage.InputTokenDetails.TextTokens
 	textOutTokens := usage.OutputTokenDetails.TextTokens
 	audioInputTokens := usage.InputTokenDetails.AudioTokens
@@ -211,7 +211,7 @@ func estimateRealtimeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 			return quota, nil
 		}
 	}
-	modelName := relayInfo.OriginModelName
+	modelName := relayInfo.GetBillingModelName()
 	textIn := usage.InputTokenDetails.TextTokens
 	audioIn := usage.InputTokenDetails.AudioTokens
 	if textIn == 0 && audioIn == 0 {

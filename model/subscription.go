@@ -515,7 +515,7 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 			return nil, common.NewMessage("Purchase limit for this plan has been reached")
 		}
 	}
-	nowUnix := GetDBTimestamp()
+	nowUnix := getDBTimestampTx(tx)
 	now := time.Unix(nowUnix, 0)
 	endUnix, err := calcPlanEndTime(now, plan)
 	if err != nil {
@@ -539,6 +539,18 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 			if err := tx.Model(&User{}).Where("id = ?", userId).
 				Update("group", upgradeGroup).Error; err != nil {
 				return nil, err
+			}
+		} else {
+			// Stacking another subscription in the same upgrade group must preserve
+			// the original pre-VIP group so expiry reverts properly instead of sticking.
+			var activeUpgrade UserSubscription
+			if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ? AND prev_user_group <> ''",
+				userId, "active", upgradeGroup).
+				Order("id desc").Limit(1).Find(&activeUpgrade).Error; err != nil {
+				return nil, err
+			}
+			if activeUpgrade.Id != 0 {
+				prevGroup = activeUpgrade.PrevUserGroup
 			}
 		}
 	}

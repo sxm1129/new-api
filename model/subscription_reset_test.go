@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedSubscriptionResetPlan(t *testing.T, plan *SubscriptionPlan) {
@@ -232,4 +234,36 @@ func TestRefundSubscriptionPreConsumeAndDuplicateRequestId(t *testing.T) {
 
 	require.NoError(t, PostConsumeUserSubscriptionDelta(9712, math.MinInt64))
 	assert.Zero(t, getSubscriptionResetSub(t, 9712).AmountUsed)
+}
+
+func TestCreateUserSubscriptionFromPlanTx_StackedSameGroupInheritsPrevGroup(t *testing.T) {
+	truncateTables(t)
+	user := &User{Id: 9801, Username: "stack_user", Password: "hashed-password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(user).Error)
+	t.Cleanup(func() {
+		DB.Unscoped().Where("id = ?", user.Id).Delete(&User{})
+	})
+	plan := &SubscriptionPlan{
+		Id:            9802,
+		Title:         "VIP",
+		PriceAmount:   10,
+		DurationUnit:  SubscriptionDurationMonth,
+		DurationValue: 1,
+		TotalAmount:   1000,
+		UpgradeGroup:  "vip",
+	}
+	seedSubscriptionResetPlan(t, plan)
+
+	var first, second *UserSubscription
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		first, err = CreateUserSubscriptionFromPlanTx(tx, user.Id, plan, "order")
+		if err != nil {
+			return err
+		}
+		second, err = CreateUserSubscriptionFromPlanTx(tx, user.Id, plan, "order")
+		return err
+	}))
+	assert.Equal(t, "default", first.PrevUserGroup)
+	assert.Equal(t, "default", second.PrevUserGroup)
 }

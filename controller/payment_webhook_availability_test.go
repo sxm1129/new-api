@@ -52,13 +52,17 @@ func TestStripeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	setting.StripeWebhookSecret = ""
 	setting.StripeApiSecret = "sk_test_123"
 	setting.StripePriceId = "price_123"
+	require.False(t, isStripeTopUpEnabled())
 	require.False(t, isStripeWebhookEnabled())
 
 	setting.StripeWebhookSecret = "whsec_test"
+	require.True(t, isStripeTopUpEnabled())
 	require.True(t, isStripeWebhookEnabled())
 
+	// Removing PriceId blocks new orders while keeping webhooks open for in-flight orders.
 	setting.StripePriceId = ""
-	require.False(t, isStripeWebhookEnabled())
+	require.False(t, isStripeTopUpEnabled())
+	require.True(t, isStripeWebhookEnabled())
 }
 
 func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
@@ -75,13 +79,17 @@ func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	setting.CreemWebhookSecret = ""
 	setting.CreemApiKey = "creem_api_key"
 	setting.CreemProducts = `[{"productId":"prod_123"}]`
+	require.False(t, isCreemTopUpEnabled())
 	require.False(t, isCreemWebhookEnabled())
 
 	setting.CreemWebhookSecret = "creem_secret"
+	require.True(t, isCreemTopUpEnabled())
 	require.True(t, isCreemWebhookEnabled())
 
+	// Clearing products blocks new orders while keeping webhooks open for in-flight orders.
 	setting.CreemProducts = "[]"
-	require.False(t, isCreemWebhookEnabled())
+	require.False(t, isCreemTopUpEnabled())
+	require.True(t, isCreemWebhookEnabled())
 }
 
 func TestWaffoWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
@@ -110,22 +118,28 @@ func TestWaffoWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	setting.WaffoApiKey = ""
 	setting.WaffoPrivateKey = "private"
 	setting.WaffoPublicCert = "public"
+	require.False(t, isWaffoTopUpEnabled())
 	require.False(t, isWaffoWebhookEnabled())
 
 	setting.WaffoApiKey = "api"
+	require.True(t, isWaffoTopUpEnabled())
 	require.True(t, isWaffoWebhookEnabled())
 
+	// Turning WaffoEnabled off blocks new orders while keeping webhooks open for in-flight orders.
 	setting.WaffoEnabled = false
-	require.False(t, isWaffoWebhookEnabled())
+	require.False(t, isWaffoTopUpEnabled())
+	require.True(t, isWaffoWebhookEnabled())
 
 	setting.WaffoEnabled = true
 	setting.WaffoSandbox = true
 	setting.WaffoSandboxApiKey = ""
 	setting.WaffoSandboxPrivateKey = "sandbox_private"
 	setting.WaffoSandboxPublicCert = "sandbox_public"
+	require.False(t, isWaffoTopUpEnabled())
 	require.False(t, isWaffoWebhookEnabled())
 
 	setting.WaffoSandboxApiKey = "sandbox_api"
+	require.True(t, isWaffoTopUpEnabled())
 	require.True(t, isWaffoWebhookEnabled())
 }
 
@@ -140,22 +154,25 @@ func TestWaffoPancakeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 		setting.WaffoPancakeProductID = originalProductID
 	})
 
-	// Presence of all three credentials enables the gateway. Webhook public
-	// keys are bundled in the SDK and there is no separate Enabled toggle —
-	// clear any of the three fields to disable.
+	// Presence of all three credentials enables top-ups. Webhooks only need
+	// merchant ID + private key so subscription-only plans and in-flight orders settle.
 	setting.WaffoPancakeMerchantID = ""
 	setting.WaffoPancakePrivateKey = "private"
 	setting.WaffoPancakeProductID = "product"
+	require.False(t, isWaffoPancakeTopUpEnabled())
 	require.False(t, isWaffoPancakeWebhookEnabled())
 
 	setting.WaffoPancakeMerchantID = "merchant"
+	require.True(t, isWaffoPancakeTopUpEnabled())
 	require.True(t, isWaffoPancakeWebhookEnabled())
 
 	setting.WaffoPancakeProductID = ""
-	require.False(t, isWaffoPancakeWebhookEnabled())
+	require.False(t, isWaffoPancakeTopUpEnabled())
+	require.True(t, isWaffoPancakeWebhookEnabled())
 
 	setting.WaffoPancakeProductID = "product"
 	setting.WaffoPancakePrivateKey = ""
+	require.False(t, isWaffoPancakeTopUpEnabled())
 	require.False(t, isWaffoPancakeWebhookEnabled())
 }
 
@@ -184,13 +201,16 @@ func TestEpayWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	operation_setting.EpayKey = ""
 	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
 	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
+	require.False(t, isEpayTopUpEnabled())
 	require.False(t, isEpayWebhookEnabled())
 
 	operation_setting.EpayKey = "epay_key"
+	require.True(t, isEpayTopUpEnabled())
 	require.True(t, isEpayWebhookEnabled())
 
 	operation_setting.PayMethods = nil
-	require.False(t, isEpayWebhookEnabled())
+	require.False(t, isEpayTopUpEnabled())
+	require.True(t, isEpayWebhookEnabled())
 
 	// RSA needs both keys, and the MD5 key no longer counts.
 	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
@@ -614,6 +634,9 @@ func TestSubscriptionEpayCallbacksEnforceEnabledGateAndPaidAmount(t *testing.T) 
 	assert.Equal(t, "https://dashboard.example.com/wallet?pay=fail", rec.Header().Get("Location"))
 
 	operation_setting.PayMethods = nil
+	require.False(t, isEpayTopUpEnabled())
+	require.True(t, isEpayWebhookEnabled())
+	operation_setting.EpayKey = ""
 	require.False(t, isEpayWebhookEnabled())
 	rec = httptest.NewRecorder()
 	c, _ = gin.CreateTestContext(rec)
@@ -624,4 +647,47 @@ func TestSubscriptionEpayCallbacksEnforceEnabledGateAndPaidAmount(t *testing.T) 
 	stored, err := model.GetSubscriptionOrderByTradeNo(order.TradeNo)
 	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, stored.Status)
+}
+
+func TestCreemEmptySecretRejectedInTestModeAndOrderGatesBlockUnconfirmed(t *testing.T) {
+	origTestMode := setting.CreemTestMode
+	t.Cleanup(func() { setting.CreemTestMode = origTestMode })
+	setting.CreemTestMode = true
+	assert.False(t, verifyCreemSignature(`{"id":"evt_1"}`, "", ""))
+	assert.False(t, verifyCreemSignature(`{"id":"evt_1"}`, "deadbeef", ""))
+
+	paymentSetting := operation_setting.GetPaymentSetting()
+	origConfirmed := paymentSetting.ComplianceConfirmed
+	t.Cleanup(func() { paymentSetting.ComplianceConfirmed = origConfirmed })
+	paymentSetting.ComplianceConfirmed = false
+
+	assert.False(t, isEpayTopUpEnabled())
+	assert.False(t, isStripeTopUpEnabled())
+	assert.False(t, isCreemTopUpEnabled())
+	assert.False(t, isWaffoTopUpEnabled())
+
+	for _, call := range []struct {
+		name string
+		body string
+		want string
+		fn   func(*gin.Context)
+	}{
+		{name: "epay", body: `{"amount":10,"payment_method":"alipay"}`, want: "Online top-up is not enabled", fn: RequestEpay},
+		{name: "stripe", body: `{"amount":10,"payment_method":"stripe"}`, want: "Stripe payment is not enabled", fn: func(c *gin.Context) {
+			stripeAdaptor.RequestPay(c, &StripePayRequest{PaymentMethod: model.PaymentMethodStripe, Amount: 10})
+		}},
+		{name: "creem", body: `{"product_id":"prod_1","payment_method":"creem"}`, want: "Creem payment is not enabled", fn: func(c *gin.Context) {
+			creemAdaptor.RequestPay(c, &CreemPayRequest{PaymentMethod: model.PaymentMethodCreem, ProductId: "prod_1"})
+		}},
+		{name: "waffo", body: `{"amount":10}`, want: "Waffo payment is not enabled", fn: RequestWaffoPay},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", strings.NewReader(call.body))
+			call.fn(c)
+			assert.Contains(t, rec.Body.String(), `"message":"error"`)
+			assert.Contains(t, rec.Body.String(), call.want)
+		})
+	}
 }

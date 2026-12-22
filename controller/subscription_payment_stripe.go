@@ -110,7 +110,7 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 }
 
 func genStripeSubscriptionLink(referenceId string, customerId string, email string, priceId string) (string, error) {
-	stripe.Key = setting.StripeApiSecret
+	stripeSecret := setting.StripeApiSecret
 
 	params := &stripe.CheckoutSessionParams{
 		ClientReferenceID: stripe.String(referenceId),
@@ -139,7 +139,11 @@ func genStripeSubscriptionLink(referenceId string, customerId string, email stri
 		params.Customer = stripe.String(customerId)
 	}
 
-	result, err := session.New(params)
+	client := &session.Client{
+		B:   stripe.GetBackend(stripe.APIBackend),
+		Key: stripeSecret,
+	}
+	result, err := client.New(params)
 	if err != nil {
 		return "", err
 	}

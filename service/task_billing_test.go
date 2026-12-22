@@ -2036,3 +2036,20 @@ func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluateTaskCompletionUsage_RejectsInfAndNaN(t *testing.T) {
+	expression := `u("seconds") * 10`
+	snap := &billingexpr.BillingSnapshot{
+		ExprString:       expression,
+		ExprHash:         billingexpr.ExprHashString(expression),
+		GroupRatio:       1,
+		QuotaPerUnit:     1,
+		ExprVersion:      1,
+		TaskUsageBilling: true,
+		UsageFacts:       map[string]any{"seconds": float64(1)},
+	}
+	for _, val := range []float64{math.Inf(1), math.NaN()} {
+		_, _, err := EvaluateTaskCompletionUsage(snap, map[string]any{"seconds": val})
+		require.Error(t, err)
+	}
+}

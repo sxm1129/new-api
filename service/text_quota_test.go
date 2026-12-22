@@ -1947,3 +1947,27 @@ func TestWalletSupplementMayGoNegative(t *testing.T) {
 	assert.Equal(t, log.Quota, user.UsedQuota)
 	assert.Equal(t, 1, user.RequestCount)
 }
+
+func TestComposeTieredTextQuota_NonFiniteFallsBackWithoutPanic(t *testing.T) {
+	summary := textQuotaSummary{ToolCallSurchargeQuota: decimal.NewFromInt(25)}
+	for _, tc := range []struct {
+		name        string
+		actual      float64
+		ratio       float64
+		tieredQuota int
+		want        int
+	}{
+		{name: "pos inf actual", actual: math.Inf(1), ratio: 1, tieredQuota: 100, want: 125},
+		{name: "neg inf actual with negative base", actual: math.Inf(-1), ratio: 1, tieredQuota: math.MinInt32, want: 25},
+		{name: "negative actual", actual: -100, ratio: 1, tieredQuota: -50, want: 25},
+		{name: "nan ratio", actual: 100, ratio: math.NaN(), tieredQuota: 100, want: 125},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{GroupRatio: tc.ratio},
+			}
+			res := &billingexpr.TieredResult{ActualQuotaBeforeGroup: tc.actual}
+			assert.Equal(t, tc.want, composeTieredTextQuota(info, summary, tc.tieredQuota, res))
+		})
+	}
+}

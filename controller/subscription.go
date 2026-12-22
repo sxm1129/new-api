@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"math"
 	"strconv"
 	"strings"
 
@@ -152,6 +153,10 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 		common.ApiErrorT(c, "Subscription plan title cannot be empty")
 		return
 	}
+	if math.IsNaN(req.Plan.PriceAmount) || math.IsInf(req.Plan.PriceAmount, 0) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	if req.Plan.PriceAmount < 0 {
 		common.ApiErrorT(c, "Price cannot be negative")
 		return
@@ -229,6 +234,10 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 	}
 	if strings.TrimSpace(req.Plan.Title) == "" {
 		common.ApiErrorT(c, "Subscription plan title cannot be empty")
+		return
+	}
+	if math.IsNaN(req.Plan.PriceAmount) || math.IsInf(req.Plan.PriceAmount, 0) {
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	if req.Plan.PriceAmount < 0 {

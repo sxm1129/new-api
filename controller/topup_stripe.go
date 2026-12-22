@@ -85,6 +85,10 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("Unsupported payment channel"))
 		return
 	}
+	if !isStripeTopUpEnabled() {
+		paymentError(c, common.NewMessage("Stripe payment is not enabled"))
+		return
+	}
 	if req.Amount < getStripeMinTopup() {
 		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getStripeMinTopup()}), gin.H{"data": 10})
 		return
@@ -1030,11 +1034,10 @@ func sessionExpired(ctx context.Context, event stripe.Event) error {
 //
 // Returns the checkout session URL or an error if the session creation fails.
 func genStripeLink(referenceId string, customerId string, email string, amount int64, successURL string, cancelURL string) (string, error) {
-	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
+	stripeSecret := setting.StripeApiSecret
+	if !strings.HasPrefix(stripeSecret, "sk_") && !strings.HasPrefix(stripeSecret, "rk_") {
 		return "", errors.New("invalid Stripe API key")
 	}
-
-	stripe.Key = setting.StripeApiSecret
 
 	// Use custom URLs if provided, otherwise use defaults
 	if successURL == "" {
@@ -1073,7 +1076,11 @@ func genStripeLink(referenceId string, customerId string, email string, amount i
 		params.Customer = stripe.String(customerId)
 	}
 
-	result, err := session.New(params)
+	client := &session.Client{
+		B:   stripe.GetBackend(stripe.APIBackend),
+		Key: stripeSecret,
+	}
+	result, err := client.New(params)
 	if err != nil {
 		return "", err
 	}

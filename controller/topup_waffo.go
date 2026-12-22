@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -74,7 +75,7 @@ func buildWaffoTopUpGoodsInfo(amount int64) *order.GoodsInfo {
 }
 
 func isWaffoAmountTooLow(payMoney float64, currency string) bool {
-	if payMoney < 0.01 {
+	if math.IsNaN(payMoney) || math.IsInf(payMoney, 0) || payMoney < 0.01 {
 		return true
 	}
 	if model.IsZeroDecimalCurrency(currency) {
@@ -142,7 +143,16 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	chargeAmount := float64(req.Amount)
+	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
+		units := decimal.NewFromInt(req.Amount).Div(decimal.NewFromFloat(common.QuotaPerUnit)).IntPart()
+		if units <= 0 {
+			paymentError(c, common.NewMessage("Payment amount is too low"))
+			return
+		}
+		chargeAmount = float64(units) * common.QuotaPerUnit
+	}
+	payMoney := getWaffoPayMoney(chargeAmount, group)
 	currency := getWaffoCurrency()
 	if isWaffoAmountTooLow(payMoney, currency) {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
@@ -154,7 +164,7 @@ func RequestWaffoAmount(c *gin.Context) {
 
 // RequestWaffoPay 创建 Waffo 支付订单
 func RequestWaffoPay(c *gin.Context) {
-	if !setting.WaffoEnabled {
+	if !isWaffoTopUpEnabled() {
 		paymentError(c, common.NewMessage("Waffo payment is not enabled"))
 		return
 	}
@@ -213,7 +223,18 @@ func RequestWaffoPay(c *gin.Context) {
 	// resolvedPayMethodType/Name 为空时，Waffo 自动选择支付方式
 
 	group, _ := model.GetUserGroup(id, true)
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	// Token 模式下先按整单位归一化，确保实付金额与实际入账额度严格一致
+	amount := req.Amount
+	chargeAmount := float64(req.Amount)
+	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
+		amount = decimal.NewFromInt(req.Amount).Div(decimal.NewFromFloat(common.QuotaPerUnit)).IntPart()
+		chargeAmount = float64(amount) * common.QuotaPerUnit
+	}
+	if amount <= 0 {
+		paymentError(c, common.NewMessage("Payment amount is too low"))
+		return
+	}
+	payMoney := getWaffoPayMoney(chargeAmount, group)
 	if isWaffoAmountTooLow(payMoney, getWaffoCurrency()) {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -222,12 +243,6 @@ func RequestWaffoPay(c *gin.Context) {
 	// 生成唯一订单号，paymentRequestId 与 merchantOrderId 保持一致，简化追踪
 	merchantOrderId := fmt.Sprintf("WAFFO-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
 	paymentRequestId := merchantOrderId
-
-	// Token 模式下归一化 Amount（存等价美元/CNY 数量，避免 RechargeWaffo 双重放大）
-	amount := req.Amount
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		amount = max(int64(float64(req.Amount)/common.QuotaPerUnit), 1)
-	}
 
 	// 创建本地订单
 	topUp := &model.TopUp{
@@ -266,7 +281,7 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 
 	currency := getWaffoCurrency()
-	goodsInfo := buildWaffoTopUpGoodsInfo(req.Amount)
+	goodsInfo := buildWaffoTopUpGoodsInfo(int64(chargeAmount))
 	createParams := &order.CreateOrderParams{
 		PaymentRequestID: paymentRequestId,
 		MerchantOrderID:  merchantOrderId,
@@ -309,7 +324,7 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 
 	orderData := resp.GetData()
-	logger.LogInfo(c.Request.Context(), common.LogText("Waffo top-up order created user_id=%d trade_no=%s amount=%d money=%.2f pay_method_type=%s pay_method_name=%q", id, merchantOrderId, req.Amount, payMoney, resolvedPayMethodType, resolvedPayMethodName))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo top-up order created user_id=%d trade_no=%s amount=%d money=%.2f pay_method_type=%s pay_method_name=%q", id, merchantOrderId, int64(chargeAmount), payMoney, resolvedPayMethodType, resolvedPayMethodName))
 
 	paymentUrl := orderData.FetchRedirectURL()
 	if paymentUrl == "" {

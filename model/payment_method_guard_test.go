@@ -522,3 +522,24 @@ func TestManualCompleteTopUpDoesNotRewriteSuccessfulOrders(t *testing.T) {
 		require.ErrorIs(t, lookupErr, gorm.ErrRecordNotFound)
 	})
 }
+
+func TestRechargeCreemEmailBackfillRespectsCaseInsensitiveAndSoftDelete(t *testing.T) {
+	truncateTables(t)
+	existing := insertUserForPaymentGuardTest(t, 601, 0)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", existing.Id).Update("email", "alice@example.com").Error)
+	require.NoError(t, DB.Delete(&existing).Error)
+
+	target := User{Id: 602, Username: "creem_target_user", AffCode: "creem602", Status: common.UserStatusEnabled, Group: "default"}
+	require.NoError(t, DB.Create(&target).Error)
+	require.NoError(t, DB.Create(&TopUp{
+		UserId: target.Id, Amount: 1000, Money: 1, TradeNo: "CREEM-EMAIL-DUP",
+		PaymentMethod: PaymentMethodCreem, PaymentProvider: PaymentProviderCreem,
+		CreateTime: common.GetTimestamp(), Status: common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, RechargeCreem("CREEM-EMAIL-DUP", "Alice@Example.com", "Alice", "127.0.0.1"))
+
+	var got User
+	require.NoError(t, DB.First(&got, target.Id).Error)
+	assert.Empty(t, got.Email, "soft-deleted case-insensitive email must block backfill")
+	assert.Equal(t, 1000, got.Quota)
+}

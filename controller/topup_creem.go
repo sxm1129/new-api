@@ -92,11 +92,7 @@ func generateCreemSignature(payload string, secret string) string {
 // 验证Creem webhook签名
 func verifyCreemSignature(payload string, signature string, secret string) bool {
 	if secret == "" {
-		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t signature=%q body=%q", setting.CreemTestMode, signature, payload))
-		if setting.CreemTestMode {
-			logger.LogInfo(context.Background(), common.LogText("Creem webhook signature check skipped reason=test_mode signature=%q body=%q", signature, payload))
-			return true
-		}
+		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t signature=%q", setting.CreemTestMode, signature))
 		return false
 	}
 
@@ -123,6 +119,10 @@ type CreemAdaptor struct {
 func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 	if req.PaymentMethod != model.PaymentMethodCreem {
 		paymentError(c, common.NewMessage("Unsupported payment channel"))
+		return
+	}
+	if !isCreemTopUpEnabled() {
+		paymentError(c, common.NewMessage("Creem payment is not enabled"))
 		return
 	}
 
@@ -392,6 +392,12 @@ func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
 		return
 	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
 		logger.LogError(c.Request.Context(), common.LogText("Creem subscription order processing failed trade_no=%s creem_order_id=%s error=%q", referenceId, event.Object.Order.Id, err.Error()))
+		if errors.Is(err, model.ErrSubscriptionOrderStatusInvalid) ||
+			errors.Is(err, model.ErrPaymentMethodMismatch) ||
+			strings.Contains(err.Error(), "Purchase limit for this plan has been reached") {
+			c.Status(http.StatusOK)
+			return
+		}
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}

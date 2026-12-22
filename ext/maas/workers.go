@@ -1170,13 +1170,18 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		})
 		if settleErr != nil {
 			shouldEscalate := !errors.Is(settleErr, ErrConflict)
+			reloadedOutcomeUnknown := false
 			if errors.Is(settleErr, ErrConflict) {
 				var curOp Operation
-				if loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error; loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown {
+				loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error
+				if loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound) {
 					shouldEscalate = true
+				} else if loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown {
+					shouldEscalate = true
+					reloadedOutcomeUnknown = true
 				}
 			}
-			if shouldEscalate {
+			if shouldEscalate && !reloadedOutcomeUnknown {
 				retryCtx, retryCancel := newPostRPCSettleContext(ctx)
 				_, retryErr := jobSvc.SettleVideoOperation(retryCtx, SettleVideoInput{
 					OrganizationID:        req.OrganizationID,
@@ -1201,12 +1206,17 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 				}
 			}
 			if shouldEscalate {
+				if settleCtx.Err() != nil {
+					settleCtx, settleCancel = newPostRPCSettleContext(ctx)
+					defer settleCancel()
+				}
+				outputAssetIDs := loadExistingOutputAssetPublicIDs(settleCtx, db, req.OperationID)
 				capturedUsage := map[string]any{
 					"actual_duration_seconds": res.ActualDurationSeconds,
 					"output_urls":             res.OutputURLs,
-					"output_asset_ids":        loadExistingOutputAssetPublicIDs(settleCtx, db, req.OperationID),
+					"output_asset_ids":        outputAssetIDs,
 				}
-				if finErr := finalizePostRPCSettlementFailure(
+				finErr := finalizePostRPCSettlementFailure(
 					settleCtx,
 					db,
 					op,
@@ -1217,12 +1227,55 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 					"video",
 					capturedUsage,
 					settleErr,
-				); finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
-					combinedErr := fmt.Sprintf("%s; finalize: %s", settleErr.Error(), finErr.Error())
-					if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, combinedErr, 0); failErr != nil {
-						return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+				)
+				if finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+					finRetryCtx, finRetryCancel := newPostRPCSettleContext(ctx)
+					finErr = finalizePostRPCSettlementFailure(
+						finRetryCtx,
+						db,
+						op,
+						req.AttemptID,
+						res.ProviderRequestID,
+						res.HTTPStatus,
+						max(res.LatencyMs, int64(0)),
+						"video",
+						capturedUsage,
+						settleErr,
+					)
+					finRetryCancel()
+					if finErr != nil && !errors.Is(finErr, ErrConflict) && !errors.Is(finErr, ErrNotFound) {
+						combinedErr := fmt.Sprintf("%s; finalize: %s", settleErr.Error(), finErr.Error())
+						truncatedErr := truncateText(combinedErr, workerErrorMessageMaxBytes)
+						errPersistCtx, errPersistCancel := newPostRPCSettleContext(ctx)
+						// Durably persist combinedErr before scheduling a retry: Attempt #2
+						// hits claimRes.RowsAffected==0 and MarkOutboxCompleted clears last_error.
+						if markErr := jobSvc.MarkJobOutcomeUnknown(errPersistCtx, req.OrganizationID, req.OperationID, req.AttemptID, truncatedErr); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+							common.SysError(common.LogText("maas video finalize retry failed to persist outcome_unknown error for operation %d: %v", req.OperationID, markErr))
+						} else if req.AttemptID > 0 {
+							// MarkJobOutcomeUnknown returns early when op is already outcome_unknown;
+							// explicitly record combinedErr on the attempt so diagnostics are retained.
+							if updErr := db.WithContext(errPersistCtx).Model(&OperationAttempt{}).
+								Where("id = ? AND operation_id = ?", req.AttemptID, req.OperationID).
+								Updates(map[string]any{
+									"submit_state":  AttemptSubmitUnknown,
+									"error_message": truncatedErr,
+									"updated_at":    time.Now().UTC().Unix(),
+								}).Error; updErr != nil {
+								common.SysError(common.LogText("maas video finalize retry failed to update attempt error for operation %d: %v", req.OperationID, updErr))
+							}
+						}
+						common.SysError(common.LogText("maas video finalize retry exhausted for operation %d (duration=%ds, assets=%d): %s", req.OperationID, res.ActualDurationSeconds, len(outputAssetIDs), truncatedErr))
+						if failErr := outboxSvc.MarkOutboxFailed(errPersistCtx, evt.ID, evt.LeaseVersion, combinedErr, 0); failErr != nil {
+							errPersistCancel()
+							return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+						}
+						errPersistCancel()
+						return false, fmt.Errorf("settle video operation %d: %w", req.OperationID, settleErr)
 					}
-					return false, fmt.Errorf("settle video operation %d: %w", req.OperationID, settleErr)
+				}
+				if settleCtx.Err() != nil {
+					settleCtx, settleCancel = newPostRPCSettleContext(ctx)
+					defer settleCancel()
 				}
 				InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 				if completeErr := outboxSvc.MarkOutboxCompleted(settleCtx, evt.ID, evt.LeaseVersion); completeErr != nil {
@@ -1513,7 +1566,8 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			shouldEscalate := !errors.Is(settleErr, ErrConflict)
 			if errors.Is(settleErr, ErrConflict) {
 				var curOp Operation
-				if loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error; loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown {
+				loadErr := db.WithContext(settleCtx).Select("id", "execution_state").Where("id = ?", op.ID).First(&curOp).Error
+				if (loadErr != nil && !errors.Is(loadErr, gorm.ErrRecordNotFound)) || (loadErr == nil && curOp.ExecutionState == ExecStateOutcomeUnknown) {
 					shouldEscalate = true
 				}
 			}

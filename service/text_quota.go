@@ -241,22 +241,35 @@ func noteQuotaClamp(relayInfo *relaycommon.RelayInfo, clamp *common.QuotaClamp) 
 
 func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaSummary, tieredQuota int, tieredResult *billingexpr.TieredResult) int {
 	if summary.ToolCallSurchargeQuota.IsZero() {
+		if tieredQuota < 0 {
+			common.SysError(common.LogText("negative tieredQuota (%d) clamped to 0", tieredQuota))
+			return 0
+		}
 		return tieredQuota
 	}
 
 	if tieredResult != nil {
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
-			quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
-				Mul(decimal.NewFromFloat(snap.GroupRatio)).
-				Add(summary.ToolCallSurchargeQuota))
-			noteQuotaClamp(relayInfo, clamp)
-			return quota
+			if math.IsNaN(tieredResult.ActualQuotaBeforeGroup) || math.IsInf(tieredResult.ActualQuotaBeforeGroup, 0) || tieredResult.ActualQuotaBeforeGroup < 0 ||
+				math.IsNaN(snap.GroupRatio) || math.IsInf(snap.GroupRatio, 0) || snap.GroupRatio < 0 {
+				common.SysError(common.LogText("invalid tiered quota values (actual=%v, groupRatio=%v), falling back to non-negative tieredQuota", tieredResult.ActualQuotaBeforeGroup, snap.GroupRatio))
+			} else {
+				quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
+					Mul(decimal.NewFromFloat(snap.GroupRatio)).
+					Add(summary.ToolCallSurchargeQuota))
+				noteQuotaClamp(relayInfo, clamp)
+				return quota
+			}
 		}
 	}
 
 	// Saturate the final sum, not just the surcharge: tieredQuota can be near
 	// MaxQuota and adding the surcharge could push the total past the
-	// single-request quota policy bound.
+	// single-request quota policy bound. Never allow a negative base quota to credit.
+	if tieredQuota < 0 {
+		common.SysError(common.LogText("negative tieredQuota (%d) clamped to 0 in surcharge fallback", tieredQuota))
+		tieredQuota = 0
+	}
 	total, clamp := common.QuotaFromDecimalChecked(
 		decimal.NewFromInt(int64(tieredQuota)).Add(summary.ToolCallSurchargeQuota),
 	)

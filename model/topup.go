@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/mail"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -624,18 +625,30 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		// 构建更新字段，优先使用邮箱，如果邮箱为空则使用用户名
 		updateFields := map[string]any{}
 
-		// 如果有客户邮箱，尝试更新用户邮箱（仅当用户邮箱为空时）
-		if customerEmail != "" {
-			// 先检查用户当前邮箱是否为空
-			var user User
-			err = tx.Where("id = ?", topUp.UserId).First(&user).Error
-			if err != nil {
-				return err
-			}
-
-			// 如果用户邮箱为空，则更新为支付时使用的邮箱
-			if user.Email == "" {
-				updateFields["email"] = customerEmail
+		// 如果有客户邮箱，仅在合法、规范化且无冲突、用户当前邮箱为空时原子回填
+		if trimmedEmail := strings.TrimSpace(customerEmail); trimmedEmail != "" {
+			if parsed, parseErr := mail.ParseAddress(trimmedEmail); parseErr == nil && strings.EqualFold(parsed.Address, trimmedEmail) {
+				normalized := NormalizeEmail(parsed.Address)
+				if normalized != "" && len(normalized) <= 50 {
+					// Preserve global lock order (email -> user) matching withNormalizedEmailLock callers.
+					if err = lockNormalizedEmail(tx, normalized); err != nil {
+						return err
+					}
+					var user User
+					err = lockForUpdate(tx).Select("id", "email").Where("id = ?", topUp.UserId).First(&user).Error
+					if err != nil {
+						return err
+					}
+					if user.Email == "" {
+						var existingCount int64
+						if err = emailQuery(tx, normalized).Count(&existingCount).Error; err != nil {
+							return err
+						}
+						if existingCount == 0 {
+							updateFields["email"] = normalized
+						}
+					}
+				}
 			}
 		}
 

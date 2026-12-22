@@ -2171,12 +2171,17 @@ func TestReplyWholeOversizeFailsClosedForMandatoryPluginAndStreamsIncrementally(
 		cancel: wrapCancel,
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
 	_, err := w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("e", maxReplyBufferBytes) + `"}}]`))
 	require.NoError(t, err)
 	assert.True(t, w.stopped)
 	assert.True(t, canceled)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, http.StatusInternalServerError, w.Status())
 	assert.Contains(t, rec.Body.String(), string(types.ErrorCodeRequestPluginFailed))
+	require.Len(t, w.info.RequestPluginRecord, 1)
+	require.NotNil(t, w.info.RequestPluginRecord[0].Rejected)
+	assert.Equal(t, string(types.ErrorCodeRequestPluginFailed), w.info.RequestPluginRecord[0].Rejected.Code)
 
 	rec2 := httptest.NewRecorder()
 	c2, _ := gin.CreateTestContext(rec2)
@@ -2192,4 +2197,17 @@ func TestReplyWholeOversizeFailsClosedForMandatoryPluginAndStreamsIncrementally(
 	assert.Equal(t, len(inc.buffer), inc.jsonScanPos)
 	inc.buffer = append(inc.buffer, '}')
 	assert.True(t, inc.wholeComplete())
+
+	bad := &replyWriter{
+		ResponseWriter: c2.Writer,
+		c:              c,
+		format:         types.RelayFormatOpenAI,
+	}
+	bad.buffer = []byte(`{x}`)
+	assert.False(t, bad.wholeComplete())
+	assert.Equal(t, -1, bad.jsonDepth)
+	scanPos := bad.jsonScanPos
+	bad.buffer = append(bad.buffer, []byte(`{}{}`)...)
+	assert.False(t, bad.wholeComplete())
+	assert.Equal(t, scanPos, bad.jsonScanPos)
 }
