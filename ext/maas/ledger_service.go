@@ -2749,6 +2749,9 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 				return fmt.Errorf("%w: settled sale charge %s not found", ErrInvalidInput, chargeRef)
 			}
 		}
+		if targetOpID == 0 && !hasRefCharge {
+			return fmt.Errorf("%w: refund requires operation_id or existing sale charge_ref", ErrInvalidInput)
+		}
 
 		if targetOpID > 0 {
 			var (

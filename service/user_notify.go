@@ -148,6 +148,11 @@ func sendBarkNotify(barkURL string, data dto.Notify) error {
 	var resp *http.Response
 	var err error
 
+	// SSRF防护：Worker 与直连模式均须校验 Bark URL
+	if err := ValidateSSRFProtectedFetchURL(finalURL); err != nil {
+		return fmt.Errorf("request reject: %v", err)
+	}
+
 	if system_setting.EnableWorker() {
 		// 使用worker发送请求
 		workerReq := &WorkerRequest{
@@ -170,11 +175,6 @@ func sendBarkNotify(barkURL string, data dto.Notify) error {
 			return fmt.Errorf("bark request failed with status code: %d", resp.StatusCode)
 		}
 	} else {
-		// SSRF防护：验证Bark URL（非Worker模式）
-		if err := ValidateSSRFProtectedFetchURL(finalURL); err != nil {
-			return fmt.Errorf("request reject: %v", err)
-		}
-
 		// 直接发送请求
 		req, err = http.NewRequest(http.MethodGet, finalURL, nil)
 		if err != nil {
@@ -239,6 +239,11 @@ func sendGotifyNotify(gotifyUrl string, gotifyToken string, priority int, data d
 	var req *http.Request
 	var resp *http.Response
 
+	// SSRF防护：Worker 与直连模式均须校验 Gotify URL
+	if err := ValidateSSRFProtectedFetchURL(finalURL); err != nil {
+		return fmt.Errorf("request reject: %v", err)
+	}
+
 	if system_setting.EnableWorker() {
 		// 使用worker发送请求
 		workerReq := &WorkerRequest{
@@ -263,11 +268,6 @@ func sendGotifyNotify(gotifyUrl string, gotifyToken string, priority int, data d
 			return fmt.Errorf("gotify request failed with status code: %d", resp.StatusCode)
 		}
 	} else {
-		// SSRF防护：验证Gotify URL（非Worker模式）
-		if err := ValidateSSRFProtectedFetchURL(finalURL); err != nil {
-			return fmt.Errorf("request reject: %v", err)
-		}
-
 		// 直接发送请求
 		req, err = http.NewRequest(http.MethodPost, finalURL, bytes.NewBuffer(payloadBytes))
 		if err != nil {

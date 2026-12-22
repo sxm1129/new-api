@@ -350,6 +350,7 @@ func TestDorisParseDSN(t *testing.T) {
 	assert.Contains(t, dsn, "leapfast:lf@a1b2c3d4e5@tcp(172.27.216.249:9030)/newapi?")
 	assert.Contains(t, dsn, "parseTime=true")
 	assert.Contains(t, dsn, "loc=UTC")
+	assert.Contains(t, dsn, "time_zone=")
 	assert.Contains(t, dsn, "interpolateParams=true")
 
 	_, err = doris.ParseDSN("")

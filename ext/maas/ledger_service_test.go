@@ -1433,6 +1433,14 @@ func TestLedgerGA11_ReversalCeilingFailedZeroRecoveryRefundBudgetAndOrphanExpiry
 	})
 	require.ErrorIs(t, err, ErrConflict)
 
+	// Unreferenced refund without operation_id or existing sale charge_ref must be rejected.
+	_, err = svc.RefundCharge(ctx, RefundChargeInput{
+		BusinessKey:    "ga11:refund:unreferenced",
+		OrganizationID: org.ID,
+		AmountQuota:    10,
+	})
+	require.ErrorIs(t, err, ErrInvalidInput)
+
 	// 3. ApplyPaymentReversal cross-type ceiling + delta<=0 transitions received PaymentEvent to applied.
 	_, err = svc.ApplyPaymentReversal(ctx, PaymentReversalInput{
 		BusinessKey:     "ga11:rev:cb:1",

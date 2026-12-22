@@ -102,6 +102,11 @@ func Init() error {
 			common.RedisEnabled = true
 			swappedRDB = true
 			hooks = append(hooks, func(context.Context) error {
+				// Flip RedisEnabled off first and leave common.RDB non-nil so live
+				// background goroutines receive redis.ErrClosed instead of panicking.
+				if common.RDB == client {
+					common.RedisEnabled = false
+				}
 				return client.Close()
 			})
 		}
@@ -128,6 +133,8 @@ func Init() error {
 	)
 	updater.Start()
 	hooks = append(hooks, func(ctx context.Context) error {
+		// Unhook before Shutdown so concurrent addNewRecord calls do not land in a
+		// draining/stopped shard map and get silently dropped.
 		restoreBatchHooks()
 		return updater.Shutdown(ctx)
 	})
@@ -160,6 +167,8 @@ func Init() error {
 		)
 		kafkaActive = true
 		hooks = append(hooks, func(ctx context.Context) error {
+			// Restore LogSink before Shutdown sets p.closed=true so logs emitted
+			// during the flush window are not dropped.
 			model.LogSink = prevLogSink
 			return producer.Shutdown(ctx)
 		})

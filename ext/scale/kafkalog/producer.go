@@ -165,7 +165,9 @@ func (p *Producer) Publish(log *model.Log) error {
 		Key:   []byte(strconv.Itoa(log.UserId)),
 		Value: payload,
 	}
-	p.client.Produce(context.Background(), rec, func(_ *kgo.Record, err error) {
+	produceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	p.client.Produce(produceCtx, rec, func(_ *kgo.Record, err error) {
+		cancel()
 		if err != nil {
 			p.failed.Add(1)
 			common.SysError(fmt.Sprintf("kafka log produce failed (topic=%s): %v", p.topic, err))

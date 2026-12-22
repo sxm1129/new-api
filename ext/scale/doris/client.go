@@ -52,6 +52,9 @@ func ParseDSN(raw string) (string, error) {
 		if q.Get("loc") == "" {
 			q.Set("loc", "UTC")
 		}
+		if q.Get("time_zone") == "" {
+			q.Set("time_zone", "'+00:00'")
+		}
 		if q.Get("timeout") == "" {
 			q.Set("timeout", "5s")
 		}
@@ -204,9 +207,12 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 		return []*model.Log{}, 0, nil
 	}
 
+	const maxDorisQueryLimit = 1000
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
+	} else if limit > maxDorisQueryLimit {
+		limit = maxDorisQueryLimit
 	}
 	offset := max(0, f.Offset)
 
@@ -265,6 +271,7 @@ func (c *Client) SumUsedQuota(ctx context.Context, _ int, startUnix, endUnix int
 	if c == nil || c.db == nil {
 		return model.Stat{}, errors.New("doris client is not initialized")
 	}
+	// Match model.SumUsedQuota: always aggregate consume logs regardless of logType.
 	baseWhere := []string{"type = ?"}
 	baseArgs := []any{model.LogTypeConsume}
 	if err := appendDorisTextFilter(&baseWhere, &baseArgs, "username", username); err != nil {
