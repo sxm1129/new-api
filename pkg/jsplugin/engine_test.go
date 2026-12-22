@@ -1337,4 +1337,7 @@ func TestValidateRequestURL(t *testing.T) {
 			assert.True(t, strings.Contains(err.Error(), test.wantError), err.Error())
 		})
 	}
+	require.NoError(t, ValidateServiceURL("https://allowed.example/x", []string{"allowed.example"}))
+	require.ErrorContains(t, ValidateServiceURL("ftp://allowed.example/x", []string{"allowed.example"}), "not allowed")
+	require.ErrorContains(t, ValidateServiceURL("https://user:pass@allowed.example/x", []string{"allowed.example"}), "not allowed")
 }

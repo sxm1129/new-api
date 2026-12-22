@@ -39,6 +39,9 @@ func ValidateServiceURL(requestURL string, hosts []string) error {
 	if err != nil || request.Scheme == "" || request.Host == "" {
 		return fmt.Errorf("plugin request URL must be absolute")
 	}
+	if request.User != nil || (request.Scheme != "http" && request.Scheme != "https") {
+		return fmt.Errorf("plugin request URL is not allowed")
+	}
 	if hostAllowed(request, hosts) {
 		return nil
 	}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -192,4 +193,66 @@ func TestGenericOAuthAccessPolicyRejectsNonFiniteAndNilComparisons(t *testing.T)
 	assert.False(t, ok)
 	_, ok = compareAny(math.Inf(1), 1)
 	assert.False(t, ok)
+}
+
+func TestOAuthHardeningRejectsInvalidProtoAndNonOKStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevAddr := system_setting.ServerAddress
+	system_setting.ServerAddress = ""
+	t.Cleanup(func() { system_setting.ServerAddress = prevAddr })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.example.com/oauth/linuxdo", nil)
+	req.Header.Set("X-Forwarded-Proto", "javascript")
+	c.Request = req
+	assert.Equal(t, "http://gateway.example.com/oauth/linuxdo", linuxDORedirectURI(c))
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://gateway.example.com/oauth/linuxdo", nil)
+	req2.Header.Set("X-Forwarded-Proto", "https, http")
+	c.Request = req2
+	assert.Equal(t, "https://gateway.example.com/oauth/linuxdo", linuxDORedirectURI(c))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"access_token":"should-not-accept","id":42}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("LINUX_DO_TOKEN_ENDPOINT", srv.URL+"/token")
+	t.Setenv("LINUX_DO_USER_ENDPOINT", srv.URL+"/user")
+	system_setting.ServerAddress = "https://gateway.example.com"
+
+	linuxdo := &LinuxDOProvider{}
+	_, err := linuxdo.ExchangeToken(context.Background(), "code1", c)
+	require.Error(t, err)
+	_, err = linuxdo.GetUserInfo(context.Background(), &OAuthToken{AccessToken: "tok"})
+	require.Error(t, err)
+
+	generic := NewGenericOAuthProvider(&model.CustomOAuthProvider{Name: "Test", Slug: "test", TokenEndpoint: srv.URL + "/token"})
+	_, err = generic.ExchangeToken(context.Background(), "code1", c)
+	require.Error(t, err)
+
+	oversized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"sub":"u1","pad":"`))
+		buf := make([]byte, (1<<20)+64)
+		for i := range buf {
+			buf[i] = 'a'
+		}
+		_, _ = w.Write(buf)
+		_, _ = w.Write([]byte(`","banned":true}`))
+	}))
+	t.Cleanup(oversized.Close)
+	genericBig := NewGenericOAuthProvider(&model.CustomOAuthProvider{
+		Name:             "Test",
+		Slug:             "test",
+		TokenEndpoint:    oversized.URL + "/token",
+		UserInfoEndpoint: oversized.URL + "/userinfo",
+		UserIdField:      "sub",
+		AccessPolicy:     `{"logic":"and","conditions":[{"field":"banned","op":"ne","value":true}]}`,
+	})
+	_, err = genericBig.ExchangeToken(context.Background(), "code1", c)
+	require.Error(t, err)
+	_, err = genericBig.GetUserInfo(context.Background(), &OAuthToken{AccessToken: "tok", TokenType: "Bearer"})
+	require.Error(t, err)
 }

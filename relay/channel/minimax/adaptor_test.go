@@ -360,7 +360,23 @@ func TestConvertAudioRequestProtectsTextAndModelFromMetadata(t *testing.T) {
 		assert.Equal(t, "speech-01-turbo", out.Model)
 		assert.Equal(t, "hello", out.Text)
 		assert.Equal(t, "English", out.LanguageBoost)
-		assert.True(t, out.SubtitleEnable)
+		require.NotNil(t, out.SubtitleEnable)
+		assert.True(t, *out.SubtitleEnable)
+		assert.Nil(t, out.VoiceSetting.Speed)
+
+		zeroReader, zeroErr := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+			Model:          "speech-01-turbo",
+			Input:          "hello",
+			Voice:          "male-qn-qingse",
+			ResponseFormat: "mp3",
+			Speed:          common.GetPointer(0.0),
+			Metadata:       json.RawMessage(`{"subtitle_enable":false}`),
+		})
+		require.NoError(t, zeroErr)
+		zeroRaw, zeroErr := io.ReadAll(zeroReader)
+		require.NoError(t, zeroErr)
+		assert.Contains(t, string(zeroRaw), `"subtitle_enable":false`)
+		assert.Contains(t, string(zeroRaw), `"speed":0`)
 	})
 
 	for _, tc := range []struct {

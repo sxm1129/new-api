@@ -250,6 +250,19 @@ func TestJimengNativeBodiesAndReplies(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, want, result["status"], status)
 		}
+		for _, code := range []int{50429, 50430, 50500, 50501} {
+			result, err := call([]string{"parseTaskResult"}, map[string]any{}, map[string]any{"code": code, "message": "rate limit"})
+			require.NoError(t, err)
+			assert.Equal(t, "UNKNOWN", result["status"], "code=%d", code)
+		}
+		for _, body := range []any{nil, "<html>502</html>"} {
+			result, err := call([]string{"parseTaskResult"}, map[string]any{}, body)
+			require.NoError(t, err)
+			assert.Equal(t, "UNKNOWN", result["status"], "body=%#v", body)
+		}
+		rejected, err := call([]string{"parseTaskResult"}, map[string]any{}, map[string]any{"code": 50413, "message": "risk"})
+		require.NoError(t, err)
+		assert.Equal(t, "FAILURE", rejected["status"])
 	})
 
 	t.Run("query replies", func(t *testing.T) {

@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -44,8 +45,8 @@ func linuxDORedirectURI(c *gin.Context) string {
 	if c.Request.TLS != nil {
 		scheme = "https"
 	}
-	if forwarded := strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]); forwarded != "" {
-		scheme = strings.ToLower(forwarded)
+	if forwarded := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0])); forwarded == "http" || forwarded == "https" {
+		scheme = forwarded
 	}
 	return scheme + "://" + c.Request.Host + "/oauth/linuxdo"
 }
@@ -101,11 +102,16 @@ func (p *LinuxDOProvider) ExchangeToken(ctx context.Context, code string, c *gin
 
 	logger.LogDebug(ctx, "[OAuth-LinuxDO] ExchangeToken response status: %d", res.StatusCode)
 
+	if res.StatusCode != http.StatusOK {
+		logger.LogError(ctx, common.LogText("[OAuth-LinuxDO] ExchangeToken failed: status=%d", res.StatusCode))
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": "Linux DO"}))
+	}
+
 	var tokenRes struct {
 		AccessToken string `json:"access_token"`
 		Message     string `json:"message"`
 	}
-	if err := common.DecodeJson(res.Body, &tokenRes); err != nil {
+	if err := common.DecodeJson(io.LimitReader(res.Body, 1<<20), &tokenRes); err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-LinuxDO] ExchangeToken decode error: %s", err.Error()))
 		return nil, err
 	}
@@ -144,8 +150,13 @@ func (p *LinuxDOProvider) GetUserInfo(ctx context.Context, token *OAuthToken) (*
 
 	logger.LogDebug(ctx, "[OAuth-LinuxDO] GetUserInfo response status: %d", res.StatusCode)
 
+	if res.StatusCode != http.StatusOK {
+		logger.LogError(ctx, common.LogText("[OAuth-LinuxDO] GetUserInfo failed: status=%d", res.StatusCode))
+		return nil, NewOAuthError(common.NewMessage(msgGetUserFailed))
+	}
+
 	var linuxdoUser linuxdoUser
-	if err := common.DecodeJson(res.Body, &linuxdoUser); err != nil {
+	if err := common.DecodeJson(io.LimitReader(res.Body, 1<<20), &linuxdoUser); err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-LinuxDO] GetUserInfo decode error: %s", err.Error()))
 		return nil, err
 	}

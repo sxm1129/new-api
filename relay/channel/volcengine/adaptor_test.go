@@ -55,7 +55,22 @@ func TestConvertAudioRequestProtectsAppAndRequestFieldsFromMetadata(t *testing.T
 		assert.Equal(t, "submit", out.Request.Operation)
 		assert.Equal(t, "ssml", out.Request.TextType)
 		assert.Equal(t, "happy", out.Audio.Emotion)
+		require.NotNil(t, out.Audio.EnableEmotion)
+		assert.True(t, *out.Audio.EnableEmotion)
 		assert.True(t, info.IsStream)
+
+		zeroReader, zeroErr := adaptor.ConvertAudioRequest(c, newInfo(), dto.AudioRequest{
+			Model:          "volc-tts-v1",
+			Input:          "hello world",
+			Voice:          "alloy",
+			ResponseFormat: "mp3",
+			Metadata:       json.RawMessage(`{"audio":{"enable_emotion":false,"bitrate":0}}`),
+		})
+		require.NoError(t, zeroErr)
+		zeroRaw, zeroErr := io.ReadAll(zeroReader)
+		require.NoError(t, zeroErr)
+		assert.Contains(t, string(zeroRaw), `"enable_emotion":false`)
+		assert.Contains(t, string(zeroRaw), `"bitrate":0`)
 	})
 
 	for _, tc := range []struct {

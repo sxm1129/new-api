@@ -141,10 +141,19 @@ func (p *GenericOAuthProvider) ExchangeToken(ctx context.Context, code string, c
 
 	logger.LogDebug(ctx, "[OAuth-Generic-%s] ExchangeToken response status: %d", p.config.Slug, res.StatusCode)
 
-	body, err := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken failed: status=%d", p.config.Slug, res.StatusCode))
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": p.config.Name}))
+	}
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken read body error: %s", p.config.Slug, err.Error()))
 		return nil, err
+	}
+	if len(body) > 1<<20 {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken failed: response body exceeds 1 MiB", p.config.Slug))
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": p.config.Name}))
 	}
 
 	bodyStr := string(body)
@@ -226,10 +235,14 @@ func (p *GenericOAuthProvider) GetUserInfo(ctx context.Context, token *OAuthToke
 		return nil, NewOAuthError(common.NewMessage(msgGetUserFailed))
 	}
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] GetUserInfo read body error: %s", p.config.Slug, err.Error()))
 		return nil, err
+	}
+	if len(body) > 1<<20 || !gjson.ValidBytes(body) {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] GetUserInfo failed: invalid or oversized response body", p.config.Slug))
+		return nil, NewOAuthError(common.NewMessage(msgGetUserFailed))
 	}
 
 	bodyStr := string(body)

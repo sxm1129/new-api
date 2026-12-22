@@ -56,7 +56,7 @@ type MiniMaxImageRequest struct {
 	Prompt          string `json:"prompt"`
 	AspectRatio     string `json:"aspect_ratio,omitempty"`
 	ResponseFormat  string `json:"response_format,omitempty"`
-	N               int    `json:"n,omitempty"`
+	N               *int   `json:"n,omitempty"`
 	PromptOptimizer *bool  `json:"prompt_optimizer,omitempty"`
 	AigcWatermark   *bool  `json:"aigc_watermark,omitempty"`
 }
@@ -76,11 +76,12 @@ type MiniMaxImageResponse struct {
 
 func oaiImage2MiniMaxImageRequest(request dto.ImageRequest) MiniMaxImageRequest {
 	responseFormat := normalizeMiniMaxResponseFormat(request.ResponseFormat)
+	n := 1
 	minimaxRequest := MiniMaxImageRequest{
 		Model:          request.Model,
 		Prompt:         request.Prompt,
 		ResponseFormat: responseFormat,
-		N:              1,
+		N:              &n,
 		AigcWatermark:  request.Watermark,
 	}
 
@@ -88,7 +89,7 @@ func oaiImage2MiniMaxImageRequest(request dto.ImageRequest) MiniMaxImageRequest 
 		minimaxRequest.Model = "image-01"
 	}
 	if request.N != nil && *request.N > 0 {
-		minimaxRequest.N = int(*request.N)
+		n = int(*request.N)
 	}
 	if aspectRatio := aspectRatioFromImageRequest(request); aspectRatio != "" {
 		minimaxRequest.AspectRatio = aspectRatio
@@ -219,11 +220,11 @@ func responseMiniMax2OpenAIImage(response *MiniMaxImageResponse, info *relaycomm
 }
 
 func miniMaxImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.CloseResponseBodyGracefully(resp)
 
 	var minimaxResponse MiniMaxImageResponse
 	if err := common.Unmarshal(responseBody, &minimaxResponse); err != nil {
