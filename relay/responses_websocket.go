@@ -910,17 +910,25 @@ func (s *responsesWSSession) finishRequest(state *responsesWSCallState, outgoing
 	writeFailed := false
 	s.clientWriteMu.Lock()
 	s.stateMu.Lock()
-	if outgoing != nil && s.client != nil {
-		if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(outgoing.body))); err != nil {
+	client := s.client
+	rollback := state.rollbackUndelivered
+	var deadline time.Time
+	if outgoing != nil && client != nil {
+		deadline = s.clientWriteBudget.Deadline(time.Now(), len(outgoing.body))
+	}
+	s.stateMu.Unlock()
+	if outgoing != nil && client != nil {
+		if err := client.SetWriteDeadline(deadline); err != nil {
 			writeFailed = true
-			state.closeCode = websocket.CloseInternalServerErr
-		} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
+		} else if err := client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
 			writeFailed = true
-			state.closeCode = websocket.CloseInternalServerErr
 		}
 	}
-	rollback := state.rollbackUndelivered
-	s.stateMu.Unlock()
+	if writeFailed {
+		s.stateMu.Lock()
+		state.closeCode = websocket.CloseInternalServerErr
+		s.stateMu.Unlock()
+	}
 	s.clientWriteMu.Unlock()
 	// Settlement already finished inside the request. Roll the charge back
 	// before releasing the connection, so the next create still waits until

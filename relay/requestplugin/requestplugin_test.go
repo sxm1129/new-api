@@ -2210,4 +2210,18 @@ func TestReplyWholeOversizeFailsClosedForMandatoryPluginAndStreamsIncrementally(
 	bad.buffer = append(bad.buffer, []byte(`{}{}`)...)
 	assert.False(t, bad.wholeComplete())
 	assert.Equal(t, scanPos, bad.jsonScanPos)
+
+	// Reversed/negative spans must be ignored without corrupting output or panicking.
+	out, held, consumed, applied := releaseReply(
+		jsplugin.ReplyOutput{Index: 0, Text: "hello world", Final: true},
+		jsplugin.ReplyResult{Masks: []jsplugin.ReplyMask{
+			{Index: 0, Start: 8, End: 2},
+			{Index: 0, Start: -1, End: 3},
+			{Index: 0, Start: 6, End: 11},
+		}},
+	)
+	assert.Equal(t, "hello "+replyMask, out)
+	assert.Empty(t, held)
+	assert.Equal(t, 11, consumed)
+	assert.Len(t, applied, 1)
 }

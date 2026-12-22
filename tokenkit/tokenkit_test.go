@@ -32,6 +32,11 @@ func TestModelFamily(t *testing.T) {
 		{"gpt-5.6-sol", FamilyOpenAI},
 		{"gpt-6-astra", FamilyOpenAI},
 		{"o3-mini", FamilyOpenAI},
+		{"openai/o1", FamilyOpenAI},
+		{"o4-mini", FamilyOpenAI},
+		{"hero1", FamilyUnknown},
+		{"zero3", FamilyUnknown},
+		{"video4", FamilyUnknown},
 		{"deepseek-v4", FamilyUnknown},
 	} {
 		assert.Equal(t, tc.family, ModelFamily(tc.model), tc.model)

@@ -496,7 +496,7 @@ func (r *replyCheck) record() []relaycommon.RequestPluginRecord {
 func releaseReply(output jsplugin.ReplyOutput, result jsplugin.ReplyResult) (string, string, int, []jsplugin.ReplyMask) {
 	var masks []jsplugin.ReplyMask
 	for _, mask := range result.Masks {
-		if mask.Index == output.Index {
+		if mask.Index == output.Index && mask.Start >= 0 && mask.End > mask.Start {
 			masks = append(masks, mask)
 		}
 	}
@@ -527,6 +527,9 @@ func releaseReply(output jsplugin.ReplyOutput, result jsplugin.ReplyResult) (str
 		start, stop := utf16Byte(text, mask.Start, false), utf16Byte(text, mask.End, true)
 		if stop > end {
 			break
+		}
+		if start < from || stop <= start {
+			continue
 		}
 		released.WriteString(text[from:start])
 		released.WriteString(replyMask)

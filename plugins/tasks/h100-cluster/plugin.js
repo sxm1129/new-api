@@ -1603,6 +1603,9 @@ export const native = {
       throw new Error("HTML extract requires non-empty html content");
     }
     const model = trimmed(req.model) || "mineru-html";
+    if (!isExtractModel(model)) {
+      throw new Error("Unsupported HTML extract model: " + model);
+    }
     return {
       kind: "submit",
       model: model,

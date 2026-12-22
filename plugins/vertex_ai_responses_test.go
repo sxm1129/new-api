@@ -509,6 +509,28 @@ func TestVertexAIOmniUsageAndVideoDecoder(t *testing.T) {
 	partial, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{"usage": map[string]any{"total_input_tokens": 12}})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"input_tokens": float64(12)}, decodePluginValue(t, partial))
+	for _, invalid := range []any{nil, "", "   ", false, true, []any{}, -1} {
+		coerced, callErr := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{
+			"usage": map[string]any{
+				"total_input_tokens":   invalid,
+				"total_thought_tokens": invalid,
+				"output_tokens_by_modality": []any{
+					map[string]any{"modality": "video", "tokens": invalid},
+				},
+			},
+		})
+		require.NoError(t, callErr)
+		assert.Empty(t, decodePluginValue(t, coerced), "invalid=%#v", invalid)
+	}
+	explicitZero, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{
+		"usage": map[string]any{
+			"total_input_tokens":        0,
+			"total_thought_tokens":      "0",
+			"output_tokens_by_modality": []any{map[string]any{"modality": "video", "tokens": "15"}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"input_tokens": float64(0), "output_tokens": float64(0), "video_tokens": float64(15)}, decodePluginValue(t, explicitZero))
 	veo, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": "veo-3.0-generate-001"}, map[string]any{}, map[string]any{"done": true})
 	require.NoError(t, err)
 	assert.Nil(t, veo)

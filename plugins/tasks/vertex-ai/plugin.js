@@ -477,19 +477,30 @@ export function extractUsage(ctx) {
     generate_audio: metadata.generateAudio !== false,
   };
 }
+function parseOptionalNonNegativeNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : NaN;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  }
+  return NaN;
+}
+
 // Facts Vertex does not report are omitted so the host keeps the submit estimate.
 export function extractUsageOnComplete(ctx, _result, body) {
   if (!ctx || !omniModel(ctx)) return null;
   const usage = plainObject(body && body.usage);
   if (!usage) return null;
   const facts = {};
-  const inputTokens = Number(usage.total_input_tokens);
+  const inputTokens = parseOptionalNonNegativeNumber(usage.total_input_tokens);
   if (Number.isFinite(inputTokens)) facts.input_tokens = inputTokens;
-  let textTokens = Number(usage.total_thought_tokens);
+  const rawThought = parseOptionalNonNegativeNumber(usage.total_thought_tokens);
+  let textTokens = Number.isFinite(rawThought) ? rawThought : NaN;
   let videoTokens = NaN;
   for (const item of Array.isArray(usage.output_tokens_by_modality) ? usage.output_tokens_by_modality : []) {
     const entry = plainObject(item) || {};
-    const tokens = Number(entry.tokens) || 0;
+    const tokens = parseOptionalNonNegativeNumber(entry.tokens);
+    if (!Number.isFinite(tokens)) continue;
     const modality = trimmed(entry.modality).toLowerCase();
     if (modality === "video" || modality === "audio") videoTokens = (videoTokens || 0) + tokens;
     else textTokens = (textTokens || 0) + tokens;

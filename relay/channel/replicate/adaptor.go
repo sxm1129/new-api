@@ -96,6 +96,9 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 	if modelName == "" {
 		modelName = ModelFlux11Pro
 	}
+	if strings.ContainsAny(modelName, "\r\n?#\\ \t") || strings.Contains(modelName, "..") || strings.HasPrefix(modelName, "/") {
+		return nil, errors.New("replicate adaptor: invalid model name")
+	}
 	info.UpstreamModelName = modelName
 
 	info.RequestURLPath = fmt.Sprintf("/v1/models/%s/predictions", modelName)
@@ -191,12 +194,12 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	if resp == nil {
 		return nil, types.NewError(errors.New("replicate adaptor: empty response"), types.ErrorCodeBadResponse)
 	}
+	defer resp.Body.Close()
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeReadResponseBodyFailed)
 	}
-	_ = resp.Body.Close()
 
 	var prediction PredictionResponse
 	if err := common.Unmarshal(responseBody, &prediction); err != nil {
@@ -457,8 +460,14 @@ func uploadFileFromForm(c *gin.Context, info *relaycommon.RelayInfo, fieldCandid
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 
+	safeFilename := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '"' || r == '\\' || r == '/' {
+			return '_'
+		}
+		return r
+	}, fileHeader.Filename)
 	hdr := make(textproto.MIMEHeader)
-	hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=\"content\"; filename=\"%s\"", fileHeader.Filename))
+	hdr.Set("Content-Disposition", fmt.Sprintf("form-data; name=\"content\"; filename=\"%s\"", safeFilename))
 	contentType := fileHeader.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/octet-stream"
