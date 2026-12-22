@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
@@ -42,8 +43,6 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
-
-	_ "net/http/pprof"
 )
 
 //go:embed web/dist
@@ -214,8 +213,23 @@ func main() {
 
 	host := os.Getenv("HOST")
 	if os.Getenv("ENABLE_PPROF") == "true" {
+		pprofHost := os.Getenv("PPROF_HOST")
+		if pprofHost == "" {
+			pprofHost = "127.0.0.1"
+		}
+		pprofMux := http.NewServeMux()
+		pprofMux.HandleFunc("/debug/pprof/", pprof.Index)
+		pprofMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		pprofMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		pprofMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		pprofMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		pprofSrv := &http.Server{
+			Addr:              net.JoinHostPort(pprofHost, "8005"),
+			Handler:           pprofMux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		gopool.Go(func() {
-			log.Println(http.ListenAndServe(net.JoinHostPort(host, "8005"), nil))
+			log.Println(pprofSrv.ListenAndServe())
 		})
 		go common.Monitor()
 		common.SysLog(common.LogText("pprof enabled"))

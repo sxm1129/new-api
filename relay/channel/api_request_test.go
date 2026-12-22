@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
@@ -463,4 +464,22 @@ func TestToWebSocketURL(t *testing.T) {
 	} {
 		assert.Equal(t, want, toWebSocketURL(input), input)
 	}
+}
+
+func TestPassthroughBlacklistAndMultiValueAPIKeyGuard(t *testing.T) {
+	for _, h := range []string{"api-key", "anthropic-api-key", "openai-api-key", "x-amz-security-token", "cf-aig-authorization", "x-auth-token"} {
+		assert.True(t, shouldSkipPassthroughHeader(h), h)
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/v1/messages", nil)
+	req.Header.Add("X-Custom-Auth", "benign")
+	req.Header.Add("X-Custom-Auth", "Bearer sk-channel-secret")
+	info := &relaycommon.RelayInfo{
+		RequestPluginHeaders: []requestpatch.Effect{{
+			Remove: []string{"X-Custom-Auth"},
+			Set:    map[string]string{"X-Custom-Auth": "overwritten"},
+		}},
+		ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "sk-channel-secret"},
+	}
+	require.NoError(t, ApplyHeaderOverride(info, nil, req))
+	assert.Equal(t, []string{"benign", "Bearer sk-channel-secret"}, req.Header.Values("X-Custom-Auth"))
 }

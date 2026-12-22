@@ -1,8 +1,11 @@
 package middleware
 
 import (
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
@@ -11,6 +14,8 @@ import (
 type turnstileCheckResponse struct {
 	Success bool `json:"success"`
 }
+
+var turnstileHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 func TurnstileCheck() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -21,29 +26,38 @@ func TurnstileCheck() gin.HandlerFunc {
 				c.Abort()
 				return
 			}
-			rawRes, err := http.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", url.Values{
+			form := url.Values{
 				"secret":   {common.TurnstileSecretKey},
 				"response": {response},
 				"remoteip": {c.ClientIP()},
-			})
+			}
+			req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, "https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
 			if err != nil {
 				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
+				common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
+				c.Abort()
+				return
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rawRes, err := turnstileHTTPClient.Do(req)
+			if err != nil {
+				common.SysLog(err.Error())
+				common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
 				c.Abort()
 				return
 			}
 			defer rawRes.Body.Close()
+			if rawRes.StatusCode < 200 || rawRes.StatusCode >= 300 {
+				common.SysLog(common.LogText("turnstile siteverify returned HTTP %d", rawRes.StatusCode))
+				common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
+				c.Abort()
+				return
+			}
 			var res turnstileCheckResponse
-			err = common.DecodeJson(rawRes.Body, &res)
+			err = common.DecodeJson(io.LimitReader(rawRes.Body, 1<<20), &res)
 			if err != nil {
 				common.SysLog(err.Error())
-				c.JSON(http.StatusOK, gin.H{
-					"success": false,
-					"message": err.Error(),
-				})
+				common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
 				c.Abort()
 				return
 			}
