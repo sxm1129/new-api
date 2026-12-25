@@ -184,6 +184,59 @@ func TestUpdateTokenAutoGroupsTriStateAndNonAutoCleanup(t *testing.T) {
 	}
 }
 
+func TestAddTokenOmittedCrossGroupRetryDefaultsOnForAutoGroup(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	request := baseAutoTokenRequest("omit-retry")
+	delete(request, "cross_group_retry")
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", request, user.Id)
+	AddToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var token model.Token
+	require.NoError(t, model.DB.Where("name = ?", "omit-retry").First(&token).Error)
+	assert.True(t, token.CrossGroupRetry)
+}
+
+func TestAddTokenExplicitCrossGroupRetryFalseStaysOff(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	request := baseAutoTokenRequest("explicit-retry-off")
+	request["cross_group_retry"] = false
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", request, user.Id)
+	AddToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var token model.Token
+	require.NoError(t, model.DB.Where("name = ?", "explicit-retry-off").First(&token).Error)
+	assert.False(t, token.CrossGroupRetry)
+}
+
+func TestUpdateTokenOmittedCrossGroupRetryKeepsStoredValue(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	token := seedToken(t, model.DB, user.Id, "keep-retry", "keep-retry-key")
+	token.Group = "auto"
+	token.CrossGroupRetry = true
+	require.NoError(t, token.SetAutoGroups([]string{"default", "vip"}))
+	require.NoError(t, model.DB.Save(token).Error)
+
+	request := baseAutoTokenRequest("keep-retry")
+	request["id"] = token.Id
+	request["status"] = common.TokenStatusEnabled
+	delete(request, "cross_group_retry")
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPut, "/api/token/", request, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, model.DB.First(&updated, token.Id).Error)
+	assert.True(t, updated.CrossGroupRetry)
+}
+
 func TestAddTokenRejectsInvalidAutoGroups(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -37,6 +37,8 @@ type tokenRequest struct {
 	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
+	// 指针区分“未传”和显式 false：auto 分组新建时未传即开启跨组重试，更新时未传则保留原值。
+	CrossGroupRetry *bool `json:"cross_group_retry"`
 }
 
 type tokenResponse struct {
@@ -337,6 +339,11 @@ func AddToken(c *gin.Context) {
 		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
 			return
 		}
+		if request.CrossGroupRetry == nil {
+			token.CrossGroupRetry = true
+		} else {
+			token.CrossGroupRetry = *request.CrossGroupRetry
+		}
 	} else {
 		token.CrossGroupRetry = false
 		_ = token.SetAutoGroups(nil)
@@ -460,13 +467,17 @@ func UpdateToken(c *gin.Context) {
 			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
 		}
 		cleanToken.Group = token.Group
-		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.Group != "auto" {
 			cleanToken.CrossGroupRetry = false
 			_ = cleanToken.SetAutoGroups(nil)
-		} else if request.AutoGroups.Set {
-			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
-				return
+		} else {
+			if request.CrossGroupRetry != nil {
+				cleanToken.CrossGroupRetry = *request.CrossGroupRetry
+			}
+			if request.AutoGroups.Set {
+				if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
+					return
+				}
 			}
 		}
 	}
