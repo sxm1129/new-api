@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -159,8 +160,8 @@ func TestCohereStreamIsFinishedUsageOnlyAfterFlush(t *testing.T) {
 			},
 			onSuccess: func() { writes.Add(1) },
 		}
-		payload := "{\"text\":\"hi\"}\n" +
-			"{\"is_finished\":true,\"finish_reason\":\"COMPLETE\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
+		payload := "data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n" +
+			"data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\",\"usage\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
 		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 		info.SetEstimatePromptTokens(7)
@@ -187,8 +188,8 @@ func TestCohereStreamIsFinishedUsageOnlyAfterFlush(t *testing.T) {
 				}
 			},
 		}
-		payload := "{\"text\":\"hi\"}\n" +
-			"{\"is_finished\":true,\"finish_reason\":\"COMPLETE\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
+		payload := "data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n" +
+			"data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\",\"usage\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
 		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 		info.SetEstimatePromptTokens(7)
@@ -206,8 +207,8 @@ func TestCohereStreamIsFinishedUsageOnlyAfterFlush(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		payload := "{\"text\":\"hi\"}\n" +
-			"{\"is_finished\":true,\"finish_reason\":\"COMPLETE\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":12,\"output_tokens\":5}}}}\n"
+		payload := "data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n" +
+			"data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\",\"usage\":{\"billed_units\":{\"input_tokens\":12,\"output_tokens\":5}}}}\n"
 		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 		info.SetEstimatePromptTokens(7)
@@ -248,7 +249,7 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{\"text\":\"hi\"}\n"))}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n"))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 		info.SetEstimatePromptTokens(8)
 
@@ -270,7 +271,7 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{\"text\":\"hi\"}\n{\"is_finished\":true,\"finish_reason\":\"COMPLETE\"}\n"))}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\"}}\n"))}
 		info, err := relaycommon.GenRelayInfo(ctx, types.RelayFormatOpenAI, nil, nil)
 		require.NoError(t, err)
 		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "command"}
@@ -298,7 +299,7 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		ctx2, _ := gin.CreateTestContext(recorder2)
 		ctx2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx2.Writer = failingStreamWriter{ResponseWriter: ctx2.Writer}
-		resp2 := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{\"text\":\"hi\"}\n"))}
+		resp2 := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n"))}
 		info2 := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 
 		_, apiErr2 := cohereStreamHandler(ctx2, info2, resp2)
@@ -313,8 +314,8 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 				ctx, _ := gin.CreateTestContext(recorder)
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 				ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-				payload := "{\"text\":\"hi\"}\n" +
-					"{\"is_finished\":true,\"finish_reason\":\"" + reason + "\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
+				payload := "data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n" +
+					"data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"" + reason + "\",\"usage\":{\"billed_units\":{\"input_tokens\":500,\"output_tokens\":300}}}}\n"
 				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
 				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 				info.SetEstimatePromptTokens(6)
@@ -340,11 +341,11 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		}{
 			{
 				name:    "stream-start then EOF",
-				payload: "{\"event_type\":\"stream-start\",\"generation_id\":\"gen_1\",\"is_finished\":false}\n",
+				payload: "data: {\"type\":\"message-start\",\"id\":\"gen_1\"}\n",
 			},
 			{
 				name:    "stream-start then ERROR_TOXIC",
-				payload: "{\"event_type\":\"stream-start\",\"generation_id\":\"gen_1\",\"is_finished\":false}\n{\"event_type\":\"stream-end\",\"is_finished\":true,\"finish_reason\":\"ERROR_TOXIC\"}\n",
+				payload: "data: {\"type\":\"message-start\",\"id\":\"gen_1\"}\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"ERROR\",\"error\":\"ERROR_TOXIC\"}}\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -373,7 +374,7 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{\"message\":\"invalid api token\"}\n"))}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: {\"message\":\"invalid api token\"}\n"))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 
 		usage, apiErr := cohereStreamHandler(ctx, info, resp)
@@ -391,8 +392,8 @@ func TestCohereStreamEOFAndErrorHandling(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(recorder)
 		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		ctx.Writer = &hookStreamWriter{ResponseWriter: ctx.Writer}
-		payload := "{\"text\":\"hi\"}\n" +
-			"{\"is_finished\":true,\"finish_reason\":\"COMPLETE\",\"response\":{\"meta\":{\"billed_units\":{\"input_tokens\":0,\"output_tokens\":14}}}}\n"
+		payload := "data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n" +
+			"data: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\",\"usage\":{\"billed_units\":{\"input_tokens\":0,\"output_tokens\":14}}}}\n"
 		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}
 		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command"}}
 		info.SetEstimatePromptTokens(9)
@@ -570,7 +571,7 @@ type closeUnblocksReader struct {
 
 func (r *closeUnblocksReader) Read(p []byte) (int, error) {
 	if r.reads.Add(1) == 1 {
-		payload := []byte("{\"text\":\"hi\"}\n")
+		payload := []byte("data: {\"type\":\"content-delta\",\"delta\":{\"message\":{\"content\":{\"text\":\"hi\"}}}}\n")
 		return copy(p, payload), nil
 	}
 	<-r.release
@@ -581,4 +582,52 @@ func (r *closeUnblocksReader) Close() error {
 	r.closed.Store(true)
 	r.once.Do(func() { close(r.release) })
 	return nil
+}
+
+func TestCohereChatUsesV2Contract(t *testing.T) {
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+		ChannelBaseUrl: "https://api.cohere.com",
+	}}
+	url, err := (&Adaptor{}).GetRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, "https://api.cohere.com/v2/chat", url)
+
+	req := requestOpenAI2Cohere(dto.GeneralOpenAIRequest{
+		Model: "command-a-03-2025",
+		Messages: []dto.Message{
+			{Role: "system", Content: "be brief"},
+			{Role: "user", Content: "hello"},
+		},
+	})
+	require.Equal(t, "command-a-03-2025", req.Model)
+	require.Equal(t, []CohereMessage{
+		{Role: "system", Content: "be brief"},
+		{Role: "user", Content: "hello"},
+	}, req.Messages)
+	assert.Empty(t, req.SafetyMode)
+}
+
+func TestCohereHandlerParsesV2ChatResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body: io.NopCloser(strings.NewReader(`{
+			"id":"chat-1",
+			"finish_reason":"COMPLETE",
+			"message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},
+			"usage":{"billed_units":{"input_tokens":4,"output_tokens":2}}
+		}`)),
+	}
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "command-a-03-2025"}}
+
+	usage, apiErr := cohereHandler(ctx, info, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 4, usage.PromptTokens)
+	assert.Equal(t, 2, usage.CompletionTokens)
+	assert.Contains(t, recorder.Body.String(), `"content":"hello"`)
 }

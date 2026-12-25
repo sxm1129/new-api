@@ -103,7 +103,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, errors.New("request is nil")
 	}
 	// 检查是否为Nova模型
-	if isNovaModel(request.Model) {
+	if isNovaModel(request.Model) || (info != nil && isNovaModel(info.UpstreamModelName)) {
 		novaReq := convertToNovaRequest(request)
 		a.IsNova = true
 		return novaReq, nil
@@ -178,11 +178,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 }
 
 func (a *Adaptor) GetModelList() (models []string) {
-	for n := range awsModelIDMap {
-		models = append(models, n)
-	}
-
-	return
+	return append([]string(nil), awsCatalogModels...)
 }
 
 func (a *Adaptor) GetChannelName() string {

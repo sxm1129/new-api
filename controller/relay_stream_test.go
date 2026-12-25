@@ -497,7 +497,17 @@ func TestRelayPanicBeforeSettlementRefundsPreConsume(t *testing.T) {
 	model_setting.GetGlobalSettings().PassThroughRequestEnabled = false
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"panic-refund-model":0.002}`))
+	service.InitHttpClient()
+	fetchSettings := system_setting.GetFetchSetting()
+	previousFetchSettings := *fetchSettings
+	fetchSettings.AllowPrivateIp = true
+	fetchSettings.AllowedPorts = []string{"1-65535"}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-panic","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}}`))
+	}))
 	t.Cleanup(func() {
+		upstream.Close()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.RedisEnabled = previousRedis
 		common.MemoryCacheEnabled = previousMemory
@@ -507,6 +517,7 @@ func TestRelayPanicBeforeSettlementRefundsPreConsume(t *testing.T) {
 		common.SetDatabaseTypes(previousMainDB, previousLogDBType)
 		operation_setting.GetQuotaSetting().TrustQuotaUSD = previousTrust
 		model_setting.GetGlobalSettings().PassThroughRequestEnabled = previousPassThrough
+		*fetchSettings = previousFetchSettings
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups))
 		require.NoError(t, sqlDB.Close())
@@ -540,10 +551,11 @@ func TestRelayPanicBeforeSettlementRefundsPreConsume(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, "panic-refund-model")
 	common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
 	common.SetContextKey(c, constant.ContextKeyChannelId, 1)
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypePaLM)
-	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://palm.example")
-	common.SetContextKey(c, constant.ContextKeyChannelKey, "palm-key")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-panic-refund")
 	c.Set("token_quota", initial)
+	c.Writer = panicOnWriteResponseWriter{ResponseWriter: c.Writer}
 
 	func() {
 		defer func() {
@@ -566,6 +578,18 @@ func TestRelayPanicBeforeSettlementRefundsPreConsume(t *testing.T) {
 		}
 		return currentUser.Quota == initial && currentToken.RemainQuota == initial
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+type panicOnWriteResponseWriter struct {
+	gin.ResponseWriter
+}
+
+func (w panicOnWriteResponseWriter) Write([]byte) (int, error) {
+	panic("implement me")
+}
+
+func (w panicOnWriteResponseWriter) WriteString(string) (int, error) {
+	panic("implement me")
 }
 
 type panicHold struct {

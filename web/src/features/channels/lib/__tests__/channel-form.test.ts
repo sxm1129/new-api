@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, test } from 'vitest'
 
+import { MODEL_FETCHABLE_TYPES } from '../../constants'
 import { channelSchema } from '../../types'
 import {
   buildSettingJSON,
@@ -31,6 +32,7 @@ import {
   tagModelsForUpdate,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
+  channelSaveUnpricedModels,
   type ChannelFieldBaseline,
   type ChannelFormValues,
 } from '../channel-form'
@@ -206,6 +208,12 @@ describe('channel setting preservation and cost_multiplier', () => {
     const defaults = transformChannelToFormDefaults(channel)
     expect(defaults.cost_multiplier).toBeUndefined()
   })
+
+  test('keeps an empty stored group empty instead of inventing default', () => {
+    const channel = makeChannel({ group: '' })
+    const defaults = transformChannelToFormDefaults(channel)
+    expect(defaults.group).toEqual([])
+  })
 })
 
 describe('skip_balance_sync channel other setting', () => {
@@ -377,4 +385,69 @@ describe('manual routing edits', () => {
       expect(payload).not.toHaveProperty('weight')
     }
   })
+})
+
+test('Xinference and Sub2API channels require a Base URL', () => {
+  for (const type of [47, 59]) {
+    const blank = channelFormSchema.safeParse(
+      validChannelForm({ type, base_url: '  ', models: 'local-model' })
+    )
+    expect(blank.success).toBe(false)
+    expect(
+      blank.success
+        ? []
+        : blank.error.issues.map((issue) => issue.path[0])
+    ).toContain('base_url')
+    expect(
+      channelFormSchema.safeParse(
+        validChannelForm({
+          type,
+          base_url: 'https://upstream.example',
+          models: 'local-model',
+        })
+      ).success
+    ).toBe(true)
+  }
+})
+
+test('Midjourney channels require a proxy Base URL', () => {
+  for (const type of [2, 5]) {
+    const blank = channelFormSchema.safeParse(
+      validChannelForm({ type, base_url: '  ', models: 'mj_imagine' })
+    )
+    expect(blank.success).toBe(false)
+    expect(
+      blank.success
+        ? []
+        : blank.error.issues.map((issue) => issue.path[0])
+    ).toContain('base_url')
+    expect(
+      channelFormSchema.safeParse(
+        validChannelForm({
+          type,
+          base_url: 'https://mj-proxy.example',
+          models: 'mj_imagine',
+        })
+      ).success
+    ).toBe(true)
+  }
+})
+
+test('Azure, Jina, Cloudflare, VolcEngine, Baidu V2 and Submodel channels can fetch upstream models', () => {
+  expect(MODEL_FETCHABLE_TYPES.has(3)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(7)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(8)).toBe(false)
+  expect(MODEL_FETCHABLE_TYPES.has(27)).toBe(false)
+  expect(MODEL_FETCHABLE_TYPES.has(38)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(39)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(45)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(46)).toBe(true)
+  expect(MODEL_FETCHABLE_TYPES.has(53)).toBe(true)
+})
+
+test('channel save reports unpriced models from the API payload', () => {
+  expect(channelSaveUnpricedModels({})).toEqual([])
+  expect(
+    channelSaveUnpricedModels({ unpriced_models: ['kling-v3', '  ', 'wan2.7-t2v'] })
+  ).toEqual(['kling-v3', 'wan2.7-t2v'])
 })

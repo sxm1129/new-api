@@ -63,6 +63,7 @@ import {
   createAssetDownloadUrl,
   createAssetUploadIntent,
   createJob,
+  generateIdempotencyKey,
   deleteAsset,
   listAssets,
   listJobs,
@@ -621,6 +622,12 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     },
   })
 
+  const createJobIdempotencyRef = React.useRef<{
+    fingerprint: string
+    key: string
+  } | null>(null)
+  const retryJobIdempotencyRef = React.useRef<Map<string, string>>(new Map())
+
   const createJobMutation = useMutation({
     retry: false,
     mutationFn: (input: {
@@ -637,6 +644,7 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
       input_asset_ids: string[]
       input?: string
       prompt?: string
+      idempotency_key: string
     }) =>
       createJob(input.scope, {
         operation: input.operation,
@@ -661,8 +669,12 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
           : {}),
         ...(input.input !== undefined ? { input: input.input } : {}),
         ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        idempotency_key: input.idempotency_key,
       }),
     onSuccess: (_job, input) => {
+      if (createJobIdempotencyRef.current?.key === input.idempotency_key) {
+        createJobIdempotencyRef.current = null
+      }
       setJobPrompt('')
       setAsrDurationSeconds('')
       setSelectedInputAssetIds([])
@@ -704,9 +716,13 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
 
   const retryJobMutation = useMutation({
     retry: false,
-    mutationFn: (input: { scope: MaaSProjectScope; jobId: string }) =>
-      retryJob(input.scope, input.jobId),
+    mutationFn: (input: {
+      scope: MaaSProjectScope
+      jobId: string
+      idempotencyKey: string
+    }) => retryJob(input.scope, input.jobId, input.idempotencyKey),
     onSuccess: (_job, input) => {
+      retryJobIdempotencyRef.current.delete(input.jobId)
       toast.success(t('Retry job created'))
       void queryClient.invalidateQueries({
         queryKey: maasP3QueryKeys.jobsRoot(
@@ -755,7 +771,12 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
   const handleTriggerRetry = React.useCallback(
     (jobId: string) => {
       if (!scope || !canMutate) return
-      retryJobMutation.mutate({ scope, jobId })
+      let idempotencyKey = retryJobIdempotencyRef.current.get(jobId)
+      if (!idempotencyKey) {
+        idempotencyKey = generateIdempotencyKey('retry')
+        retryJobIdempotencyRef.current.set(jobId, idempotencyKey)
+      }
+      retryJobMutation.mutate({ scope, jobId, idempotencyKey })
     },
     [canMutate, retryJobMutation, scope]
   )
@@ -827,55 +848,80 @@ export function MaaSAssetsJobsPanel(props: MaaSAssetsJobsPanelProps) {
     }
   }
 
+  const resolveCreateJobIdempotencyKey = (fingerprint: string): string => {
+    if (createJobIdempotencyRef.current?.fingerprint === fingerprint) {
+      return createJobIdempotencyRef.current.key
+    }
+    const key = generateIdempotencyKey('job')
+    createJobIdempotencyRef.current = { fingerprint, key }
+    return key
+  }
+
   const handleCreateJobSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!scope || !canMutate || !isJobFormValid) return
     const trimmedModelId = jobModelId.trim()
     if (isVideoOperation) {
-      createJobMutation.mutate({
+      const base = {
         scope,
-        operation: 'video.generate',
+        operation: 'video.generate' as const,
         model_id: trimmedModelId,
         scenario: jobScenario,
         duration_seconds: parsedDurationSeconds,
         input_asset_ids: selectedInputAssetIds,
         prompt: trimmedPrompt,
+      }
+      createJobMutation.mutate({
+        ...base,
+        idempotency_key: resolveCreateJobIdempotencyKey(JSON.stringify(base)),
       })
       return
     }
     if (isTtsOperation) {
-      createJobMutation.mutate({
+      const base = {
         scope,
-        operation: 'audio.synthesize',
+        operation: 'audio.synthesize' as const,
         model_id: trimmedModelId,
         input_characters: ttsInputCharacters,
         voice: audioVoice.trim(),
         format: ttsFormat.trim(),
-        input_asset_ids: [],
+        input_asset_ids: [] as string[],
         input: trimmedPrompt,
+      }
+      createJobMutation.mutate({
+        ...base,
+        idempotency_key: resolveCreateJobIdempotencyKey(JSON.stringify(base)),
       })
       return
     }
     if (isAsrOperation) {
-      createJobMutation.mutate({
+      const base = {
         scope,
-        operation: 'audio.transcribe',
+        operation: 'audio.transcribe' as const,
         model_id: trimmedModelId,
         ...(parsedAsrDurationSeconds !== undefined
           ? { audio_duration_seconds: parsedAsrDurationSeconds }
           : {}),
         format: asrFormat.trim(),
         input_asset_ids: selectedInputAssetIds,
+      }
+      createJobMutation.mutate({
+        ...base,
+        idempotency_key: resolveCreateJobIdempotencyKey(JSON.stringify(base)),
       })
       return
     }
-    createJobMutation.mutate({
+    const base = {
       scope,
       operation: jobOperation,
       model_id: trimmedModelId,
       image_count: parsedImageCount,
       input_asset_ids: selectedInputAssetIds,
       prompt: trimmedPrompt,
+    }
+    createJobMutation.mutate({
+      ...base,
+      idempotency_key: resolveCreateJobIdempotencyKey(JSON.stringify(base)),
     })
   }
 

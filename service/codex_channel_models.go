@@ -11,7 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-func FetchCodexChannelModels(channel *model.Channel) ([]string, error) {
+func FetchCodexChannelModels(channel *model.Channel, extraHeaders http.Header) ([]string, error) {
 	if channel == nil || channel.Type != constant.ChannelTypeCodex {
 		return nil, fmt.Errorf("channel type is not Codex")
 	}
@@ -43,7 +43,7 @@ func FetchCodexChannelModels(channel *model.Channel) ([]string, error) {
 	if baseURL == "" {
 		baseURL = constant.GetChannelBaseURL(constant.ChannelTypeCodex)
 	}
-	return fetchCodexChannelModels(ctx, channel, baseURL, client, clientVersion)
+	return fetchCodexChannelModels(ctx, channel, baseURL, client, clientVersion, extraHeaders)
 }
 
 func fetchCodexChannelModels(
@@ -52,13 +52,14 @@ func fetchCodexChannelModels(
 	baseURL string,
 	client *http.Client,
 	clientVersion string,
+	extraHeaders http.Header,
 ) ([]string, error) {
 	oauthKey, err := parseCodexOAuthKey(strings.TrimSpace(channel.Key))
 	if err != nil {
 		return nil, err
 	}
 
-	statusCode, models, err := FetchCodexModels(ctx, client, baseURL, oauthKey, clientVersion)
+	statusCode, models, err := FetchCodexModels(ctx, client, baseURL, oauthKey, clientVersion, extraHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +78,7 @@ func fetchCodexChannelModels(
 		statusCode, models, err = FetchCodexModels(ctx, client, baseURL, &CodexOAuthKey{
 			AccessToken: refreshedKey.AccessToken,
 			AccountID:   refreshedKey.AccountID,
-		}, clientVersion)
+		}, clientVersion, extraHeaders)
 		if err != nil {
 			return nil, err
 		}

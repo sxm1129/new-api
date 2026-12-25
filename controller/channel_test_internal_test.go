@@ -126,6 +126,8 @@ func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	assert.NotContains(t, response.Data, constant.ChannelTypeAzure)
 	assert.NotContains(t, response.Data, constant.ChannelTypeNewAPI)
 	assert.NotContains(t, response.Data, constant.ChannelTypeTaskPlugin)
+	assert.NotContains(t, response.Data, constant.ChannelTypeMidjourney)
+	assert.NotContains(t, response.Data, constant.ChannelTypeMidjourneyPlus)
 }
 
 func TestValidateChannelProxy(t *testing.T) {
@@ -160,6 +162,37 @@ func TestValidateChannelProxy(t *testing.T) {
 			}
 			require.NoError(t, err)
 		})
+	}
+}
+
+func TestValidateChannelRequiresHostBaseURLWithoutDefault(t *testing.T) {
+	tests := []struct {
+		channelType int
+		wantErr     string
+	}{
+		{constant.ChannelTypeAzure, "Azure channel base URL cannot be empty"},
+		{constant.ChannelTypeCustom, "Custom channel base URL cannot be empty"},
+		{constant.ChannelTypeSunoAPI, "SunoAPI channel base URL cannot be empty"},
+		{constant.ChannelTypeXinference, "Xinference channel base URL cannot be empty"},
+		{constant.ChannelTypeSub2API, "Sub2API channel base URL cannot be empty"},
+	}
+	for _, test := range tests {
+		channel := &model.Channel{Type: test.channelType}
+		require.ErrorContains(t, validateChannel(channel, false), test.wantErr)
+
+		channel.BaseURL = common.GetPointer("https://upstream.example")
+		require.NoError(t, validateChannel(channel, false))
+	}
+}
+
+func TestValidateChannelRequiresMidjourneyBaseURL(t *testing.T) {
+	for _, channelType := range []int{constant.ChannelTypeMidjourney, constant.ChannelTypeMidjourneyPlus} {
+		channel := &model.Channel{Type: channelType}
+		err := validateChannel(channel, false)
+		require.ErrorContains(t, err, "Midjourney channel base URL cannot be empty")
+
+		channel.BaseURL = common.GetPointer("https://mj-proxy.example")
+		require.NoError(t, validateChannel(channel, false))
 	}
 }
 

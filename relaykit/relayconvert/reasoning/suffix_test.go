@@ -17,6 +17,11 @@ func TestParseGeminiModelSuffixNoThinkingDisablesReasoning(t *testing.T) {
 	assert.Equal(t, ModeDisabled, intent.Mode)
 	assert.Equal(t, EffortNone, intent.Effort)
 	assert.Equal(t, SourceSuffix, intent.Source)
+
+	base, intent, found, err = ParseGeminiModelSuffix("Gemini-2.5-flash-nothinking", true)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "gemini-2.5-flash", base)
 }
 
 func TestParseKnownProviderModelSuffix(t *testing.T) {

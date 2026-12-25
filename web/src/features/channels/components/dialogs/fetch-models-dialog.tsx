@@ -31,6 +31,7 @@ import {
   invalidateChannelQueries,
   normalizeModelName,
   parseModelsString,
+  warnUnpricedChannelModels,
 } from '../../lib'
 import { useChannels } from '../channels-provider'
 import { UpstreamModelSelection } from '../upstream-model-selection'
@@ -156,6 +157,7 @@ export function FetchModelsDialog({
       })
       if (response.success) {
         toast.success(t('Models updated successfully'))
+        warnUnpricedChannelModels(response, t)
         void invalidateChannelQueries(queryClient)
         onOpenChange(false)
       } else {

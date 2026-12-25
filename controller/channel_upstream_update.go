@@ -19,9 +19,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
-	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
+	"github.com/QuantumNous/new-api/relay/channel/perplexity"
 	"github.com/QuantumNous/new-api/relay/channel/providerplugin"
+	"github.com/QuantumNous/new-api/relay/channel/tencent"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -265,6 +267,16 @@ func getUpstreamModelUpdateMinCheckIntervalSeconds() int64 {
 	return interval
 }
 
+// openAIModelsURL builds /v1/models without doubling a base URL that already
+// ends in /v1, which OpenAI-compatible dashboards commonly paste.
+func openAIModelsURL(baseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(trimmed, "/v1") {
+		return trimmed + "/models"
+	}
+	return trimmed + "/v1/models"
+}
+
 func parseOpenAIModelIDs(body []byte) ([]string, error) {
 	var result struct {
 		Data *[]OpenAIModel `json:"data"`
@@ -383,7 +395,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if _, ok := plugin.Meta.ModelListRoute(); ok {
 			return fetchProviderPluginUpstreamModelIDs(channel, plugin)
 		}
-		return normalizeModelNames(plugin.Meta.Models), nil
+		return normalizeModelNames(plugin.Meta.CatalogModels()), nil
 	}
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
@@ -392,26 +404,32 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	if channel.Type == constant.ChannelTypeOllama {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
-		models, err := ollama.FetchOllamaModels(baseURL, key)
+		headers := http.Header{}
+		if key != "" {
+			headers.Set("Authorization", "Bearer "+key)
+		}
+		if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
+			return nil, sanitizeFetchModelsError(err, key)
+		}
+		body, err := getFetchModelsResponseBody(http.MethodGet, strings.TrimRight(baseURL, "/")+"/api/tags", channel, headers)
 		if err != nil {
+			return nil, sanitizeFetchModelsError(err, key)
+		}
+		var tags ollama.OllamaTagsResponse
+		if err := common.Unmarshal(body, &tags); err != nil {
 			return nil, err
 		}
-		return normalizeModelNames(lo.Map(models, func(item ollama.OllamaModel, _ int) string {
+		return normalizeModelNames(lo.Map(tags.Models, func(item ollama.OllamaModel, _ int) string {
 			return item.Name
 		})), nil
 	}
 
+	if channel.Type == constant.ChannelTypeCustom {
+		return nil, errors.New("custom channel base URL is a full request URL; enter models manually")
+	}
+
 	if channel.Type == constant.ChannelTypeGemini {
-		key, _, apiErr := channel.GetNextEnabledKey()
-		if apiErr != nil {
-			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
-		}
-		key = strings.TrimSpace(key)
-		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
-		if err != nil {
-			return nil, err
-		}
-		return normalizeModelNames(models), nil
+		return fetchGeminiUpstreamModelIDs(channel, baseURL)
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
@@ -419,13 +437,55 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
-		return service.FetchCodexChannelModels(channel)
+		key, _, apiErr := channel.GetNextEnabledKey()
+		if apiErr != nil {
+			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		}
+		headers := http.Header{}
+		if err := applyFetchModelsHeaderOverrides(channel, strings.TrimSpace(key), headers); err != nil {
+			return nil, sanitizeFetchModelsError(err, key)
+		}
+		return service.FetchCodexChannelModels(channel, headers)
+	}
+
+	if channel.Type == constant.ChannelCloudflare {
+		return fetchCloudflareUpstreamModelIDs(channel, baseURL)
+	}
+
+	if channel.Type == constant.ChannelTypeCohere {
+		return fetchCohereUpstreamModelIDs(channel, baseURL)
+	}
+
+	if channel.Type == constant.ChannelTypeAnthropic {
+		return fetchAnthropicUpstreamModelIDs(channel, baseURL)
+	}
+
+	if channel.Type == constant.ChannelTypePerplexity {
+		// /v1/models lists Agent API IDs for /v1/agent. This channel still
+		// forwards chat to /chat/completions, so Fetch returns the chat catalog.
+		return normalizeModelNames(perplexity.ModelList), nil
+	}
+
+	if channel.Type == constant.ChannelTypeTencent {
+		key, _, apiErr := channel.GetNextEnabledKey()
+		if apiErr != nil {
+			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+		}
+		key = strings.TrimSpace(key)
+		if tencent.IsLegacyTC3Key(key) {
+			return normalizeModelNames(tencent.ModelList), nil
+		}
+		baseURL = tencent.ResolveRelayBaseURL(key, baseURL)
 	}
 
 	var url string
 	switch channel.Type {
 	case constant.ChannelTypeAli:
-		url = fmt.Sprintf("%s/compatible-mode/v1/models", baseURL)
+		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
+			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
+		} else {
+			url = fmt.Sprintf("%s/compatible-mode/v1/models", baseURL)
+		}
 	case constant.ChannelTypeZhipu_v4:
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
 			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
@@ -437,7 +497,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		// {base}/api/v3/...，见 relay/channel/volcengine 的 GetRequestURL），
 		// 不存在 /v1/models 端点。原拼接会导致「获取模型列表」固定 404 失败。
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
-			url = fmt.Sprintf("%s/v1/models", plan.OpenAIBaseURL)
+			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
 		} else {
 			url = fmt.Sprintf("%s/api/v3/models", baseURL)
 		}
@@ -445,10 +505,19 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if plan, ok := constant.ChannelSpecialBases[baseURL]; ok && plan.OpenAIBaseURL != "" {
 			url = fmt.Sprintf("%s/models", plan.OpenAIBaseURL)
 		} else {
-			url = fmt.Sprintf("%s/v1/models", baseURL)
+			url = openAIModelsURL(baseURL)
 		}
+	case constant.ChannelTypeAzure:
+		azureBase := strings.TrimRight(baseURL, "/")
+		if strings.HasSuffix(azureBase, "/openai/v1") {
+			url = azureBase + "/models"
+		} else {
+			url = azureBase + "/openai/v1/models"
+		}
+	case constant.ChannelTypeBaiduV2:
+		url = fmt.Sprintf("%s/v2/models", strings.TrimRight(baseURL, "/"))
 	default:
-		url = fmt.Sprintf("%s/v1/models", baseURL)
+		url = openAIModelsURL(baseURL)
 	}
 
 	key, _, apiErr := channel.GetNextEnabledKey()
@@ -467,16 +536,272 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
 
+	if channel.Type == constant.ChannelTypeJina {
+		return parseJinaModelIDs(body)
+	}
+
 	var result OpenAIModelsResponse
 	if err := common.Unmarshal(body, &result); err != nil {
 		return nil, err
 	}
 	ids := lo.Map(result.Data, func(item OpenAIModel, _ int) string {
+		if channel.Type == constant.ChannelTypeBaiduV2 && item.Type != "" && item.Type != "chat" {
+			return ""
+		}
+		if channel.Type == constant.ChannelTypeMistral && strings.Contains(strings.ToLower(item.ID), "embed") {
+			return ""
+		}
 		if channel.Type == constant.ChannelTypeGemini {
 			return strings.TrimPrefix(item.ID, "models/")
 		}
 		return item.ID
 	})
+	return normalizeModelNames(ids), nil
+}
+
+func fetchCohereUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+	key, _, apiErr := channel.GetNextEnabledKey()
+	if apiErr != nil {
+		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+	}
+	key = strings.TrimSpace(key)
+	headers, err := buildFetchModelsHeaders(channel, key)
+	if err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+
+	var ids []string
+	pageToken := ""
+	for page := 0; page < 20; page++ {
+		query := url.Values{}
+		query.Set("page_size", "1000")
+		if pageToken != "" {
+			query.Set("page_token", pageToken)
+		}
+		requestURL := openAIModelsURL(baseURL) + "?" + query.Encode()
+		body, err := getFetchModelsResponseBody(http.MethodGet, requestURL, channel, headers)
+		if err != nil {
+			return nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+		}
+		var payload struct {
+			Models *[]struct {
+				Name      string   `json:"name"`
+				Endpoints []string `json:"endpoints"`
+			} `json:"models"`
+			NextPageToken string `json:"next_page_token"`
+		}
+		if err := common.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		if payload.Models == nil {
+			return nil, fmt.Errorf("invalid Cohere Models response: models is required")
+		}
+		for _, item := range *payload.Models {
+			if len(item.Endpoints) > 0 &&
+				!slices.Contains(item.Endpoints, "chat") &&
+				!slices.Contains(item.Endpoints, "rerank") {
+				continue
+			}
+			ids = append(ids, item.Name)
+		}
+		if payload.NextPageToken == "" {
+			break
+		}
+		pageToken = payload.NextPageToken
+	}
+	return normalizeModelNames(ids), nil
+}
+
+func fetchGeminiUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+	key, _, apiErr := channel.GetNextEnabledKey()
+	if apiErr != nil {
+		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+	}
+	key = strings.TrimSpace(key)
+	headers := http.Header{}
+	headers.Set("x-goog-api-key", key)
+	if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+
+	var ids []string
+	pageToken := ""
+	for page := 0; page < 100; page++ {
+		requestURL := strings.TrimRight(baseURL, "/") + "/v1beta/models"
+		if pageToken != "" {
+			requestURL += "?pageToken=" + url.QueryEscape(pageToken)
+		}
+		body, err := getFetchModelsResponseBody(http.MethodGet, requestURL, channel, headers)
+		if err != nil {
+			return nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+		}
+		var payload struct {
+			Models []struct {
+				Name                       any      `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if err := common.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		for _, item := range payload.Models {
+			name, ok := item.Name.(string)
+			if !ok {
+				continue
+			}
+			if !geminiModelSupportsRelay(item.SupportedGenerationMethods) {
+				continue
+			}
+			modelID := strings.TrimPrefix(name, "models/")
+			if strings.HasSuffix(strings.ToLower(strings.TrimSpace(modelID)), "-tts") {
+				continue
+			}
+			ids = append(ids, modelID)
+		}
+		if payload.NextPageToken == "" {
+			break
+		}
+		pageToken = payload.NextPageToken
+	}
+	return normalizeModelNames(ids), nil
+}
+
+func geminiModelSupportsRelay(methods []string) bool {
+	if len(methods) == 0 {
+		return true
+	}
+	for _, method := range methods {
+		switch method {
+		case "generateContent", "streamGenerateContent", "embedContent", "batchEmbedContents":
+			return true
+		}
+	}
+	return false
+}
+
+func fetchAnthropicUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+	key, _, apiErr := channel.GetNextEnabledKey()
+	if apiErr != nil {
+		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+	}
+	key = strings.TrimSpace(key)
+	headers, err := buildFetchModelsHeaders(channel, key)
+	if err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+
+	var ids []string
+	afterID := ""
+	for page := 0; page < 20; page++ {
+		query := url.Values{}
+		query.Set("limit", "1000")
+		if afterID != "" {
+			query.Set("after_id", afterID)
+		}
+		requestURL := openAIModelsURL(baseURL) + "?" + query.Encode()
+		body, err := getFetchModelsResponseBody(http.MethodGet, requestURL, channel, headers)
+		if err != nil {
+			return nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+		}
+		var payload struct {
+			Data    *[]OpenAIModel `json:"data"`
+			HasMore bool           `json:"has_more"`
+			LastID  string         `json:"last_id"`
+		}
+		if err := common.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		if payload.Data == nil {
+			return nil, fmt.Errorf("invalid Anthropic Models response: data is required")
+		}
+		for _, item := range *payload.Data {
+			ids = append(ids, item.ID)
+		}
+		if !payload.HasMore || payload.LastID == "" {
+			break
+		}
+		afterID = payload.LastID
+	}
+	return normalizeModelNames(ids), nil
+}
+
+func parseJinaModelIDs(body []byte) ([]string, error) {
+	var result struct {
+		Data *[]struct {
+			ID               string   `json:"id"`
+			OutputModalities []string `json:"output_modalities"`
+		} `json:"data"`
+	}
+	if err := common.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	if result.Data == nil {
+		return nil, fmt.Errorf("invalid Jina Models response: data is required")
+	}
+	ids := make([]string, 0, len(*result.Data))
+	for _, item := range *result.Data {
+		id := strings.TrimPrefix(strings.TrimSpace(item.ID), "jina-ai/")
+		if id == "" {
+			continue
+		}
+		if len(item.OutputModalities) == 0 ||
+			slices.Contains(item.OutputModalities, "embeddings") ||
+			strings.Contains(id, "reranker") {
+			ids = append(ids, id)
+		}
+	}
+	return normalizeModelNames(ids), nil
+}
+
+func fetchCloudflareUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+	accountID := strings.TrimSpace(channel.Other)
+	if accountID == "" {
+		return nil, errors.New("Cloudflare account ID is required")
+	}
+	key, _, apiErr := channel.GetNextEnabledKey()
+	if apiErr != nil {
+		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
+	}
+	key = strings.TrimSpace(key)
+	headers, err := buildFetchModelsHeaders(channel, key)
+	if err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+
+	const pageSize = 100
+	var ids []string
+	for page := 1; page <= 20; page++ {
+		requestURL := fmt.Sprintf(
+			"%s/client/v4/accounts/%s/ai/models/search?per_page=%d&page=%d",
+			strings.TrimRight(baseURL, "/"),
+			url.PathEscape(accountID),
+			pageSize,
+			page,
+		)
+		body, err := getFetchModelsResponseBody(http.MethodGet, requestURL, channel, headers)
+		if err != nil {
+			return nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+		}
+		var payload struct {
+			Success bool `json:"success"`
+			Result  []struct {
+				Name string `json:"name"`
+			} `json:"result"`
+		}
+		if err := common.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		if !payload.Success && len(payload.Result) == 0 {
+			return nil, errors.New("Cloudflare model search failed")
+		}
+		for _, item := range payload.Result {
+			ids = append(ids, item.Name)
+		}
+		if len(payload.Result) < pageSize {
+			break
+		}
+	}
 	return normalizeModelNames(ids), nil
 }
 
@@ -580,7 +905,7 @@ func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Re
 	return client.Do(request)
 }
 
-func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
+func updateChannelUpstreamModelSettings(db *gorm.DB, channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
 	channel.SetOtherSettings(settings)
 	updates := map[string]any{
 		"settings": channel.OtherSettings,
@@ -588,7 +913,19 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	if updateModels {
 		updates["models"] = channel.Models
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	return db.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+}
+
+func persistChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := updateChannelUpstreamModelSettings(tx, channel, settings, updateModels); err != nil {
+			return err
+		}
+		if updateModels {
+			return channel.UpdateAbilities(tx)
+		}
+		return nil
+	})
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(
@@ -609,7 +946,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
 	settings.UpstreamModelUpdateLastCheckTime = now
 	if fetchErr != nil {
-		if err = updateChannelUpstreamModelSettings(channel, *settings, false); err != nil {
+		if err = persistChannelUpstreamModelSettings(channel, *settings, false); err != nil {
 			return false, 0, err
 		}
 		return false, 0, fetchErr
@@ -629,15 +966,11 @@ func checkAndPersistChannelUpstreamModelUpdates(
 	}
 	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
 
-	if err = updateChannelUpstreamModelSettings(channel, *settings, modelsChanged); err != nil {
-		return false, autoAdded, err
+	if err = persistChannelUpstreamModelSettings(channel, *settings, modelsChanged); err != nil {
+		return modelsChanged, autoAdded, err
 	}
 	if modelsChanged {
-		err = channel.UpdateAbilities(nil)
 		model.BumpSyncTopic(model.SyncTopicChannels)
-		if err != nil {
-			return true, autoAdded, err
-		}
 	}
 	return modelsChanged, autoAdded, nil
 }
@@ -1007,6 +1340,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 			"models":                  channel.Models,
 			"settings":                channel.OtherSettings,
 		},
+		"unpriced_models": unpricedChannelModels(channel.Models),
 	})
 }
 
@@ -1092,16 +1426,12 @@ func applyChannelUpstreamModelUpdates(
 	settings.UpstreamModelUpdateLastRemovedModels = remainingRemoveModels
 	settings.UpstreamModelUpdateLastCheckTime = common.GetTimestamp()
 
-	if err := updateChannelUpstreamModelSettings(channel, settings, modelsChanged); err != nil {
+	if err := persistChannelUpstreamModelSettings(channel, settings, modelsChanged); err != nil {
 		return nil, nil, nil, nil, false, err
 	}
 
 	if modelsChanged {
-		err := channel.UpdateAbilities(nil)
 		model.BumpSyncTopic(model.SyncTopicChannels)
-		if err != nil {
-			return addModels, removeModels, remainingModels, remainingRemoveModels, true, err
-		}
 	}
 	return addModels, removeModels, remainingModels, remainingRemoveModels, modelsChanged, nil
 }
@@ -1126,6 +1456,7 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 	results := make([]applyAllChannelUpstreamModelUpdatesResult, 0)
 	failed := make([]int, 0)
+	unpricedModels := make([]string, 0)
 	refreshNeeded := false
 	addedModelCount := 0
 	removedModelCount := 0
@@ -1172,6 +1503,11 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 			}
 			addedModelCount += len(addedModels)
 			removedModelCount += len(removedModels)
+			for _, name := range unpricedChannelModels(channel.Models) {
+				if !slices.Contains(unpricedModels, name) {
+					unpricedModels = append(unpricedModels, name)
+				}
+			}
 			results = append(results, applyAllChannelUpstreamModelUpdatesResult{
 				ChannelID:             channel.Id,
 				ChannelName:           channel.Name,
@@ -1204,6 +1540,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 			"failed_channel_ids": failed,
 			"results":            results,
 		},
+		"unpriced_models": unpricedModels,
 	})
 }
 

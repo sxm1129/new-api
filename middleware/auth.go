@@ -371,6 +371,7 @@ func setDashboardAuthContext(c *gin.Context, user *model.UserBase, identity serv
 	c.Set("id", user.Id)
 	c.Set("group", user.Group)
 	c.Set("user_group", user.Group)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, user.Group)
 	c.Set("use_access_token", useAccessToken)
 	c.Set("session_id", identity.SessionID)
 	c.Set("auth_version", identity.UserAuthVersion)

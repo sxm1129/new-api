@@ -38,6 +38,7 @@ import {
   channelTagModelOptions,
   invalidateChannelQueries,
   tagModelsForUpdate,
+  warnUnpricedChannelModels,
 } from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -166,6 +167,7 @@ export function TagBatchEditDialog({
       )
       if (response.success) {
         toast.success(t('Tag updated successfully'))
+        warnUnpricedChannelModels(response, t)
         void invalidateChannelQueries(queryClient)
         handleClose()
       } else {

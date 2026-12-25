@@ -40,6 +40,20 @@ func TestDeepSeekToolRoutingNamesReportTheirEndpoint(t *testing.T) {
 		constant.EndpointTypeOpenAIResponse,
 		constant.EndpointTypeAnthropic,
 	}, common.GetEndpointTypesByChannelType(constant.ChannelTypeDeepSeek, "deepseek-flash"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeDeepSeekToolsSearch}, common.GetEndpointTypesByChannelType(constant.ChannelTypeDeepSeek, "DeepSeek-Search"))
+}
+
+func TestNonChatChannelModelsReportTheirEndpoint(t *testing.T) {
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelTypeJina, "jina-embeddings-v5-text-small"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelTypeJina, "jina-clip-v1"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeJinaRerank}, common.GetEndpointTypesByChannelType(constant.ChannelTypeJina, "jina-reranker-v3.5"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelTypeMokaAI, "m3e-base"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeImageGeneration}, common.GetEndpointTypesByChannelType(constant.ChannelTypeJimeng, "jimeng_high_aes_general_v21_L"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelTypeOpenAI, "text-embedding-3-small"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelTypeGemini, "gemini-embedding-001"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeEmbeddings}, common.GetEndpointTypesByChannelType(constant.ChannelCloudflare, "@cf/baai/bge-m3"))
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeJinaRerank}, common.GetEndpointTypesByChannelType(constant.ChannelTypeAli, "gte-rerank-v2"))
+	assert.Contains(t, common.GetEndpointTypesByChannelType(constant.ChannelTypeOpenAI, "gpt-4o"), constant.EndpointTypeOpenAI)
 }
 
 func TestIsImageGenerationModelCoversNewModels(t *testing.T) {

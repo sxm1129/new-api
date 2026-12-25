@@ -16,12 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { toast } from 'sonner'
 import { z } from 'zod'
 
 import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
+  CHANNEL_TYPE_SUB2API,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
@@ -342,10 +344,14 @@ const channelFormBase = z
   .superRefine((data, ctx) => {
     if (
       [
+        2,
         3,
+        5,
         8,
         36,
         45,
+        47,
+        CHANNEL_TYPE_SUB2API,
         CHANNEL_TYPE_NEW_API,
         CHANNEL_TYPE_TASK_PLUGIN,
         CHANNEL_TYPE_VLLM,
@@ -700,7 +706,7 @@ export function transformChannelToFormDefaults(
     key: '', // Never populate key from backend for security
     openai_organization: channel.openai_organization || '',
     models: channel.models || '',
-    group: parseGroups(channel.group || 'default'),
+    group: parseGroups(channel.group),
     model_mapping: channel.model_mapping || '',
     priority: channel.priority ?? undefined,
     weight: channel.weight ?? undefined,
@@ -1232,6 +1238,31 @@ export function validateModelMapping(value: string): boolean {
 /**
  * Parse models string to array
  */
+export function channelSaveUnpricedModels(response: {
+  unpriced_models?: string[]
+}): string[] {
+  if (!Array.isArray(response.unpriced_models)) {
+    return []
+  }
+  return response.unpriced_models.filter((name) => name.trim() !== '')
+}
+
+export function warnUnpricedChannelModels(
+  response: { unpriced_models?: string[] },
+  translate: (key: string, options: { count: number }) => string
+) {
+  const unpricedModels = channelSaveUnpricedModels(response)
+  if (unpricedModels.length === 0) {
+    return
+  }
+  toast.warning(
+    translate(
+      '{{count}} model(s) have no price and stay hidden from users until priced',
+      { count: unpricedModels.length }
+    )
+  )
+}
+
 export function parseModels(models: string): string[] {
   if (!models) return []
   return models

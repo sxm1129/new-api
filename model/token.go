@@ -349,7 +349,16 @@ func (token *Token) GetModelLimits() []string {
 	if token.ModelLimits == "" {
 		return []string{}
 	}
-	return strings.Split(token.ModelLimits, ",")
+	limits := strings.Split(token.ModelLimits, ",")
+	trimmed := make([]string, 0, len(limits))
+	for _, limit := range limits {
+		limit = strings.TrimSpace(limit)
+		if limit == "" {
+			continue
+		}
+		trimmed = append(trimmed, limit)
+	}
+	return trimmed
 }
 
 func (token *Token) GetModelLimitsMap() map[string]bool {

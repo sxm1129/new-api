@@ -2,6 +2,7 @@ package service
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -107,7 +108,28 @@ func routeOperations(generation *jsplugin.RoutingGeneration, route model.GroupMo
 			matched = append(matched, plugin)
 		}
 		return projectChannelPluginOperations(matched, effectiveModel)
+	case constant.ChannelTypeJina:
+		if strings.Contains(strings.ToLower(effectiveModel), "rerank") {
+			return []string{"jina.rerank"}
+		}
+		return []string{"jina.embeddings"}
+	case constant.ChannelTypeMokaAI:
+		return []string{"embeddings"}
+	case constant.ChannelTypeJimeng:
+		return []string{"image"}
+	case constant.ChannelTypeDeepSeek:
+		foldedModel := strings.ToLower(effectiveModel)
+		if foldedModel == constant.DeepSeekSearchModel || foldedModel == constant.DeepSeekFetchModel {
+			return []string{"deepseek.tools"}
+		}
+		fallthrough
 	default:
+		if common.IsRerankModel(effectiveModel) {
+			return []string{"rerank"}
+		}
+		if common.IsEmbeddingModel(effectiveModel) {
+			return []string{"embeddings"}
+		}
 		if generation == nil {
 			return []string{VideoOperationChat}
 		}

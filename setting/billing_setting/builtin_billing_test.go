@@ -210,3 +210,85 @@ func TestDeepSeekBuiltinBilling(t *testing.T) {
 		assert.Equal(t, 375, result.ActualQuotaAfterGroup, model)
 	}
 }
+
+func TestOfficialCatalogBuiltinBilling(t *testing.T) {
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	saved := *settings
+	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		*settings = saved
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	*settings = billing_setting.BillingSetting{BillingMode: map[string]string{}, BillingExpr: map[string]string{}}
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+
+	quota := func(expression string, usage *dto.Usage, claude bool) int {
+		params := service.BuildTieredTokenParams(usage, claude, billingexpr.UsedVars(expression))
+		result, err := billingexpr.ComputeTieredQuota(&billingexpr.BillingSnapshot{
+			ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500000,
+		}, params)
+		require.NoError(t, err)
+		return result.ActualQuotaAfterGroup
+	}
+
+	for _, tc := range []struct {
+		name       string
+		model      string
+		usage      *dto.Usage
+		claude     bool
+		wantQuota  int
+		wantShared string
+	}{
+		{"gpt-5.1 cache", "gpt-5.1", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 200}}, false, 1013, "gpt-5.1-2025-11-13"},
+		{"gpt-5.1-codex-mini", "gpt-5.1-codex-mini", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 225, ""},
+		{"gpt-5.2", "gpt-5.2", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 1575, "gpt-5.3-codex"},
+		{"gpt-5.2-pro", "gpt-5.2-pro", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 18900, "gpt-5.2-pro-2025-12-11"},
+		{"gpt-5-pro", "gpt-5-pro", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 13500, ""},
+		{"gpt-5.4 cache", "gpt-5.4", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 200}}, false, 1775, "gpt-5.4-2026-03-05"},
+		{"gpt-5.4 long context", "gpt-5.4", &dto.Usage{PromptTokens: 300000, CompletionTokens: 0}, false, 750000, ""},
+		{"gpt-5.4-pro", "gpt-5.4-pro", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 24000, ""},
+		{"gpt-5.4-pro long context", "gpt-5.4-pro", &dto.Usage{PromptTokens: 300000, CompletionTokens: 0}, false, 9000000, ""},
+		{"claude-sonnet-4-6 cache", "claude-sonnet-4-6", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 200, CachedCreationTokens: 100}, UsageSemantic: "anthropic"}, true, 2468, ""},
+		{"claude-opus-5-6 cache", "claude-opus-5-6", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 200, CachedCreationTokens: 100}, UsageSemantic: "anthropic"}, true, 3270, "claude-opus-5-5"},
+		{"claude-haiku-5-5", "claude-haiku-5-5", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, true, 75, ""},
+		{"claude-haiku-5-5 long context", "claude-haiku-5-5", &dto.Usage{PromptTokens: 100001, CompletionTokens: 0}, true, 25000, ""},
+		{"claude-sonnet-5-6", "claude-sonnet-5-6", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, true, 1500, "claude-sonnet-5-5"},
+		{"kimi-k3", "kimi-k3", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 2250, ""},
+		{"grok-4.7", "grok-4.7", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 1300, "grok-4.6"},
+		{"glm-5.4", "glm-5.4", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 920, "glm-5.3"},
+		{"mistral-large-latest", "mistral-large-latest", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 455, "mistral-large-4"},
+		{"qwen3.8-flash", "qwen3.8-flash", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 99, ""},
+		{"qwen3.7-plus", "qwen3.7-plus", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 280, ""},
+		{"qwen3.7-plus long context", "qwen3.7-plus", &dto.Usage{PromptTokens: 256001, CompletionTokens: 0}, false, 153601, ""},
+		{"jina-embeddings-v5.1-omni-small", "jina-embeddings-v5.1-omni-small", &dto.Usage{PromptTokens: 1000, CompletionTokens: 0}, false, 25, ""},
+		{"360gpt-pro", "360gpt-pro", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 171, ""},
+		{"gemini-2.5-flash-lite audio", "gemini-2.5-flash-lite", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 200, AudioTokens: 100}}, false, 71, ""},
+		{"gemini-3-flash-preview", "gemini-3-flash-preview", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 400, ""},
+		{"gemini-3.1-flash-lite", "gemini-3.1-flash-lite", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 200, ""},
+		{"gemini-3.1-pro-preview", "gemini-3.1-pro-preview", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 1600, "gemini-3.1-pro-preview-customtools"},
+		{"gemini-3.1-pro-preview long context", "gemini-3.1-pro-preview", &dto.Usage{PromptTokens: 200001, CompletionTokens: 0}, false, 400002, ""},
+		{"gpt-realtime audio", "gpt-realtime", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{AudioTokens: 400}, CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 50}}, false, 9600, "gpt-realtime-1.5"},
+		{"gpt-audio", "gpt-audio", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100, PromptTokensDetails: dto.InputTokenDetails{AudioTokens: 400}, CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 50}}, false, 9000, "gpt-audio-1.5"},
+		{"omni-moderation-latest", "omni-moderation-latest", &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, 0, "omni-moderation-2024-09-26"},
+		{"gemini-3-pro-image", "gemini-3-pro-image", &dto.Usage{PromptTokens: 1000, CompletionTokens: 1120, CompletionTokenDetails: dto.OutputTokenDetails{ImageTokens: 1120}}, false, 68200, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode(tc.model))
+			expression, ok := billing_setting.GetBillingExpr(tc.model)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantQuota, quota(expression, tc.usage, tc.claude))
+			if tc.wantShared != "" {
+				shared, sharedOK := billing_setting.GetBillingExpr(tc.wantShared)
+				require.True(t, sharedOK)
+				assert.Equal(t, expression, shared)
+			}
+		})
+	}
+
+	encoded, err := common.Marshal(map[string]float64{"gpt-5.4": 0})
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(encoded)))
+	assert.Equal(t, "ratio", billing_setting.GetBillingMode("gpt-5.4"))
+}

@@ -388,6 +388,12 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
+	if err := migrateChannelGroupListToText(); err != nil {
+		return err
+	}
+	if err := migrateChannelBaseURLToText(); err != nil {
+		return err
+	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
@@ -445,6 +451,9 @@ func migrateDB() error {
 		return fmt.Errorf("initialize legacy access token deadline: %w", err)
 	}
 	if err := InitializeExternalIdentityClaims(); err != nil {
+		return err
+	}
+	if err := repairChannelRoutingLists(); err != nil {
 		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -691,6 +700,161 @@ func migrateTokenModelLimitsToText() error {
 			return fmt.Errorf("failed to migrate %s.%s to text: %w", tableName, columnName, err)
 		}
 		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
+	}
+	return nil
+}
+
+// migrateChannelGroupListToText expands channels.group from varchar(64) to text
+// so one channel can serve many groups. Safe to run multiple times.
+func migrateChannelGroupListToText() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+
+	tableName := "channels"
+	columnName := "group"
+
+	if !DB.Migrator().HasTable(tableName) {
+		return nil
+	}
+	if !DB.Migrator().HasColumn(&Channel{}, columnName) {
+		return nil
+	}
+
+	var alterSQL string
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		var dataType string
+		if err := DB.Raw(`SELECT data_type FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&dataType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if dataType == "text" {
+			return nil
+		}
+		alterSQL = `ALTER TABLE channels ALTER COLUMN "group" TYPE text`
+	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		var columnType string
+		if err := DB.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&columnType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if strings.ToLower(columnType) == "text" {
+			return nil
+		}
+		alterSQL = "ALTER TABLE channels MODIFY COLUMN `group` text"
+	} else {
+		return nil
+	}
+
+	if alterSQL != "" {
+		if err := DB.Exec(alterSQL).Error; err != nil {
+			return fmt.Errorf("failed to migrate %s.%s to text: %w", tableName, columnName, err)
+		}
+		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
+	}
+	return nil
+}
+
+// migrateChannelBaseURLToText expands channels.base_url from varchar(191) to text
+// so pasted documentation URLs are not truncated or rejected. Safe to run multiple times.
+func migrateChannelBaseURLToText() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+
+	tableName := "channels"
+	columnName := "base_url"
+
+	if !DB.Migrator().HasTable(tableName) {
+		return nil
+	}
+	if !DB.Migrator().HasColumn(&Channel{}, columnName) {
+		return nil
+	}
+
+	var alterSQL string
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		var dataType string
+		if err := DB.Raw(`SELECT data_type FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&dataType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if dataType == "text" {
+			return nil
+		}
+		alterSQL = `ALTER TABLE channels ALTER COLUMN "base_url" TYPE text`
+	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		var columnType string
+		if err := DB.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&columnType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if strings.ToLower(columnType) == "text" {
+			return nil
+		}
+		alterSQL = "ALTER TABLE channels MODIFY COLUMN `base_url` text"
+	} else {
+		return nil
+	}
+
+	if alterSQL != "" {
+		if err := DB.Exec(alterSQL).Error; err != nil {
+			return fmt.Errorf("failed to migrate %s.%s to text: %w", tableName, columnName, err)
+		}
+		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
+	}
+	return nil
+}
+
+func repairChannelRoutingLists() error {
+	if !DB.Migrator().HasTable(&Channel{}) {
+		return nil
+	}
+	var channels []Channel
+	if err := DB.Find(&channels).Error; err != nil {
+		return err
+	}
+	for i := range channels {
+		beforeModels, beforeGroup := channels[i].Models, channels[i].Group
+		channels[i].normalizeRoutingLists()
+		needsRepair := channels[i].Models != beforeModels || channels[i].Group != beforeGroup
+		if !needsRepair {
+			var abilities []Ability
+			if err := DB.Where("channel_id = ?", channels[i].Id).Find(&abilities).Error; err != nil {
+				return err
+			}
+			expected := make(map[string]struct{})
+			for _, group := range channels[i].GetGroups() {
+				for _, modelName := range channels[i].GetModels() {
+					expected[group+"|"+modelName] = struct{}{}
+				}
+			}
+			if len(abilities) != len(expected) {
+				needsRepair = true
+			}
+			for _, ability := range abilities {
+				if ability.Group != strings.TrimSpace(ability.Group) || ability.Model != strings.TrimSpace(ability.Model) {
+					needsRepair = true
+					break
+				}
+				if _, ok := expected[ability.Group+"|"+ability.Model]; !ok {
+					needsRepair = true
+					break
+				}
+			}
+		}
+		if !needsRepair {
+			continue
+		}
+		if err := DB.Model(&Channel{}).Where("id = ?", channels[i].Id).Updates(map[string]any{
+			"models": channels[i].Models,
+			"group":  channels[i].Group,
+		}).Error; err != nil {
+			return err
+		}
+		if err := channels[i].UpdateAbilities(nil); err != nil {
+			return err
+		}
 	}
 	return nil
 }

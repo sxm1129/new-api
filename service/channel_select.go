@@ -256,6 +256,13 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				setContextSmartRouteDecision(param.Ctx, channel.Id, param.ModelName, routeDecision, probeID)
 			}
 			if channel == nil {
+				// First selection may scan later auto groups for a model the
+				// current group cannot serve. A retry with CrossGroupRetry off
+				// must stay in the group that already handled the request.
+				servedGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyAutoGroup)
+				if !crossGroupRetry && param.GetRetry() > 0 && servedGroup != "" && servedGroup == autoGroup {
+					break
+				}
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
 				logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", autoGroup, param.ModelName, priorityRetry)
@@ -700,7 +707,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					// Never lock chat affinity onto a video-only channel in a mixed group.
 				} else if usingGroup == "auto" {
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
+					for i, g := range GetRequestAutoGroups(c, userGroup) {
 						if !model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							continue
 						}
@@ -716,6 +723,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 						}
 						selectGroup = g
 						common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+						common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, i)
 						channel = preferred
 						affinityUsable = true
 						MarkChannelAffinityUsed(c, g, preferred.Id)
@@ -776,9 +784,10 @@ func MatchPinnedChannelGroupModel(c *gin.Context, usingGroup, modelName string, 
 	}
 	if usingGroup == "auto" {
 		userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-		for _, g := range GetRequestAutoGroups(c, userGroup) {
+		for i, g := range GetRequestAutoGroups(c, userGroup) {
 			if model.IsChannelEnabledForGroupModel(g, modelName, channelID) {
 				common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+				common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, i)
 				return g, true
 			}
 		}

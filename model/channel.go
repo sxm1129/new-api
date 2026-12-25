@@ -44,12 +44,12 @@ type Channel struct {
 	CreatedTime        int64   `json:"created_time" gorm:"bigint"`
 	TestTime           int64   `json:"test_time" gorm:"bigint"`
 	ResponseTime       int     `json:"response_time"` // in milliseconds
-	BaseURL            *string `json:"base_url" gorm:"column:base_url;default:''"`
+	BaseURL            *string `json:"base_url" gorm:"column:base_url;type:text"`
 	Other              string  `json:"other"`
 	Balance            float64 `json:"balance"` // in USD
 	BalanceUpdatedTime int64   `json:"balance_updated_time" gorm:"bigint"`
 	Models             string  `json:"models"`
-	Group              string  `json:"group" gorm:"type:varchar(64);default:'default'"`
+	Group              string  `json:"group" gorm:"type:text"`
 	UsedQuota          int64   `json:"used_quota" gorm:"bigint;default:0"`
 	ModelMapping       *string `json:"model_mapping" gorm:"type:text"`
 	//MaxInputTokens     *int    `json:"max_input_tokens" gorm:"default:0"`
@@ -361,22 +361,39 @@ func (channel *Channel) nextEnabledKey() (string, int, *types.NewAPIError) {
 	return keys[index], index, nil
 }
 
-func (channel *Channel) GetModels() []string {
-	if channel.Models == "" {
+func splitCSVTrimmed(value string) []string {
+	if value == "" {
 		return []string{}
 	}
-	return strings.Split(strings.Trim(channel.Models, ","), ",")
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func (channel *Channel) GetModels() []string {
+	return splitCSVTrimmed(channel.Models)
 }
 
 func (channel *Channel) GetGroups() []string {
+	return splitCSVTrimmed(channel.Group)
+}
+
+func (channel *Channel) normalizeRoutingLists() {
+	channel.Models = strings.Join(channel.GetModels(), ",")
+	channel.Group = strings.Join(channel.GetGroups(), ",")
+}
+
+func (channel *Channel) defaultEmptyGroup() {
 	if channel.Group == "" {
-		return []string{}
+		channel.Group = "default"
 	}
-	groups := strings.Split(strings.Trim(channel.Group, ","), ",")
-	for i, group := range groups {
-		groups[i] = strings.TrimSpace(group)
-	}
-	return groups
 }
 
 func (channel *Channel) GetOtherInfo() map[string]any {
@@ -592,6 +609,8 @@ func BatchInsertChannels(channels []Channel) error {
 		if err := ValidateChannelRouting(channels[i].Priority, channels[i].Weight, nil); err != nil {
 			return err
 		}
+		channels[i].normalizeRoutingLists()
+		channels[i].defaultEmptyGroup()
 	}
 	tx := DB.Begin()
 	if tx.Error != nil {
@@ -679,14 +698,567 @@ func (channel *Channel) GetWeight() int {
 }
 
 func (channel *Channel) GetBaseURL() string {
-	if channel.BaseURL == nil {
-		return ""
+	url := ""
+	if channel.BaseURL != nil {
+		url = *channel.BaseURL
 	}
-	url := *channel.BaseURL
 	if url == "" {
 		url = constant.GetChannelBaseURL(channel.Type)
 	}
-	return url
+	return normalizeChannelRelayBaseURL(channel.Type, rewriteRetiredChannelBaseURL(channel.Type, url))
+}
+
+// normalizeChannelRelayBaseURL drops a provider path suffix that adaptors and
+// model discovery append again. Operators commonly paste the OpenAI-compatible
+// or vendor documentation URL, which already includes that suffix.
+func normalizeChannelRelayBaseURL(channelType int, raw string) string {
+	switch channelType {
+	case constant.ChannelTypeCustom, constant.ChannelTypeXunfei, constant.ChannelTypeAws:
+		return raw
+	}
+
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return trimmed
+	}
+	if _, special := constant.ChannelSpecialBases[trimmed]; special {
+		return trimmed
+	}
+	if planKey := specialPlanKeyForBaseURL(trimmed); planKey != "" {
+		return planKey
+	}
+
+	switch channelType {
+	case constant.ChannelTypeAli:
+		if index := strings.Index(trimmed, "/api/v1/services/aigc/"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/services/rerank/text-rerank/text-rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/apps/anthropic/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/apps/anthropic/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/apps/anthropic")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode")
+		return strings.TrimSuffix(trimmed, "/api/v1")
+	case constant.ChannelTypeZhipu:
+		if index := strings.Index(trimmed, "/api/paas/v3"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeZhipu_v4:
+		trimmed = strings.TrimSuffix(trimmed, "/api/paas/v4/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/api/paas/v4/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/api/paas/v4/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/api/paas/v4/models")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/api/anthropic/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/api/anthropic/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/api/anthropic")
+		return strings.TrimSuffix(trimmed, "/api/paas/v4")
+	case constant.ChannelTypeMiniMax:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/text/chatcompletion_v2")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/image_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/t2a_v2")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/query/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/query/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		if index := strings.Index(trimmed, "/v1/query/video_generation/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v2/query/video_generation/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/tasks/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/files/retrieve"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic")
+		trimmed = strings.TrimSuffix(trimmed, "/v2")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeDeepSeek:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/tools/search")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/tools/fetch")
+		trimmed = strings.TrimSuffix(trimmed, "/beta/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic")
+		trimmed = strings.TrimSuffix(trimmed, "/beta")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeMoonshot:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/anthropic")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeOllama:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses/compact")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/api/chat")
+		trimmed = strings.TrimSuffix(trimmed, "/api/embed")
+		trimmed = strings.TrimSuffix(trimmed, "/api/generate")
+		trimmed = strings.TrimSuffix(trimmed, "/api/tags")
+		trimmed = strings.TrimSuffix(trimmed, "/api/pull")
+		trimmed = strings.TrimSuffix(trimmed, "/api/delete")
+		trimmed = strings.TrimSuffix(trimmed, "/api/version")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/messages")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeDify:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat-messages")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/completion-messages")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/workflows/run")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/files/upload")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeCodex:
+		trimmed = strings.TrimSuffix(trimmed, "/backend-api/codex/responses/compact")
+		trimmed = strings.TrimSuffix(trimmed, "/backend-api/codex/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/backend-api/codex/alpha/search")
+		trimmed = strings.TrimSuffix(trimmed, "/backend-api/codex/models")
+		return strings.TrimSuffix(trimmed, "/backend-api/codex")
+	case constant.ChannelTypeReplicate:
+		if index := strings.Index(trimmed, "/v1/models/"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1/predictions")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeFastGPT:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v2")
+		if strings.HasSuffix(trimmed, "/api/v1") {
+			trimmed = strings.TrimSuffix(trimmed, "/v1")
+		}
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeBaidu:
+		if index := strings.Index(trimmed, "/rpc/2.0"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeVolcEngine, constant.ChannelTypeDoubaoVideo:
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/bots/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/speech")
+		if index := strings.Index(trimmed, "/api/v3/contents/generations/tasks"); index > 0 {
+			return trimmed[:index]
+		}
+		return strings.TrimSuffix(trimmed, "/api/v3")
+	case constant.ChannelTypeBaiduV2:
+		trimmed = strings.TrimSuffix(trimmed, "/v2/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/images/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/models")
+		return strings.TrimSuffix(trimmed, "/v2")
+	case constant.ChannelTypeGemini:
+		if index := strings.Index(trimmed, "/v1beta/models"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/models"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta/openai/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta/openai/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta/openai")
+		trimmed = strings.TrimSuffix(trimmed, "/openai")
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeCoze:
+		trimmed = strings.TrimSuffix(trimmed, "/v3/chat")
+		return strings.TrimSuffix(trimmed, "/v3")
+	case constant.ChannelTypeOpenRouter:
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/v1")
+		if trimmed == "https://openrouter.ai" || trimmed == "http://openrouter.ai" {
+			return trimmed + "/api"
+		}
+		return trimmed
+	case constant.ChannelCloudflare:
+		if index := strings.Index(trimmed, "/client/v4"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeCohere:
+		trimmed = strings.TrimSuffix(trimmed, "/v2/chat")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v2")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeAzure:
+		if index := strings.Index(trimmed, "/openai/"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeVertexAi:
+		if index := strings.Index(trimmed, "/v1/projects/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/projects/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/publishers/"); index > 0 {
+			return trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/publishers/"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1beta1")
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeKling:
+		if index := strings.Index(trimmed, "/v1/videos/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/text-to-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/image-to-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/omni-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/kling/"); index > 0 {
+			return trimmed[:index]
+		}
+		return strings.TrimSuffix(trimmed, "/kling")
+	case constant.ChannelTypeVidu:
+		if index := strings.Index(trimmed, "/ent/v2"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeJimeng:
+		if index := strings.Index(trimmed, "?"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/jimeng/"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/api/common/v3/submit_task_v2")
+		trimmed = strings.TrimSuffix(trimmed, "/api/common/v3/get_result_v2")
+		trimmed = strings.TrimSuffix(trimmed, "/jimeng")
+		return strings.TrimRight(trimmed, "/")
+	case constant.ChannelTypeSunoAPI:
+		if index := strings.Index(trimmed, "/suno/"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeMidjourney, constant.ChannelTypeMidjourneyPlus:
+		if index := strings.Index(trimmed, "/mj/"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeMokaAI:
+		trimmed = strings.TrimSuffix(trimmed, "/chat/")
+		trimmed = strings.TrimSuffix(trimmed, "/chat")
+		return strings.TrimSuffix(trimmed, "/embeddings")
+	case constant.ChannelTypePaLM:
+		if index := strings.Index(trimmed, "/v1beta2/models/"); index > 0 {
+			return trimmed[:index]
+		}
+		return trimmed
+	case constant.ChannelTypeAdvancedCustom, constant.ChannelTypeTaskPlugin:
+		if index := strings.Index(trimmed, "?"); index > 0 {
+			trimmed = strings.TrimRight(trimmed[:index], "/")
+		}
+		if index := strings.Index(trimmed, "/v1/projects/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/projects/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/publishers/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/publishers/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/api/v1/services/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/api/v3/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/compatible-mode/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/open/v1/"); index > 0 {
+			return trimmed[:index+len("/open/v1")]
+		}
+		if index := strings.Index(trimmed, "/v1/videos/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/ent/v2"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/suno/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/mj/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta/models"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/tasks/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/extract/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/3d/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/query/video_generation"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v2/query/video_generation"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/files/retrieve"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/query/image-generation"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/images/generations/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/text-to-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/image-to-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/omni-video/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses/compact")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/image-generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/speech")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/transcriptions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/translations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/alpha/search")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/jobs/json")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/jobs")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/v2/query/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3")
+		if strings.HasSuffix(trimmed, "/open/v1") {
+			return trimmed
+		}
+		return strings.TrimSuffix(trimmed, "/v1")
+	case constant.ChannelTypeNewAPI:
+		if index := strings.Index(trimmed, "?"); index > 0 {
+			trimmed = strings.TrimRight(trimmed[:index], "/")
+		}
+		if index := strings.Index(trimmed, "/v1/projects/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/projects/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/publishers/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta1/publishers/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1beta/models"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/query/video_generation"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v2/query/video_generation"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/v1/files/retrieve"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses/compact")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/speech")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/transcriptions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/translations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/alpha/search")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/extensions")
+		if index := strings.Index(trimmed, "/v1/videos/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/ent/v2"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/api/v3/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/api/v1/services/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/jimeng/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/vertex-ai/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/google/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/hailuo/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/doubao/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/kling/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/vidu/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/xai/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		if index := strings.Index(trimmed, "/ali/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v3")
+		trimmed = strings.TrimSuffix(trimmed, "/v1")
+		trimmed = strings.TrimSuffix(trimmed, "/vertex-ai")
+		trimmed = strings.TrimSuffix(trimmed, "/hailuo")
+		trimmed = strings.TrimSuffix(trimmed, "/jimeng")
+		trimmed = strings.TrimSuffix(trimmed, "/doubao")
+		trimmed = strings.TrimSuffix(trimmed, "/kling")
+		trimmed = strings.TrimSuffix(trimmed, "/vidu")
+		trimmed = strings.TrimSuffix(trimmed, "/google")
+		trimmed = strings.TrimSuffix(trimmed, "/xai")
+		return strings.TrimSuffix(trimmed, "/ali")
+	default:
+		trimmed = strings.TrimSuffix(trimmed, "/v1/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/chat/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/completions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/embeddings")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses/compact")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/responses")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/images/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/speech")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/transcriptions")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/audio/translations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/models")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/messages")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/rerank")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/generations")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/edits")
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos/extensions")
+		if index := strings.Index(trimmed, "/v1/videos/"); index > 0 {
+			return trimmed[:index]
+		}
+		trimmed = strings.TrimSuffix(trimmed, "/v1/videos")
+		return strings.TrimSuffix(trimmed, "/v1")
+	}
+}
+
+func specialPlanKeyForBaseURL(trimmed string) string {
+	for key, plan := range constant.ChannelSpecialBases {
+		if trimmed == strings.TrimRight(plan.OpenAIBaseURL, "/") {
+			return key
+		}
+		claudeBase := strings.TrimRight(plan.ClaudeBaseURL, "/")
+		if claudeBase == "" || trimmed != claudeBase {
+			continue
+		}
+		// Regular Zhipu Anthropic docs use the same Claude URL as GLM Coding Plan.
+		// Matching that URL would send pay-as-you-go chat traffic to the coding path.
+		if key == "glm-coding-plan" || key == "glm-coding-plan-international" {
+			continue
+		}
+		return key
+	}
+	switch trimmed {
+	case "https://coding.dashscope.aliyuncs.com", "http://coding.dashscope.aliyuncs.com",
+		"https://coding.dashscope.aliyuncs.com/apps/anthropic/v1", "http://coding.dashscope.aliyuncs.com/apps/anthropic/v1",
+		"https://coding.dashscope.aliyuncs.com/apps/anthropic/v1/messages", "http://coding.dashscope.aliyuncs.com/apps/anthropic/v1/messages":
+		return "ali-coding-plan"
+	case "https://coding-intl.dashscope.aliyuncs.com", "http://coding-intl.dashscope.aliyuncs.com",
+		"https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1", "http://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1",
+		"https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1/messages", "http://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1/messages":
+		return "ali-coding-plan-international"
+	}
+	for _, suffix := range []string{"/chat/completions", "/embeddings", "/completions", "/responses", "/messages"} {
+		if next, ok := strings.CutSuffix(trimmed, suffix); ok {
+			if key := specialPlanKeyForBaseURL(strings.TrimRight(next, "/")); key != "" {
+				return key
+			}
+		}
+	}
+	return ""
+}
+
+func rewriteRetiredChannelBaseURL(channelType int, url string) string {
+	if channelType != constant.ChannelTypeFastGPT {
+		return url
+	}
+	switch strings.TrimRight(url, "/") {
+	case "https://fastgpt.run/api/openapi", "http://fastgpt.run/api/openapi":
+		return constant.GetChannelBaseURL(constant.ChannelTypeFastGPT)
+	default:
+		return url
+	}
 }
 
 func (channel *Channel) GetModelMapping() string {
@@ -707,11 +1279,18 @@ func (channel *Channel) Insert() error {
 	if err := ValidateChannelRouting(channel.Priority, channel.Weight, nil); err != nil {
 		return err
 	}
-	if err := DB.Create(channel).Error; err != nil {
+	channel.normalizeRoutingLists()
+	channel.defaultEmptyGroup()
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(channel).Error; err != nil {
+			return err
+		}
+		return channel.AddAbilities(tx)
+	}); err != nil {
 		return err
 	}
-	defer BumpSyncTopic(SyncTopicChannels)
-	return channel.AddAbilities(nil)
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 // ReplaceKeys carries the status of retained credentials across append,
@@ -778,6 +1357,13 @@ func (channel *Channel) updateRouting(tx *gorm.DB, stored *Channel) error {
 	if err := ValidateChannelRouting(channel.Priority, channel.Weight, stored); err != nil {
 		return err
 	}
+	if strings.TrimSpace(channel.Group) == "" {
+		channel.Group = stored.Group
+	}
+	if strings.TrimSpace(channel.Models) == "" {
+		channel.Models = stored.Models
+	}
+	channel.normalizeRoutingLists()
 	// Leave unchanged values out of the write without mutating the request.
 	omit := []string{"key", "channel_info", "status", "other_info"}
 	if equalPriority(channel.Priority, stored.Priority) {
@@ -1408,10 +1994,16 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		routeChanges["priority"] = *priority
 	}
 	if models != nil && strings.TrimSpace(*models) != "" {
-		update.Models = *models
+		normalized := Channel{Models: *models}
+		normalized.normalizeRoutingLists()
+		update.Models = normalized.Models
 	}
 	if group != nil {
-		update.Group = *group
+		normalized := Channel{Group: *group}
+		normalized.normalizeRoutingLists()
+		if normalized.Group != "" {
+			update.Group = normalized.Group
+		}
 	}
 	rebuild := update.Models != "" || update.Group != ""
 	if !rebuild && len(routeChanges) == 0 && modelMapping == nil && paramOverride == nil && headerOverride == nil {

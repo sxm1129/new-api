@@ -137,8 +137,12 @@ func (s *channelCacheSnapshot) load() error {
 	// for the model list. Missing individual model rows do not remove routes.
 	s.routes = make(map[string]map[string][]int)
 	for _, ability := range abilities {
-		if s.routes[ability.Group] == nil {
-			s.routes[ability.Group] = make(map[string][]int)
+		group := strings.TrimSpace(ability.Group)
+		if group == "" {
+			continue
+		}
+		if s.routes[group] == nil {
+			s.routes[group] = make(map[string][]int)
 		}
 	}
 
@@ -164,7 +168,7 @@ func (s *channelCacheSnapshot) load() error {
 			continue
 		}
 		models := channel.GetModels()
-		for group := range strings.SplitSeq(channel.Group, ",") {
+		for _, group := range channel.GetGroups() {
 			routes := s.routes[group]
 			if routes == nil && len(models) > 0 {
 				return fmt.Errorf("missing ability group %q for channel #%d", group, channel.Id)
@@ -301,13 +305,20 @@ func cachedChannelCandidates(group, modelName string, filters []dto.ChannelFilte
 		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], modelName, filters)
 	}
 
-	// Fallback: case-insensitive match when a channel stores uppercase model variants.
+	// Fallback: case-insensitive match, including a normalized thinking/base name.
 	if len(channels) == 0 {
+		foldedModel := jsplugin.ASCIIFold(modelName)
+		foldedNormalized := ""
+		if normalizedModel := ratio_setting.RoutingMatchModelName(modelName); normalizedModel != "" && normalizedModel != modelName {
+			foldedNormalized = jsplugin.ASCIIFold(normalizedModel)
+		}
 		for cachedModel, ids := range group2model2channels[group] {
-			if strings.EqualFold(cachedModel, modelName) {
-				matched, _ := filterCandidateIDs(ids, modelName, filters)
-				channels = append(channels, matched...)
+			foldedCached := jsplugin.ASCIIFold(cachedModel)
+			if foldedCached != foldedModel && (foldedNormalized == "" || foldedCached != foldedNormalized) {
+				continue
 			}
+			matched, _ := filterCandidateIDs(ids, modelName, filters)
+			channels = append(channels, matched...)
 		}
 	}
 

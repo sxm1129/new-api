@@ -104,9 +104,11 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 	// 获取对应的AWS模型ID
 	awsModelId := getAwsModelID(info.UpstreamModelName)
 
-	awsRegionPrefix := getAwsRegionPrefix(awsCli.Options().Region)
-	canCrossRegion := awsModelCanCrossRegion(awsModelId, awsRegionPrefix)
-	if canCrossRegion {
+	awsRegion := awsCli.Options().Region
+	awsRegionPrefix := getAwsRegionPrefix(awsRegion)
+	if awsModernCrossRegionModels[awsModelId] {
+		awsModelId = awsModernCrossRegionModelID(awsModelId, awsRegion)
+	} else if awsModelCanCrossRegion(awsModelId, awsRegionPrefix) {
 		awsModelId = awsModelCrossRegion(awsModelId, awsRegionPrefix)
 	}
 
@@ -226,8 +228,41 @@ func awsModelCrossRegion(awsModelId, awsRegionPrefix string) string {
 	return modelPrefix + "." + awsModelId
 }
 
+func awsGeoPrefix(region string) string {
+	switch {
+	case strings.HasPrefix(region, "us-gov"):
+		return "us"
+	case strings.HasPrefix(region, "us-"), strings.HasPrefix(region, "ca-"):
+		return "us"
+	case strings.HasPrefix(region, "eu-"):
+		return "eu"
+	case region == "ap-northeast-1" || region == "ap-northeast-3":
+		return "jp"
+	case region == "ap-southeast-2" || region == "ap-southeast-4":
+		return "au"
+	case region == "ap-south-1" || region == "ap-south-2":
+		return "in"
+	default:
+		return ""
+	}
+}
+
+func awsModernCrossRegionModelID(awsModelId, region string) string {
+	prefix := awsGeoPrefix(region)
+	if supported := awsModernGeoSupport[awsModelId]; prefix != "" && supported[prefix] {
+		return prefix + "." + awsModelId
+	}
+	if strings.HasPrefix(region, "us-gov") {
+		return "us." + awsModelId
+	}
+	return "global." + awsModelId
+}
+
 func getAwsModelID(requestModel string) string {
 	if awsModelIDName, ok := awsModelIDMap[requestModel]; ok {
+		return awsModelIDName
+	}
+	if awsModelIDName, ok := awsModelIDMap[strings.ToLower(requestModel)]; ok {
 		return awsModelIDName
 	}
 	return requestModel

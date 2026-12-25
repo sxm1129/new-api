@@ -956,6 +956,13 @@ func TestMantleSignatureMatchesWireHeaders(t *testing.T) {
 	}
 }
 
+func TestAwsModelIDAndNovaDetectionIgnoreASCIICase(t *testing.T) {
+	assert.Equal(t, "anthropic.claude-sonnet-4-6", getAwsModelID("Claude-Sonnet-4-6"))
+	assert.Equal(t, "amazon.nova-pro-v1:0", getAwsModelID("Nova-Pro-v1:0"))
+	assert.True(t, isNovaModel("Nova-Pro-v1:0"))
+	assert.False(t, isNovaModel("Claude-Sonnet-4-6"))
+}
+
 func TestAWSLegacyHaikuMappingPreservesVersionAndRegion(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -1307,6 +1314,11 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 		assert.Contains(t, recorder.Body.String(), `"error":`)
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
+
+	assert.Equal(t, "us.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "us-east-1"))
+	assert.Equal(t, "global.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "eu-west-1"))
+	assert.Equal(t, "jp.amazon.nova-2-lite-v1:0", awsModernCrossRegionModelID("amazon.nova-2-lite-v1:0", "ap-northeast-1"))
+	assert.Equal(t, "global.anthropic.claude-fable-5-1", awsModernCrossRegionModelID("anthropic.claude-fable-5-1", "eu-west-1"))
 
 	t.Run("error chunk alone does not set FirstResponseTime", func(t *testing.T) {
 		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {

@@ -94,13 +94,29 @@ describe('New API channel', () => {
     ).toBe(true)
   })
 
-  test('keeps Sub2API Base URL validation unchanged', () => {
-    const result = channelFormSchema.safeParse({
+  test('requires a Sub2API Base URL', () => {
+    const blank = channelFormSchema.safeParse({
       ...newAPIForm(''),
       type: 59,
     })
 
-    expect(result.success).toBe(true)
+    expect(blank.success).toBe(false)
+    if (!blank.success) {
+      expect(
+        blank.error.issues.some(
+          (issue) =>
+            issue.path[0] === 'base_url' &&
+            issue.message === 'Base URL is required for this channel type'
+        )
+      ).toBe(true)
+    }
+
+    expect(
+      channelFormSchema.safeParse({
+        ...newAPIForm('https://sub2api.example'),
+        type: 59,
+      }).success
+    ).toBe(true)
   })
 })
 

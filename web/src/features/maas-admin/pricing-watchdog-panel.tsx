@@ -38,6 +38,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   StaticDataTable,
   type StaticDataTableColumn,
@@ -515,6 +516,10 @@ export function MaaSAdminPricingWatchdogPanel(
   >(null)
   const [inspectItemsPage, setInspectItemsPage] = React.useState(1)
   const [vendorApprovalNote, setVendorApprovalNote] = React.useState('')
+  const [pendingVendorDecision, setPendingVendorDecision] = React.useState<{
+    item: AdminVendorReconciliationItem
+    decision: VendorApprovalDecision
+  } | null>(null)
 
   // Migrate Legacy Balance dialog state
   const [migrateBalanceDialogOpen, setMigrateBalanceDialogOpen] =
@@ -1153,6 +1158,7 @@ export function MaaSAdminPricingWatchdogPanel(
     },
     onSuccess: (updated) => {
       if (!updated) return
+      setPendingVendorDecision(null)
       setVendorApprovalNote('')
       toast.success(
         t('Vendor item {{id}} updated ({{status}})', {
@@ -1166,6 +1172,7 @@ export function MaaSAdminPricingWatchdogPanel(
     },
     onError: (error) => {
       if (isVersionConflictError(error)) {
+        setPendingVendorDecision(null)
         void queryClient.invalidateQueries({
           queryKey: ['maas', 'admin', 'vendor-reconciliation'],
         })
@@ -1606,20 +1613,16 @@ export function MaaSAdminPricingWatchdogPanel(
             !canWrite ||
             row.approval_status !== 'pending' ||
             approveVendorItemMutation.isPending
-          const trimmedNote = vendorApprovalNote.trim()
           return (
             <div className='flex items-center gap-1.5'>
               <Button
                 type='button'
                 size='sm'
                 disabled={disabled}
-                onClick={() =>
-                  approveVendorItemMutation.mutate({
-                    item: row,
-                    decision: 'approve',
-                    ...(trimmedNote ? { evidence_note: trimmedNote } : {}),
-                  })
-                }
+                onClick={() => {
+                  setVendorApprovalNote('')
+                  setPendingVendorDecision({ item: row, decision: 'approve' })
+                }}
               >
                 {t('Approve')}
               </Button>
@@ -1628,13 +1631,10 @@ export function MaaSAdminPricingWatchdogPanel(
                 size='sm'
                 variant='outline'
                 disabled={disabled}
-                onClick={() =>
-                  approveVendorItemMutation.mutate({
-                    item: row,
-                    decision: 'reject',
-                    ...(trimmedNote ? { evidence_note: trimmedNote } : {}),
-                  })
-                }
+                onClick={() => {
+                  setVendorApprovalNote('')
+                  setPendingVendorDecision({ item: row, decision: 'reject' })
+                }}
               >
                 {t('Reject')}
               </Button>
@@ -1643,7 +1643,7 @@ export function MaaSAdminPricingWatchdogPanel(
         },
       },
     ],
-    [approveVendorItemMutation, canWrite, locale, t, vendorApprovalNote]
+    [approveVendorItemMutation.isPending, canWrite, locale, t]
   )
 
   const marginItemColumns = React.useMemo<
@@ -2130,19 +2130,6 @@ export function MaaSAdminPricingWatchdogPanel(
               {formatNumber(detail.batch.total_variance_quota, locale)}
             </div>
           </div>
-        </div>
-
-        <div className='flex flex-col gap-1.5'>
-          <Label htmlFor='maas-admin-vendor-approval-note'>
-            {t('Evidence Note (Optional)')}
-          </Label>
-          <Input
-            id='maas-admin-vendor-approval-note'
-            value={vendorApprovalNote}
-            disabled={!canWrite}
-            onChange={(event) => setVendorApprovalNote(event.target.value)}
-            placeholder={t('Optional justification for approve or reject...')}
-          />
         </div>
 
         <StaticDataTable
@@ -4358,6 +4345,53 @@ export function MaaSAdminPricingWatchdogPanel(
           {renderVendorBatchDetailContent()}
         </Dialog>
       )}
+
+      <ConfirmDialog
+        open={pendingVendorDecision !== null}
+        onOpenChange={(open) => {
+          if (!open && !approveVendorItemMutation.isPending) {
+            setPendingVendorDecision(null)
+            setVendorApprovalNote('')
+          }
+        }}
+        destructive={pendingVendorDecision?.decision === 'reject'}
+        isLoading={approveVendorItemMutation.isPending}
+        title={
+          pendingVendorDecision?.decision === 'reject'
+            ? t('Reject')
+            : t('Approve')
+        }
+        desc={
+          pendingVendorDecision ? pendingVendorDecision.item.public_id : ''
+        }
+        confirmText={
+          pendingVendorDecision?.decision === 'reject'
+            ? t('Reject')
+            : t('Approve')
+        }
+        handleConfirm={() => {
+          if (!pendingVendorDecision) return
+          const trimmedNote = vendorApprovalNote.trim()
+          approveVendorItemMutation.mutate({
+            item: pendingVendorDecision.item,
+            decision: pendingVendorDecision.decision,
+            ...(trimmedNote ? { evidence_note: trimmedNote } : {}),
+          })
+        }}
+      >
+        <div className='flex flex-col gap-1.5'>
+          <Label htmlFor='maas-admin-vendor-approval-note'>
+            {t('Evidence Note (Optional)')}
+          </Label>
+          <Input
+            id='maas-admin-vendor-approval-note'
+            value={vendorApprovalNote}
+            disabled={approveVendorItemMutation.isPending}
+            onChange={(event) => setVendorApprovalNote(event.target.value)}
+            placeholder={t('Optional justification for approve or reject...')}
+          />
+        </div>
+      </ConfirmDialog>
 
       {/* Migrate Legacy Balance Dialog */}
       {showOperations &&

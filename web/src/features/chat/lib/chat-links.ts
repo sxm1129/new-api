@@ -49,7 +49,12 @@ const HTTP_REGEX = /^https?:\/\//i
 
 function toBase64(value: string) {
   if (typeof window !== 'undefined' && typeof window.btoa === 'function') {
-    return window.btoa(value)
+    const bytes = new TextEncoder().encode(value)
+    let binary = ''
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i])
+    }
+    return window.btoa(binary)
   }
 
   type BufferConstructorLike = {
@@ -150,12 +155,35 @@ function normalizeApiKey(apiKey: string): string {
   return trimmed.startsWith('sk-') ? trimmed : `sk-${trimmed}`
 }
 
+const UNSAFE_SCHEME_REGEX = /^(?:javascript|data|vbscript|file):/i
+
+function isUnsafeChatUrl(url: string): boolean {
+  // Match WHATWG URL parsing: strip leading C0/space controls and embedded tab/CR/LF.
+  let start = 0
+  while (start < url.length && url.charCodeAt(start) <= 0x20) {
+    start += 1
+  }
+  const normalized = url
+    .slice(start)
+    .replaceAll('\t', '')
+    .replaceAll('\n', '')
+    .replaceAll('\r', '')
+  return UNSAFE_SCHEME_REGEX.test(normalized)
+}
+
+function finalizeChatUrl(url: string): string {
+  const trimmed = url.trim()
+  if (!trimmed || isUnsafeChatUrl(trimmed)) return ''
+  return trimmed
+}
+
 export function resolveChatUrl({
   template,
   apiKey,
   serverAddress,
 }: ResolveChatUrlParams): string {
   let url = template
+  if (isUnsafeChatUrl(url)) return ''
   const safeServerAddress = serverAddress || ''
 
   const safeApiKey = normalizeApiKey(apiKey || '')
@@ -167,7 +195,7 @@ export function resolveChatUrl({
       apiKey: safeApiKey,
     }
     const encoded = encodeURIComponent(toBase64(JSON.stringify(payload)))
-    return replaceToken(url, '{cherryConfig}', encoded)
+    return finalizeChatUrl(replaceToken(url, '{cherryConfig}', encoded))
   }
 
   if (url.includes('{aionuiConfig}')) {
@@ -177,7 +205,7 @@ export function resolveChatUrl({
       apiKey: safeApiKey,
     }
     const encoded = encodeURIComponent(toBase64(JSON.stringify(payload)))
-    return replaceToken(url, '{aionuiConfig}', encoded)
+    return finalizeChatUrl(replaceToken(url, '{aionuiConfig}', encoded))
   }
 
   if (url.includes('{deepchatConfig}')) {
@@ -187,7 +215,7 @@ export function resolveChatUrl({
       apiKey: safeApiKey,
     }
     const encoded = encodeURIComponent(toBase64(JSON.stringify(payload)))
-    return replaceToken(url, '{deepchatConfig}', encoded)
+    return finalizeChatUrl(replaceToken(url, '{deepchatConfig}', encoded))
   }
 
   if (url.includes('{aqbotConfig}')) {
@@ -197,7 +225,7 @@ export function resolveChatUrl({
       `apikey=${encodeURIComponent(safeApiKey)}`,
       'type=openai',
     ].join('&')
-    return replaceToken(url, '{aqbotConfig}', query)
+    return finalizeChatUrl(replaceToken(url, '{aqbotConfig}', query))
   }
 
   if (safeServerAddress) {
@@ -209,7 +237,7 @@ export function resolveChatUrl({
     url = replaceToken(url, '{key}', safeApiKey)
   }
 
-  return url
+  return finalizeChatUrl(url)
 }
 
 export function getFirstActiveKey(

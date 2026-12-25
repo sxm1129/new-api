@@ -48,6 +48,14 @@ var claudeModelMap = map[string]string{
 	"claude-opus-4-8":            "claude-opus-4-8",
 }
 
+func lookupClaudeModelMap(name string) (string, bool) {
+	if mapped, ok := claudeModelMap[name]; ok {
+		return mapped, true
+	}
+	mapped, ok := claudeModelMap[strings.ToLower(name)]
+	return mapped, ok
+}
+
 const anthropicVersion = "vertex-2023-10-16"
 
 type Adaptor struct {
@@ -99,7 +107,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	if _, err := claudeAdaptor.ConvertClaudeRequest(c, info, request); err != nil {
 		return nil, err
 	}
-	if v, ok := claudeModelMap[info.UpstreamModelName]; ok {
+	if v, ok := lookupClaudeModelMap(info.UpstreamModelName); ok {
 		c.Set("request_model", v)
 	} else {
 		c.Set("request_model", request.Model)
@@ -126,11 +134,12 @@ func (a *Adaptor) OutboundImageCount(body []byte) (*uint, error) {
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
-	if strings.HasPrefix(info.UpstreamModelName, "claude") {
+	upstreamModel := strings.ToLower(info.UpstreamModelName)
+	if strings.HasPrefix(upstreamModel, "claude") {
 		a.RequestMode = RequestModeClaude
-	} else if strings.Contains(info.UpstreamModelName, "llama") ||
+	} else if strings.Contains(upstreamModel, "llama") ||
 		// open source models
-		strings.Contains(info.UpstreamModelName, "-maas") {
+		strings.Contains(upstreamModel, "-maas") {
 		a.RequestMode = RequestModeOpenSource
 	} else {
 		a.RequestMode = RequestModeGemini
@@ -195,7 +204,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			suffix = "generateContent"
 		}
 
-		if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 			suffix = "predict"
 		}
 		return a.getRequestUrl(info, info.UpstreamModelName, suffix)
@@ -206,7 +215,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			suffix = "rawPredict"
 		}
 		model := info.UpstreamModelName
-		if v, ok := claudeModelMap[info.UpstreamModelName]; ok {
+		if v, ok := lookupClaudeModelMap(info.UpstreamModelName); ok {
 			model = v
 		}
 		return a.getRequestUrl(info, model, suffix)
@@ -228,7 +237,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	if a.AccountCredentials.ProjectID != "" {
 		req.Set("x-goog-user-project", a.AccountCredentials.ProjectID)
 	}
-	if strings.Contains(info.UpstreamModelName, "claude") {
+	if strings.Contains(strings.ToLower(info.UpstreamModelName), "claude") {
 		claude.CommonClaudeHeadersOperation(c, req, info)
 	}
 	return nil
@@ -238,7 +247,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	if a.RequestMode == RequestModeGemini && strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	if a.RequestMode == RequestModeGemini && strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 		prompt := ""
 		for _, m := range request.Messages {
 			if m.Role == "user" {
@@ -413,7 +422,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 			if info.RelayMode == constant.RelayModeGemini {
 				return gemini.GeminiTextGenerationHandler(c, info, resp)
 			} else {
-				if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+				if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 					return gemini.GeminiImageHandler(c, info, resp)
 				}
 				return gemini.GeminiChatHandler(c, info, resp)
@@ -426,18 +435,25 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 }
 
 func (a *Adaptor) GetModelList() []string {
-	var modelList []string
-	for i, s := range ModelList {
-		modelList = append(modelList, s)
-		ModelList[i] = s
+	modelList := append([]string(nil), ModelList...)
+	for _, name := range claude.ModelList {
+		// Vertex publisher IDs do not accept gateway reasoning aliases.
+		if strings.HasSuffix(name, "-max") || strings.HasSuffix(name, "-xhigh") ||
+			strings.HasSuffix(name, "-high") || strings.HasSuffix(name, "-medium") ||
+			strings.HasSuffix(name, "-low") || strings.HasSuffix(name, "-thinking") {
+			continue
+		}
+		modelList = append(modelList, name)
 	}
-	for i, s := range claude.ModelList {
-		modelList = append(modelList, s)
-		claude.ModelList[i] = s
-	}
-	for i, s := range gemini.ModelList {
-		modelList = append(modelList, s)
-		gemini.ModelList[i] = s
+	for _, name := range gemini.ModelList {
+		// Vertex retired gemini-2.5-flash-lite on 2026-10-20; Gemini API still serves it.
+		if name == "gemini-2.5-flash-lite" {
+			continue
+		}
+		if strings.HasPrefix(name, "gemini-embedding") {
+			continue
+		}
+		modelList = append(modelList, name)
 	}
 	return modelList
 }

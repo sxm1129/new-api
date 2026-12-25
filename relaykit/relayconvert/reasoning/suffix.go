@@ -142,6 +142,7 @@ func ParseOpenAIReasoningEffortFromModelSuffix(modelName string, preserveEffortT
 // name is returned verbatim and no intent is produced.
 func ParseClaudeModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
 	prefix, bare := splitModelNamespace(modelName)
+	bare = strings.ToLower(bare)
 	if !strings.HasPrefix(bare, "claude-") {
 		return modelName, Intent{}, false, nil
 	}
@@ -179,6 +180,7 @@ func isKnownClaudeModel(modelName string) bool {
 // and honours allowSuffixAlias the same way.
 func ParseGeminiModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
 	prefix, bare := splitModelNamespace(modelName)
+	bare = strings.ToLower(bare)
 	if !strings.HasPrefix(bare, "gemini-") {
 		return modelName, Intent{}, false, nil
 	}
@@ -193,7 +195,7 @@ func ParseGeminiModelSuffix(modelName string, allowSuffixAlias bool) (string, In
 // origin identifies a provider family whose suffix vocabulary is defined by
 // relaykit. Unknown OpenAI-compatible model names are deliberately untouched.
 func ParseKnownProviderModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
-	bare := lastModelPathSegment(modelName)
+	bare := strings.ToLower(lastModelPathSegment(modelName))
 	if strings.HasPrefix(bare, "claude-") {
 		return ParseClaudeModelSuffix(modelName, allowSuffixAlias)
 	}

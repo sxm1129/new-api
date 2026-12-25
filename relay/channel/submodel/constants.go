@@ -1,7 +1,6 @@
 package submodel
 
 var ModelList = []string{
-	"NousResearch/Hermes-4-405B-FP8",
 	"Qwen/Qwen3-235B-A22B-Thinking-2507",
 	"Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8",
 	"Qwen/Qwen3-235B-A22B-Instruct-2507",

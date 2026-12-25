@@ -51,7 +51,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	// https://cloud.baidu.com/doc/WENXINWORKSHOP/s/clntwmv7t
 	suffix := "chat/"
-	if strings.HasPrefix(info.UpstreamModelName, "m3e") {
+	if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "m3e") {
 		suffix = "embeddings"
 	}
 	fullRequestURL := fmt.Sprintf("%s/%s", info.ChannelBaseUrl, suffix)

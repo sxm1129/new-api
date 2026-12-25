@@ -189,7 +189,7 @@ func TestChannelAffinityRetryPriorities(t *testing.T) {
 						{name: "strict session", mode: "strict", binding: 27, retries: 2, want: []int{27}},
 						{name: "auto group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, want: []int{27, 24}},
 						{name: "cross group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"default", "vip"}, crossGroup: true, want: []int{27, 24, 34, 37}},
-						{name: "skip empty group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"empty", "default"}, want: []int{27, 24, 27}, wantExclude: []int{27, 24, 30}},
+						{name: "skip empty group", mode: "prefer", binding: 27, retries: 1, autoGroups: []string{"empty", "default"}, want: []int{27, 24}, wantExclude: []int{27, 24}},
 						{name: "fail open all excluded", mode: "off", retries: 3, want: []int{24, 27, 30, 30}},
 					} {
 						t.Run(fmt.Sprintf("cache=%t/exclude=%t/%s", cached, excludeFailed, tc.name), func(t *testing.T) {

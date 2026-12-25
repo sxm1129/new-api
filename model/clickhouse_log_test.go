@@ -182,4 +182,10 @@ func TestFollowChannelModelMappingModifierSelfMap(t *testing.T) {
 	}, "a")
 	assert.True(t, cyclic)
 	assert.Empty(t, tail)
+
+	tail, cyclic = followChannelModelMapping(map[string]string{
+		"gpt-4o": "upstream-gpt-4o",
+	}, "GPT-4o")
+	assert.False(t, cyclic)
+	assert.Equal(t, "upstream-gpt-4o", tail)
 }

@@ -749,15 +749,23 @@ test('a plugin that only processes requests is not offered as a channel provider
 })
 
 test('creating a migrated provider uses its plugin binding instead of the legacy type', async () => {
-  pluginOptions = [soraPlugin]
+  pluginOptions = [
+    {
+      key: 'vidu',
+      name: 'Vidu',
+      icon: 'text',
+      baseUrl: 'https://video.example',
+      models: ['viduq3'],
+    },
+  ]
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
   const user = userEvent.setup()
   render(<ConfigurationHarness />)
-  const plugin = await screen.findByRole('option', { name: 'Sora Plugin sora' })
+  const plugin = await screen.findByRole('option', { name: 'Vidu Plugin vidu' })
   expect(
-    screen.queryByRole('option', { name: 'Sora Built-in #55' })
+    screen.queryByRole('option', { name: 'Vidu Built-in #52' })
   ).not.toBeInTheDocument()
   await user.click(plugin)
   fireEvent.change(screen.getByLabelText('API Key *'), {
@@ -775,7 +783,7 @@ test('creating a migrated provider uses its plugin binding instead of the legacy
   )
   const payload = post.mock.calls[0]?.[1] as { channel: { setting: string } }
   expect(JSON.parse(payload.channel.setting)).toMatchObject({
-    task_plugin_key: 'sora',
+    task_plugin_key: 'vidu',
   })
 })
 
@@ -785,6 +793,7 @@ test.each(['create', 'edit'])(
     pluginOptions = [
       {
         ...soraPlugin,
+        key: mode === 'create' ? 'video-ext' : 'sora',
         channelTypes: [1, 55],
         description: { en: 'Video generation' },
         models: [
@@ -1051,7 +1060,7 @@ test('loading a replacement plugin preserves an already selected legacy creation
     .mockResolvedValue({ data: { success: true } })
   const user = userEvent.setup()
   render(<ConfigurationHarness />)
-  await user.click(screen.getByRole('option', { name: 'Sora Built-in #55' }))
+  await user.click(screen.getByRole('option', { name: 'Vidu Built-in #52' }))
   fireEvent.change(screen.getByLabelText('Name *'), {
     target: { value: 'Legacy draft' },
   })
@@ -1068,13 +1077,26 @@ test('loading a replacement plugin preserves an already selected legacy creation
   await user.keyboard('{Escape}')
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await act(async () => {
-    reply.resolve({ data: { success: true, data: [soraPlugin] } })
+    reply.resolve({
+      data: {
+        success: true,
+        data: [
+          {
+            key: 'vidu',
+            name: 'Vidu',
+            icon: 'text',
+            baseUrl: 'https://video.example',
+            models: ['viduq3'],
+          },
+        ],
+      },
+    })
     await reply.promise
   })
   expect(
-    await screen.findByRole('option', { name: 'Sora Plugin sora' })
+    await screen.findByRole('option', { name: 'Vidu Plugin vidu' })
   ).toBeVisible()
-  const legacy = screen.getByRole('option', { name: 'Sora Built-in #55' })
+  const legacy = screen.getByRole('option', { name: 'Vidu Built-in #52' })
   expect(legacy).toHaveAttribute('aria-current', 'true')
   await user.click(legacy)
   expect(screen.getByLabelText('Name *')).toHaveValue('Legacy draft')
@@ -1086,7 +1108,7 @@ test('loading a replacement plugin preserves an already selected legacy creation
     expect(post).toHaveBeenCalledWith(
       '/api/channel',
       expect.objectContaining({
-        channel: expect.objectContaining({ type: 55, name: 'Legacy draft' }),
+        channel: expect.objectContaining({ type: 52, name: 'Legacy draft' }),
       }),
       expect.anything()
     )

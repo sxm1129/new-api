@@ -63,3 +63,19 @@ func IsImageGenerationModel(modelName string) bool {
 	}
 	return false
 }
+
+func IsRerankModel(modelName string) bool {
+	return strings.Contains(strings.ToLower(modelName), "rerank")
+}
+
+func IsEmbeddingModel(modelName string) bool {
+	folded := strings.ToLower(modelName)
+	if IsRerankModel(folded) {
+		return false
+	}
+	return strings.Contains(folded, "embedding") ||
+		strings.Contains(folded, "embed") ||
+		strings.Contains(folded, "bge-") ||
+		strings.HasPrefix(folded, "m3e") ||
+		strings.Contains(folded, "clip")
+}

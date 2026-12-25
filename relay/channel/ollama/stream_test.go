@@ -686,3 +686,24 @@ func (w *ollamaFailOnNeedleWriter) Write(p []byte) (int, error) {
 func (w *ollamaFailOnNeedleWriter) WriteString(s string) (int, error) {
 	return w.Write([]byte(s))
 }
+
+func TestPullOllamaModelUsesChannelProxy(t *testing.T) {
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	proxyHits := 0
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxy.Close)
+
+	err := PullOllamaModel(upstream.URL, "ollama-key", "llama3", dto.ChannelSettings{Proxy: proxy.URL})
+	require.NoError(t, err)
+	assert.Equal(t, 1, proxyHits)
+	assert.Zero(t, upstreamHits)
+}

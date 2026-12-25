@@ -13,8 +13,30 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/relay/channel/ai360"
+	"github.com/QuantumNous/new-api/relay/channel/ali"
+	"github.com/QuantumNous/new-api/relay/channel/aws"
+	"github.com/QuantumNous/new-api/relay/channel/baidu_v2"
+	"github.com/QuantumNous/new-api/relay/channel/claude"
+	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
+	"github.com/QuantumNous/new-api/relay/channel/cohere"
+	"github.com/QuantumNous/new-api/relay/channel/gemini"
+	"github.com/QuantumNous/new-api/relay/channel/jimeng"
+	"github.com/QuantumNous/new-api/relay/channel/jina"
+	"github.com/QuantumNous/new-api/relay/channel/minimax"
+	"github.com/QuantumNous/new-api/relay/channel/mistral"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/siliconflow"
+	"github.com/QuantumNous/new-api/relay/channel/tencent"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
+	"github.com/QuantumNous/new-api/relay/channel/volcengine"
+	"github.com/QuantumNous/new-api/relay/channel/xunfei"
+	"github.com/QuantumNous/new-api/relay/channel/zhipu_4v"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -193,6 +215,7 @@ func modelSquareData[T any](t *testing.T, handler gin.HandlerFunc, path, userGro
 }
 
 func TestModelSquareGroupVisibility(t *testing.T) {
+	withSelfUseModeEnabled(t)
 	originalGroups := setting.UserUsableGroups2JSONString()
 	originalRatios := ratio_setting.GroupRatio2JSONString()
 	t.Cleanup(func() {
@@ -262,6 +285,7 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 }
 
 func TestModelSquareOrderFollowsSavedSetting(t *testing.T) {
+	withSelfUseModeEnabled(t)
 	originalGroups := setting.UserUsableGroups2JSONString()
 	originalOrder := *operation_setting.GetModelSquareSetting()
 	originalDataExport := common.DataExportEnabled
@@ -363,6 +387,7 @@ func decodeUserModelsResponse(t *testing.T, recorder *httptest.ResponseRecorder)
 }
 
 func TestGetUserModelsFiltersByRequestedGroup(t *testing.T) {
+	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.Create(&model.User{
 		Id:       1002,
@@ -397,6 +422,7 @@ func TestGetUserModelsFiltersByRequestedGroup(t *testing.T) {
 }
 
 func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
+	withSelfUseModeEnabled(t)
 	originalAutoGroups := setting.AutoGroups2JsonString()
 	originalUsableGroups := setting.UserUsableGroups2JSONString()
 	originalSpecialGroups := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.ReadAll()
@@ -444,6 +470,438 @@ func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 	require.Len(t, models, 3)
 	assert.ElementsMatch(t, []string{"zz-vip-model", "zz-shared-model"}, models[:2])
 	assert.Equal(t, "zz-default-model", models[2])
+}
+
+func TestGetUserModelsHidesUnpricedModelsOutsideSelfUse(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1004,
+		Username: "playground-unpriced-model-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-4o-mini", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-unpriced-custom-model", ChannelId: 1, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/user/models?group=default", nil)
+	context.Set("id", 1004)
+
+	GetUserModels(context)
+
+	require.ElementsMatch(t, []string{"gpt-4o-mini"}, decodeUserModelsResponse(t, recorder))
+}
+
+func TestRetrieveModelFindsVisibleCustomModel(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	ratio_setting.InitRatioSettings()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1005,
+		Username: "retrieve-custom-model-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "zz-retrieve-custom", ChannelId: 1, Enabled: true,
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/v1/models/ZZ-retrieve-custom", nil)
+	context.Params = gin.Params{{Key: "model", Value: "ZZ-retrieve-custom"}}
+	context.Set("id", 1005)
+
+	RetrieveModel(context, constant.ChannelTypeOpenAI)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var payload dto.OpenAIModels
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	assert.Equal(t, "zz-retrieve-custom", payload.Id)
+}
+
+func TestPricingSquareHidesUnpricedModelsUnlessSelfUseOrAccepted(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	previous := billing_setting.GetPluginBillingExprCopy()
+	t.Cleanup(func() {
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+			"plugin_billing_expr": string(mustMarshalPluginBillingExpr(t, previous)),
+		})
+		model.InvalidatePricingCache()
+	})
+	require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"plugin_billing_expr": `{"kling::kling-v3":"tier(\"base\", u(\"units\") * 0.14)"}`,
+	}))
+
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1007,
+		Username: "pricing-square-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "kling-v3", ChannelId: 50, Enabled: true},
+		{Group: "default", Model: "zz-unpriced-square-model", ChannelId: 1, Enabled: true},
+	}).Error)
+	model.InvalidatePricingCache()
+
+	guest := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", "default"))
+	require.Contains(t, guest, "gpt-4o")
+	require.Contains(t, guest, "kling-v3")
+	require.NotContains(t, guest, "zz-unpriced-square-model")
+	require.NotEqual(t, 37.5, guest["gpt-4o"].ModelRatio)
+
+	operation_setting.SelfUseModeEnabled = true
+	selfUse := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", "default"))
+	require.Contains(t, selfUse, "zz-unpriced-square-model")
+}
+
+func TestGetUserModelsIncludesPluginPricedTaskModel(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	previous := billing_setting.GetPluginBillingExprCopy()
+	t.Cleanup(func() {
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+			"plugin_billing_expr": string(mustMarshalPluginBillingExpr(t, previous)),
+		})
+	})
+	require.NoError(t, config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+		"plugin_billing_expr": `{"kling::kling-v3":"tier(\"base\", u(\"units\") * 0.14)"}`,
+	}))
+
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1006,
+		Username: "playground-plugin-priced-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "kling-v3", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-unpriced-custom-model", ChannelId: 1, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/user/models?group=default", nil)
+	context.Set("id", 1006)
+
+	GetUserModels(context)
+
+	require.ElementsMatch(t, []string{"kling-v3"}, decodeUserModelsResponse(t, recorder))
+	require.True(t, helper.HasModelBillingConfig("kling-v3"))
+
+	listRecorder := httptest.NewRecorder()
+	listContext, _ := gin.CreateTestContext(listRecorder)
+	listContext.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	listContext.Set("id", 1006)
+	ListModels(listContext, constant.ChannelTypeOpenAI)
+	require.Contains(t, decodeListModelsResponse(t, listRecorder), "kling-v3")
+}
+
+func mustMarshalPluginBillingExpr(t *testing.T, value map[string]string) []byte {
+	t.Helper()
+	encoded, err := common.Marshal(value)
+	require.NoError(t, err)
+	return encoded
+}
+
+func TestGetUserModelsIncludesThinkingAliasWhenBaseIsPriced(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1005,
+		Username: "playground-thinking-alias-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "claude-sonnet-4-20250514-thinking", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "zz-unpriced-custom-model", ChannelId: 1, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/user/models?group=default", nil)
+	context.Set("id", 1005)
+
+	GetUserModels(context)
+
+	require.ElementsMatch(t, []string{"claude-sonnet-4-20250514-thinking"}, decodeUserModelsResponse(t, recorder))
+}
+
+func TestChannelListModelsFiltersByChannelType(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/channel/models?type=14", nil)
+
+	ChannelListModels(context)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var payload struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.True(t, payload.Success)
+	ids := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		ids = append(ids, item.ID)
+	}
+	require.Contains(t, ids, "claude-sonnet-5-6")
+	require.NotContains(t, ids, "gpt-4o")
+	require.NotContains(t, ids, "gemini-3.8-flash")
+
+	moonshot := httptest.NewRecorder()
+	moonshotContext, _ := gin.CreateTestContext(moonshot)
+	moonshotContext.Request = httptest.NewRequest(http.MethodGet, "/api/channel/models?type=25", nil)
+	ChannelListModels(moonshotContext)
+	require.Equal(t, http.StatusOK, moonshot.Code)
+	require.NoError(t, common.Unmarshal(moonshot.Body.Bytes(), &payload))
+	moonshotIDs := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		moonshotIDs = append(moonshotIDs, item.ID)
+	}
+	require.Contains(t, moonshotIDs, "kimi-k3")
+	require.NotContains(t, moonshotIDs, "kimi-k2.5")
+
+	for _, tc := range []struct {
+		channelType int
+		want        string
+		reject      string
+	}{
+		{35, "MiniMax-M4", "MiniMax-M2.7"},
+		{23, "hy4", "hunyuan-pro"},
+		{46, "ernie-5.1", "deepseek-v3.2"},
+		{53, "deepseek-ai/DeepSeek-R1-0528", "NousResearch/Hermes-4-405B-FP8"},
+		{40, "deepseek-ai/DeepSeek-V4-Flash", "Qwen/Qwen2-7B-Instruct"},
+		{45, "doubao-seed-2-1-pro-260915", "Doubao-pro-32k"},
+		{39, "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/zai-org/glm-5.2"},
+		{38, "jina-embeddings-v5.1-omni-small", ""},
+		{33, "claude-sonnet-5-6", "claude-3-sonnet-20240229"},
+		{49, "coze", "Doubao-pro-32k"},
+		{44, "m3e-base", ""},
+		{4, "", "llama3-7b"},
+		{47, "", "bge-reranker-v2-m3"},
+		{51, "jimeng_high_aes_general_v21_L", ""},
+		{17, "qwen3.8-flash", "qwen-turbo"},
+		{18, "SparkDesk-v4.0", "SparkDesk-v2.1"},
+		{42, "mistral-large-4", "open-mistral-7b"},
+		{26, "glm-5.4", "glm-3-turbo"},
+		{3, "gpt-6-astra", "claude-sonnet-5-6"},
+		{19, "360gpt-pro", "gpt-4o"},
+		{41, "gemini-4-carbon", "claude-opus-4-8-max"},
+		{41, "claude-opus-5-6", "gemini-2.5-flash-lite"},
+		{31, "", "yi-large"},
+		{22, "fastgpt", "gpt-4o"},
+		{37, "dify", "gpt-4o"},
+		{2, "mj_imagine", "gpt-4o"},
+		{5, "mj_imagine", "gpt-4o"},
+	} {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/models?type=%d", tc.channelType), nil)
+		ChannelListModels(context)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		ids := make([]string, 0, len(payload.Data))
+		for _, item := range payload.Data {
+			ids = append(ids, item.ID)
+		}
+		if tc.want != "" {
+			require.Contains(t, ids, tc.want)
+		}
+		if tc.reject != "" {
+			require.NotContains(t, ids, tc.reject)
+		}
+	}
+
+	bad := httptest.NewRecorder()
+	badContext, _ := gin.CreateTestContext(bad)
+	badContext.Request = httptest.NewRequest(http.MethodGet, "/api/channel/models?type=abc", nil)
+	ChannelListModels(badContext)
+	require.Equal(t, http.StatusBadRequest, bad.Code)
+}
+
+func TestCreatableChannelCatalogsArePresentWhenFetchIsUnavailable(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	fetchable := map[int]bool{
+		1: true, 3: true, 4: true, 7: true, 8: true, 14: true, 17: true, 19: true, 20: true,
+		23: true, 24: true, 25: true, 26: true, 34: true, 35: true, 38: true,
+		39: true, 40: true, 42: true, 43: true, 45: true, 46: true, 47: true, 48: true,
+		53: true, 57: true, 58: true, 59: true, 60: true, 62: true, 63: true,
+	}
+	// Custom, gateways and plugin hosts can start empty because operators type
+	// or fetch model names. Built-in providers without fetch must still offer
+	// Fill Related Models.
+	optionalEmpty := map[int]bool{4: true, 7: true, 8: true, 20: true, 47: true, 58: true, 59: true, 60: true, 61: true, 62: true, 63: true}
+	creatable := []int{
+		1, 2, 3, 4, 5, 7, 8, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 33, 34, 35,
+		36, 37, 38, 39, 40, 41, 42, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+		56, 57, 58, 59, 60, 62, 63,
+	}
+	var missing []string
+	for _, channelType := range creatable {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/models?type=%d", channelType), nil)
+		ChannelListModels(context)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var payload struct {
+			Success bool `json:"success"`
+			Data    []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		require.True(t, payload.Success)
+		if len(payload.Data) == 0 && !fetchable[channelType] && !optionalEmpty[channelType] {
+			missing = append(missing, fmt.Sprintf("%d", channelType))
+		}
+	}
+	require.Empty(t, missing, "Fill Related Models is empty for channel types: %s", strings.Join(missing, ","))
+}
+
+func TestFillRelatedModelsIncludesPluginTaskModels(t *testing.T) {
+	assertCatalogContains := func(t *testing.T, channelType int, want ...string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/models?type=%d", channelType), nil)
+		ChannelListModels(context)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var payload struct {
+			Success bool `json:"success"`
+			Data    []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		require.True(t, payload.Success)
+		got := make([]string, 0, len(payload.Data))
+		for _, item := range payload.Data {
+			got = append(got, item.ID)
+		}
+		for _, modelName := range want {
+			require.Contains(t, got, modelName)
+		}
+	}
+
+	assertCatalogContains(t, constant.ChannelTypeAli, "qwen-plus", "wan2.7-t2v")
+	assertCatalogContains(t, constant.ChannelTypeMiniMax, "MiniMax-M4", "MiniMax-Hailuo-2.3")
+	assertCatalogContains(t, constant.ChannelTypeGemini, "gemini-3.8-flash", "veo-3.1-generate-preview")
+	geminiRecorder := httptest.NewRecorder()
+	geminiContext, _ := gin.CreateTestContext(geminiRecorder)
+	geminiContext.Request = httptest.NewRequest(http.MethodGet, "/api/channel/models?type=24", nil)
+	ChannelListModels(geminiContext)
+	require.Equal(t, http.StatusOK, geminiRecorder.Code)
+	var geminiPayload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(geminiRecorder.Body.Bytes(), &geminiPayload))
+	for _, item := range geminiPayload.Data {
+		require.NotEqual(t, "gemini-2.5-flash-native-audio-preview-12-2025", item.ID)
+		require.False(t, strings.HasSuffix(item.ID, "-tts"))
+	}
+	assertCatalogContains(t, constant.ChannelTypeXai, "grok-4.7", "grok-imagine-video")
+	assertCatalogContains(t, constant.ChannelTypeVolcEngine, "doubao-seed-evolving", "doubao-seedance-2.0")
+	assertCatalogContains(t, constant.ChannelTypeVertexAi, "meta/llama-4-scout-17b-16e-instruct-maas", "gemini-omni-1.2-flash")
+	assertCatalogContains(t, constant.ChannelTypeKling, "kling-v3")
+
+	openaiRecorder := httptest.NewRecorder()
+	openaiContext, _ := gin.CreateTestContext(openaiRecorder)
+	openaiContext.Request = httptest.NewRequest(http.MethodGet, "/api/channel/models?type=1", nil)
+	ChannelListModels(openaiContext)
+	require.Equal(t, http.StatusOK, openaiRecorder.Code)
+	var openaiPayload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(openaiRecorder.Body.Bytes(), &openaiPayload))
+	openaiIDs := make([]string, 0, len(openaiPayload.Data))
+	for _, item := range openaiPayload.Data {
+		openaiIDs = append(openaiIDs, item.ID)
+	}
+	require.Contains(t, openaiIDs, "gpt-4o")
+	require.NotContains(t, openaiIDs, "sora-2")
+
+	for _, channelType := range []int{constant.ChannelTypeVLLM, constant.ChannelTypeSGLang, constant.ChannelTypeAdvancedCustom} {
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		context.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/models?type=%d", channelType), nil)
+		ChannelListModels(context)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var payload struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		ids := make([]string, 0, len(payload.Data))
+		for _, item := range payload.Data {
+			ids = append(ids, item.ID)
+		}
+		require.NotContains(t, ids, "gpt-4o")
+		require.NotContains(t, ids, "claude-sonnet-5-6")
+	}
+
+	dashboardRecorder := httptest.NewRecorder()
+	dashboardContext, _ := gin.CreateTestContext(dashboardRecorder)
+	dashboardContext.Request = httptest.NewRequest(http.MethodGet, "/api/models", nil)
+	DashboardListModels(dashboardContext)
+	require.Equal(t, http.StatusOK, dashboardRecorder.Code)
+	var dashboardPayload struct {
+		Success bool             `json:"success"`
+		Data    map[int][]string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(dashboardRecorder.Body.Bytes(), &dashboardPayload))
+	require.True(t, dashboardPayload.Success)
+	require.Contains(t, dashboardPayload.Data[constant.ChannelTypeAli], "qwen-plus")
+	require.Contains(t, dashboardPayload.Data[constant.ChannelTypeAli], "wan2.7-t2v")
+	require.Contains(t, dashboardPayload.Data[constant.ChannelTypeOpenAI], "gpt-4o")
+	require.NotContains(t, dashboardPayload.Data[constant.ChannelTypeOpenAI], "sora-2")
+}
+
+func TestOfficialChannelCatalogModelsHaveBillingConfig(t *testing.T) {
+	withSelfUseModeDisabled(t)
+	ratio_setting.InitRatioSettings()
+	var missing []string
+	for _, models := range [][]string{
+		openai.ModelList, claude.ModelList, gemini.ModelList,
+		minimax.ModelList, tencent.ModelList, baidu_v2.ModelList,
+		cohere.ModelList, codex.ModelList,
+		siliconflow.ModelList, volcengine.ModelList, cloudflare.ModelList,
+		jina.ModelList, (&aws.Adaptor{}).GetModelList(),
+		jimeng.ModelList, ali.ModelList, xunfei.ModelList, zhipu_4v.ModelList,
+		mistral.ModelList, ai360.ModelList, (&vertex.Adaptor{}).GetModelList(),
+	} {
+		for _, modelName := range models {
+			if !helper.HasModelBillingConfig(modelName) {
+				missing = append(missing, modelName)
+			}
+		}
+	}
+	require.Empty(t, missing)
 }
 
 func TestListModelsIncludesTieredBillingModel(t *testing.T) {

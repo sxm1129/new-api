@@ -429,9 +429,26 @@ func compileAdvancedCustomModelRegex(pattern string) *regexp.Regexp {
 	return re
 }
 
+func asciiFoldModelName(s string) string {
+	var buf []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if buf == nil {
+				buf = []byte(s)
+			}
+			buf[i] = c + ('a' - 'A')
+		}
+	}
+	if buf == nil {
+		return s
+	}
+	return string(buf)
+}
+
 func matchAdvancedCustomRouteModelRule(rule string, model string) bool {
 	if !strings.HasPrefix(rule, advancedCustomModelRegexPrefix) {
-		return rule == model
+		return asciiFoldModelName(rule) == asciiFoldModelName(model)
 	}
 	pattern := strings.TrimPrefix(rule, advancedCustomModelRegexPrefix)
 	if pattern == "" {

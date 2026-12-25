@@ -27,6 +27,7 @@ import {
   getServerErrorMessage,
 } from '@/lib/server-error-message'
 
+import { warnUnpricedChannelModels } from '../lib/channel-form'
 import { normalizeModelList } from '../lib/upstream-update-utils'
 
 const upstreamUpdateRequestConfig = {
@@ -47,6 +48,7 @@ type UpstreamUpdateResponse<T> = {
   success: boolean
   message?: string
   data?: T
+  unpriced_models?: string[]
 }
 
 export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
@@ -166,6 +168,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
           throw createServerError(res.data, t('Operation failed'))
         }
         const data = res.data.data
+        warnUnpricedChannelModels(res.data, t)
         setResult({
           addedModels: normalizeModelList(data.added_models ?? []),
           removedModels: normalizeModelList(data.removed_models ?? []),
@@ -225,6 +228,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
           }
         )
       )
+      warnUnpricedChannelModels(res.data, t)
       await refresh()
     } catch (e: unknown) {
       handleServerError(e, t('Batch processing failed'))

@@ -1971,3 +1971,61 @@ func TestComposeTieredTextQuota_NonFiniteFallsBackWithoutPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestPreWssConsumeQuotaUsesTieredSnapshot(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RedisEnabled
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}))
+	model.DB = database
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+		require.NoError(t, sqlDB.Close())
+	})
+
+	user := model.User{Username: "realtime-tiered-user", Password: "password", Group: "default", Quota: 100000, AffCode: "realtime-tiered-aff"}
+	require.NoError(t, database.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "realtime-tiered-token", RemainQuota: 100000, UnlimitedQuota: false, Status: 1}
+	require.NoError(t, database.Create(&token).Error)
+
+	expr := `tier("standard", p * 4 + c * 16 + ai * 32 + ao * 64)`
+	info := &relaycommon.RelayInfo{
+		UserId:          user.Id,
+		TokenId:         token.Id,
+		TokenKey:        token.Key,
+		OriginModelName: "gpt-realtime",
+		UsingGroup:      "default",
+		UserGroup:       "default",
+		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+			BillingMode:  "tiered_expr",
+			ExprString:   expr,
+			ExprHash:     billingexpr.ExprHashString(expr),
+			GroupRatio:   1,
+			QuotaPerUnit: 500000,
+		},
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	quota, err := PreWssConsumeQuota(ctx, info, &dto.RealtimeUsage{
+		InputTokens:  1000,
+		OutputTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{
+			TextTokens: 1000,
+		},
+		OutputTokenDetails: dto.OutputTokenDetails{
+			TextTokens: 100,
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2800, quota)
+
+	var storedUser model.User
+	require.NoError(t, database.First(&storedUser, user.Id).Error)
+	assert.Equal(t, 100000-2800, storedUser.Quota)
+}

@@ -280,7 +280,7 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hostt
 	return priceData, nil
 }
 
-func HasModelBillingConfig(modelName string) bool {
+func modelHasDirectBillingConfig(modelName string) bool {
 	if _, ok := ratio_setting.GetModelPrice(modelName, false); ok {
 		return true
 	}
@@ -292,6 +292,28 @@ func HasModelBillingConfig(modelName string) bool {
 	}
 	expr, ok := billing_setting.GetBillingExpr(modelName)
 	return ok && strings.TrimSpace(expr) != ""
+}
+
+func HasModelBillingConfig(modelName string) bool {
+	if modelHasDirectBillingConfig(modelName) || modelHasPluginBillingConfig(modelName) {
+		return true
+	}
+	billingName := resolveBillingModelName(modelName)
+	return billingName != "" && billingName != modelName &&
+		(modelHasDirectBillingConfig(billingName) || modelHasPluginBillingConfig(billingName))
+}
+
+func modelHasPluginBillingConfig(modelName string) bool {
+	if modelName == "" {
+		return false
+	}
+	for key, expr := range billing_setting.GetPluginBillingExprCopy() {
+		_, model, ok := billing_setting.SplitPluginBillingExprKey(key)
+		if ok && jsplugin.ASCIIFold(model) == jsplugin.ASCIIFold(modelName) && strings.TrimSpace(expr) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // HasPriceOrRatioEntry reports whether name has a configured price, ratio, or
@@ -319,6 +341,10 @@ func resolveBillingModelName(origin string) string {
 	// with or without @ modifiers after them.
 	if deepSeekBase, _, _, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(base); ok && !model_setting.ShouldPreserveThinkingSuffix(base) {
 		candidates = append(candidates, deepSeekBase)
+	}
+	// Bare SparkDesk is the Xunfei adaptor default and maps to Lite v1.1.
+	if origin == "SparkDesk" || base == "SparkDesk" {
+		candidates = append(candidates, "SparkDesk-v1.1")
 	}
 	candidates = append(candidates, base)
 

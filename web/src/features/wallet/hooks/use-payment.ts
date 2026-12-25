@@ -20,6 +20,7 @@ import i18next from 'i18next'
 import { useState, useCallback } from 'react'
 import { toast } from 'sonner'
 
+import { getSafeExternalHttpUrl, openExternalUrlWithStatus } from '@/lib/dom-utils'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import {
@@ -133,21 +134,34 @@ export function usePayment() {
 
         // Handle Stripe payment
         if (isStripe && response.data?.pay_link) {
-          window.open(response.data.pay_link as string, '_blank')
-          toast.success(i18next.t('Redirecting to payment page...'))
-          return true
+          const status = openExternalUrlWithStatus(
+            response.data.pay_link as string
+          )
+          if (status === 'opened') {
+            toast.success(i18next.t('Redirecting to payment page...'))
+            return true
+          }
+          toast.error(
+            status === 'blocked'
+              ? i18next.t(
+                  'Popup blocked. Please allow popups and try again.'
+                )
+              : i18next.t('Payment request failed')
+          )
+          return false
         }
 
         // Handle non-Stripe payment
         if (!isStripe && response.data) {
           const url = (response as unknown as { url?: string }).url
-          if (url) {
+          if (url && getSafeExternalHttpUrl(url)) {
             submitPaymentForm(url, response.data)
             toast.success(i18next.t('Redirecting to payment page...'))
             return true
           }
         }
 
+        handleServerError(response, i18next.t('Payment request failed'))
         return false
       } catch (error) {
         handleServerError(error, i18next.t('Payment request failed'))

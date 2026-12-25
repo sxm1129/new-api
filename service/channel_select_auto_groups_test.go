@@ -132,6 +132,97 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 }
 
+func TestCacheGetRandomSatisfiedChannelKeepsAutoGroupWhenCrossGroupRetryDisabled(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 1
+	const modelName = "auto-groups-retry-model"
+	createChannelSelectAutoGroupsChannel(t, db, 2201, "vip", modelName)
+	createChannelSelectAutoGroupsChannel(t, db, 2202, "default", modelName)
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, false)
+
+	retry := 0
+	param := &RetryParam{
+		Ctx:         ctx,
+		TokenGroup:  "auto",
+		ModelName:   modelName,
+		RequestPath: "/v1/chat/completions",
+		Retry:       &retry,
+	}
+
+	first, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	assert.Equal(t, 2201, first.Id)
+	assert.Equal(t, "vip", selectedGroup)
+
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 2201).Update("status", common.ChannelStatusAutoDisabled).Error)
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", 2201).Update("enabled", false).Error)
+	model.InitChannelCache()
+
+	param.IncreaseRetry()
+	second, _, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	assert.Nil(t, second)
+}
+
+func TestSelectChannelAffinityKeepsLaterAutoGroupWhenCrossGroupRetryDisabled(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 1
+	const modelName = "auto-groups-affinity-retry-model"
+	createChannelSelectAutoGroupsChannel(t, db, 2401, "vip", modelName)
+	createChannelSelectAutoGroupsChannel(t, db, 2402, "default", modelName)
+	model.InitChannelCache()
+
+	affinitySetting := operation_setting.GetChannelAffinitySetting()
+	previousAffinity := *affinitySetting
+	affinitySetting.Enabled = true
+	affinitySetting.Rules = []operation_setting.ChannelAffinityRule{{
+		Name:       "auto-later-group-affinity",
+		ModelRegex: []string{"^" + modelName + "$"},
+		PathRegex:  []string{"/chat/completions"},
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Affinity-Key"}},
+	}}
+	t.Cleanup(func() { *affinitySetting = previousAffinity })
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx.Request.Header.Set("X-Affinity-Key", "later-group")
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, false)
+	_, found := GetPreferredChannelByAffinity(ctx, modelName, "auto")
+	require.False(t, found)
+	RecordChannelAffinity(ctx, 2402)
+
+	retry := 0
+	first, selectedGroup, selectErr := SelectChannelForRequest(ctx, modelName, &RetryParam{
+		Ctx: ctx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &retry,
+	})
+	require.Nil(t, selectErr)
+	require.NotNil(t, first)
+	assert.Equal(t, 2402, first.Id)
+	assert.Equal(t, "default", selectedGroup)
+	assert.Equal(t, 1, common.GetContextKeyInt(ctx, constant.ContextKeyAutoGroupIndex))
+
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 2402).Update("status", common.ChannelStatusAutoDisabled).Error)
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", 2402).Update("enabled", false).Error)
+	model.InitChannelCache()
+
+	retry = 1
+	second, _, selectErr := SelectChannelForRequest(ctx, modelName, &RetryParam{
+		Ctx: ctx, TokenGroup: "auto", ModelName: modelName, RequestPath: "/v1/chat/completions", Retry: &retry,
+	})
+	require.NotNil(t, selectErr)
+	assert.Nil(t, second)
+}
+
 func TestSelectChannelMixedGroupExcludesVideoOnlyChannelAndAffinity(t *testing.T) {
 	db := setupChannelSelectAutoGroupsTest(t)
 	registry := jsplugin.NewRegistry()

@@ -18,6 +18,17 @@ func TestUpdateMaxTokenAutoGroupsAcceptsAnyPositiveInteger(t *testing.T) {
 	assert.Equal(t, 123456, GetMaxTokenAutoGroups())
 }
 
+func TestUpdateUserUsableGroupsRejectsCommaInGroupName(t *testing.T) {
+	original := UserUsableGroups2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, UpdateUserUsableGroupsByJSONString(original))
+	})
+	err := UpdateUserUsableGroupsByJSONString(`{"vip,svip":"bad"}`)
+	require.Error(t, err)
+	assert.Equal(t, "group name cannot contain a comma", err.Error())
+	assert.Equal(t, original, UserUsableGroups2JSONString())
+}
+
 func TestUpdateMaxTokenAutoGroupsRejectsInvalidValuesWithoutChangingState(t *testing.T) {
 	original := GetMaxTokenAutoGroups()
 	for _, value := range []string{"", "0", "-1", "1.5", "not-a-number"} {

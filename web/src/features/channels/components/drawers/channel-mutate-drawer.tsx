@@ -180,6 +180,7 @@ import {
   channelsQueryKeys,
   channelGroupOptions,
   channelModelOptions,
+  channelTypeModelOptions,
   channelSnapshotMeta,
   getAdvancedCustomStats,
   invalidateChannelQueries,
@@ -628,6 +629,7 @@ export function ChannelMutateDrawer({
     enabled: open && !showProviderPicker,
   })
 
+
   // Fetch prefill model groups
   const { data: prefillGroupsData } = useQuery({
     queryKey: ['prefill_groups', 'model'],
@@ -664,6 +666,11 @@ export function ChannelMutateDrawer({
   const keyMode = formValues.key_mode
   const currentGroups = formValues.group
   const currentType = formValues.type
+
+  const { data: channelTypeModelsData } = useQuery({
+    ...channelTypeModelOptions(currentType),
+    enabled: open && !showProviderPicker && currentType > 0,
+  })
   const baseUrlPlaceholder = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
     currentType
   )
@@ -687,6 +694,7 @@ export function ChannelMutateDrawer({
   const currentAdvancedCustom = formValues.advanced_custom
   const currentHeaderOverride = formValues.header_override
   const currentProxy = formValues.proxy
+  const currentOther = formValues.other
   const currentHttpProtocol = formValues.http_protocol
   const currentCostMultiplier = formValues.cost_multiplier
   const [costMultiplierInput, setCostMultiplierInput] = useState('')
@@ -696,6 +704,7 @@ export function ChannelMutateDrawer({
   const [volcAssetDiscardAction, setVolcAssetDiscardAction] = useState<
     'close' | 'submit' | null
   >(null)
+  const [formDiscardOpen, setFormDiscardOpen] = useState(false)
   const volcAssetDiscardResolveRef = useRef<
     ((confirmed: boolean) => void) | null
   >(null)
@@ -772,31 +781,8 @@ export function ChannelMutateDrawer({
     }
   }, [applyConnectionInfo, t])
 
-  useEffect(() => {
-    if (!open || isEditing || showProviderPicker) {
-      setClipboardConnectionInfo(null)
-      return
-    }
-
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-      return
-    }
-
-    let cancelled = false
-    void navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (cancelled) return
-        setClipboardConnectionInfo(parseChannelConnectionInfo(text))
-      })
-      .catch(() => {
-        /* Clipboard detection is best-effort on drawer open. */
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [isEditing, open, showProviderPicker])
+  // Do not read navigator.clipboard automatically on drawer open (avoids unsolicited
+  // permission prompts and silent reads of secrets); users trigger handlePasteConnectionInfo explicitly.
 
   // Helper computed values
   const isBatchMode =
@@ -835,17 +821,13 @@ export function ChannelMutateDrawer({
     [allModelsData]
   )
 
-  // Get basic models for the current channel type
-  const basicModels = useMemo(() => {
-    if (!allModelsList.length) return []
-    // Filter models based on common patterns for specific types
-    if (currentType === 1) {
-      return allModelsList.filter(
-        (model) => model.startsWith('gpt-') || model.startsWith('text-')
-      )
-    }
-    return allModelsList
-  }, [allModelsList, currentType])
+  // Fill Related Models uses the catalog for the selected channel type.
+  const basicModels = useMemo(
+    () =>
+      channelTypeModelsData?.data?.map((model) => model.id).filter(Boolean) ||
+      [],
+    [channelTypeModelsData]
+  )
 
   // Get prefill groups
   const prefillGroups = useMemo(
@@ -888,11 +870,12 @@ export function ChannelMutateDrawer({
       currentType,
       taskPluginOptionsQuery.data,
       currentTaskExtendPluginKeys
-    )
+    ).filter((plugin) => isEditing || plugin.key !== 'sora')
   }, [
     canBindTaskPlugin,
     currentType,
     currentTaskExtendPluginKeys,
+    isEditing,
     taskPluginOptionsQuery.isSuccess,
     taskPluginOptionsQuery.data,
   ])
@@ -1421,6 +1404,7 @@ export function ChannelMutateDrawer({
         advanced_custom: currentAdvancedCustom,
         header_override: currentHeaderOverride,
         proxy: currentProxy,
+        other: currentOther,
       },
     }),
     [
@@ -1433,6 +1417,7 @@ export function ChannelMutateDrawer({
       currentAdvancedCustom,
       currentHeaderOverride,
       currentProxy,
+      currentOther,
     ]
   )
   const savedRequest = useMemo<ChannelModelDiscoveryRequest>(
@@ -1551,13 +1536,14 @@ export function ChannelMutateDrawer({
     () =>
       (taskPluginOptionsQuery.data ?? [])
         .filter(supportsNewAPIUpstream)
+        .filter((plugin) => isEditing || plugin.key !== 'sora')
         .map((plugin) => ({
           value: plugin.key,
           label: plugin.name,
           hint: plugin.key,
           icon: <PluginIcon plugin={plugin} size={16} />,
         })),
-    [taskPluginOptionsQuery.data]
+    [isEditing, taskPluginOptionsQuery.data]
   )
 
   // Binding an upstream plugin publishes its models like the type-61 prefill;
@@ -1816,6 +1802,7 @@ export function ChannelMutateDrawer({
     setVolcAssetDirty(false)
     setVolcAssetBusy(false)
     setVolcAssetDiscardAction(null)
+    setFormDiscardOpen(false)
   }, [onOpenChange, form])
 
   const handleVolcAssetDiscardCancel = useCallback(() => {
@@ -2110,6 +2097,11 @@ export function ChannelMutateDrawer({
         setVolcAssetDiscardAction('close')
         return
       }
+      if (!v && form.formState.isDirty) {
+        details.cancel()
+        setFormDiscardOpen(true)
+        return
+      }
       if (!v) {
         closeDrawerNow()
         return
@@ -2119,6 +2111,7 @@ export function ChannelMutateDrawer({
     [
       onOpenChange,
       closeDrawerNow,
+      form.formState.isDirty,
       isSubmitting,
       volcAssetBusy,
       volcAssetDirty,
@@ -4293,7 +4286,7 @@ export function ChannelMutateDrawer({
                     </FormControl>
                     <FormDescription>
                       {t(
-                        'For private deployments, format: https://fastgpt.run/api/openapi'
+                        'For private deployments, format: https://cloud.fastgpt.io/api (China: https://cloud.fastgpt.cn/api)'
                       )}
                     </FormDescription>
                     <FormMessage />
@@ -5757,6 +5750,18 @@ export function ChannelMutateDrawer({
             : t('Discard & Close')
         }
         handleConfirm={handleVolcAssetDiscardConfirm}
+      />
+
+      <ConfirmDialog
+        open={formDiscardOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setFormDiscardOpen(false)
+        }}
+        destructive
+        title={t('Discard changes?')}
+        desc={t('You have unsaved changes. Closing will discard them.')}
+        confirmText={t('Discard & Close')}
+        handleConfirm={closeDrawerNow}
       />
 
       {loginRequest && (

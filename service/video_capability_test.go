@@ -600,3 +600,58 @@ func TestVideoCapabilityAliasesAndNonChatPlugins(t *testing.T) {
 	require.NoError(t, model.ReloadChannelCache())
 	verify(t, "cache")
 }
+
+func TestCodexChatCompletionsAlwaysConvertToResponses(t *testing.T) {
+	assert.True(t, ShouldChatCompletionsUseResponsesGlobal(1, constant.ChannelTypeCodex, "gpt-5.6-sol"))
+	assert.False(t, ShouldChatCompletionsUseResponsesGlobal(1, constant.ChannelTypeOpenAI, "gpt-4o"))
+}
+
+func TestDeepSeekToolModelsAreNotChatCapable(t *testing.T) {
+	assert.Equal(t, []string{"deepseek.tools"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       constant.DeepSeekSearchModel,
+		ChannelType: constant.ChannelTypeDeepSeek,
+	}))
+	assert.Equal(t, []string{"deepseek.tools"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "DeepSeek-Search",
+		ChannelType: constant.ChannelTypeDeepSeek,
+	}))
+	assert.Equal(t, []string{VideoOperationChat}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "deepseek-flash",
+		ChannelType: constant.ChannelTypeDeepSeek,
+	}))
+}
+
+func TestNonChatChannelModelsAreNotChatCapable(t *testing.T) {
+	assert.Equal(t, []string{"jina.embeddings"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "jina-clip-v1",
+		ChannelType: constant.ChannelTypeJina,
+	}))
+	assert.Equal(t, []string{"jina.rerank"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "jina-reranker-v3.5",
+		ChannelType: constant.ChannelTypeJina,
+	}))
+	assert.Equal(t, []string{"embeddings"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "m3e-base",
+		ChannelType: constant.ChannelTypeMokaAI,
+	}))
+	assert.Equal(t, []string{"image"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "jimeng_high_aes_general_v21_L",
+		ChannelType: constant.ChannelTypeJimeng,
+	}))
+	assert.Equal(t, []string{"embeddings"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "text-embedding-3-small",
+		ChannelType: constant.ChannelTypeOpenAI,
+	}))
+	assert.Equal(t, []string{"embeddings"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "gemini-embedding-001",
+		ChannelType: constant.ChannelTypeGemini,
+	}))
+	assert.Equal(t, []string{"rerank"}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "gte-rerank-v2",
+		ChannelType: constant.ChannelTypeAli,
+	}))
+	assert.Equal(t, []string{VideoOperationChat}, routeOperations(nil, model.GroupModelRoute{
+		Model:       "gpt-4o",
+		ChannelType: constant.ChannelTypeOpenAI,
+	}))
+}

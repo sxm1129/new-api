@@ -49,7 +49,11 @@ import {
   fetchUpstreamModels,
   updateChannel,
 } from '../../api'
-import { invalidateChannelQueries, parseModelsString } from '../../lib'
+import {
+  invalidateChannelQueries,
+  parseModelsString,
+  warnUnpricedChannelModels,
+} from '../../lib'
 import {
   formatBytes,
   normalizeOllamaModels,
@@ -215,6 +219,7 @@ export function OllamaModelsDialog({
             ? t('Models updated successfully')
             : t('Models appended successfully')
         )
+        warnUnpricedChannelModels(res, t)
         void invalidateChannelQueries(queryClient)
       } else {
         handleServerError(res, t('Failed to update models'))

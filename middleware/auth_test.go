@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -781,4 +782,12 @@ func TestGetModelRequestMultipartAudioSpeech(t *testing.T) {
 	assert.True(t, shouldSelect)
 	require.NotNil(t, modelReq)
 	assert.Equal(t, "indextts-2.5", modelReq.Model)
+}
+
+func TestDashboardAuthContextSetsUsingGroupFromUserGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	setDashboardAuthContext(c, &model.UserBase{Id: 7, Username: "staff-user", Group: "staff"}, service.AuthIdentity{}, false)
+	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUserGroup))
 }

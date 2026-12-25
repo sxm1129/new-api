@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -1298,13 +1299,29 @@ func sanitizeVolcAssetErrorCode(rawCode, baseURL, accessKeyID, secretKey string)
 }
 
 func volcAssetTokenModelLimitAllows(limit map[string]bool, modelName string) bool {
-	if limit[modelName] {
+	if volcAssetTokenModelLimitHas(limit, modelName) {
 		return true
 	}
-	if formatted := ratio_setting.FormatMatchingModelName(modelName); limit[formatted] {
+	if formatted := ratio_setting.FormatMatchingModelName(modelName); volcAssetTokenModelLimitHas(limit, formatted) {
 		return true
 	}
-	return limit[ratio_setting.RoutingMatchModelName(modelName)]
+	return volcAssetTokenModelLimitHas(limit, ratio_setting.RoutingMatchModelName(modelName))
+}
+
+func volcAssetTokenModelLimitHas(limit map[string]bool, name string) bool {
+	if name == "" {
+		return false
+	}
+	if limit[name] {
+		return true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	for key, allowed := range limit {
+		if allowed && jsplugin.ASCIIFold(key) == folded {
+			return true
+		}
+	}
+	return false
 }
 
 func getVolcAssetTokenModelLimit(c *gin.Context) (map[string]bool, bool, bool) {

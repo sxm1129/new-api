@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -16,6 +17,26 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBaiduGetRequestURLMatchesASCIICase(t *testing.T) {
+	apiKey := "case-client|case-secret"
+	baiduTokenStore.Store(apiKey, BaiduAccessToken{
+		AccessToken: "cached-token",
+		ExpiresAt:   time.Now().Add(24 * time.Hour),
+	})
+	t.Cleanup(func() { baiduTokenStore.Delete(apiKey) })
+
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelBaseUrl:    "https://aip.baidubce.com",
+			ApiKey:            apiKey,
+			UpstreamModelName: "ernie-4.0-8k",
+		},
+	}
+	got, err := (&Adaptor{}).GetRequestURL(info)
+	require.NoError(t, err)
+	assert.Contains(t, got, "/chat/completions_pro?")
+}
 
 func TestBaiduStreamHandlerCutoffCancelAndComplete(t *testing.T) {
 	gin.SetMode(gin.TestMode)

@@ -80,6 +80,11 @@ func FollowChannelModelMapping(mappingJSON, modelName string) string {
 	return tail
 }
 
+// LookupMappedModel is the exported mapping lookup used by relay mapping.
+func LookupMappedModel(modelMap map[string]string, name string) (string, bool) {
+	return lookupMappedModel(modelMap, name)
+}
+
 func GetGroupModelRoutes(group string) ([]GroupModelRoute, error) {
 	if group == "" {
 		return nil, nil
@@ -371,6 +376,27 @@ func GetCandidateChannelsDB(
 		abilities = filterAbilitiesByConstraints(abilities, modelName, filters)
 	}
 	if len(abilities) == 0 {
+		lowerTargets := []string{strings.ToLower(modelName)}
+		foldedModel := jsplugin.ASCIIFold(modelName)
+		foldedNormalized := ""
+		if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+			lowerTargets = append(lowerTargets, strings.ToLower(normalized))
+			foldedNormalized = jsplugin.ASCIIFold(normalized)
+		}
+		err = DB.Where(commonGroupCol+" = ? and LOWER(model) IN ? and enabled = ?", group, lowerTargets, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		if err != nil {
+			return nil, channelSelectionDatabaseError(err)
+		}
+		filtered := make([]Ability, 0, len(abilities))
+		for _, ability := range abilities {
+			folded := jsplugin.ASCIIFold(ability.Model)
+			if folded == foldedModel || (foldedNormalized != "" && folded == foldedNormalized) {
+				filtered = append(filtered, ability)
+			}
+		}
+		abilities = filterAbilitiesByConstraints(filtered, modelName, filters)
+	}
+	if len(abilities) == 0 {
 		return nil, nil
 	}
 
@@ -501,8 +527,8 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
-	models_ := strings.Split(channel.Models, ",")
-	groups_ := strings.Split(channel.Group, ",")
+	models_ := channel.GetModels()
+	groups_ := channel.GetGroups()
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
@@ -574,7 +600,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 
 	// Then add new abilities
 	models_ := channel.GetModels()
-	groups_ := strings.Split(channel.Group, ",")
+	groups_ := channel.GetGroups()
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {

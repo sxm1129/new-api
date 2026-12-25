@@ -190,7 +190,10 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
     descriptionKey:
       'Connect to Doubao Seedance video and Seedream image generation through Volcengine Ark',
   },
-  55: { descriptionKey: 'Connect to OpenAI Sora video generation services' },
+  55: {
+    descriptionKey: 'Connect to OpenAI Sora video generation services',
+    badge: { labelKey: 'Deprecated', tone: 'warning' },
+  },
   56: { descriptionKey: 'Access hosted model predictions through Replicate' },
   57: { descriptionKey: 'Access Codex using ChatGPT subscription credentials' },
   58: {
@@ -213,7 +216,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 >
 
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
-  1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 61, 42, 34, 20,
+  1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 7, 61, 42, 34, 20,
   4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22, 21,
   44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56,
 ]
@@ -532,23 +535,29 @@ export const FIELD_DESCRIPTIONS = {
 
 export const MODEL_FETCHABLE_TYPES = new Set([
   1,
+  3,
   4,
+  7,
   14,
   17,
+  19,
   20,
   23,
   24,
   25,
   26,
-  27,
-  31,
   34,
   35,
+  38,
+  39,
   40,
   42,
   43,
+  45,
+  46,
   47,
   48,
+  53,
   57,
   58,
   59,

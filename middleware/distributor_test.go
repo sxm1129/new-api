@@ -295,6 +295,9 @@ func TestTokenModelLimitAllowsLegacyAliasAndModifierVariant(t *testing.T) {
 
 	wildcard := map[string]bool{"gemini-2.5-flash-thinking-*": true}
 	assert.True(t, TokenModelLimitAllows(wildcard, "gemini-2.5-flash-thinking-8192"))
+
+	assert.True(t, TokenModelLimitAllows(map[string]bool{"gpt-4o": true}, "GPT-4o"))
+	assert.True(t, TokenModelLimitAllows(map[string]bool{"GPT-4o": true}, "gpt-4o"))
 }
 
 // /v1/tools/search and /v1/tools/fetch always route and bill by the DeepSeek
@@ -712,4 +715,41 @@ func TestDistributeRejectsType61VideoOnlyModelWithBadRequest(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), `"channel_id":102`)
 		assert.Contains(t, rec.Body.String(), `"auto_group":"chat"`)
 	})
+}
+
+func TestPlaygroundUsesUserGroupWhenUsingGroupMissing(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	previousType := common.MainDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		common.SetMainDatabaseType(previousType)
+	})
+
+	router := gin.New()
+	router.POST("/pg/chat/completions", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "staff")
+		c.Set("group", "staff")
+		c.Next()
+	}, Distribute(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup)})
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"gpt-test","group":"staff"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Language", "en")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.NotEqual(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "group access denied")
 }

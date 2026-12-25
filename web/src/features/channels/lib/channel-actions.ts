@@ -32,6 +32,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   getGroups,
   getAllModels,
+  getChannelTypeModels,
   getTagModels,
   copyChannel,
   deleteChannel,
@@ -105,6 +106,15 @@ export const channelModelOptions = queryOptions({
   queryFn: async () => requireServerSuccess(await getAllModels()),
   meta: channelSnapshotMeta,
 })
+
+export function channelTypeModelOptions(channelType: number) {
+  return queryOptions({
+    queryKey: [...channelsQueryKeys.all, 'models', channelType],
+    queryFn: async () =>
+      requireServerSuccess(await getChannelTypeModels(channelType)),
+    meta: channelSnapshotMeta,
+  })
+}
 
 export function channelTagModelOptions(tag: string) {
   return queryOptions({

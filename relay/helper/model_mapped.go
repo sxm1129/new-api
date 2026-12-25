@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
@@ -26,6 +28,9 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 			}
 			return nil
 		}
+		if registered := registeredChannelModel(c.GetString("channel_models"), info.OriginModelName); registered != "" {
+			info.UpstreamModelName = registered
+		}
 	}
 
 	// map model name
@@ -38,15 +43,18 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		}
 
 		// 支持链式模型重定向，最终使用链尾的模型
-		currentModel := info.OriginModelName
+		currentModel := info.UpstreamModelName
+		if currentModel == "" {
+			currentModel = info.OriginModelName
+		}
 		visitedModels := map[string]bool{
 			currentModel: true,
 		}
 		for {
-			mappedModel, exists := modelMap[currentModel]
+			mappedModel, exists := model.LookupMappedModel(modelMap, currentModel)
 			baseModel := hostreasoning.BaseModelName(currentModel)
 			if (!exists || mappedModel == "") && baseModel != currentModel {
-				mappedModel, exists = modelMap[baseModel]
+				mappedModel, exists = model.LookupMappedModel(modelMap, baseModel)
 			}
 			if exists && mappedModel != "" {
 				// 模型重定向循环检测，避免无限循环
@@ -78,4 +86,31 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		request.SetModelName(info.UpstreamModelName)
 	}
 	return nil
+}
+
+func registeredChannelModel(channelModels, requestModel string) string {
+	if channelModels == "" || requestModel == "" {
+		return ""
+	}
+	folded := jsplugin.ASCIIFold(requestModel)
+	matched := ""
+	found := 0
+	for _, part := range strings.Split(channelModels, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == requestModel {
+			return part
+		}
+		if jsplugin.ASCIIFold(part) != folded {
+			continue
+		}
+		matched = part
+		found++
+		if found > 1 {
+			return ""
+		}
+	}
+	return matched
 }

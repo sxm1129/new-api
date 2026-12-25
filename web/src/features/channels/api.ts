@@ -272,7 +272,12 @@ export async function getChannelDefaultBaseURLs(): Promise<
  */
 export async function createChannel(
   data: AddChannelRequest
-): Promise<{ success: boolean; message?: string; data?: { ids?: number[] } }> {
+): Promise<{
+  success: boolean
+  message?: string
+  data?: { ids?: number[] }
+  unpriced_models?: string[]
+}> {
   const res = await api.post('/api/channel', data, channelActionConfig())
   return res.data
 }
@@ -283,7 +288,12 @@ export async function createChannel(
 export async function updateChannel(
   id: number,
   data: Partial<Channel>
-): Promise<{ success: boolean; message?: string; data?: Channel }> {
+): Promise<{
+  success: boolean
+  message?: string
+  data?: Channel
+  unpriced_models?: string[]
+}> {
   const res = await api.put(
     '/api/channel/',
     { id, ...data },
@@ -774,7 +784,11 @@ export async function disableTagChannels(
  */
 export async function editTagChannels(
   params: TagOperationParams
-): Promise<{ success: boolean; message?: string }> {
+): Promise<{
+  success: boolean
+  message?: string
+  unpriced_models?: string[]
+}> {
   const res = await api.put('/api/channel/tag', params, channelActionConfig())
   return res.data
 }
@@ -805,6 +819,7 @@ export async function fetchModels(data: {
   advanced_custom?: string
   header_override?: string
   proxy?: string
+  other?: string
 }): Promise<FetchModelsResponse> {
   const res = await api.post(
     '/api/channel/fetch_models',
@@ -889,6 +904,17 @@ export async function getAllModels(): Promise<{
   data?: Array<{ id: string; [key: string]: unknown }>
 }> {
   const res = await api.get('/api/channel/models')
+  return res.data
+}
+
+export async function getChannelTypeModels(channelType: number): Promise<{
+  success: boolean
+  message?: string
+  data?: Array<{ id: string; [key: string]: unknown }>
+}> {
+  const res = await api.get('/api/channel/models', {
+    params: { type: channelType },
+  })
   return res.data
 }
 

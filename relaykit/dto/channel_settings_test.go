@@ -328,6 +328,9 @@ func TestAdvancedCustomMatchPathForModel(t *testing.T) {
 
 	chatRoute, ok := config.MatchPathForModel("/v1/responses", "gpt-4o")
 	require.True(t, ok)
+	foldedRoute, ok := config.MatchPathForModel("/v1/responses", "GPT-4o")
+	require.True(t, ok)
+	assert.Equal(t, chatRoute.Converter, foldedRoute.Converter)
 	assert.Equal(t, advancedCustomConverterOpenAIResponsesToOpenAIChat, chatRoute.Converter)
 
 	fallbackRoute, ok := config.MatchPathForModel("/v1/responses", "unknown-model")

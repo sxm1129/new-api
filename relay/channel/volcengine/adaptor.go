@@ -302,7 +302,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		if hasSpecialPlan && specialPlan.ClaudeBaseURL != "" {
 			return fmt.Sprintf("%s/v1/messages", specialPlan.ClaudeBaseURL), nil
 		}
-		if strings.HasPrefix(info.UpstreamModelName, "bot") {
+		if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "bot") {
 			return fmt.Sprintf("%s/api/v3/bots/chat/completions", baseUrl), nil
 		}
 		return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
@@ -312,7 +312,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/chat/completions", specialPlan.OpenAIBaseURL), nil
 			}
-			if strings.HasPrefix(info.UpstreamModelName, "bot") {
+			if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "bot") {
 				return fmt.Sprintf("%s/api/v3/bots/chat/completions", baseUrl), nil
 			}
 			return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
@@ -364,8 +364,8 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if info != nil && info.HasChannelMeta() &&
 		!model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) &&
 		!model_setting.ShouldPreserveThinkingSuffix(info.UpstreamModelName) &&
-		strings.HasSuffix(info.UpstreamModelName, "-thinking") &&
-		strings.HasPrefix(info.UpstreamModelName, "deepseek") {
+		strings.HasSuffix(strings.ToLower(info.UpstreamModelName), "-thinking") &&
+		strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "deepseek") {
 		info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-thinking")
 		request.Model = info.UpstreamModelName
 		request.THINKING = json.RawMessage(`{"type": "enabled"}`)

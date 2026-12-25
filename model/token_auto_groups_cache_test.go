@@ -79,3 +79,11 @@ func cacheSetTokenForTest(token Token) error {
 	_, err := cacheInitToken(token)
 	return err
 }
+
+func TestGetModelLimitsTrimsSpaces(t *testing.T) {
+	token := Token{ModelLimits: "gpt-4o, GPT-4o-mini, ,gpt-4.1"}
+	assert.Equal(t, []string{"gpt-4o", "GPT-4o-mini", "gpt-4.1"}, token.GetModelLimits())
+	limits := token.GetModelLimitsMap()
+	assert.True(t, limits["GPT-4o-mini"])
+	assert.False(t, limits[" GPT-4o-mini"])
+}

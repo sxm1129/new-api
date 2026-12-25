@@ -87,6 +87,15 @@ func Distribute() func(c *gin.Context) {
 				// check path is /pg/chat/completions
 				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
 					usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+					if usingGroup == "" {
+						usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						if usingGroup == "" {
+							usingGroup = c.GetString("group")
+						}
+						if usingGroup != "" {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
+						}
+					}
 					playgroundRequest := &dto.PlayGroundRequest{}
 					err = common.UnmarshalBodyReusable(c, playgroundRequest)
 					if err != nil {
@@ -639,13 +648,29 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 // (modifiers and legacy aliases stripped) are all accepted. The Responses
 // WebSocket relay shares this rule so both transports admit the same names.
 func TokenModelLimitAllows(limit map[string]bool, model string) bool {
-	if limit[model] {
+	if tokenModelLimitHas(limit, model) {
 		return true
 	}
-	if formatted := ratio_setting.FormatMatchingModelName(model); limit[formatted] {
+	if formatted := ratio_setting.FormatMatchingModelName(model); tokenModelLimitHas(limit, formatted) {
 		return true
 	}
-	return limit[ratio_setting.RoutingMatchModelName(model)]
+	return tokenModelLimitHas(limit, ratio_setting.RoutingMatchModelName(model))
+}
+
+func tokenModelLimitHas(limit map[string]bool, name string) bool {
+	if name == "" {
+		return false
+	}
+	if limit[name] {
+		return true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	for key, allowed := range limit {
+		if allowed && jsplugin.ASCIIFold(key) == folded {
+			return true
+		}
+	}
+	return false
 }
 
 // 修复 #4834: GET /v1/video/generations/:task_id && /v1/video/:task_id 此前不解析 model，
@@ -772,6 +797,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	} else {
 		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	}
+	c.Set("channel_models", channel.Models)
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
 	key, index, newAPIError := channel.GetNextEnabledKey()

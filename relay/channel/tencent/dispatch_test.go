@@ -19,6 +19,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResolveRelayBaseURLRewritesDefaultTokenHubHost(t *testing.T) {
+	assert.Equal(t, tokenHubBaseURL, ResolveRelayBaseURL("sk-tokenhub", ""))
+	assert.Equal(t, tokenHubBaseURL, ResolveRelayBaseURL("sk-tokenhub", constant.GetChannelBaseURL(constant.ChannelTypeTencent)))
+	assert.Equal(t, "https://proxy.example.com", ResolveRelayBaseURL("sk-tokenhub", "https://proxy.example.com"))
+	assert.Equal(t, constant.GetChannelBaseURL(constant.ChannelTypeTencent), ResolveRelayBaseURL("1|ak|sk", constant.GetChannelBaseURL(constant.ChannelTypeTencent)))
+}
+
 func TestDispatchAdaptorInit(t *testing.T) {
 	tests := []struct {
 		name        string

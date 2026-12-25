@@ -238,6 +238,29 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	return view
 }
 
+// lookupMappedModel returns the mapping target for name. Exact keys win.
+// If the exact key is absent, a unique ASCII case-folded key is accepted so
+// routing and mapping stay aligned.
+func lookupMappedModel(modelMap map[string]string, name string) (string, bool) {
+	if mapped, ok := modelMap[name]; ok {
+		return mapped, mapped != ""
+	}
+	folded := jsplugin.ASCIIFold(name)
+	matched := ""
+	found := 0
+	for key, mapped := range modelMap {
+		if mapped == "" || jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = mapped
+		found++
+		if found > 1 {
+			return "", false
+		}
+	}
+	return matched, found == 1
+}
+
 // followChannelModelMapping walks one channel's mapping the same way
 // ModelMappedHelper does: visited-set cycle detection, self-map stops at
 // the current hop, a non-self cycle is reported to the caller. Any hop whose
@@ -246,14 +269,14 @@ func followChannelModelMapping(modelMap map[string]string, start string) (string
 	current := start
 	visited := map[string]bool{current: true}
 	for {
-		mapped, exists := modelMap[current]
+		mapped, exists := lookupMappedModel(modelMap, current)
 		lookup := current
 		if !exists || mapped == "" {
 			baseModel := hostreasoning.BaseModelName(current)
 			if baseModel == "" || baseModel == current {
 				return current, false
 			}
-			baseMapped, baseExists := modelMap[baseModel]
+			baseMapped, baseExists := lookupMappedModel(modelMap, baseModel)
 			if !baseExists || baseMapped == "" {
 				return current, false
 			}

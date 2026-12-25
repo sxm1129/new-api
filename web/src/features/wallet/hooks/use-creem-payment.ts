@@ -20,6 +20,7 @@ import i18next from 'i18next'
 import { useState, useCallback } from 'react'
 import { toast } from 'sonner'
 
+import { openExternalUrlWithStatus } from '@/lib/dom-utils'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { requestCreemPayment, isApiSuccess } from '../api'
@@ -39,9 +40,17 @@ export function useCreemPayment() {
       })
 
       if (isApiSuccess(response) && response.data?.checkout_url) {
-        window.open(response.data.checkout_url, '_blank')
-        toast.success(i18next.t('Redirecting to Creem checkout...'))
-        return true
+        const status = openExternalUrlWithStatus(response.data.checkout_url)
+        if (status === 'opened') {
+          toast.success(i18next.t('Redirecting to Creem checkout...'))
+          return true
+        }
+        toast.error(
+          status === 'blocked'
+            ? i18next.t('Popup blocked. Please allow popups and try again.')
+            : i18next.t('Payment request failed')
+        )
+        return false
       }
 
       handleServerError(response, i18next.t('Payment request failed'))

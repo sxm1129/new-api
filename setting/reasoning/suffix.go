@@ -34,6 +34,7 @@ func ParseOpenAIReasoningEffortFromModelSuffix(modelName string) (string, string
 // before the final path segment is kept opaque.
 func ParseLegacyModelSuffix(modelName string, allowClaudeThinkingAlias bool, allowGeminiThinkingAlias bool) (string, kitreasoning.Intent, bool, error) {
 	prefix, bare := splitModelNamespace(modelName)
+	foldedBare := strings.ToLower(bare)
 
 	var (
 		base   string
@@ -42,10 +43,10 @@ func ParseLegacyModelSuffix(modelName string, allowClaudeThinkingAlias bool, all
 		err    error
 	)
 	switch {
-	case strings.HasPrefix(bare, "claude-"):
-		base, intent, found, err = kitreasoning.ParseClaudeModelSuffix(bare, allowClaudeThinkingAlias)
-	case strings.HasPrefix(bare, "gemini-"):
-		base, intent, found, err = kitreasoning.ParseGeminiModelSuffix(bare, allowGeminiThinkingAlias)
+	case strings.HasPrefix(foldedBare, "claude-"):
+		base, intent, found, err = kitreasoning.ParseClaudeModelSuffix(foldedBare, allowClaudeThinkingAlias)
+	case strings.HasPrefix(foldedBare, "gemini-"):
+		base, intent, found, err = kitreasoning.ParseGeminiModelSuffix(foldedBare, allowGeminiThinkingAlias)
 	default:
 		effort, openAIBase := ParseOpenAIReasoningEffortFromModelSuffix(bare)
 		if effort == "" {

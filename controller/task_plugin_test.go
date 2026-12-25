@@ -2287,3 +2287,29 @@ func TestUploadTaskPluginAppliesMarketplaceKeyRulesAndCountsCommunityInstalls(t 
 	assert.Equal(t, map[string]string{"key": "alice_foo", "version": "1.0.0", "gateway": gateway, "path": "/api/v1/community/installs"}, count)
 	assert.Regexp(t, `^[0-9a-f]{64}$`, gateway)
 }
+
+func TestTaskPluginOptionsIncludeRelayOnlyModels(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/task_plugin_options", nil)
+	GetTaskPluginOptions(context)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			Key    string   `json:"key"`
+			Models []string `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	got := map[string][]string{}
+	for _, option := range response.Data {
+		got[option.Key] = option.Models
+	}
+	require.Contains(t, got["h100-cluster"], "flux3")
+	require.Contains(t, got["h100-cluster"], "ltx-2.3")
+	require.Contains(t, got["dashscope-extra"], "cosyvoice-v3.5-flash")
+	require.Contains(t, got["dashscope-extra"], "tripo-h3.1")
+}

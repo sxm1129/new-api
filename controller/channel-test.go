@@ -167,10 +167,12 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 
 		// 先判断是否为 Embedding 模型
 		if strings.Contains(strings.ToLower(testModel), "embedding") ||
-			strings.HasPrefix(testModel, "m3e") || // m3e 系列模型
+			strings.HasPrefix(strings.ToLower(testModel), "m3e") || // m3e 系列模型
 			strings.Contains(testModel, "bge-") || // bge 系列模型
 			strings.Contains(testModel, "embed") ||
-			channel.Type == constant.ChannelTypeMokaAI { // 其他 embedding 模型
+			strings.Contains(strings.ToLower(testModel), "clip") ||
+			channel.Type == constant.ChannelTypeMokaAI ||
+			(channel.Type == constant.ChannelTypeJina && !strings.Contains(strings.ToLower(testModel), "rerank")) { // 其他 embedding 模型
 			requestPath = "/v1/embeddings" // 修改请求路径
 		}
 

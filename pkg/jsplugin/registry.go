@@ -269,6 +269,21 @@ func (m Meta) ModelListRoute() (dto.AdvancedCustomRoute, bool) {
 	return config.ModelListRoute()
 }
 
+// CatalogModels lists task models plus relay-only model IDs so channel forms
+// can add every model the plugin actually serves.
+func (m Meta) CatalogModels() []string {
+	models := append([]string(nil), m.Models...)
+	for _, route := range m.Relay {
+		for _, name := range route.Models {
+			if name == "" || slices.Contains(models, name) {
+				continue
+			}
+			models = append(models, name)
+		}
+	}
+	return models
+}
+
 func cloneRelayRoutes(routes []dto.AdvancedCustomRoute) []dto.AdvancedCustomRoute {
 	if routes == nil {
 		return nil

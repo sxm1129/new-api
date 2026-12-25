@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -22,6 +23,7 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -36,6 +38,7 @@ type OpenAIModel struct {
 	Object     string         `json:"object"`
 	Created    int64          `json:"created"`
 	OwnedBy    string         `json:"owned_by"`
+	Type       string         `json:"type,omitempty"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
 	Permission []struct {
 		ID                 string `json:"id"`
@@ -335,6 +338,9 @@ func buildFetchModelsHeaders(channel *model.Channel, key string) (http.Header, e
 	switch channel.Type {
 	case constant.ChannelTypeAnthropic:
 		headers = GetClaudeAuthHeader(key)
+	case constant.ChannelTypeAzure:
+		headers = http.Header{}
+		headers.Set("api-key", key)
 	default:
 		headers = GetAuthHeader(key)
 	}
@@ -660,7 +666,25 @@ func channelInputError(err error) error {
 	return common.NewMessage("Invalid parameters")
 }
 
-// validateChannel 通用的渠道校验函数
+func unpricedChannelModels(modelsCSV string) []string {
+	missing := make([]string, 0)
+	seen := make(map[string]struct{})
+	for part := range strings.SplitSeq(modelsCSV, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		if !helper.HasModelBillingConfig(name) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
 // validateRequiredChannelBaseURL rejects an empty address for channel types
 // that have no built-in default. GetBaseURL substitutes a built-in default
 // for an empty string, so types that have one are left alone.
@@ -669,17 +693,48 @@ func validateRequiredChannelBaseURL(channel *model.Channel) error {
 		return nil
 	}
 	switch channel.Type {
+	case constant.ChannelTypeAzure:
+		return fmt.Errorf("Azure channel base URL cannot be empty")
+	case constant.ChannelTypeCustom:
+		return fmt.Errorf("Custom channel base URL cannot be empty")
+	case constant.ChannelTypeSunoAPI:
+		return fmt.Errorf("SunoAPI channel base URL cannot be empty")
+	case constant.ChannelTypeXinference:
+		return fmt.Errorf("Xinference channel base URL cannot be empty")
+	case constant.ChannelTypeSub2API:
+		return fmt.Errorf("Sub2API channel base URL cannot be empty")
 	case constant.ChannelTypeNewAPI:
 		return fmt.Errorf("New API channel base URL cannot be empty")
 	case constant.ChannelTypeVLLM:
 		return fmt.Errorf("vLLM channel base URL cannot be empty")
 	case constant.ChannelTypeSGLang:
 		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	case constant.ChannelTypeMidjourney, constant.ChannelTypeMidjourneyPlus:
+		return fmt.Errorf("Midjourney channel base URL cannot be empty")
 	default:
 		return nil
 	}
 }
 
+const channelGroupNameMaxLen = 64
+
+func validateChannelGroupList(groupList string) error {
+	if len(groupList) > 65535 {
+		return fmt.Errorf("channel groups exceed 65535 bytes")
+	}
+	for _, group := range strings.Split(groupList, ",") {
+		group = strings.TrimSpace(group)
+		if group == "" {
+			continue
+		}
+		if utf8.RuneCountInString(group) > channelGroupNameMaxLen {
+			return fmt.Errorf("channel group name exceeds %d characters", channelGroupNameMaxLen)
+		}
+	}
+	return nil
+}
+
+// validateChannel 通用的渠道校验函数
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
@@ -689,6 +744,9 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		if err := model.ValidateChannelRouting(channel.Priority, channel.Weight, nil); err != nil {
 			return err
 		}
+	}
+	if err := validateChannelGroupList(channel.Group); err != nil {
+		return err
 	}
 	// 校验 channel settings
 	if err := channel.ValidateSettings(); err != nil {
@@ -1042,6 +1100,7 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	model.InitChannelCache()
 	createAudit := map[string]any{
 		"name":  addChannelRequest.Channel.Name,
 		"type":  addChannelRequest.Channel.Type,
@@ -1064,9 +1123,10 @@ func AddChannel(c *gin.Context) {
 		data["id"] = ids[0]
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    data,
+		"success":         true,
+		"message":         "",
+		"data":            data,
+		"unpriced_models": unpricedChannelModels(addChannelRequest.Channel.Models),
 	})
 	return
 }
@@ -1230,6 +1290,12 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
+	if channelTag.Groups != nil {
+		if err := validateChannelGroupList(*channelTag.Groups); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
 		var message *common.Message
@@ -1248,10 +1314,14 @@ func EditTagChannels(c *gin.Context) {
 	recordManageAudit(c, "channel.tag_edit", map[string]any{
 		"tag": channelTag.Tag,
 	})
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"success": true,
 		"message": "",
-	})
+	}
+	if channelTag.Models != nil {
+		response["unpriced_models"] = unpricedChannelModels(*channelTag.Models)
+	}
+	c.JSON(http.StatusOK, response)
 	return
 }
 
@@ -1610,9 +1680,10 @@ func UpdateChannel(c *gin.Context) {
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    channel,
+		"success":         true,
+		"message":         "",
+		"data":            channel,
+		"unpriced_models": unpricedChannelModels(channel.Models),
 	})
 	return
 }
@@ -1784,6 +1855,7 @@ type fetchModelsRequest struct {
 	AdvancedCustom *string `json:"advanced_custom"`
 	HeaderOverride *string `json:"header_override"`
 	Proxy          *string `json:"proxy"`
+	Other          *string `json:"other"`
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
@@ -1917,6 +1989,27 @@ func applyTaskPluginModelPreview(channel *model.Channel, req fetchModelsRequest)
 	return nil
 }
 
+// applyChannelModelPreviewConnection copies the unsaved form proxy and header
+// override onto a model-list preview channel.
+func applyChannelModelPreviewConnection(channel *model.Channel, req fetchModelsRequest) error {
+	if req.HeaderOverride != nil {
+		rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+		if rawHeaderOverride != "" {
+			var headerOverride map[string]any
+			if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
+				return fmt.Errorf("header_override must be a JSON object: %w", err)
+			}
+		}
+		channel.HeaderOverride = &rawHeaderOverride
+	}
+	if req.Proxy != nil {
+		settings := channel.GetSetting()
+		settings.Proxy = strings.TrimSpace(*req.Proxy)
+		channel.SetSetting(settings)
+	}
+	return nil
+}
+
 func FetchModels(c *gin.Context) {
 	var req fetchModelsRequest
 
@@ -1943,7 +2036,11 @@ func FetchModels(c *gin.Context) {
 				return
 			}
 			overridesStoredEndpoint := false
-			if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != strings.TrimSpace(savedChannel.GetBaseURL()) {
+			savedBaseURL := ""
+			if savedChannel.BaseURL != nil {
+				savedBaseURL = strings.TrimSpace(*savedChannel.BaseURL)
+			}
+			if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != savedBaseURL {
 				overridesStoredEndpoint = true
 			}
 			if req.HeaderOverride != nil {
@@ -2006,8 +2103,16 @@ func FetchModels(c *gin.Context) {
 			Key:     key,
 			BaseURL: &baseURL,
 		}
+		if req.Other != nil {
+			channel.Other = strings.TrimSpace(*req.Other)
+		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
 			if err := applyTaskPluginModelPreview(channel, req); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		} else {
+			if err := applyChannelModelPreviewConnection(channel, req); err != nil {
 				common.ApiError(c, err)
 				return
 			}
@@ -2688,7 +2793,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.PullOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.PullOllamaModel(baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -2766,7 +2871,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	// 执行拉取
-	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
+	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, channel.GetSetting(), progressCallback)
 
 	if err != nil {
 		errorData, _ := json.Marshal(gin.H{
@@ -2833,7 +2938,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -2882,7 +2987,7 @@ func OllamaVersion(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	version, err := ollama.FetchOllamaVersion(baseURL, key)
+	version, err := ollama.FetchOllamaVersion(baseURL, key, channel.GetSetting())
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch Ollama version: {{error}}", map[string]any{"error": err.Error()})
 		return

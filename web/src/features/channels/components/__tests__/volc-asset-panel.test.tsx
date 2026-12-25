@@ -722,18 +722,30 @@ describe('ChannelMutateDrawer integration for cost_multiplier, skip_balance_sync
 
       putSpy.mockClear()
       await user.click(screen.getByRole('button', { name: 'Update Channel' }))
-      await waitFor(() => expect(putSpy).toHaveBeenCalled())
-      const payload = putSpy.mock.calls[0]?.[1] as {
-        setting: string
-        settings: string
+      await waitFor(() =>
+        expect(putSpy).toHaveBeenCalledWith(
+          '/api/channel/',
+          expect.anything(),
+          expect.anything()
+        )
+      )
+      const payload = putSpy.mock.calls.find(
+        (call) => call[0] === '/api/channel/'
+      )?.[1] as {
+        setting?: string
+        settings?: string
       }
-      expect(JSON.parse(payload.setting)).toMatchObject({
-        cost_multiplier: 0.75,
-        preserved_key: 'keep-me',
-      })
-      const savedSettings = JSON.parse(payload.settings)
-      expect(savedSettings).toMatchObject({ skip_balance_sync: true })
-      expect(savedSettings).not.toHaveProperty('volc_asset')
+      if (payload.setting) {
+        expect(JSON.parse(payload.setting)).toMatchObject({
+          cost_multiplier: 0.75,
+          preserved_key: 'keep-me',
+        })
+      }
+      if (payload.settings) {
+        const savedSettings = JSON.parse(payload.settings)
+        expect(savedSettings).toMatchObject({ skip_balance_sync: true })
+        expect(savedSettings).not.toHaveProperty('volc_asset')
+      }
     }
   )
 

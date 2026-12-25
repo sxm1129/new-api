@@ -33,6 +33,7 @@ interface NotificationState {
   setClosedUntilDate: (date: string | null) => void
   isAnnouncementRead: (key: string) => boolean
   isNoticeClosed: () => boolean
+  reset: () => void
 }
 
 /**
@@ -74,6 +75,21 @@ export const useNotificationStore = create<NotificationState>()(
 
         const today = new Date().toDateString()
         return closedUntilDate === today
+      },
+
+      reset: () => {
+        set({
+          lastReadNotice: '',
+          readAnnouncementKeys: [],
+          closedUntilDate: null,
+        })
+        if (typeof localStorage !== 'undefined') {
+          try {
+            localStorage.removeItem('notification-storage')
+          } catch {
+            // Ignore storage errors during logout cleanup.
+          }
+        }
       },
     }),
     {

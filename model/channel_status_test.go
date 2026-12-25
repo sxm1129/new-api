@@ -10,12 +10,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/glebarez/sqlite"
+	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -1275,6 +1277,799 @@ func TestChannelStatusWritesRollBackOnAbilityFailure(t *testing.T) {
 			require.NoError(t, DB.Where("channel_id = ?", ch.Id).First(&ability).Error)
 			assert.Equal(t, kind == "tag-enable", ability.Enabled)
 			assert.NotEqual(t, before, channelsRevision(t))
+		})
+	}
+}
+
+func TestChannelRoutingListsTrimSpacesForSelection(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-trim.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled = true
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled = previousCache
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	channel := &Channel{
+		Name: "trim-channel", Status: common.ChannelStatusEnabled, Key: "sk-trim",
+		Models: "gpt-4o, gpt-4.1", Group: "default, vip",
+	}
+	require.NoError(t, channel.Insert())
+	require.Equal(t, "gpt-4o,gpt-4.1", channel.Models)
+	require.Equal(t, "default,vip", channel.Group)
+
+	var abilities []Ability
+	require.NoError(t, db.Where("channel_id = ?", channel.Id).Find(&abilities).Error)
+	require.NotEmpty(t, abilities)
+	for _, ability := range abilities {
+		assert.Equal(t, strings.TrimSpace(ability.Group), ability.Group)
+		assert.Equal(t, strings.TrimSpace(ability.Model), ability.Model)
+	}
+
+	require.NoError(t, ReloadChannelCache())
+	candidates, err := GetCandidateChannels("vip", "gpt-4.1", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, channel.Id, candidates[0].Id)
+}
+
+func TestOverlappingChannelsAndGroupsShareTheSameModel(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-overlap.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled = true
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled = previousCache
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	first := &Channel{
+		Name: "overlap-a", Status: common.ChannelStatusEnabled, Key: "sk-a",
+		Models: "gpt-4o", Group: "default,vip",
+	}
+	second := &Channel{
+		Name: "overlap-b", Status: common.ChannelStatusEnabled, Key: "sk-b",
+		Models: "gpt-4o", Group: "vip,svip",
+	}
+	require.NoError(t, first.Insert())
+	require.NoError(t, second.Insert())
+	require.NoError(t, ReloadChannelCache())
+
+	defaultCandidates, err := GetCandidateChannels("default", "gpt-4o", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, defaultCandidates, 1)
+	assert.Equal(t, first.Id, defaultCandidates[0].Id)
+
+	vipCandidates, err := GetCandidateChannels("vip", "gpt-4o", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, vipCandidates, 2)
+	assert.ElementsMatch(t, []int{first.Id, second.Id}, []int{vipCandidates[0].Id, vipCandidates[1].Id})
+
+	svipCandidates, err := GetCandidateChannels("svip", "gpt-4o", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, svipCandidates, 1)
+	assert.Equal(t, second.Id, svipCandidates[0].Id)
+}
+
+func TestIsChannelEnabledForGroupModelMatchesASCIICase(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-case.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled = previousCache
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	channel := &Channel{
+		Name: "case-channel", Status: common.ChannelStatusEnabled, Key: "sk-case",
+		Models: "GPT-4o", Group: "default",
+	}
+	require.NoError(t, channel.Insert())
+
+	common.MemoryCacheEnabled = false
+	assert.True(t, IsChannelEnabledForGroupModel("default", "gpt-4o", channel.Id))
+	assert.True(t, IsChannelEnabledForGroupModel("default", "GPT-4o", channel.Id))
+
+	common.MemoryCacheEnabled = true
+	require.NoError(t, ReloadChannelCache())
+	assert.True(t, IsChannelEnabledForGroupModel("default", "gpt-4o", channel.Id))
+	assert.True(t, IsChannelEnabledForGroupModel("default", "GPT-4o", channel.Id))
+}
+
+func TestCachedChannelCandidatesMatchFoldedThinkingSuffix(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-cache-fold.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.MemoryCacheEnabled = true
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled = previousCache
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	channel := &Channel{
+		Name: "cache-fold", Status: common.ChannelStatusEnabled, Key: "sk-fold",
+		Models: "gpt-4o", Group: "default",
+	}
+	require.NoError(t, channel.Insert())
+	require.NoError(t, ReloadChannelCache())
+
+	candidates, err := GetCandidateChannels("default", "GPT-4o@thinking:on", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, channel.Id, candidates[0].Id)
+}
+
+func TestFastGPTRetiredDefaultBaseURLRewritesToCurrentCloudAPI(t *testing.T) {
+	retired := "https://fastgpt.run/api/openapi"
+	channel := Channel{Type: constant.ChannelTypeFastGPT, BaseURL: &retired}
+	assert.Equal(t, "https://cloud.fastgpt.io/api", channel.GetBaseURL())
+
+	custom := "https://fastgpt.example/api"
+	channel.BaseURL = &custom
+	assert.Equal(t, custom, channel.GetBaseURL())
+}
+
+func TestNilOrEmptyBaseURLUsesBuiltInDefault(t *testing.T) {
+	nilChannel := Channel{Type: constant.ChannelTypeOpenAI}
+	assert.Equal(t, "https://api.openai.com", nilChannel.GetBaseURL())
+
+	empty := ""
+	emptyChannel := Channel{Type: constant.ChannelTypeOpenAI, BaseURL: &empty}
+	assert.Equal(t, "https://api.openai.com", emptyChannel.GetBaseURL())
+}
+
+func TestInsertNilBaseURLReadsBuiltInDefault(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-nil-base.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	channel := &Channel{
+		Name: "nil-base", Status: common.ChannelStatusEnabled, Key: "sk-nil",
+		Models: "gpt-4o", Group: "default", Type: constant.ChannelTypeOpenAI,
+	}
+	require.NoError(t, channel.Insert())
+
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	assert.Equal(t, "https://api.openai.com", stored.GetBaseURL())
+}
+
+func TestRepairChannelRoutingListsRebuildsMissingGroupAbilities(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			dbType := common.DatabaseTypeSQLite
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "channel-repair-abilities.db"))
+			case "mysql":
+				adminDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+				if adminDSN == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				admin, err := gorm.Open(mysql.Open(adminDSN), &gorm.Config{})
+				require.NoError(t, err)
+				adminSQL, err := admin.DB()
+				require.NoError(t, err)
+				dbName := fmt.Sprintf("newapi_repair_abilities_%d", time.Now().UnixNano())
+				require.NoError(t, admin.Exec("CREATE DATABASE `"+dbName+"` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+				t.Cleanup(func() {
+					_ = admin.Exec("DROP DATABASE IF EXISTS `" + dbName + "`").Error
+					require.NoError(t, adminSQL.Close())
+				})
+				config, err := sqlmysql.ParseDSN(adminDSN)
+				require.NoError(t, err)
+				config.DBName = dbName
+				driver = mysql.Open(config.FormatDSN())
+				dbType = common.DatabaseTypeMySQL
+			case "postgres":
+				adminDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+				if adminDSN == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				admin, err := gorm.Open(postgres.Open(adminDSN), &gorm.Config{})
+				require.NoError(t, err)
+				adminSQL, err := admin.DB()
+				require.NoError(t, err)
+				dbName := fmt.Sprintf("newapi_repair_abilities_%d", time.Now().UnixNano())
+				require.NoError(t, admin.Exec("CREATE DATABASE "+dbName).Error)
+				t.Cleanup(func() {
+					_ = admin.Exec("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)").Error
+					require.NoError(t, adminSQL.Close())
+				})
+				driver = postgres.Open(strings.Replace(adminDSN, "/postgres?", "/"+dbName+"?", 1))
+				dbType = common.DatabaseTypePostgreSQL
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			previousDB, previousType := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(dbType)
+			initCol()
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				require.NoError(t, sqlDB.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+
+			channel := Channel{
+				Name: "shared", Status: common.ChannelStatusEnabled, Key: "sk-shared",
+				Models: "gpt-4o", Group: "default,vip", Type: constant.ChannelTypeOpenAI,
+			}
+			require.NoError(t, db.Create(&channel).Error)
+			require.NoError(t, db.Create(&Ability{
+				Group: "default", Model: "gpt-4o", ChannelId: channel.Id, Enabled: true,
+			}).Error)
+
+			require.NoError(t, repairChannelRoutingLists())
+
+			var groups []string
+			require.NoError(t, db.Model(&Ability{}).Where("channel_id = ?", channel.Id).Order(commonGroupCol).Pluck(commonGroupCol, &groups).Error)
+			assert.Equal(t, []string{"default", "vip"}, groups)
+		})
+	}
+}
+
+func TestUpdateChannelOmittingGroupKeepsStoredGroups(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-omit-group.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+
+	channel := &Channel{
+		Name: "vip-only", Status: common.ChannelStatusEnabled, Key: "sk-vip",
+		Models: "gpt-4o", Group: "vip", Type: constant.ChannelTypeOpenAI,
+	}
+	require.NoError(t, channel.Insert())
+
+	patch := Channel{Id: channel.Id, Name: "renamed", Key: channel.Key, Type: channel.Type}
+	require.NoError(t, patch.Update())
+
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	assert.Equal(t, "renamed", stored.Name)
+	assert.Equal(t, "vip", stored.Group)
+	assert.Equal(t, "gpt-4o", stored.Models)
+}
+
+func TestMigrateChannelGroupListToTextSQLiteFreshAndIdempotent(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-group-fresh.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+	require.NoError(t, migrateChannelGroupListToText())
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+	require.NoError(t, migrateChannelGroupListToText())
+
+	longGroups := "default,vip,svip,enterprise,education,research,internal,partner,ops"
+	require.Greater(t, len(longGroups), 64)
+	channel := Channel{Name: "fresh-groups", Status: common.ChannelStatusEnabled, Key: "sk-fresh", Models: "gpt-4o", Group: longGroups}
+	require.NoError(t, channel.Insert())
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	assert.Equal(t, longGroups, stored.Group)
+}
+
+func TestMigrateChannelGroupListToTextPostgres(t *testing.T) {
+	adminDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if adminDSN == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	admin, err := gorm.Open(postgres.Open(adminDSN), &gorm.Config{})
+	require.NoError(t, err)
+	adminSQL, err := admin.DB()
+	require.NoError(t, err)
+	dbName := fmt.Sprintf("newapi_group_migrate_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE "+dbName).Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)").Error
+		require.NoError(t, adminSQL.Close())
+	})
+
+	dsn := strings.Replace(adminDSN, "/postgres?", "/"+dbName+"?", 1)
+	if dsn == adminDSN {
+		dsn = strings.TrimSuffix(adminDSN, "/postgres") + "/" + dbName
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, db.Exec(`ALTER TABLE channels ALTER COLUMN "group" TYPE varchar(64)`).Error)
+	channel := Channel{Name: "legacy-groups", Status: common.ChannelStatusEnabled, Key: "sk-legacy", Models: "gpt-4o", Group: "default,vip"}
+	require.NoError(t, db.Create(&channel).Error)
+
+	for range 2 {
+		require.NoError(t, migrateChannelGroupListToText())
+	}
+
+	var dataType string
+	require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'channels' AND column_name = 'group'`).Scan(&dataType).Error)
+	assert.Equal(t, "text", dataType)
+
+	longGroups := "default,vip,svip,enterprise,education,research,internal,partner,ops"
+	require.Greater(t, len(longGroups), 64)
+	require.NoError(t, db.Model(&Channel{}).Where("id = ?", channel.Id).Update("group", longGroups).Error)
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	assert.Equal(t, longGroups, stored.Group)
+	assert.Equal(t, "default,vip", channel.Group)
+}
+
+func TestMigrateChannelGroupListToTextMySQL(t *testing.T) {
+	adminDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+	if adminDSN == "" {
+		t.Skip("TEST_MYSQL_DSN is not configured")
+	}
+	admin, err := gorm.Open(mysql.Open(adminDSN), &gorm.Config{})
+	require.NoError(t, err)
+	adminSQL, err := admin.DB()
+	require.NoError(t, err)
+	dbName := fmt.Sprintf("newapi_group_migrate_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE `"+dbName+"` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS `" + dbName + "`").Error
+		require.NoError(t, adminSQL.Close())
+	})
+
+	config, err := sqlmysql.ParseDSN(adminDSN)
+	require.NoError(t, err)
+	config.DBName = dbName
+	dsn := config.FormatDSN()
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeMySQL)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, db.Exec("ALTER TABLE channels MODIFY COLUMN `group` varchar(64)").Error)
+	channel := Channel{Name: "legacy-groups", Status: common.ChannelStatusEnabled, Key: "sk-legacy", Models: "gpt-4o", Group: "default,vip"}
+	require.NoError(t, db.Create(&channel).Error)
+
+	var version string
+	require.NoError(t, db.Raw("SELECT VERSION()").Scan(&version).Error)
+	t.Logf("database=mysql version=%s", version)
+
+	for range 2 {
+		require.NoError(t, migrateChannelGroupListToText())
+	}
+
+	var columnType string
+	require.NoError(t, db.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'channels' AND column_name = 'group'`).Scan(&columnType).Error)
+	assert.Equal(t, "text", strings.ToLower(columnType))
+
+	longGroups := "default,vip,svip,enterprise,education,research,internal,partner,ops"
+	require.Greater(t, len(longGroups), 64)
+	require.NoError(t, db.Model(&Channel{}).Where("id = ?", channel.Id).Update("group", longGroups).Error)
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	assert.Equal(t, longGroups, stored.Group)
+	assert.Equal(t, "default,vip", channel.Group)
+}
+
+func TestMigrateChannelBaseURLToTextSQLiteStoresLongAzureURL(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channel-baseurl-fresh.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, migrateChannelBaseURLToText())
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, migrateChannelBaseURLToText())
+
+	resource := strings.Repeat("a", 64)
+	deployment := strings.Repeat("d", 64)
+	longURL := "https://" + resource + ".openai.azure.com/openai/deployments/" + deployment + "/chat/completions?api-version=2024-10-21"
+	require.Greater(t, len(longURL), 191)
+	channel := Channel{Name: "azure-long-url", Status: common.ChannelStatusEnabled, Key: "sk-azure", Models: "gpt-4o", Group: "default", BaseURL: &longURL}
+	require.NoError(t, channel.Insert())
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	require.NotNil(t, stored.BaseURL)
+	assert.Equal(t, longURL, *stored.BaseURL)
+}
+
+func TestMigrateChannelBaseURLToTextPostgres(t *testing.T) {
+	adminDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if adminDSN == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	admin, err := gorm.Open(postgres.Open(adminDSN), &gorm.Config{})
+	require.NoError(t, err)
+	adminSQL, err := admin.DB()
+	require.NoError(t, err)
+	dbName := fmt.Sprintf("newapi_baseurl_migrate_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE "+dbName).Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)").Error
+		require.NoError(t, adminSQL.Close())
+	})
+
+	dsn := strings.Replace(adminDSN, "/postgres?", "/"+dbName+"?", 1)
+	if dsn == adminDSN {
+		dsn = strings.TrimSuffix(adminDSN, "/postgres") + "/" + dbName
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, db.Exec(`ALTER TABLE channels ALTER COLUMN "base_url" TYPE varchar(191)`).Error)
+
+	resource := strings.Repeat("a", 64)
+	deployment := strings.Repeat("d", 64)
+	longURL := "https://" + resource + ".openai.azure.com/openai/deployments/" + deployment + "/chat/completions?api-version=2024-10-21"
+	require.Greater(t, len(longURL), 191)
+
+	for range 2 {
+		require.NoError(t, migrateChannelBaseURLToText())
+	}
+
+	var dataType string
+	require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'channels' AND column_name = 'base_url'`).Scan(&dataType).Error)
+	assert.Equal(t, "text", dataType)
+
+	channel := Channel{Name: "azure-long-url", Status: common.ChannelStatusEnabled, Key: "sk-azure", Models: "gpt-4o", Group: "default", BaseURL: &longURL}
+	require.NoError(t, channel.Insert())
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	require.NotNil(t, stored.BaseURL)
+	assert.Equal(t, longURL, *stored.BaseURL)
+}
+
+func TestMigrateChannelBaseURLToTextMySQLStoresLongAzureURL(t *testing.T) {
+	adminDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN"))
+	if adminDSN == "" {
+		t.Skip("TEST_MYSQL_DSN is not configured")
+	}
+	admin, err := gorm.Open(mysql.Open(adminDSN), &gorm.Config{})
+	require.NoError(t, err)
+	adminSQL, err := admin.DB()
+	require.NoError(t, err)
+	dbName := fmt.Sprintf("newapi_baseurl_migrate_%d", time.Now().UnixNano())
+	require.NoError(t, admin.Exec("CREATE DATABASE `"+dbName+"` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci").Error)
+	t.Cleanup(func() {
+		_ = admin.Exec("DROP DATABASE IF EXISTS `" + dbName + "`").Error
+		require.NoError(t, adminSQL.Close())
+	})
+
+	config, err := sqlmysql.ParseDSN(adminDSN)
+	require.NoError(t, err)
+	config.DBName = dbName
+	db, err := gorm.Open(mysql.Open(config.FormatDSN()), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType := DB, common.MainDatabaseType()
+	DB = db
+	common.SetMainDatabaseType(common.DatabaseTypeMySQL)
+	initCol()
+	t.Cleanup(func() {
+		DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		initCol()
+		require.NoError(t, sqlDB.Close())
+	})
+
+	require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+	require.NoError(t, db.Exec("ALTER TABLE channels MODIFY COLUMN `base_url` varchar(191) DEFAULT ''").Error)
+
+	resource := strings.Repeat("a", 64)
+	deployment := strings.Repeat("d", 64)
+	longURL := "https://" + resource + ".openai.azure.com/openai/deployments/" + deployment + "/chat/completions?api-version=2024-10-21"
+	require.Greater(t, len(longURL), 191)
+
+	for range 2 {
+		require.NoError(t, migrateChannelBaseURLToText())
+	}
+
+	var columnType string
+	require.NoError(t, db.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'channels' AND column_name = 'base_url'`).Scan(&columnType).Error)
+	assert.Equal(t, "text", strings.ToLower(columnType))
+
+	channel := Channel{Name: "azure-long-url", Status: common.ChannelStatusEnabled, Key: "sk-azure", Models: "gpt-4o", Group: "default", BaseURL: &longURL}
+	require.NoError(t, channel.Insert())
+	var stored Channel
+	require.NoError(t, db.First(&stored, channel.Id).Error)
+	require.NotNil(t, stored.BaseURL)
+	assert.Equal(t, longURL, *stored.BaseURL)
+}
+
+func TestGetCandidateChannelsDBMatchesModelNameCaseInsensitively(t *testing.T) {
+	setupChannelStatusTest(t)
+	channel := Channel{Name: "case-fold", Status: common.ChannelStatusEnabled, Key: "sk-case", Models: "GPT-4o", Group: "default"}
+	require.NoError(t, channel.Insert())
+	candidates, err := GetCandidateChannels("default", "gpt-4o", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, channel.Id, candidates[0].Id)
+}
+
+func TestInsertChannelRollsBackWhenAbilitiesCannotBeWritten(t *testing.T) {
+	setupChannelStatusTest(t)
+	require.NoError(t, DB.Migrator().DropTable(&Ability{}))
+	t.Cleanup(func() {
+		require.NoError(t, DB.AutoMigrate(&Ability{}))
+	})
+	channel := Channel{Name: "orphan", Status: common.ChannelStatusEnabled, Key: "sk-orphan", Models: "gpt-4o", Group: "default"}
+	require.Error(t, channel.Insert())
+	var count int64
+	require.NoError(t, DB.Model(&Channel{}).Where("name = ?", "orphan").Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestGetBaseURLStripsDuplicatedProviderPathSuffixes(t *testing.T) {
+	cases := []struct {
+		name        string
+		channelType int
+		baseURL     string
+		want        string
+	}{
+		{name: "openai v1", channelType: constant.ChannelTypeOpenAI, baseURL: "https://api.openai.com/v1/", want: "https://api.openai.com"},
+		{name: "openai chat completions url", channelType: constant.ChannelTypeOpenAI, baseURL: "https://api.openai.com/v1/chat/completions", want: "https://api.openai.com"},
+		{name: "anthropic v1", channelType: constant.ChannelTypeAnthropic, baseURL: "https://api.anthropic.com/v1", want: "https://api.anthropic.com"},
+		{name: "anthropic messages url", channelType: constant.ChannelTypeAnthropic, baseURL: "https://api.anthropic.com/v1/messages", want: "https://api.anthropic.com"},
+		{name: "minimax chat completions url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v1/text/chatcompletion_v2", want: "https://api.minimax.io"},
+		{name: "ali compatible mode", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", want: "https://dashscope.aliyuncs.com"},
+		{name: "ali compatible chat completions url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", want: "https://dashscope.aliyuncs.com"},
+		{name: "ali compatible embeddings url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings", want: "https://dashscope.aliyuncs.com"},
+		{name: "zhipu paas v4", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/paas/v4", want: "https://open.bigmodel.cn"},
+		{name: "zhipu paas v4 chat completions url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/paas/v4/chat/completions", want: "https://open.bigmodel.cn"},
+		{name: "volc api v3", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/v3", want: "https://ark.cn-beijing.volces.com"},
+		{name: "volc chat completions url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/v3/chat/completions", want: "https://ark.cn-beijing.volces.com"},
+		{name: "baidu v2", channelType: constant.ChannelTypeBaiduV2, baseURL: "https://qianfan.baidubce.com/v2", want: "https://qianfan.baidubce.com"},
+		{name: "baidu v2 chat completions url", channelType: constant.ChannelTypeBaiduV2, baseURL: "https://qianfan.baidubce.com/v2/chat/completions", want: "https://qianfan.baidubce.com"},
+		{name: "cohere v2 chat url", channelType: constant.ChannelTypeCohere, baseURL: "https://api.cohere.com/v2/chat", want: "https://api.cohere.com"},
+		{name: "coze v3 chat url", channelType: constant.ChannelTypeCoze, baseURL: "https://api.coze.cn/v3/chat", want: "https://api.coze.cn"},
+		{name: "gemini generateContent docs url", channelType: constant.ChannelTypeGemini, baseURL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", want: "https://generativelanguage.googleapis.com"},
+		{name: "openai rerank url", channelType: constant.ChannelTypeOpenAI, baseURL: "https://api.openai.com/v1/rerank", want: "https://api.openai.com"},
+		{name: "deepseek chat completions url", channelType: constant.ChannelTypeDeepSeek, baseURL: "https://api.deepseek.com/v1/chat/completions", want: "https://api.deepseek.com"},
+		{name: "moonshot chat completions url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.moonshot.cn/v1/chat/completions", want: "https://api.moonshot.cn"},
+		{name: "moonshot rerank url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.moonshot.cn/v1/rerank", want: "https://api.moonshot.cn"},
+		{name: "minimax image generation url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v1/image_generation", want: "https://api.minimax.io"},
+		{name: "ollama chat url", channelType: constant.ChannelTypeOllama, baseURL: "http://localhost:11434/api/chat", want: "http://localhost:11434"},
+		{name: "ollama tags url", channelType: constant.ChannelTypeOllama, baseURL: "http://localhost:11434/api/tags", want: "http://localhost:11434"},
+		{name: "dify chat messages url", channelType: constant.ChannelTypeDify, baseURL: "https://api.dify.ai/v1/chat-messages", want: "https://api.dify.ai"},
+		{name: "dify file upload url", channelType: constant.ChannelTypeDify, baseURL: "https://api.dify.ai/v1/files/upload", want: "https://api.dify.ai"},
+		{name: "ali rerank docs url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", want: "https://dashscope.aliyuncs.com"},
+		{name: "volc audio speech url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.example/v1/audio/speech", want: "https://ark.example"},
+		{name: "gemini v1beta", channelType: constant.ChannelTypeGemini, baseURL: "https://generativelanguage.googleapis.com/v1beta", want: "https://generativelanguage.googleapis.com"},
+		{name: "cohere v2", channelType: constant.ChannelTypeCohere, baseURL: "https://api.cohere.com/v2", want: "https://api.cohere.com"},
+		{name: "cohere v1", channelType: constant.ChannelTypeCohere, baseURL: "https://api.cohere.com/v1", want: "https://api.cohere.com"},
+		{name: "cloudflare openai compat", channelType: constant.ChannelCloudflare, baseURL: "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1", want: "https://api.cloudflare.com"},
+		{name: "coze v3", channelType: constant.ChannelTypeCoze, baseURL: "https://api.coze.cn/v3", want: "https://api.coze.cn"},
+		{name: "gemini openai compat", channelType: constant.ChannelTypeGemini, baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", want: "https://generativelanguage.googleapis.com"},
+		{name: "ali dashscope api v1", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/api/v1", want: "https://dashscope.aliyuncs.com"},
+		{name: "openrouter site root", channelType: constant.ChannelTypeOpenRouter, baseURL: "https://openrouter.ai", want: "https://openrouter.ai/api"},
+		{name: "volc coding plan url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/coding/v3", want: "doubao-coding-plan"},
+		{name: "zhipu coding plan url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/coding/paas/v4", want: "glm-coding-plan"},
+		{name: "zhipu anthropic docs url stays pay as you go", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/anthropic", want: "https://open.bigmodel.cn"},
+		{name: "zhipu international anthropic docs url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://api.z.ai/api/anthropic", want: "https://api.z.ai"},
+		{name: "zhipu legacy paas v3", channelType: constant.ChannelTypeZhipu, baseURL: "https://open.bigmodel.cn/api/paas/v3", want: "https://open.bigmodel.cn"},
+		{name: "fastgpt api v2", channelType: constant.ChannelTypeFastGPT, baseURL: "https://cloud.fastgpt.io/api/v2", want: "https://cloud.fastgpt.io/api"},
+		{name: "minimax anthropic docs url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/anthropic", want: "https://api.minimax.io"},
+		{name: "minimax anthropic v1 docs url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/anthropic/v1", want: "https://api.minimax.io"},
+		{name: "deepseek anthropic docs url", channelType: constant.ChannelTypeDeepSeek, baseURL: "https://api.deepseek.com/anthropic", want: "https://api.deepseek.com"},
+		{name: "deepseek anthropic v1 docs url", channelType: constant.ChannelTypeDeepSeek, baseURL: "https://api.deepseek.com/anthropic/v1", want: "https://api.deepseek.com"},
+		{name: "deepseek beta docs url", channelType: constant.ChannelTypeDeepSeek, baseURL: "https://api.deepseek.com/beta", want: "https://api.deepseek.com"},
+		{name: "moonshot anthropic docs url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.moonshot.cn/anthropic", want: "https://api.moonshot.cn"},
+		{name: "moonshot anthropic v1 docs url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.moonshot.cn/anthropic/v1", want: "https://api.moonshot.cn"},
+		{name: "zhipu anthropic v1 docs url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/anthropic/v1", want: "https://open.bigmodel.cn"},
+		{name: "ali anthropic docs url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/apps/anthropic", want: "https://dashscope.aliyuncs.com"},
+		{name: "ali anthropic messages docs url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/apps/anthropic/v1/messages", want: "https://dashscope.aliyuncs.com"},
+		{name: "ali coding plan anthropic messages url", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com/apps/anthropic/v1/messages", want: "ali-coding-plan"},
+		{name: "gemini models list docs url", channelType: constant.ChannelTypeGemini, baseURL: "https://generativelanguage.googleapis.com/v1beta/models", want: "https://generativelanguage.googleapis.com"},
+		{name: "ali coding plan openai url", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com/v1", want: "ali-coding-plan"},
+		{name: "ali coding plan anthropic url", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com/apps/anthropic", want: "ali-coding-plan"},
+		{name: "ali coding plan anthropic v1 url", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com/apps/anthropic/v1", want: "ali-coding-plan"},
+		{name: "ali coding plan host", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com", want: "ali-coding-plan"},
+		{name: "ali coding plan international", channelType: constant.ChannelTypeAli, baseURL: "https://coding-intl.dashscope.aliyuncs.com/v1", want: "ali-coding-plan-international"},
+		{name: "kimi coding plan china", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.kimi.com/coding/v1", want: "kimi-coding-plan"},
+		{name: "kimi coding plan international", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.kimi.ai/coding/v1", want: "kimi-coding-plan-international"},
+		{name: "kimi coding plan international claude", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.kimi.ai/coding", want: "kimi-coding-plan-international"},
+		{name: "baidu wenxin rpc path", channelType: constant.ChannelTypeBaidu, baseURL: "https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions", want: "https://aip.baidubce.com"},
+		{name: "custom keeps full url", channelType: constant.ChannelTypeCustom, baseURL: "https://proxy.example/v1/chat/completions", want: "https://proxy.example/v1/chat/completions"},
+		{name: "vllm strips pasted v1", channelType: constant.ChannelTypeVLLM, baseURL: "http://127.0.0.1:8000/v1", want: "http://127.0.0.1:8000"},
+		{name: "vllm strips pasted chat completions url", channelType: constant.ChannelTypeVLLM, baseURL: "http://127.0.0.1:8000/v1/chat/completions", want: "http://127.0.0.1:8000"},
+		{name: "sglang strips pasted v1", channelType: constant.ChannelTypeSGLang, baseURL: "http://127.0.0.1:30000/v1", want: "http://127.0.0.1:30000"},
+		{name: "codex strips pasted responses url", channelType: constant.ChannelTypeCodex, baseURL: "https://chatgpt.com/backend-api/codex/responses", want: "https://chatgpt.com"},
+		{name: "replicate strips pasted predictions url", channelType: constant.ChannelTypeReplicate, baseURL: "https://api.replicate.com/v1/models/black-forest-labs/flux-1.1-pro/predictions", want: "https://api.replicate.com"},
+		{name: "azure strips openai v1 suffix", channelType: constant.ChannelTypeAzure, baseURL: "https://example.openai.azure.com/openai/v1", want: "https://example.openai.azure.com"},
+		{name: "azure strips pasted deployments url", channelType: constant.ChannelTypeAzure, baseURL: "https://example.openai.azure.com/openai/deployments/gpt-4o/chat/completions", want: "https://example.openai.azure.com"},
+		{name: "fastgpt strips pasted chat completions url", channelType: constant.ChannelTypeFastGPT, baseURL: "https://cloud.fastgpt.io/api/v1/chat/completions", want: "https://cloud.fastgpt.io/api"},
+		{name: "fastgpt keeps api prefix for pasted api v1", channelType: constant.ChannelTypeFastGPT, baseURL: "https://cloud.fastgpt.io/api/v1", want: "https://cloud.fastgpt.io/api"},
+		{name: "vertex strips pasted publishers generate url", channelType: constant.ChannelTypeVertexAi, baseURL: "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent", want: "https://aiplatform.googleapis.com"},
+		{name: "ali coding plan pasted chat completions url", channelType: constant.ChannelTypeAli, baseURL: "https://coding.dashscope.aliyuncs.com/v1/chat/completions", want: "ali-coding-plan"},
+		{name: "zhipu coding plan pasted chat completions url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions", want: "glm-coding-plan"},
+		{name: "volc coding plan pasted chat completions url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions", want: "doubao-coding-plan"},
+		{name: "kimi coding plan pasted chat completions url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.kimi.com/coding/v1/chat/completions", want: "kimi-coding-plan"},
+		{name: "zhipu pay as you go chat completions stays host", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/paas/v4/chat/completions", want: "https://open.bigmodel.cn"},
+		{name: "openrouter strips pasted chat completions url", channelType: constant.ChannelTypeOpenRouter, baseURL: "https://openrouter.ai/api/v1/chat/completions", want: "https://openrouter.ai/api"},
+		{name: "openai strips responses compact url", channelType: constant.ChannelTypeOpenAI, baseURL: "https://api.openai.com/v1/responses/compact", want: "https://api.openai.com"},
+		{name: "ali strips pasted video synthesis url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis", want: "https://dashscope.aliyuncs.com"},
+		{name: "volc strips pasted task url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks", want: "https://ark.cn-beijing.volces.com"},
+		{name: "minimax strips pasted video generation url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v1/video_generation", want: "https://api.minimax.io"},
+		{name: "minimax strips pasted file retrieve url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v1/files/retrieve", want: "https://api.minimax.io"},
+		{name: "task plugin strips pasted vidu url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.vidu.cn/ent/v2/text2video", want: "https://api.vidu.cn"},
+		{name: "replicate strips official predictions url", channelType: constant.ChannelTypeReplicate, baseURL: "https://api.replicate.com/v1/predictions", want: "https://api.replicate.com"},
+		{name: "kling strips pasted text2video url", channelType: constant.ChannelTypeKling, baseURL: "https://api.klingai.com/v1/videos/text2video", want: "https://api.klingai.com"},
+		{name: "advanced custom strips pasted chat completions url", channelType: constant.ChannelTypeAdvancedCustom, baseURL: "https://proxy.example/v1/chat/completions", want: "https://proxy.example"},
+		{name: "minimax strips pasted h3 video generation url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v2/video_generation", want: "https://api.minimax.io"},
+		{name: "ali strips pasted models url", channelType: constant.ChannelTypeAli, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1/models", want: "https://dashscope.aliyuncs.com"},
+		{name: "zhipu strips pasted models url", channelType: constant.ChannelTypeZhipu_v4, baseURL: "https://open.bigmodel.cn/api/paas/v4/models", want: "https://open.bigmodel.cn"},
+		{name: "volc strips pasted models url", channelType: constant.ChannelTypeVolcEngine, baseURL: "https://ark.cn-beijing.volces.com/api/v3/models", want: "https://ark.cn-beijing.volces.com"},
+		{name: "baidu v2 strips pasted models url", channelType: constant.ChannelTypeBaiduV2, baseURL: "https://qianfan.baidubce.com/v2/models", want: "https://qianfan.baidubce.com"},
+		{name: "minimax strips pasted models url", channelType: constant.ChannelTypeMiniMax, baseURL: "https://api.minimax.io/v1/models", want: "https://api.minimax.io"},
+		{name: "deepseek strips pasted models url", channelType: constant.ChannelTypeDeepSeek, baseURL: "https://api.deepseek.com/v1/models", want: "https://api.deepseek.com"},
+		{name: "moonshot strips pasted models url", channelType: constant.ChannelTypeMoonshot, baseURL: "https://api.moonshot.cn/v1/models", want: "https://api.moonshot.cn"},
+		{name: "cohere strips pasted models url", channelType: constant.ChannelTypeCohere, baseURL: "https://api.cohere.com/v1/models", want: "https://api.cohere.com"},
+		{name: "kling strips pasted 4.0 text-to-video url", channelType: constant.ChannelTypeKling, baseURL: "https://api.klingai.com/text-to-video/kling-4.0", want: "https://api.klingai.com"},
+		{name: "kling strips pasted 4.0 image-to-video url", channelType: constant.ChannelTypeKling, baseURL: "https://api.klingai.com/image-to-video/kling-4.0", want: "https://api.klingai.com"},
+		{name: "kling strips pasted 4.0 omni-video url", channelType: constant.ChannelTypeKling, baseURL: "https://api.klingai.com/omni-video/kling-4.0", want: "https://api.klingai.com"},
+		{name: "advanced custom strips pasted models url", channelType: constant.ChannelTypeAdvancedCustom, baseURL: "https://proxy.example/v1/models", want: "https://proxy.example"},
+		{name: "kling strips gateway prefix after video path", channelType: constant.ChannelTypeKling, baseURL: "https://gw.example/kling/v1/videos/text2video", want: "https://gw.example"},
+		{name: "advanced custom strips pasted images generations url", channelType: constant.ChannelTypeAdvancedCustom, baseURL: "https://proxy.example/v1/images/generations", want: "https://proxy.example"},
+		{name: "advanced custom strips pasted embeddings url", channelType: constant.ChannelTypeAdvancedCustom, baseURL: "https://proxy.example/v1/embeddings", want: "https://proxy.example"},
+		{name: "advanced custom strips pasted messages url", channelType: constant.ChannelTypeAdvancedCustom, baseURL: "https://proxy.example/v1/messages", want: "https://proxy.example"},
+		{name: "task plugin strips pasted linkmodel images url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.linkmodel.ai/v1/images/generations", want: "https://api.linkmodel.ai"},
+		{name: "task plugin strips pasted visionular image generation url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api-auroraai.visionular.cn/v1/image-generation", want: "https://api-auroraai.visionular.cn"},
+		{name: "task plugin strips pasted h100 jobs url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://h100.example/v1/jobs/json", want: "https://h100.example"},
+		{name: "task plugin strips pasted dashscope tts url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer", want: "https://dashscope.aliyuncs.com"},
+		{name: "task plugin keeps shanhai open v1", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://nova.shanhaix.com/open/v1", want: "https://nova.shanhaix.com/open/v1"},
+		{name: "task plugin keeps shanhai pasted generations url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://nova.shanhaix.com/open/v1/videos/generations", want: "https://nova.shanhaix.com/open/v1"},
+		{name: "task plugin keeps shanhai pasted query url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://nova.shanhaix.com/open/v1/videos/generations/sh_vid_42", want: "https://nova.shanhaix.com/open/v1"},
+		{name: "task plugin strips pasted hailuo h3 query url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.minimax.io/v2/query/video_generation/tid", want: "https://api.minimax.io"},
+		{name: "new api strips pasted hailuo h3 query url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://api.minimax.io/v2/query/video_generation/tid", want: "https://api.minimax.io"},
+		{name: "task plugin strips pasted hailuo h3 url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.minimax.io/v2/video_generation", want: "https://api.minimax.io"},
+		{name: "task plugin strips pasted vertex predict url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/veo-3.1-generate-preview:predictLongRunning", want: "https://us-central1-aiplatform.googleapis.com"},
+		{name: "task plugin strips pasted vertex publishers url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://aiplatform.googleapis.com/v1/publishers/google/models/veo-3.1-generate-preview:predictLongRunning", want: "https://aiplatform.googleapis.com"},
+		{name: "task plugin strips pasted jimeng action query", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://visual.volcengineapi.com/?Action=CVSync2AsyncSubmitTask&Version=2022-08-31", want: "https://visual.volcengineapi.com"},
+		{name: "task plugin strips pasted h100 extract url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://h100.example/v1/extract/html", want: "https://h100.example"},
+		{name: "task plugin strips pasted dashscope 3d generations url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://dashscope.aliyuncs.com/v1/3d/generations", want: "https://dashscope.aliyuncs.com"},
+		{name: "new api strips pasted vertex predict url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/veo-3.1-generate-preview:predictLongRunning", want: "https://us-central1-aiplatform.googleapis.com"},
+		{name: "new api strips pasted vertex publishers url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://aiplatform.googleapis.com/v1/publishers/google/models/veo-3.1-generate-preview:predictLongRunning", want: "https://aiplatform.googleapis.com"},
+		{name: "new api strips pasted gemini veo url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://generativelanguage.googleapis.com/v1beta/models/veo-3.1-generate-preview:predictLongRunning", want: "https://generativelanguage.googleapis.com"},
+		{name: "task plugin strips pasted hailuo query url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.minimax.io/v1/query/video_generation?task_id=1", want: "https://api.minimax.io"},
+		{name: "task plugin strips pasted hailuo file retrieve url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.minimax.io/v1/files/retrieve", want: "https://api.minimax.io"},
+		{name: "task plugin strips pasted visionular query url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api-auroraai.visionular.cn/v1/query/image-generation", want: "https://api-auroraai.visionular.cn"},
+		{name: "task plugin strips pasted linkmodel query url", channelType: constant.ChannelTypeTaskPlugin, baseURL: "https://api.linkmodel.ai/v1/images/generations/task-1", want: "https://api.linkmodel.ai"},
+		{name: "new api strips pasted hailuo query url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://api.minimax.io/v1/query/video_generation", want: "https://api.minimax.io"},
+		{name: "new api strips pasted alpha search url", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gateway.example/v1/alpha/search", want: "https://gateway.example"},
+		{name: "new api strips kling gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/kling/v1/videos/text2video", want: "https://gw.example"},
+		{name: "new api strips jimeng gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gateway.example/jimeng/api/common/v3/submit_task_v2", want: "https://gateway.example"},
+		{name: "new api strips doubao gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/doubao/api/v3/contents/generations/tasks", want: "https://gw.example"},
+		{name: "new api strips vidu gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/vidu/ent/v2/text2video", want: "https://gw.example"},
+		{name: "new api strips hailuo gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/hailuo/v2/video_generation", want: "https://gw.example"},
+		{name: "new api strips ali gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/ali/api/v1/services/aigc/video-generation/video-synthesis", want: "https://gw.example"},
+		{name: "new api strips google gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/google/v1beta/models/veo:predictLongRunning", want: "https://gw.example"},
+		{name: "new api strips xai gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/xai/v1/videos/generations", want: "https://gw.example"},
+		{name: "new api strips vertex gateway prefix", channelType: constant.ChannelTypeNewAPI, baseURL: "https://gw.example/vertex-ai/v1/projects/p/locations/us/publishers/google/models/veo:predictLongRunning", want: "https://gw.example"},
+		{name: "jimeng strips gateway submit url", channelType: constant.ChannelTypeJimeng, baseURL: "https://gateway.example/jimeng/api/common/v3/submit_task_v2", want: "https://gateway.example"},
+		{name: "ollama strips pasted claude messages url", channelType: constant.ChannelTypeOllama, baseURL: "http://localhost:11434/v1/messages", want: "http://localhost:11434"},
+		{name: "special plan key", channelType: constant.ChannelTypeZhipu_v4, baseURL: "glm-coding-plan", want: "glm-coding-plan"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseURL := tc.baseURL
+			channel := Channel{Type: tc.channelType, BaseURL: &baseURL}
+			assert.Equal(t, tc.want, channel.GetBaseURL())
 		})
 	}
 }

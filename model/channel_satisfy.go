@@ -2,8 +2,10 @@ package model
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -27,7 +29,23 @@ func IsChannelEnabledForGroupModel(group string, modelName string, channelID int
 	}
 	normalized := ratio_setting.RoutingMatchModelName(modelName)
 	if normalized != "" && normalized != modelName {
-		return isChannelIDInList(group2model2channels[group][normalized], channelID)
+		if isChannelIDInList(group2model2channels[group][normalized], channelID) {
+			return true
+		}
+	}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	for cachedModel, ids := range group2model2channels[group] {
+		foldedCached := jsplugin.ASCIIFold(cachedModel)
+		if foldedCached != foldedModel && (foldedNormalized == "" || foldedCached != foldedNormalized) {
+			continue
+		}
+		if isChannelIDInList(ids, channelID) {
+			return true
+		}
 	}
 	return false
 }
@@ -53,14 +71,37 @@ func isChannelEnabledForGroupModelDB(group string, modelName string, channelID i
 		return true
 	}
 	normalized := ratio_setting.RoutingMatchModelName(modelName)
-	if normalized == "" || normalized == modelName {
+	if normalized != "" && normalized != modelName {
+		count = 0
+		err = DB.Model(&Ability{}).
+			Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, normalized, channelID, true).
+			Count(&count).Error
+		if err == nil && count > 0 {
+			return true
+		}
+	}
+
+	lowerTargets := []string{strings.ToLower(modelName)}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		lowerTargets = append(lowerTargets, strings.ToLower(normalized))
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	var abilities []Ability
+	err = DB.Model(&Ability{}).
+		Where(commonGroupCol+" = ? and LOWER(model) IN ? and channel_id = ? and enabled = ?", group, lowerTargets, channelID, true).
+		Find(&abilities).Error
+	if err != nil {
 		return false
 	}
-	count = 0
-	err = DB.Model(&Ability{}).
-		Where(commonGroupCol+" = ? and model = ? and channel_id = ? and enabled = ?", group, normalized, channelID, true).
-		Count(&count).Error
-	return err == nil && count > 0
+	for _, ability := range abilities {
+		folded := jsplugin.ASCIIFold(ability.Model)
+		if folded == foldedModel || (foldedNormalized != "" && folded == foldedNormalized) {
+			return true
+		}
+	}
+	return false
 }
 
 func isChannelIDInList(list []int, channelID int) bool {

@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -53,6 +57,7 @@ func setupChannelCreateTest(t *testing.T) int {
 
 func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
 	const firstKey, secondKey = "sk-create-id-first", "sk-create-id-second"
 	const vertexArray = `["", {"project_id":"one"}, " \n ", " {\"project_id\":\"two\"} ", {"project_id":"one"}, null, 42]`
 	vertexKeys := []string{`{"project_id":"one"}`, `{"project_id":"two"}`, `{"project_id":"one"}`, "null", "42"}
@@ -160,7 +165,12 @@ func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 			} else {
 				assert.Nil(t, result.Data.ID)
 			}
-			expected, err := common.Marshal(map[string]any{"success": true, "message": "", "data": data})
+			expected, err := common.Marshal(map[string]any{
+				"success":         true,
+				"message":         "",
+				"data":            data,
+				"unpriced_models": []string{"test-model"},
+			})
 			require.NoError(t, err)
 			assert.JSONEq(t, string(expected), response.Body.String(), "the response must contain only IDs, not channel credentials")
 		})
@@ -257,4 +267,248 @@ func TestAddChannelPanicRollsBackWithoutSuccess(t *testing.T) {
 	require.NoError(t, database.Model(&model.Ability{}).Count(&abilities).Error)
 	assert.Zero(t, channels)
 	assert.Zero(t, abilities)
+}
+
+func TestAddChannelRefreshesMemoryCacheForImmediateRouting(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	common.MemoryCacheEnabled = true
+	require.NoError(t, model.ReloadChannelCache())
+
+	before, err := model.GetCandidateChannels("default", "zz-cache-new-model", 0, nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, before)
+
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "cache-refresh-channel",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-cache-refresh",
+			Models: "zz-cache-new-model",
+			Group:  "default",
+		},
+	})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+
+	after, err := model.GetCandidateChannels("default", "zz-cache-new-model", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	assert.Equal(t, "cache-refresh-channel", after[0].Name)
+}
+
+func TestAddChannelAllowsSharedModelAcrossChannels(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	for _, name := range []string{"shared-model-a", "shared-model-b"} {
+		request, err := common.Marshal(AddChannelRequest{
+			Mode: "single",
+			Channel: &model.Channel{
+				Name:   name,
+				Type:   constant.ChannelTypeOpenAI,
+				Key:    "sk-" + name,
+				Models: "gpt-4o-mini",
+				Group:  "default,vip",
+			},
+		})
+		require.NoError(t, err)
+		response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+		require.Equal(t, http.StatusOK, response.Code)
+		var result struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		require.True(t, result.Success, result.Message)
+	}
+	candidates, err := model.GetCandidateChannels("vip", "gpt-4o-mini", 0, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 2)
+}
+
+func TestAddChannelAcceptsLongMultiGroupList(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "oversized-groups",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-oversized-groups",
+			Models: "gpt-4o-mini",
+			Group:  "default,vip,svip,enterprise,education,research,internal,partner,ops",
+		},
+	})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+}
+
+func TestAddChannelRejectsOversizedGroupName(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "oversized-group-name",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-oversized-group-name",
+			Models: "gpt-4o-mini",
+			Group:  "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm",
+		},
+	})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.False(t, result.Success)
+	assert.Contains(t, result.Message, "channel group name exceeds 64 characters")
+}
+
+func TestAddChannelAcceptsMultibyteGroupListWithinCharLimit(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	group := "一二三四五六七八九十一二三四五六七八九十一二"
+	require.Greater(t, len(group), 64)
+	require.LessOrEqual(t, len([]rune(group)), 64)
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "multibyte-groups",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-multibyte-groups",
+			Models: "gpt-4o-mini",
+			Group:  group,
+		},
+	})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+}
+
+func TestAddChannelReportsUnpricedModels(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+	require.True(t, helper.HasModelBillingConfig("gpt-4o-mini"))
+	require.False(t, helper.HasModelBillingConfig("kling-v3"))
+
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "unpriced-report",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-unpriced-report",
+			Models: "gpt-4o-mini, kling-v3, gpt-4o-mini",
+			Group:  "default",
+		},
+	})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success        bool     `json:"success"`
+		UnpricedModels []string `json:"unpriced_models"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	require.Equal(t, []string{"kling-v3"}, result.UnpricedModels)
+}
+
+func TestUpdateChannelReportsUnpricedModels(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+	require.True(t, helper.HasModelBillingConfig("gpt-4o-mini"))
+	require.False(t, helper.HasModelBillingConfig("kling-v3"))
+
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:   "unpriced-update",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-unpriced-update",
+			Models: "gpt-4o-mini,kling-v3",
+			Group:  "default",
+		},
+	})
+	require.NoError(t, err)
+	created := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, created.Code)
+	var createdChannel model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "unpriced-update").First(&createdChannel).Error)
+
+	putUpdate := func(body string) []string {
+		t.Helper()
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", rootID)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var result struct {
+			Success        bool     `json:"success"`
+			Message        string   `json:"message"`
+			UnpricedModels []string `json:"unpriced_models"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+		require.True(t, result.Success, result.Message)
+		return result.UnpricedModels
+	}
+
+	require.Equal(t, []string{"kling-v3"}, putUpdate(fmt.Sprintf(`{"id":%d,"name":"unpriced-update-renamed"}`, createdChannel.Id)))
+	require.Equal(t, []string{"kling-v3"}, putUpdate(fmt.Sprintf(`{"id":%d,"models":"gpt-4o-mini,kling-v3"}`, createdChannel.Id)))
+}
+
+func TestEditTagChannelsReportsUnpricedModels(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+	require.False(t, helper.HasModelBillingConfig("kling-v3"))
+
+	channel := &model.Channel{
+		Name:   "unpriced-tag",
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "sk-unpriced-tag",
+		Models: "gpt-4o-mini",
+		Group:  "default",
+		Tag:    common.GetPointer("unpriced-tag"),
+	}
+	require.NoError(t, channel.Insert())
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", rootID)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/tag", strings.NewReader(`{"tag":"unpriced-tag","models":"gpt-4o-mini,kling-v3"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	EditTagChannels(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var result struct {
+		Success        bool     `json:"success"`
+		Message        string   `json:"message"`
+		UnpricedModels []string `json:"unpriced_models"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+	require.Equal(t, []string{"kling-v3"}, result.UnpricedModels)
 }

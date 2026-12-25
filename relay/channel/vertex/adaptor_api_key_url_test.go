@@ -113,3 +113,17 @@ func TestVertexImagenOpenAIConversionBoundsImageN(t *testing.T) {
 		})
 	}
 }
+
+func TestVertexInitSelectsClaudeModeIgnoringASCIICase(t *testing.T) {
+	adaptor := &Adaptor{}
+	adaptor.Init(&relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "Claude-Sonnet-4"},
+	})
+	assert.Equal(t, RequestModeClaude, adaptor.RequestMode)
+}
+
+func TestVertexClaudeModelMapIgnoresASCIICase(t *testing.T) {
+	mapped, ok := lookupClaudeModelMap("Claude-3-5-Sonnet-20241022")
+	require.True(t, ok)
+	assert.Equal(t, "claude-3-5-sonnet-v2@20241022", mapped)
+}

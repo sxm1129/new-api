@@ -290,7 +290,7 @@ function buildProjectScopeParams(
   return params
 }
 
-function generateIdempotencyKey(prefix = 'job'): string {
+export function generateIdempotencyKey(prefix = 'job'): string {
   if (
     typeof crypto !== 'undefined' &&
     typeof crypto.randomUUID === 'function'

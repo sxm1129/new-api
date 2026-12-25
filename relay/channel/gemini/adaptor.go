@@ -99,7 +99,7 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 	if info != nil {
 		upstreamModel = cmp.Or(info.GetUpstreamModelName(), info.OriginModelName)
 	}
-	if !strings.HasPrefix(upstreamModel, "imagen") {
+	if !strings.HasPrefix(strings.ToLower(upstreamModel), "imagen") {
 		return convertGeminiNativeImageRequest(c, info, request)
 	}
 	if info != nil && info.RelayMode == constant.RelayModeImagesEdits {
@@ -722,7 +722,8 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	version := cmp.Or(info.ApiVersion, model_setting.GetGeminiVersionSetting(info.UpstreamModelName), "v1beta")
 
-	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	upstreamModel := strings.ToLower(info.UpstreamModelName)
+	if strings.HasPrefix(upstreamModel, "imagen") {
 		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
 	}
 
@@ -730,9 +731,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		return fmt.Sprintf("%s/%s/models/%s:generateContent", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
 	}
 
-	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "gemini-embedding") {
+	if strings.HasPrefix(upstreamModel, "text-embedding") ||
+		strings.HasPrefix(upstreamModel, "embedding") ||
+		strings.HasPrefix(upstreamModel, "gemini-embedding") {
 		action := "embedContent"
 		if info.IsGeminiBatchEmbedding {
 			action = "batchEmbedContents"
@@ -818,7 +819,7 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 
 		// set specific parameters for different models
 		// https://ai.google.dev/api/embeddings?hl=zh-cn#method:-models.embedcontent
-		switch info.UpstreamModelName {
+		switch strings.ToLower(info.UpstreamModelName) {
 		case "text-embedding-004", "gemini-embedding-exp-03-07", "gemini-embedding-001":
 			// Only newer models introduced after 2024 support OutputDimensionality
 			dimensions := lo.FromPtrOr(request.Dimensions, 0)
@@ -852,7 +853,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
 	if info.RelayMode == constant.RelayModeImagesGenerations || info.RelayMode == constant.RelayModeImagesEdits {
-		if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 			return GeminiImageHandler(c, info, resp)
 		}
 		return GeminiGenerateContentImageHandler(c, info, resp)
@@ -876,14 +877,15 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 		}
 	}
 
-	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	upstreamModel := strings.ToLower(info.UpstreamModelName)
+	if strings.HasPrefix(upstreamModel, "imagen") {
 		return GeminiImageHandler(c, info, resp)
 	}
 
 	// check if the model is an embedding model
-	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "gemini-embedding") {
+	if strings.HasPrefix(upstreamModel, "text-embedding") ||
+		strings.HasPrefix(upstreamModel, "embedding") ||
+		strings.HasPrefix(upstreamModel, "gemini-embedding") {
 		return GeminiEmbeddingHandler(c, info, resp)
 	}
 

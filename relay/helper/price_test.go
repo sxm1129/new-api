@@ -1019,3 +1019,24 @@ func (s *cappedFunding) Reserve(quota int) error {
 	return nil
 }
 func (s *cappedFunding) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestHasModelBillingConfigMatchesASCIICase(t *testing.T) {
+	ratio_setting.InitRatioSettings()
+	require.True(t, HasModelBillingConfig("gpt-4o"))
+	require.True(t, HasModelBillingConfig("GPT-4o"))
+	require.False(t, HasModelBillingConfig("GPT-4o-not-a-real-model"))
+}
+
+func TestModelMappedHelperRewritesRegisteredChannelModelCase(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set("channel_models", "deepseek-ai/DeepSeek-V4-Flash")
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "deepseek-ai/deepseek-v4-flash",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-ai/deepseek-v4-flash"},
+	}
+	require.NoError(t, ModelMappedHelper(c, info, nil))
+	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Flash", info.UpstreamModelName)
+	assert.Equal(t, "deepseek-ai/deepseek-v4-flash", info.OriginModelName)
+}

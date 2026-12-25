@@ -1090,6 +1090,17 @@ func TestGeminiImageGenerationRoutingConvertAndResponse(t *testing.T) {
 		gotEdit, err := adaptor.GetRequestURL(editInfo)
 		require.NoError(t, err)
 		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent", gotEdit)
+
+		embedInfo := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeEmbeddings,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelBaseUrl:    "https://generativelanguage.googleapis.com",
+				UpstreamModelName: "Gemini-embedding-001",
+			},
+		}
+		gotEmbed, err := adaptor.GetRequestURL(embedInfo)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/Gemini-embedding-001:embedContent", gotEmbed)
 	})
 
 	t.Run("ConvertImageRequest rejects stream=true and n > MaxImageN", func(t *testing.T) {
@@ -1531,6 +1542,15 @@ func TestGeminiImageGenerationRoutingConvertAndResponse(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 		assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
 		assert.True(t, types.IsSkipRetryError(apiErr))
+
+		info.UpstreamModelName = "Imagen-3.0-generate-002"
+		_, err = (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "Imagen-3.0-generate-002",
+			Prompt: "edit sky",
+		})
+		require.Error(t, err)
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 	})
 }
 

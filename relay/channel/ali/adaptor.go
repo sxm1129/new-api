@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	channelconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -87,6 +88,27 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	if plan, ok := channelconstant.ChannelSpecialBases[info.ChannelBaseUrl]; ok && strings.HasPrefix(info.ChannelBaseUrl, "ali-coding-plan") {
+		switch info.RelayFormat {
+		case types.RelayFormatClaude:
+			if supportsAliAnthropicMessages(info.UpstreamModelName) {
+				return fmt.Sprintf("%s/v1/messages", plan.ClaudeBaseURL), nil
+			}
+			return fmt.Sprintf("%s/chat/completions", plan.OpenAIBaseURL), nil
+		default:
+			switch info.RelayMode {
+			case constant.RelayModeEmbeddings:
+				return fmt.Sprintf("%s/embeddings", plan.OpenAIBaseURL), nil
+			case constant.RelayModeResponses:
+				return fmt.Sprintf("%s/responses", plan.OpenAIBaseURL), nil
+			case constant.RelayModeCompletions:
+				return fmt.Sprintf("%s/completions", plan.OpenAIBaseURL), nil
+			default:
+				return fmt.Sprintf("%s/chat/completions", plan.OpenAIBaseURL), nil
+			}
+		}
+	}
+
 	var fullRequestURL string
 	switch info.RelayFormat {
 	case types.RelayFormatClaude:

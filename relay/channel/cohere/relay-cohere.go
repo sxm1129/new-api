@@ -24,38 +24,54 @@ import (
 
 func requestOpenAI2Cohere(textRequest dto.GeneralOpenAIRequest) *CohereRequest {
 	cohereReq := CohereRequest{
-		Model:       textRequest.Model,
-		ChatHistory: []ChatHistory{},
-		Message:     "",
-		Stream:      lo.FromPtrOr(textRequest.Stream, false),
-		MaxTokens:   textRequest.GetMaxTokens(),
+		Model:     textRequest.Model,
+		Messages:  make([]CohereMessage, 0, len(textRequest.Messages)),
+		Stream:    lo.FromPtrOr(textRequest.Stream, false),
+		MaxTokens: textRequest.GetMaxTokens(),
 	}
-	if common.CohereSafetySetting != "NONE" {
+	// Command R7B and newer models reject safety_mode OFF. The historical
+	// default NONE means "leave the upstream default", so omit the field.
+	if common.CohereSafetySetting != "" && common.CohereSafetySetting != "NONE" {
 		cohereReq.SafetyMode = common.CohereSafetySetting
 	}
 	if cohereReq.MaxTokens == 0 {
 		cohereReq.MaxTokens = 4000
 	}
 	for _, msg := range textRequest.Messages {
-		if msg.Role == "user" {
-			cohereReq.Message = msg.StringContent()
-		} else {
-			var role string
-			if msg.Role == "assistant" {
-				role = "CHATBOT"
-			} else if msg.Role == "system" {
-				role = "SYSTEM"
-			} else {
-				role = "USER"
-			}
-			cohereReq.ChatHistory = append(cohereReq.ChatHistory, ChatHistory{
-				Role:    role,
-				Message: msg.StringContent(),
-			})
+		role := msg.Role
+		switch role {
+		case "system", "user", "assistant", "tool":
+		default:
+			role = "user"
 		}
+		cohereReq.Messages = append(cohereReq.Messages, CohereMessage{
+			Role:    role,
+			Content: msg.StringContent(),
+		})
 	}
-
 	return &cohereReq
+}
+
+func cohereResponseText(contents []CohereResponseContent) string {
+	var b strings.Builder
+	for _, content := range contents {
+		if content.Text == "" {
+			continue
+		}
+		b.WriteString(content.Text)
+	}
+	return b.String()
+}
+
+func parseCohereStreamPayload(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+		return "", false
+	}
+	if payload, ok := strings.CutPrefix(line, "data:"); ok {
+		return strings.TrimSpace(payload), true
+	}
+	return line, true
 }
 
 func requestConvertRerank2Cohere(rerankRequest dto.RerankRequest) *CohereRerankRequest {
@@ -214,19 +230,41 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return false
 		}
 		data = strings.TrimSuffix(data, "\r")
-		var cohereResp struct {
-			CohereResponse
-			Message string `json:"message,omitempty"`
+		payload, ok := parseCohereStreamPayload(data)
+		if !ok {
+			return true
 		}
-		err := common.Unmarshal([]byte(data), &cohereResp)
+		var cohereResp CohereStreamEvent
+		err := common.Unmarshal([]byte(payload), &cohereResp)
 		if err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			return true
 		}
-		if strings.HasPrefix(cohereResp.FinishReason, "ERROR") || (cohereResp.Message != "" && cohereResp.Text == "") {
-			errMsg := cohereResp.Message
+		finishReason := cohereResp.FinishReason
+		deltaError := ""
+		deltaText := ""
+		var finishedUnits *CohereBilledUnits
+		if cohereResp.Delta != nil {
+			if cohereResp.Delta.FinishReason != "" {
+				finishReason = cohereResp.Delta.FinishReason
+			}
+			deltaError = cohereResp.Delta.Error
+			if cohereResp.Delta.Message != nil && cohereResp.Delta.Message.Content != nil {
+				deltaText = cohereResp.Delta.Message.Content.Text
+			}
+			if cohereResp.Delta.Usage != nil {
+				units := cohereResp.Delta.Usage.BilledUnits
+				finishedUnits = &units
+			}
+		}
+		isFinished := cohereResp.Type == "message-end"
+		if strings.HasPrefix(finishReason, "ERROR") || deltaError != "" || (cohereResp.Message != "" && deltaText == "" && !isFinished && cohereResp.Type == "") {
+			errMsg := deltaError
 			if errMsg == "" {
-				errMsg = "cohere stream finished with " + cohereResp.FinishReason
+				errMsg = cohereResp.Message
+			}
+			if errMsg == "" {
+				errMsg = "cohere stream finished with " + finishReason
 			}
 			streamErr = errors.New(errMsg)
 			apiErr := types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
@@ -236,7 +274,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 			return false
 		}
-		if !cohereResp.IsFinished && cohereResp.Text == "" {
+		if !isFinished && deltaText == "" {
 			return true
 		}
 		var openaiResp dto.ChatCompletionsStreamResponse
@@ -244,30 +282,26 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		openaiResp.Created = createdTime
 		openaiResp.Object = "chat.completion.chunk"
 		openaiResp.Model = info.UpstreamModelName
-		var finishedUnits *CohereBilledUnits
-		if cohereResp.IsFinished {
-			finishReason := stopReasonCohere2OpenAI(cohereResp.FinishReason)
+		if isFinished {
+			mappedReason := stopReasonCohere2OpenAI(finishReason)
 			openaiResp.Choices = []dto.ChatCompletionsStreamResponseChoice{
 				{
 					Delta:        dto.ChatCompletionsStreamResponseChoiceDelta{},
 					Index:        0,
-					FinishReason: &finishReason,
+					FinishReason: &mappedReason,
 				},
-			}
-			if cohereResp.Response != nil {
-				units := cohereResp.Response.Meta.BilledUnits
-				finishedUnits = &units
 			}
 		} else {
 			openaiResp.Choices = []dto.ChatCompletionsStreamResponseChoice{
 				{
 					Delta: dto.ChatCompletionsStreamResponseChoiceDelta{
 						Role:    "assistant",
-						Content: &cohereResp.Text,
+						Content: &deltaText,
 					},
 					Index: 0,
 				},
 			}
+			finishedUnits = nil
 		}
 		jsonStr, err := common.Marshal(openaiResp)
 		if err != nil {
@@ -301,10 +335,10 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			usage.CompletionTokens = finishedUnits.OutputTokens
 			usage.TotalTokens = finishedUnits.InputTokens + finishedUnits.OutputTokens
 		}
-		if cohereResp.IsFinished {
+		if isFinished {
 			sawFinished = true
 		} else {
-			responseText += cohereResp.Text
+			responseText += deltaText
 		}
 		wroteChunk = true
 		return true
@@ -349,18 +383,18 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	var cohereResp CohereResponseResult
+	var cohereResp CohereResponse
 	err = common.Unmarshal(responseBody, &cohereResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
 	usage := dto.Usage{}
-	usage.PromptTokens = cohereResp.Meta.BilledUnits.InputTokens
-	usage.CompletionTokens = cohereResp.Meta.BilledUnits.OutputTokens
-	usage.TotalTokens = cohereResp.Meta.BilledUnits.InputTokens + cohereResp.Meta.BilledUnits.OutputTokens
+	usage.PromptTokens = cohereResp.Usage.BilledUnits.InputTokens
+	usage.CompletionTokens = cohereResp.Usage.BilledUnits.OutputTokens
+	usage.TotalTokens = cohereResp.Usage.BilledUnits.InputTokens + cohereResp.Usage.BilledUnits.OutputTokens
 
 	var openaiResp dto.TextResponse
-	openaiResp.Id = cohereResp.ResponseId
+	openaiResp.Id = cohereResp.ID
 	openaiResp.Created = createdTime
 	openaiResp.Object = "chat.completion"
 	openaiResp.Model = info.UpstreamModelName
@@ -369,7 +403,7 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	openaiResp.Choices = []dto.OpenAITextResponseChoice{
 		{
 			Index:        0,
-			Message:      dto.Message{Content: cohereResp.Text, Role: "assistant"},
+			Message:      dto.Message{Content: cohereResponseText(cohereResp.Message.Content), Role: "assistant"},
 			FinishReason: stopReasonCohere2OpenAI(cohereResp.FinishReason),
 		},
 	}

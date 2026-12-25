@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -666,10 +667,24 @@ func GetUserModels(c *gin.Context) {
 			groupsToQuery = []string{group}
 		}
 	}
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel && user.GetSetting().AcceptUnsetRatioModel {
+		acceptUnsetRatioModel = true
+	}
+	models := service.GetGroupsEnabledModels(groupsToQuery)
+	if !acceptUnsetRatioModel {
+		priced := make([]string, 0, len(models))
+		for _, modelName := range models {
+			if helper.HasModelBillingConfig(modelName) {
+				priced = append(priced, modelName)
+			}
+		}
+		models = priced
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 

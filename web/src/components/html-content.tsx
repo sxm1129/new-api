@@ -29,8 +29,7 @@ interface HtmlContentProps {
   variant?: HtmlContentVariant
 }
 
-const isolatedContentSandbox =
-  'allow-forms allow-popups allow-popups-to-escape-sandbox allow-presentation'
+const isolatedContentSandbox = 'allow-forms allow-popups allow-presentation'
 
 const isolatedContentBaseStyles = `
 <style>

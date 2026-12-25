@@ -41,6 +41,7 @@ import {
   channelTagModelOptions,
   invalidateChannelQueries,
   tagModelsForUpdate,
+  warnUnpricedChannelModels,
 } from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -195,6 +196,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
       if (response.success) {
         toast.success(t('Tag updated successfully'))
+        warnUnpricedChannelModels(response, t)
         void invalidateChannelQueries(queryClient)
         onOpenChange(false)
       } else {

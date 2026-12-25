@@ -49,11 +49,36 @@ func init() {
 // Read accessors (hot path, must be fast)
 // ---------------------------------------------------------------------------
 
+func lookupFoldedMapValue[V any](store map[string]V, name string) (V, bool) {
+	if value, ok := store[name]; ok {
+		return value, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	var matched V
+	found := 0
+	for key, value := range store {
+		if jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = value
+		found++
+		if found > 1 {
+			var zero V
+			return zero, false
+		}
+	}
+	if found == 1 {
+		return matched, true
+	}
+	var zero V
+	return zero, false
+}
+
 func GetBillingMode(model string) string {
-	if mode, ok := billingSetting.BillingMode[model]; ok {
+	if mode, ok := lookupFoldedMapValue(billingSetting.BillingMode, model); ok {
 		return mode
 	}
-	if _, ok := builtinBillingExpr[model]; ok {
+	if _, ok := lookupFoldedMapValue(builtinBillingExpr, model); ok {
 		// Existing administrator-configured legacy prices take precedence over
 		// a newly introduced built-in expression unless a mode was explicit.
 		if ratio_setting.HasConfiguredModelRatio(model) {
@@ -68,19 +93,17 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
-	if expr, ok := billingSetting.BillingExpr[model]; ok {
+	if expr, ok := lookupFoldedMapValue(billingSetting.BillingExpr, model); ok {
 		return expr, true
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
-		expr, ok := builtinBillingExpr[model]
-		return expr, ok
+		return lookupFoldedMapValue(builtinBillingExpr, model)
 	}
 	return "", false
 }
 
 func GetBuiltinBillingExpr(model string) (string, bool) {
-	expression, ok := builtinBillingExpr[model]
-	return expression, ok
+	return lookupFoldedMapValue(builtinBillingExpr, model)
 }
 
 func PluginBillingExprKey(pluginKey, model string) string {

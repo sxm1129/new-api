@@ -5,10 +5,38 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 )
+
+func lookupConfiguredValue[V any](store *types.RWMap[string, V], name string) (V, string, bool) {
+	if value, ok := store.Get(name); ok {
+		return value, name, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	var matched V
+	matchedName := ""
+	found := 0
+	for key, value := range store.ReadAll() {
+		if jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = value
+		matchedName = key
+		found++
+		if found > 1 {
+			var zero V
+			return zero, name, false
+		}
+	}
+	if found == 1 {
+		return matched, matchedName, true
+	}
+	var zero V
+	return zero, name, false
+}
 
 // from songquanpeng/one-api
 const (
@@ -360,7 +388,7 @@ func UpdateModelPriceByJSONString(jsonStr string) error {
 func GetModelPrice(name string, printErr bool) (float64, bool) {
 	name = FormatMatchingModelName(name)
 
-	if price, ok := modelPriceMap.Get(name); ok {
+	if price, _, ok := lookupConfiguredValue(modelPriceMap, name); ok {
 		return price, true
 	}
 
@@ -385,11 +413,11 @@ func handleThinkingBudgetModel(name, prefix, wildcard string) string {
 func GetModelRatio(name string) (float64, bool, string) {
 	name = FormatMatchingModelName(name)
 
-	ratio, ok := modelRatioMap.Get(name)
+	ratio, matched, ok := lookupConfiguredValue(modelRatioMap, name)
 	if !ok {
 		return 37.5, operation_setting.SelfUseModeEnabled, name
 	}
-	return ratio, true, name
+	return ratio, true, matched
 }
 
 func DefaultModelRatio2JSONString() string {
@@ -445,7 +473,8 @@ type CompletionRatioInfo struct {
 func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
 	var configured *float64
-	if ratio, ok := completionRatioMap.Get(name); ok {
+	if ratio, matched, ok := lookupConfiguredValue(completionRatioMap, name); ok {
+		name = matched
 		configured = &ratio
 	}
 	return ResolveCompletionRatio(name, configured)
@@ -455,6 +484,7 @@ func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 // configuration snapshot or draft without consulting mutable saved settings.
 func ResolveCompletionRatio(name string, configured *float64) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
+	name = jsplugin.ASCIIFold(name)
 	if strings.Contains(name, "/") && configured != nil {
 		return CompletionRatioInfo{Ratio: *configured}
 	}
@@ -588,13 +618,13 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 		}
 	}
 	// hint 只给官方上4倍率，由于开源模型供应商自行定价，不对其进行补全倍率进行强制对齐
-	if strings.HasPrefix(name, "ERNIE-Speed-") {
+	if strings.HasPrefix(name, "ernie-speed-") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Lite-") {
+	} else if strings.HasPrefix(name, "ernie-lite-") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Character") {
+	} else if strings.HasPrefix(name, "ernie-character") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Functions") {
+	} else if strings.HasPrefix(name, "ernie-functions") {
 		return 2, true
 	}
 	switch name {
@@ -610,7 +640,7 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 
 func GetAudioRatio(name string) float64 {
 	name = FormatMatchingModelName(name)
-	if ratio, ok := audioRatioMap.Get(name); ok {
+	if ratio, _, ok := lookupConfiguredValue(audioRatioMap, name); ok {
 		return ratio
 	}
 	return 1
@@ -618,7 +648,7 @@ func GetAudioRatio(name string) float64 {
 
 func GetAudioCompletionRatio(name string) float64 {
 	name = FormatMatchingModelName(name)
-	if ratio, ok := audioCompletionRatioMap.Get(name); ok {
+	if ratio, _, ok := lookupConfiguredValue(audioCompletionRatioMap, name); ok {
 		return ratio
 	}
 	return 1
@@ -626,13 +656,13 @@ func GetAudioCompletionRatio(name string) float64 {
 
 func ContainsAudioRatio(name string) bool {
 	name = FormatMatchingModelName(name)
-	_, ok := audioRatioMap.Get(name)
+	_, _, ok := lookupConfiguredValue(audioRatioMap, name)
 	return ok
 }
 
 func ContainsAudioCompletionRatio(name string) bool {
 	name = FormatMatchingModelName(name)
-	_, ok := audioCompletionRatioMap.Get(name)
+	_, _, ok := lookupConfiguredValue(audioCompletionRatioMap, name)
 	return ok
 }
 
@@ -658,7 +688,7 @@ func UpdateImageRatioByJSONString(jsonStr string) error {
 const DefaultImageRatio = 1.0
 
 func GetImageRatio(name string) (float64, bool) {
-	ratio, ok := imageRatioMap.Get(name)
+	ratio, _, ok := lookupConfiguredValue(imageRatioMap, name)
 	if !ok {
 		return DefaultImageRatio, false
 	}
@@ -716,25 +746,30 @@ func RoutingMatchModelName(name string) string {
 // after wildcard normalization. Self-use fallback does not count.
 func HasConfiguredModelRatio(name string) bool {
 	name = FormatMatchingModelName(name)
-	_, ok := modelRatioMap.Get(name)
+	_, _, ok := lookupConfiguredValue(modelRatioMap, name)
 	return ok
 }
 
 // 转换模型名，减少渠道必须配置各种带参数模型
 func FormatMatchingModelName(name string) string {
-	if strings.HasPrefix(name, "gemini-2.5-flash-lite") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-flash-lite", "gemini-2.5-flash-lite-thinking-*")
-	} else if strings.HasPrefix(name, "gemini-2.5-flash") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-flash", "gemini-2.5-flash-thinking-*")
-	} else if strings.HasPrefix(name, "gemini-2.5-pro") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-pro", "gemini-2.5-pro-thinking-*")
+	folded := jsplugin.ASCIIFold(name)
+	matched := folded
+	if strings.HasPrefix(folded, "gemini-2.5-flash-lite") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-flash-lite", "gemini-2.5-flash-lite-thinking-*")
+	} else if strings.HasPrefix(folded, "gemini-2.5-flash") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-flash", "gemini-2.5-flash-thinking-*")
+	} else if strings.HasPrefix(folded, "gemini-2.5-pro") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-pro", "gemini-2.5-pro-thinking-*")
 	}
 
-	if strings.HasPrefix(name, "gpt-4-gizmo") {
-		name = "gpt-4-gizmo-*"
+	if strings.HasPrefix(folded, "gpt-4-gizmo") {
+		matched = "gpt-4-gizmo-*"
 	}
-	if strings.HasPrefix(name, "gpt-4o-gizmo") {
-		name = "gpt-4o-gizmo-*"
+	if strings.HasPrefix(folded, "gpt-4o-gizmo") {
+		matched = "gpt-4o-gizmo-*"
+	}
+	if matched != folded {
+		return matched
 	}
 	return name
 }

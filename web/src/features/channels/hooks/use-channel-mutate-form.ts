@@ -36,6 +36,7 @@ import { createChannel, getChannel, updateChannel } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
   selectChannelUpdateFields,
+  warnUnpricedChannelModels,
   transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
@@ -91,7 +92,11 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
   return useMutation({
     mutationFn: async (
       data: ChannelFormValues
-    ): Promise<{ messageKey: string; channelId?: number }> => {
+    ): Promise<{
+      messageKey: string
+      channelId?: number
+      saveResponse: { unpriced_models?: string[] }
+    }> => {
       if (props.isEditing && props.currentRow) {
         const opened = props.openedChannelEdit?.()
         if (!opened) {
@@ -158,7 +163,10 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         if (!response.success) {
           throw createServerError(response, t(ERROR_MESSAGES.UPDATE_FAILED))
         }
-        return { messageKey: SUCCESS_MESSAGES.UPDATED }
+        return {
+          messageKey: SUCCESS_MESSAGES.UPDATED,
+          saveResponse: response,
+        }
       }
 
       const payload = transformFormDataToCreatePayload(data)
@@ -170,10 +178,12 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       return {
         messageKey: SUCCESS_MESSAGES.CREATED,
         channelId: response.data?.ids?.[0],
+        saveResponse: response,
       }
     },
     onSuccess: (result) => {
       toast.success(t(result.messageKey))
+      warnUnpricedChannelModels(result.saveResponse, t)
       props.onSuccess()
     },
     onError: (error: unknown) => {
