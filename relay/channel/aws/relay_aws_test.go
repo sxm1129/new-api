@@ -1388,4 +1388,44 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 		assert.False(t, info.HasSendResponse())
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
+
+	t.Run("nova enforces MaaS bounded and per-choice max_tokens", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		cOmit := newAwsTestContext(httptest.NewRecorder(), context.Background())
+		cOmit.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 1},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 512},
+		})
+		cOmit.Set(service.MaaSBoundedMaxTokensContextKey, int64(512))
+		cOmit.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(512))
+		reqOmit := &dto.GeneralOpenAIRequest{
+			Model:    "amazon.nova-pro-v1:0",
+			Messages: []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		outOmit, err := adaptor.ConvertOpenAIRequest(cOmit, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: reqOmit.Model}}, reqOmit)
+		require.NoError(t, err)
+		novaOmit, ok := outOmit.(*NovaRequest)
+		require.True(t, ok)
+		require.NotNil(t, novaOmit.InferenceConfig)
+		assert.Equal(t, 512, novaOmit.InferenceConfig.MaxTokens)
+
+		huge := uint(100000)
+		cCap := newAwsTestContext(httptest.NewRecorder(), context.Background())
+		cCap.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 2},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 1024},
+		})
+		cCap.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(1024))
+		reqCap := &dto.GeneralOpenAIRequest{
+			Model:     "amazon.nova-pro-v1:0",
+			MaxTokens: &huge,
+			Messages:  []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		outCap, err := adaptor.ConvertOpenAIRequest(cCap, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: reqCap.Model}}, reqCap)
+		require.NoError(t, err)
+		novaCap, ok := outCap.(*NovaRequest)
+		require.True(t, ok)
+		require.NotNil(t, novaCap.InferenceConfig)
+		assert.Equal(t, 1024, novaCap.InferenceConfig.MaxTokens)
+	})
 }

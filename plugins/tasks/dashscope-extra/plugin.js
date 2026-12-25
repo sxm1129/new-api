@@ -686,9 +686,11 @@ function convertAsrResponse(res, st) {
   let language = "";
   let message = null;
   let segments = null;
+  let hasTranscript = false;
   const outputObj = plainObject(raw.output);
   if (outputObj && typeof outputObj.text === "string") {
     // DashScope Qwen-Audio-ASR ({ output: { text, sentences? }, usage: { input_tokens, output_tokens, duration } })
+    hasTranscript = true;
     text = outputObj.text;
     language = trimmed(outputObj.language);
     if (Array.isArray(outputObj.sentences)) {
@@ -706,8 +708,10 @@ function convertAsrResponse(res, st) {
     message = plainObject(raw.choices[0] && raw.choices[0].message) || {};
     const content = message.content;
     if (typeof content === "string") {
+      hasTranscript = true;
       text = content;
     } else if (Array.isArray(content)) {
+      hasTranscript = true;
       const parts = [];
       for (const part of content) {
         if (typeof part === "string") parts.push(part);
@@ -725,8 +729,12 @@ function convertAsrResponse(res, st) {
       }
     }
   } else if (typeof raw.text === "string") {
+    hasTranscript = true;
     text = raw.text;
     language = trimmed(raw.language);
+  }
+  if (!hasTranscript) {
+    return { error: { status: 502, message: trimmed(raw.message || raw.code) || "DashScope ASR response missing transcript" } };
   }
 
   const isQwenAudio = Boolean(st && st.isQwenAudio);

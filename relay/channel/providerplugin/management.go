@@ -26,8 +26,9 @@ const MaxBalanceResponseBytes = 1 << 20
 // model list fetch and the balance query. Override applies the channel's
 // header overrides with the value {api_key} stands for.
 //
-// Deprecated: Send is retained for caller compatibility only; management
-// requests always use the redirect- and SSRF-enforcing transport built from
+// Send overrides the HTTP transport for same-origin requests only (for test
+// doubles and custom transports); production callers MUST leave Send nil so
+// requests use the redirect- and SSRF-enforcing client built from
 // info.ChannelSetting.
 type ManagementClient struct {
 	Override func(header http.Header, apiKey string) error
@@ -441,18 +442,15 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 		resp, doErr := a.doCrossOriginStepRequest(nil, request, info)
 		return resp, sanitizeManagementError(doErr)
 	}
-	var managedClient http.Client
-	if client.Send == nil {
-		var setting dto.ChannelSettings
-		if info != nil && info.ChannelMeta != nil {
-			setting = info.ChannelSetting
-		}
-		httpClient, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-		if err != nil {
-			return nil, err
-		}
-		managedClient = *httpClient
+	var setting dto.ChannelSettings
+	if info != nil && info.ChannelMeta != nil {
+		setting = info.ChannelSetting
 	}
+	httpClient, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	if err != nil {
+		return nil, err
+	}
+	managedClient := *httpClient
 	// Allow only same-origin non-downgrading redirects (blocking cross-origin
 	// redirects so credentials never leak to another host or over plaintext HTTP).
 	managedClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -486,13 +484,6 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 			}
 		}
 		return nil
-	}
-	if client.Send != nil {
-		// Delegate to caller-supplied Send (test doubles and custom transports);
-		// when nil, managedClient enforces same-origin non-downgrading redirects.
-		// Never pass http.DefaultClient.Do from production callers — leave Send nil.
-		resp, doErr := client.Send(request)
-		return resp, sanitizeManagementError(doErr)
 	}
 	resp, doErr := managedClient.Do(request)
 	return resp, sanitizeManagementError(doErr)

@@ -240,6 +240,16 @@ function responsesVideoText(ctx) {
   return '<video controls src="' + escaped + '"></video>';
 }
 
+function parseOptionalBoolean(val, field) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "true") return true;
+    if (s === "false") return false;
+  }
+  throw new Error(field + " must be a boolean");
+}
+
 export function buildSubmitRequest(ctx) {
   const req = plainObject(ctx.requestBody) || {};
   const model = trimmed(ctx.upstreamModel || ctx.model);
@@ -262,10 +272,10 @@ export function buildSubmitRequest(ctx) {
   const ratio = trimmed(req.ratio || req.aspect_ratio);
   if (ratio) body.aspect_ratio = ratio;
   if (imageRef) body.image = imageRef;
-  if (req.audio !== undefined && req.audio !== null) {
-    body.audio = Boolean(req.audio);
-  } else if (req.generate_audio !== undefined && req.generate_audio !== null) {
-    body.audio = Boolean(req.generate_audio);
+  if (req.audio !== undefined && req.audio !== null && req.audio !== "") {
+    body.audio = parseOptionalBoolean(req.audio, "audio");
+  } else if (req.generate_audio !== undefined && req.generate_audio !== null && req.generate_audio !== "") {
+    body.audio = parseOptionalBoolean(req.generate_audio, "generate_audio");
   }
   if (trimmed(req.negative_prompt)) body.negative_prompt = trimmed(req.negative_prompt);
   if (req.seed !== undefined && req.seed !== null && req.seed !== "") {
@@ -507,6 +517,12 @@ export const protocols = {
       }
 
       const requestBody = Object.assign({}, req, { model: model });
+      if (requestBody.audio !== undefined && requestBody.audio !== null && requestBody.audio !== "") {
+        requestBody.audio = parseOptionalBoolean(requestBody.audio, "audio");
+      }
+      if (requestBody.generate_audio !== undefined && requestBody.generate_audio !== null && requestBody.generate_audio !== "") {
+        requestBody.generate_audio = parseOptionalBoolean(requestBody.generate_audio, "generate_audio");
+      }
       parseRequestedDuration(requestBody);
       parseRequestedResolution(requestBody, model);
       const imageRef = resolveImageRef(requestBody);

@@ -3,6 +3,7 @@ package aws
 import (
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -105,6 +106,22 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	// 检查是否为Nova模型
 	if isNovaModel(request.Model) || (info != nil && isNovaModel(info.UpstreamModelName)) {
 		novaReq := convertToNovaRequest(request)
+		if novaReq.InferenceConfig == nil || novaReq.InferenceConfig.MaxTokens <= 0 {
+			if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+				if novaReq.InferenceConfig == nil {
+					novaReq.InferenceConfig = &NovaInferenceConfig{}
+				}
+				novaReq.InferenceConfig.MaxTokens = int(min(bounded, math.MaxInt))
+			}
+		}
+		if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok {
+			if novaReq.InferenceConfig == nil || novaReq.InferenceConfig.MaxTokens <= 0 || uint(novaReq.InferenceConfig.MaxTokens) > perChoiceCap {
+				if novaReq.InferenceConfig == nil {
+					novaReq.InferenceConfig = &NovaInferenceConfig{}
+				}
+				novaReq.InferenceConfig.MaxTokens = int(min(perChoiceCap, math.MaxInt))
+			}
+		}
 		a.IsNova = true
 		return novaReq, nil
 	}

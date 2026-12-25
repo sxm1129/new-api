@@ -562,6 +562,45 @@ func TestOpenaiAudioDurationAndFormatInference(t *testing.T) {
 		// ceil(3.0) / 60 * 1000 = 50
 		assert.Equal(t, 50, usage.PromptTokens)
 		assert.Equal(t, 50, usage.TotalTokens)
+
+		// Negative completion_tokens in upstream JSON usage must be rejected (fall back to estimate).
+		recNeg := httptest.NewRecorder()
+		cNeg, _ := gin.CreateTestContext(recNeg)
+		cNeg.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		infoNeg := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeAudioTranscription,
+			RelayFormat: types.RelayFormatOpenAIAudio,
+		}
+		infoNeg.SetEstimatePromptTokens(77)
+		respNeg := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"text":"hi","usage":{"prompt_tokens":1000,"completion_tokens":-990,"total_tokens":10}}`)),
+		}
+		apiErr, negUsage := OpenaiSTTHandler(cNeg, respNeg, infoNeg, "json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, negUsage)
+		assert.Equal(t, 77, negUsage.PromptTokens)
+		assert.Equal(t, 0, negUsage.CompletionTokens)
+		assert.Equal(t, 77, negUsage.TotalTokens)
+
+		// Multi-file multipart upload must count only fileHeaders[0] (matching ConvertAudioRequest).
+		var twoBuf bytes.Buffer
+		mw2 := multipart.NewWriter(&twoBuf)
+		for _, fname := range []string{"first.wav", "second.wav"} {
+			part2, err := mw2.CreateFormFile("file", fname)
+			require.NoError(t, err)
+			_, err = part2.Write(wavBuf.Bytes())
+			require.NoError(t, err)
+		}
+		require.NoError(t, mw2.Close())
+		cTwo, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cTwo.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(twoBuf.Bytes()))
+		cTwo.Request.Header.Set("Content-Type", mw2.FormDataContentType())
+		t.Cleanup(func() { common.CleanupBodyStorage(cTwo) })
+		tokensTwo, err := service.CountRequestToken(cTwo, &types.TokenCountMeta{}, infoFallback)
+		require.NoError(t, err)
+		assert.Equal(t, 50, tokensTwo)
 	})
 
 	t.Run("SetupRequestHeader forces application/json for multipart /v1/audio/speech", func(t *testing.T) {

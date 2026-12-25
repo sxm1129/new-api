@@ -2746,6 +2746,17 @@ func TestQwenAudio31ASRAndChemCloudVideoPlugins(t *testing.T) {
 		assert.Equal(t, "150", resp.Headers["X-New-API-STT-Input-Tokens"])
 		assert.Equal(t, "12", resp.Headers["X-New-API-STT-Output-Tokens"])
 		assert.Empty(t, resp.Headers["X-New-API-STT-Duration-Seconds"])
+
+		// HTTP 200 error envelope without transcript fields must fail instead of billing empty audio.
+		_, hookErr, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{
+			BaseURL: "https://llm-rx5k4lmcm6ayrex2.cn-beijing.maas.aliyuncs.com",
+			Path:    "/v1/audio/transcriptions",
+			State:   converted.State,
+		}, 200, map[string]string{"Content-Type": "application/json"}, []byte(`{"code":"InvalidParameter","message":"unsupported audio"}`))
+		require.NoError(t, err)
+		require.NotNil(t, hookErr)
+		assert.Equal(t, 502, hookErr.Status)
+		assert.Contains(t, hookErr.Message, "unsupported audio")
 	})
 
 	t.Run("chemcloud-video serves kling-4.5-preview and magi-2.0 with resolution/duration bounds and completion overlay", func(t *testing.T) {
@@ -2831,5 +2842,45 @@ func TestQwenAudio31ASRAndChemCloudVideoPlugins(t *testing.T) {
 		require.NoError(t, common.Unmarshal(cb, &creq))
 		assert.Equal(t, "https://apihub.chem-cloud.cn/v1/videos/vid_1/content", creq["url"])
 		assert.Equal(t, "Bearer sk-test", creq["headers"].(map[string]any)["Authorization"])
+
+		// Multipart audio="false" must decode and submit as false, never Boolean("false") === true.
+		mpVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "kling-4.5-preview",
+			"body": map[string]any{
+				"kind": "multipart",
+				"fields": map[string][]string{
+					"prompt": {"silent ocean"},
+					"audio":  {"false"},
+				},
+			},
+		})
+		require.NoError(t, err)
+		var mpDecoded map[string]any
+		mb, _ := common.Marshal(mpVal)
+		require.NoError(t, common.Unmarshal(mb, &mpDecoded))
+		mpSubmit, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl":       "https://apihub.chem-cloud.cn",
+			"apiKey":        "sk-test",
+			"model":         "kling-4.5-preview",
+			"upstreamModel": "kling-4.5-preview",
+			"requestBody":   mpDecoded["requestBody"],
+		})
+		require.NoError(t, err)
+		var mps map[string]any
+		msb, _ := common.Marshal(mpSubmit)
+		require.NoError(t, common.Unmarshal(msb, &mps))
+		assert.Equal(t, false, mps["body"].(map[string]any)["audio"])
+
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "kling-4.5-preview",
+			"body": map[string]any{
+				"kind": "multipart",
+				"fields": map[string][]string{
+					"prompt": {"bad flag"},
+					"audio":  {"maybe"},
+				},
+			},
+		})
+		require.ErrorContains(t, err, "audio must be a boolean")
 	})
 }

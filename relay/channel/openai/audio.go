@@ -277,7 +277,17 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			if parsedUsage.CompletionTokens == 0 {
 				parsedUsage.CompletionTokens = parsedUsage.OutputTokens
 			}
-			return nil, &parsedUsage
+			if parsedUsage.PromptTokens >= 0 &&
+				parsedUsage.CompletionTokens >= 0 &&
+				parsedUsage.InputTokens >= 0 &&
+				parsedUsage.OutputTokens >= 0 &&
+				parsedUsage.PromptTokens <= maxPluginSTTTokens &&
+				parsedUsage.CompletionTokens <= maxPluginSTTTokens &&
+				parsedUsage.TotalTokens <= maxPluginSTTTokens*2 &&
+				(parsedUsage.PromptTokens > 0 || parsedUsage.CompletionTokens > 0) {
+				parsedUsage.TotalTokens = parsedUsage.PromptTokens + parsedUsage.CompletionTokens
+				return nil, &parsedUsage
+			}
 		}
 	}
 

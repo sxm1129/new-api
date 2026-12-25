@@ -305,7 +305,7 @@ func fetchPluginResource(ctx context.Context, plugin *jsplugin.LoadedPlugin, can
 	}
 	// Execute the read directly so neither cross-origin nor same-origin 3xx
 	// redirects are followed and the channel binding is rechecked before every send.
-	// providerplugin.ReadResource ignores ManagementClient.Send and follows same-origin 3xx.
+	// providerplugin.ReadResource follows same-origin 3xx and skips these strict read invariants.
 	client, err := service.GetHttpClientWithProxySettings(settings.Proxy, settings)
 	if err != nil {
 		return 0, nil, err
