@@ -2920,3 +2920,73 @@ func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.
 	require.Len(t, pinned, 1)
 	assert.Equal(t, "scope-alpha", pinned[0].Plugin.Meta.Key)
 }
+
+func TestPrepareTaskPluginEndpointMultiPluginAliasPropagatesUpstreamModel(t *testing.T) {
+	setupTaskPluginRouteDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	pluginSrc := func(key, modelName string) string {
+		return fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: %q, name: %q, version: "1.0.0", author: {name: "Test"},
+  models: [%q], fetchMode: "per_task",
+  protocols: [{name: "openai_image", models: [%q]}]
+};
+export const protocols = {
+  openai_image: {
+    decodeRequest(ctx) {
+      if (ctx.upstreamModel !== %q) throw new Error("unexpected upstreamModel: " + ctx.upstreamModel);
+      return {kind: "submit", model: ctx.model, requestBody: {upstream: ctx.upstreamModel}};
+    },
+    render() { return {}; }
+  }
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+`, key, key, modelName, modelName, modelName)
+	}
+	_, err := jsplugin.DefaultRegistry.Register(pluginSrc("alias-p1", "vendor-a-img"), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("alias-p1") })
+	_, err = jsplugin.DefaultRegistry.Register(pluginSrc("alias-p2", "vendor-b-img"), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("alias-p2") })
+
+	m1 := `{"lf/shared-img-alias":"vendor-a-img"}`
+	ch1 := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "c1", Key: "k1", Models: "lf/shared-img-alias", Group: "default", ModelMapping: &m1}
+	ch1.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "alias-p1"})
+	require.NoError(t, ch1.Insert())
+
+	m2 := `{"lf/shared-img-alias":"vendor-b-img"}`
+	ch2 := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "c2", Key: "k2", Models: "lf/shared-img-alias", Group: "default", ModelMapping: &m2}
+	ch2.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "alias-p2"})
+	require.NoError(t, ch2.Insert())
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/v1/images/generations", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		c.Next()
+	}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+		pinned := c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint)
+		proto := c.MustGet(jsplugin.ContextKeyProtocolRequest).(jsplugin.ProtocolRequestContext)
+		keys := make([]string, 0, len(pinned.Candidates))
+		for _, cand := range pinned.Candidates {
+			keys = append(keys, cand.Plugin.Meta.Key)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"candidates":     keys,
+			"mapped_model":   pinned.MappedModel,
+			"upstream_model": proto.UpstreamModel,
+		})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"lf/shared-img-alias","prompt":"cat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"candidates":["alias-p1","alias-p2"],"mapped_model":"vendor-a-img","upstream_model":"vendor-a-img"}`, rec.Body.String())
+}

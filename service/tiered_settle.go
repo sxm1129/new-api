@@ -37,7 +37,7 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	cc1h := float64(0)
 	cc12h := float64(0)
 
-	if usage.UsageSemantic == "anthropic" {
+	if usage.UsageSemantic == "anthropic" || usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0 {
 		// Upstreams may report the cache-write total without a full 5m/1h
 		// split; the unlabelled remainder is billed as 5m writes.
 		split5m, split1h := relayconvert.NormalizeCacheCreationSplit(
@@ -111,12 +111,24 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cr"] {
 			p -= cr
 		}
-		// prompt_tokens counts every cache write once. A 12h write without
-		// its own price joins cc at twice its count; ccTokens keeps the real
-		// count that cc takes out of p, and an unpriced cc leaves p the extra.
+		// prompt_tokens counts every cache write once. Long-lived writes (1h/12h)
+		// without their own price join cc at their multiplier; ccTokens keeps the
+		// real count that cc takes out of p, and an unpriced cc leaves p the extra.
 		cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
-		cc -= cc12h
+		if cc >= cc12h {
+			cc -= cc12h
+		} else {
+			cc12h = cc
+			cc = 0
+		}
 		ccTokens := cc
+		if usedVars["cc1h"] {
+			p -= cc1h
+		} else {
+			ccTokens += cc1h
+			cc += cc1h * hosttypes.ClaudeCacheCreation1hMultiplier
+			cc1h = 0
+		}
 		if usedVars["cc12h"] {
 			p -= cc12h
 		} else {
@@ -129,9 +141,6 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		} else {
 			p += cc - ccTokens
 			cc = 0
-		}
-		if usedVars["cc1h"] {
-			p -= cc1h
 		}
 		if usedVars["img"] {
 			p -= img
@@ -184,24 +193,18 @@ func realtimeTieredTokenParams(usage *dto.RealtimeUsage, usedVars map[string]boo
 		return billingexpr.TokenParams{}
 	}
 	fullIn := usage.InputTokens
-	if detail := usage.InputTokenDetails.TextTokens + usage.InputTokenDetails.AudioTokens; detail > fullIn {
+	if detail := usage.InputTokenDetails.TextTokens + usage.InputTokenDetails.AudioTokens + usage.InputTokenDetails.ImageTokens; detail > fullIn {
 		fullIn = detail
 	}
 	fullOut := usage.OutputTokens
-	if detail := usage.OutputTokenDetails.TextTokens + usage.OutputTokenDetails.AudioTokens; detail > fullOut {
+	if detail := usage.OutputTokenDetails.TextTokens + usage.OutputTokenDetails.AudioTokens + usage.OutputTokenDetails.ImageTokens; detail > fullOut {
 		fullOut = detail
 	}
 	mapped := &dto.Usage{
-		PromptTokens:     fullIn,
-		CompletionTokens: fullOut,
-		PromptTokensDetails: dto.InputTokenDetails{
-			TextTokens:  usage.InputTokenDetails.TextTokens,
-			AudioTokens: usage.InputTokenDetails.AudioTokens,
-		},
-		CompletionTokenDetails: dto.OutputTokenDetails{
-			TextTokens:  usage.OutputTokenDetails.TextTokens,
-			AudioTokens: usage.OutputTokenDetails.AudioTokens,
-		},
+		PromptTokens:           fullIn,
+		CompletionTokens:       fullOut,
+		PromptTokensDetails:    usage.InputTokenDetails.Clone(),
+		CompletionTokenDetails: usage.OutputTokenDetails,
 	}
 	return BuildTieredTokenParams(mapped, false, usedVars)
 }

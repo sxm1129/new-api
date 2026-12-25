@@ -724,7 +724,20 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 				pinned.Plugin = candidate.Plugin
 				pinned.Protocol = candidate.Protocol
 				pinned.Operation = candidate.Operation
+				if candidate.Model != "" && candidate.Model != pinned.Model {
+					pinned.MappedModel = candidate.Model
+				} else {
+					pinned.MappedModel = ""
+				}
 				c.Set(jsplugin.ContextKeyPinnedEndpoint, pinned)
+				if protocolValue, present := c.Get(jsplugin.ContextKeyProtocolRequest); present {
+					if protocolContext, valid := protocolValue.(jsplugin.ProtocolRequestContext); valid {
+						protocolContext.Protocol = candidate.Protocol
+						protocolContext.Operation = candidate.Operation.Name
+						protocolContext.UpstreamModel = pinned.MappedModel
+						c.Set(jsplugin.ContextKeyProtocolRequest, protocolContext)
+					}
+				}
 			}
 		} else if value, exists := c.Get(jsplugin.ContextKeyPinnedRoute); exists {
 			if pinned, ok := value.(jsplugin.PinnedRoute); ok && pinned.Plugin != nil && pinned.Candidates[index].Plugin != pinned.Plugin {

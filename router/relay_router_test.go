@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -792,4 +793,56 @@ func TestPlaygroundCapabilitiesRouteSkipsDistributeAndOriginGuard(t *testing.T) 
 	require.Equal(t, http.StatusInternalServerError, errRec.Code, errRec.Body.String())
 	assert.Contains(t, errRec.Body.String(), model.ErrDatabase.Error())
 	assert.NotContains(t, strings.ToLower(errRec.Body.String()), "no such table")
+}
+
+func TestRetrieveModelSupportsNamespacedSlashes(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	prevSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = prevSelfUse })
+
+	user := model.User{Username: "slash-model-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{
+		UserId:         user.Id,
+		Key:            "slashmodelkey",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+	}).Error)
+	ch := model.Channel{
+		Name:   "slash-channel",
+		Type:   constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled,
+		Group:  "default",
+		Models: "lf/gpt-5.4",
+		Key:    "sk-test",
+	}
+	require.NoError(t, model.DB.Create(&ch).Error)
+	require.NoError(t, ch.AddAbilities(model.DB))
+	model.InitChannelCache()
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models/lf/gpt-5.4", nil)
+	req.Header.Set("Authorization", "Bearer slashmodelkey")
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var payload map[string]any
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payload))
+	assert.Equal(t, "lf/gpt-5.4", payload["id"])
+	assert.NotContains(t, payload, "error")
+
+	// Trailing slash still lists models instead of looking up an empty model ID.
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/models/", nil)
+	listReq.Header.Set("Authorization", "Bearer slashmodelkey")
+	listRec := httptest.NewRecorder()
+	engine.ServeHTTP(listRec, listReq)
+	require.Equal(t, http.StatusOK, listRec.Code, listRec.Body.String())
+	var listPayload map[string]any
+	require.NoError(t, common.Unmarshal(listRec.Body.Bytes(), &listPayload))
+	assert.Equal(t, "list", listPayload["object"])
 }

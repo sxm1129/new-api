@@ -36,8 +36,11 @@ const (
 
 	internalTTSBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
 	internalSTTDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
+	internalSTTInputTokensHeader     = "X-New-API-STT-Input-Tokens"
+	internalSTTOutputTokensHeader    = "X-New-API-STT-Output-Tokens"
 	maxPluginTTSBillableChars        = 10_000_000
 	maxPluginSTTDurationSeconds      = 86400
+	maxPluginSTTTokens               = 100_000_000
 )
 
 func stripInternalBillingHeaders(header http.Header) {
@@ -46,7 +49,9 @@ func stripInternalBillingHeaders(header http.Header) {
 	}
 	for key := range header {
 		if strings.EqualFold(key, internalTTSBillableCharsHeader) ||
-			strings.EqualFold(key, internalSTTDurationSecondsHeader) {
+			strings.EqualFold(key, internalSTTDurationSecondsHeader) ||
+			strings.EqualFold(key, internalSTTInputTokensHeader) ||
+			strings.EqualFold(key, internalSTTOutputTokensHeader) {
 			delete(header, key)
 		}
 	}
@@ -72,6 +77,24 @@ func consumePluginBillingHeader(c *gin.Context, info *relaycommon.RelayInfo, nam
 			}
 		} else if c != nil {
 			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTDurationSecondsHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTInputTokensHeader):
+		if tokens, err := strconv.Atoi(trimmedValue); err == nil && tokens >= 0 && tokens <= maxPluginSTTTokens {
+			if info != nil {
+				info.PluginSTTInputTokens = tokens
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTInputTokensHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTOutputTokensHeader):
+		if tokens, err := strconv.Atoi(trimmedValue); err == nil && tokens >= 0 && tokens <= maxPluginSTTTokens {
+			if info != nil {
+				info.PluginSTTOutputTokens = tokens
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTOutputTokensHeader, value))
 		}
 		return true
 	default:
@@ -185,6 +208,8 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 				if info != nil {
 					info.PluginTTSBillableChars = 0
 					info.PluginSTTDurationSeconds = 0
+					info.PluginSTTInputTokens = 0
+					info.PluginSTTOutputTokens = 0
 				}
 				outcome.close()
 				continue

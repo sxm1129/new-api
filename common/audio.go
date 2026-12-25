@@ -89,29 +89,15 @@ func getWAVDuration(r io.ReadSeeker) (float64, error) {
 	}
 
 	pcmSize := int64(dec.PCMSize)
-
-	// 如果读出来的 Size 是 0，尝试用文件大小反推
-	if pcmSize == 0 {
-		// 获取文件总大小
-		currentPos, _ := r.Seek(0, io.SeekCurrent) // 当前通常在 data chunk header 之后
-		endPos, _ := r.Seek(0, io.SeekEnd)
-		fileSize := endPos
-
-		// 恢复位置（虽然如果不继续读也没关系）
-		r.Seek(currentPos, io.SeekStart)
-
-		// 数据区大小 ≈ 文件总大小 - 当前指针位置(即Header大小)
-		// 注意：FwdToPCM 成功后，CurrentPos 应该刚好指向 Data 区数据的开始
-		// 或者是 Data Chunk ID + Size 之后。
-		// WAV Header 一般 44 字节。
-		if fileSize > 44 {
-			// 如果 FwdToPCM 成功，Reader 应该位于 data 块的数据起始处
-			// 所以剩余的所有字节理论上都是音频数据
-			pcmSize = fileSize - currentPos
-
-			// 简单的兜底：如果算出来还是负数或0，强制按文件大小-44计算
-			if pcmSize <= 0 {
-				pcmSize = fileSize - 44
+	if currentPos, curErr := r.Seek(0, io.SeekCurrent); curErr == nil {
+		if endPos, endErr := r.Seek(0, io.SeekEnd); endErr == nil {
+			_, _ = r.Seek(currentPos, io.SeekStart)
+			remaining := max(endPos-currentPos, int64(0))
+			// Streaming WAV encoders (e.g. DashScope TTS, FFmpeg pipe) write
+			// placeholder data chunk sizes such as 0, 0x7FFFFF9B, or 0xFFFFFFFF.
+			// Actual PCM bytes cannot exceed the remaining stream length.
+			if pcmSize <= 0 || pcmSize > remaining {
+				pcmSize = remaining
 			}
 		}
 	}

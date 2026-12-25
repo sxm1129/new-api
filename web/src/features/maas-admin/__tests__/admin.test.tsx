@@ -3170,14 +3170,22 @@ describe('MaaSAdminWorkspace', () => {
       )
     })
 
-    // Inspect batch items and approve with Step-Up MFA
+    // Inspect batch items and approve with Step-Up MFA via ConfirmDialog
     fireEvent.click(screen.getByRole('button', { name: /Inspect Items/i }))
     expect(await screen.findByText('line_001')).toBeInTheDocument()
 
-    fireEvent.change(screen.getByLabelText('Evidence Note (Optional)'), {
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    const noteInput = await screen.findByLabelText('Evidence Note (Optional)')
+    fireEvent.change(noteInput, {
       target: { value: 'Confirmed against vendor invoice' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    const approveButton = screen
+      .getAllByRole('button', { name: 'Approve' })
+      .at(-1)
+    if (!approveButton) {
+      throw new Error('Expected Approve confirm button')
+    }
+    fireEvent.click(approveButton)
 
     await waitFor(() => {
       expect(mockRequestVerification).toHaveBeenCalledWith(

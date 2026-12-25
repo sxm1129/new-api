@@ -194,8 +194,8 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					if realtimeUsage != nil {
 						if realtimeUsage.TotalTokens == 0 {
 							detail := realtimeUsage.InputTokens + realtimeUsage.OutputTokens
-							parts := realtimeUsage.InputTokenDetails.TextTokens + realtimeUsage.InputTokenDetails.AudioTokens +
-								realtimeUsage.OutputTokenDetails.TextTokens + realtimeUsage.OutputTokenDetails.AudioTokens
+							parts := realtimeUsage.InputTokenDetails.TextTokens + realtimeUsage.InputTokenDetails.AudioTokens + realtimeUsage.InputTokenDetails.ImageTokens +
+								realtimeUsage.OutputTokenDetails.TextTokens + realtimeUsage.OutputTokenDetails.AudioTokens + realtimeUsage.OutputTokenDetails.ImageTokens
 							if parts > detail {
 								detail = parts
 							}
@@ -205,18 +205,11 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					}
 					if upstreamUsage {
 						commitDone = &dto.RealtimeUsage{
-							TotalTokens:  realtimeUsage.TotalTokens,
-							InputTokens:  realtimeUsage.InputTokens,
-							OutputTokens: realtimeUsage.OutputTokens,
-							InputTokenDetails: dto.InputTokenDetails{
-								AudioTokens:  realtimeUsage.InputTokenDetails.AudioTokens,
-								CachedTokens: realtimeUsage.InputTokenDetails.CachedTokens,
-								TextTokens:   realtimeUsage.InputTokenDetails.TextTokens,
-							},
-							OutputTokenDetails: dto.OutputTokenDetails{
-								AudioTokens: realtimeUsage.OutputTokenDetails.AudioTokens,
-								TextTokens:  realtimeUsage.OutputTokenDetails.TextTokens,
-							},
+							TotalTokens:        realtimeUsage.TotalTokens,
+							InputTokens:        realtimeUsage.InputTokens,
+							OutputTokens:       realtimeUsage.OutputTokens,
+							InputTokenDetails:  realtimeUsage.InputTokenDetails.Clone(),
+							OutputTokenDetails: realtimeUsage.OutputTokenDetails,
 						}
 					} else {
 						textToken, audioToken, countErr := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
@@ -258,6 +251,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				if commitDone != nil || commitLocal != nil {
 					usageMu.Lock()
 					projected := *sumUsage
+					projected.InputTokenDetails = sumUsage.InputTokenDetails.Clone()
 					if commitDone != nil {
 						if _, err = preConsumeUsage(commitDone, &projected); err != nil {
 							usageMu.Unlock()
@@ -404,6 +398,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		_, _ = preConsumeUsage(localUsage, sumUsage)
 	}
 	settledUsage := *sumUsage
+	settledUsage.InputTokenDetails = sumUsage.InputTokenDetails.Clone()
 	usageMu.Unlock()
 
 	// Events already forwarded to the client are settled once. An error return
@@ -436,10 +431,45 @@ func preConsumeUsage(usage *dto.RealtimeUsage, totalUsage *dto.RealtimeUsage) (i
 	totalUsage.InputTokens += usage.InputTokens
 	totalUsage.OutputTokens += usage.OutputTokens
 	totalUsage.InputTokenDetails.CachedTokens += usage.InputTokenDetails.CachedTokens
+	totalUsage.InputTokenDetails.CachedCreationTokens += usage.InputTokenDetails.CachedCreationTokens
+	totalUsage.InputTokenDetails.CacheWriteTokens += usage.InputTokenDetails.CacheWriteTokens
+	totalUsage.InputTokenDetails.CacheCreationInputTokens += usage.InputTokenDetails.CacheCreationInputTokens
 	totalUsage.InputTokenDetails.TextTokens += usage.InputTokenDetails.TextTokens
 	totalUsage.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
+	totalUsage.InputTokenDetails.ImageTokens += usage.InputTokenDetails.ImageTokens
+	if usage.InputTokenDetails.CachedTokensDetails != nil {
+		var merged dto.CachedTokenDetails
+		if existing := totalUsage.InputTokenDetails.Clone().CachedTokensDetails; existing != nil {
+			merged = *existing
+		}
+		addOptionalInt := func(dst **int, src *int) {
+			if src == nil {
+				return
+			}
+			v := *src
+			if *dst != nil {
+				v += **dst
+			}
+			*dst = &v
+		}
+		addOptionalInt(&merged.TextTokens, usage.InputTokenDetails.CachedTokensDetails.TextTokens)
+		addOptionalInt(&merged.ImageTokens, usage.InputTokenDetails.CachedTokensDetails.ImageTokens)
+		addOptionalInt(&merged.AudioTokens, usage.InputTokenDetails.CachedTokensDetails.AudioTokens)
+		totalUsage.InputTokenDetails.CachedTokensDetails = &merged
+	}
+	if usage.InputTokenDetails.CacheWriteTokensDetails != nil {
+		var merged dto.CacheWriteTokenDetails
+		if totalUsage.InputTokenDetails.CacheWriteTokensDetails != nil {
+			merged = *totalUsage.InputTokenDetails.CacheWriteTokensDetails
+		}
+		merged.TTL30mTokens += usage.InputTokenDetails.CacheWriteTokensDetails.TTL30mTokens
+		merged.TTL12hTokens += usage.InputTokenDetails.CacheWriteTokensDetails.TTL12hTokens
+		totalUsage.InputTokenDetails.CacheWriteTokensDetails = &merged
+	}
 	totalUsage.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
 	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
+	totalUsage.OutputTokenDetails.ImageTokens += usage.OutputTokenDetails.ImageTokens
+	totalUsage.OutputTokenDetails.ReasoningTokens += usage.OutputTokenDetails.ReasoningTokens
 	// Usage is accumulated for the single settlement at session end.
 	return 0, nil
 }

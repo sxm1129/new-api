@@ -86,7 +86,7 @@ export interface SearchApiKeysParams {
 
 export interface ApiKeyFormData {
   name: string
-  remain_quota: number
+  remain_quota?: number
   expired_time: number
   unlimited_quota: boolean
   model_limits_enabled: boolean

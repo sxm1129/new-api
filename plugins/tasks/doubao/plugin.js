@@ -25,6 +25,7 @@ const VIDEO_MODELS = {
   "doubao-seedance-2-0-mini-260615": SEEDANCE_2_0_LIGHT_PROFILE,
   "doubao-seedance-2.0-mini": SEEDANCE_2_0_LIGHT_PROFILE,
   "doubao-seedance-2-5-260628": SEEDANCE_2_5_PROFILE,
+  "doubao-seedance-2-5": SEEDANCE_2_5_PROFILE,
   "doubao-seedance-2.5": SEEDANCE_2_5_PROFILE,
   "doubao-seedance-2.5-flash": SEEDANCE_2_5_FLASH_PROFILE,
   "doubao-seedance-2-5-flash-261115": SEEDANCE_2_5_FLASH_PROFILE,
@@ -1046,7 +1047,11 @@ export function extractUsage(ctx) {
   const profile = videoProfile(ctx);
   // A missing duration or -1 (the model picks the length; Seedance 2.5
   // defaults to it) reserves the longest duration the model can produce.
-  const stated = req.seconds || req.duration || metadata.duration;
+  // Align with buildSubmitRequest: only valid positive integers (or -1) override
+  // metadata.duration; fractional inputs cannot under-reserve a longer metadata.duration.
+  const rawSeconds = req.seconds !== undefined && req.seconds !== "" ? req.seconds : req.duration;
+  const parsedTopSeconds = typeof rawSeconds === "number" || typeof rawSeconds === "string" ? Number.parseInt(String(rawSeconds), 10) : NaN;
+  const stated = Number.isFinite(parsedTopSeconds) && (parsedTopSeconds > 0 || parsedTopSeconds === -1) ? parsedTopSeconds : metadata.duration;
   let seconds = typeof stated === "number" || typeof stated === "string" ? Number(stated) : 0;
   if (!Number.isFinite(seconds) || seconds < 0) {
     seconds = profile.maxDuration;
@@ -1055,6 +1060,8 @@ export function extractUsage(ctx) {
     // so skip the frames fallback there and reserve profile.maxDuration.
     const frames = isShanhaiNovaBaseUrl(ctx && ctx.baseUrl) ? NaN : Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.ceil(frames / 24) : profile.maxDuration;
+  } else if (seconds > 0 && seconds < 1) {
+    seconds = 1;
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
@@ -1352,7 +1359,7 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       const req = ctx.body.value;
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
-      if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+      if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isInteger(Number(seconds)) || Number(seconds) < 1 || Number(seconds) > 3600))
         throw new Error("seconds must be -1 or between 1 and 3600");
       const requestBody = Object.assign({}, req, { model: ctx.model });
       // vendorBody carries a native request's own body; clients of this protocol cannot set it.
@@ -1390,7 +1397,7 @@ protocols.openai_video = {
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
-    if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+    if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isInteger(Number(seconds)) || Number(seconds) < 1 || Number(seconds) > 3600))
       throw new Error("seconds must be -1 or between 1 and 3600");
     // vendorBody carries a native request's own body; clients of this protocol cannot set it.
     delete req.vendorBody;

@@ -49,6 +49,9 @@ vendors:
   Lightricks:
     icon: Lightricks
     description: Lightricks LTX 视频生成模型
+  Kling:
+    icon: Kling.Color
+    description: 快手可灵视频生成模型
   IndexTTS:
     icon: BilibiliIndex
     description: Bilibili IndexTTS 语音合成模型
@@ -104,6 +107,9 @@ upstream_aliases:
 
 # Optional per-model field overrides applied on top of upstream-matched models.
 model_overrides:
+  deepseek-v4.1-flash:
+    vendor: DeepSeek
+    icon: DeepSeek.Color
   MiniMax-H3:
     icon: Hailuo.Color
   MiniMax-H3-Max:
@@ -234,6 +240,16 @@ custom_models:
     icon: ByteDance.Color
     description: LatentSync 1.6 音频驱动口型同步视频模型，实现自然精准的唇形对齐
     tags: 口型同步,视频生成,开源权重
+  kling-4.5-preview:
+    vendor: Kling
+    icon: Kling.Color
+    description: 快手可灵 4.5 预览版视频生成模型，支持文生视频与图生视频，覆盖 480P 与 1080P 分辨率
+    tags: 视频生成,文生视频,图生视频,多模态
+  magi-2.0:
+    vendor: OpenSource
+    icon: HuggingFace.Color
+    description: Sand.ai Magi 2.0 高清视频生成模型，支持 1080P 文生视频与图生视频
+    tags: 视频生成,文生视频,图生视频,1080P
 
   # --- Image (16) ---
   doubao-seedream-4.0:
@@ -333,6 +349,11 @@ custom_models:
     icon: Qwen.Color
     description: 通义千问 Qwen3 TTS Flash 实时语音合成模型，适用于流式交互与播报场景
     tags: 语音合成,TTS,极速
+  qwen-audio-3.1-asr-flash:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen-Audio 3.1 ASR Flash 语音识别模型，支持多语种高精度转写、热词提示与分句时间戳
+    tags: 语音识别,ASR,转写,极速
   indextts:
     vendor: IndexTTS
     icon: BilibiliIndex
@@ -349,7 +370,17 @@ custom_models:
     description: VoxCPM 2 开源语音合成模型，支持自然对话韵律与零样本声音克隆
     tags: 语音合成,TTS,开源权重
 
-  # --- Text / OCR (5) ---
+  # --- Text / OCR (7) ---
+  gpt-6.3-astra:
+    vendor: OpenAI
+    icon: OpenAI
+    description: OpenAI GPT-6.3 Astra 多模态旗舰模型，支持文本、图像与音频输入及超长上下文推理
+    tags: 文本,推理,多模态,音频
+  qwen3.8-omni-flash:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen3.8 Omni Flash 全模态极速模型，支持文本、图像、视频与音频统一理解
+    tags: 文本,多模态,全模态,极速
   doubao-seed-2.0-lite:
     vendor: Volcengine
     icon: Doubao.Color
@@ -387,6 +418,13 @@ custom_models:
     icon: Qwen.Color
     description: 阿里云新一代通用文本向量模型 v4，提供更高精度的语义表征与多维度输出
     tags: 向量,Embedding,检索
+
+  # --- Rerank (1) ---
+  qwen3.7-text-rerank:
+    vendor: Alibaba
+    icon: Qwen.Color
+    description: 通义千问 Qwen3.7 文本重排序模型，面向 RAG 检索结果精排与相关性打分
+    tags: 重排,Rerank,检索
 
   # --- 3D (2) ---
   tripo-h3.1:

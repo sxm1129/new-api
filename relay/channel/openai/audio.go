@@ -21,8 +21,11 @@ import (
 const (
 	ttsBillableCharsHeader      = "X-New-API-TTS-Billable-Chars"
 	sttDurationSecondsHeader    = "X-New-API-STT-Duration-Seconds"
+	sttInputTokensHeader        = "X-New-API-STT-Input-Tokens"
+	sttOutputTokensHeader       = "X-New-API-STT-Output-Tokens"
 	maxTTSBillableChars         = 10_000_000
 	maxPluginSTTDurationSeconds = 86400
+	maxPluginSTTTokens          = 100_000_000
 	// maxFiniteAudioDurationSeconds keeps ceil(d)/60*1000 strictly finite so
 	// absurd upstream durations saturate cleanly through QuotaRoundChecked
 	// without overflowing float64 to +Inf.
@@ -44,7 +47,10 @@ func stripInternalAudioHeaders(resp *http.Response) {
 		return
 	}
 	for k := range resp.Header {
-		if strings.EqualFold(k, ttsBillableCharsHeader) || strings.EqualFold(k, sttDurationSecondsHeader) {
+		if strings.EqualFold(k, ttsBillableCharsHeader) ||
+			strings.EqualFold(k, sttDurationSecondsHeader) ||
+			strings.EqualFold(k, sttInputTokensHeader) ||
+			strings.EqualFold(k, sttOutputTokensHeader) {
 			delete(resp.Header, k)
 		}
 	}
@@ -248,6 +254,18 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	}
 	if billingDurationSeconds > 0 && c != nil {
 		c.Set(service.MaaSUpstreamAudioDurationContextKey, billingDurationSeconds)
+	}
+
+	if info != nil && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin {
+		inTok := info.PluginSTTInputTokens
+		outTok := info.PluginSTTOutputTokens
+		if inTok >= 0 && outTok >= 0 && inTok <= maxPluginSTTTokens && outTok <= maxPluginSTTTokens && (inTok > 0 || outTok > 0) {
+			return nil, &dto.Usage{
+				PromptTokens:     inTok,
+				CompletionTokens: outTok,
+				TotalTokens:      inTok + outTok,
+			}
+		}
 	}
 
 	if parsedJSON && pluginDurationSeconds <= 0 && len(responseMeta.Usage) > 0 {

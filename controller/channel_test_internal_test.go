@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1069,4 +1070,35 @@ func TestUpdateChannelRejectsEmptyNewAPIBaseURLWhenTypeOmitted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, constant.ChannelTypeNewAPI, stored.Type)
 	assert.Equal(t, baseURL, stored.GetBaseURL())
+}
+
+func TestChannelTestAutoDetectsSeedreamAndEmbedRequestTypes(t *testing.T) {
+	// Verify endpoint resolution drives buildTestRequest cleanly for VolcEngine seedream and short embed models.
+	volc := &model.Channel{Type: constant.ChannelTypeVolcEngine}
+	reqImg := buildTestRequest("doubao-seedream-5.5", string(constant.EndpointTypeImageGeneration), volc, false)
+	assert.IsType(t, &dto.ImageRequest{}, reqImg)
+
+	openaiCh := &model.Channel{Type: constant.ChannelTypeOpenAI}
+	reqEmb := buildTestRequest("nomic-embed-text", string(constant.EndpointTypeEmbeddings), openaiCh, false)
+	assert.IsType(t, &dto.EmbeddingRequest{}, reqEmb)
+
+	// Provider-plugin endpoint detection must check declared non-chat routes for testModel before
+	// falling back to model_mapping (e.g. claude-sonnet-4-6 -> ep-prod-01), while still resolving
+	// unrouted aliases (lf/qwen-tts -> qwen3-tts-flash) via model_mapping.
+	meta := pluginruntime.Meta{
+		Relay: []dto.AdvancedCustomRoute{
+			{IncomingPath: "/v1/messages", UpstreamPath: "/messages", Models: []string{"claude-sonnet-4-6"}},
+			{IncomingPath: "/v1/images/generations", UpstreamPath: "/images", Models: []string{"qwen-image-max"}},
+		},
+	}
+	ep, ok := providerTestEndpoint(meta, "/v1/chat/completions", "claude-sonnet-4-6")
+	require.True(t, ok)
+	assert.Equal(t, constant.EndpointTypeAnthropic, ep)
+
+	_, ok = providerTestEndpoint(meta, "/v1/chat/completions", "lf/qwen-image-max")
+	assert.False(t, ok)
+	mapped := model.FollowChannelModelMapping(`{"lf/qwen-image-max":"qwen-image-max"}`, "lf/qwen-image-max")
+	ep, ok = providerTestEndpoint(meta, "/v1/chat/completions", mapped)
+	require.True(t, ok)
+	assert.Equal(t, constant.EndpointTypeImageGeneration, ep)
 }

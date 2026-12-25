@@ -2701,3 +2701,135 @@ func TestDolphinPlugins_Slice3Regressions(t *testing.T) {
 		assert.Equal(t, "image_to_video", decodedI2V["action"])
 	})
 }
+
+func TestQwenAudio31ASRAndChemCloudVideoPlugins(t *testing.T) {
+	t.Run("dashscope-extra handles qwen-audio-3.1-asr-flash multimodal-generation & token billing", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("dashscope-extra")
+		require.True(t, found)
+
+		converted, err := plugin.CallConvertRequest(t.Context(), jsplugin.HookContext{
+			BaseURL: "https://llm-rx5k4lmcm6ayrex2.cn-beijing.maas.aliyuncs.com",
+			Path:    "/v1/audio/transcriptions",
+		}, jsplugin.ConvertInput{
+			Path:  "/v1/audio/transcriptions",
+			Model: "qwen-audio-3.1-asr-flash",
+			Form: &jsplugin.RequestForm{
+				Fields: map[string][]string{
+					"model":           {"qwen-audio-3.1-asr-flash"},
+					"language":        {"zh"},
+					"prompt":          {"热词上下文"},
+					"response_format": {"text"},
+				},
+				Files: []jsplugin.RequestFile{
+					{Field: "file", Filename: "sample.wav", ContentType: "application/octet-stream", Size: 1024},
+				},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/api/v1/services/aigc/multimodal-generation/generation", converted.Path)
+		var reqBody map[string]any
+		require.NoError(t, common.Unmarshal(converted.Body, &reqBody))
+		assert.Equal(t, "qwen-audio-3.1-asr-flash", reqBody["model"])
+		params, ok := reqBody["parameters"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "wav", params["format"])
+		assert.Equal(t, []any{"zh"}, params["language_hints"])
+
+		// Response conversion extracts output.text + emits internal token billing headers (not duration)
+		resp, _, err := plugin.CallConvertResponse(t.Context(), jsplugin.HookContext{
+			BaseURL: "https://llm-rx5k4lmcm6ayrex2.cn-beijing.maas.aliyuncs.com",
+			Path:    "/v1/audio/transcriptions",
+			State:   converted.State,
+		}, 200, map[string]string{"Content-Type": "application/json"}, []byte(`{"request_id":"r1","output":{"text":"欢迎使用阿里云百炼。","sentences":[{"sentence_id":0,"begin_time":0,"end_time":2400,"text":"欢迎使用阿里云百炼。"}]},"usage":{"duration":3,"input_tokens":150,"output_tokens":12,"total_tokens":162}}`))
+		require.NoError(t, err)
+		assert.Equal(t, "欢迎使用阿里云百炼。", string(resp.Body))
+		assert.Equal(t, "150", resp.Headers["X-New-API-STT-Input-Tokens"])
+		assert.Equal(t, "12", resp.Headers["X-New-API-STT-Output-Tokens"])
+		assert.Empty(t, resp.Headers["X-New-API-STT-Duration-Seconds"])
+	})
+
+	t.Run("chemcloud-video serves kling-4.5-preview and magi-2.0 with resolution/duration bounds and completion overlay", func(t *testing.T) {
+		plugin, found := jsplugin.DefaultRegistry.Generation().Get("chemcloud-video")
+		require.True(t, found)
+
+		// Decode & submit kling-4.5-preview at 480P, 5s
+		decodedVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "kling-4.5-preview",
+			"body": map[string]any{
+				"kind": "json",
+				"value": map[string]any{
+					"prompt":     "a dog running",
+					"resolution": "480p",
+					"duration":   5,
+					"ratio":      "16:9",
+					"image_url":  "https://example.com/frame.png",
+				},
+			},
+		})
+		require.NoError(t, err)
+		var decoded map[string]any
+		b, _ := common.Marshal(decodedVal)
+		require.NoError(t, common.Unmarshal(b, &decoded))
+		assert.Equal(t, "image_to_video", decoded["action"])
+
+		submitReq, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"baseUrl":       "https://apihub.chem-cloud.cn",
+			"apiKey":        "sk-test",
+			"model":         "kling-4.5-preview",
+			"upstreamModel": "kling-4.5-preview",
+			"requestBody":   decoded["requestBody"],
+		})
+		require.NoError(t, err)
+		var sreq map[string]any
+		sb, _ := common.Marshal(submitReq)
+		require.NoError(t, common.Unmarshal(sb, &sreq))
+		assert.Equal(t, "https://apihub.chem-cloud.cn/v1/videos", sreq["url"])
+		sbody := sreq["body"].(map[string]any)
+		assert.Equal(t, "kling-4.5-preview", sbody["model"])
+		assert.Equal(t, "480p", sbody["resolution"])
+		assert.Equal(t, "5", sbody["seconds"])
+		assert.Equal(t, "https://example.com/frame.png", sbody["image"])
+
+		// Reject 480P on magi-2.0 (only 1080P allowed) and reject out-of-range duration
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "magi-2.0",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "lake", "resolution": "480P"}},
+		})
+		require.Error(t, err)
+
+		_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+			"model": "kling-4.5-preview",
+			"body":  map[string]any{"kind": "json", "value": map[string]any{"prompt": "lake", "duration": 99}},
+		})
+		require.Error(t, err)
+
+		// Completion overlays actual seconds & 1920x1080 -> 1080P
+		factsVal, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete",
+			map[string]any{"model": "magi-2.0", "upstreamModel": "magi-2.0"},
+			map[string]any{"status": "SUCCESS"},
+			map[string]any{"id": "vid_1", "status": "completed", "seconds": "10", "size": "1920x1080"},
+		)
+		require.NoError(t, err)
+		var facts map[string]any
+		fb, _ := common.Marshal(factsVal)
+		require.NoError(t, common.Unmarshal(fb, &facts))
+		assert.Equal(t, float64(10), facts["seconds"])
+		assert.Equal(t, "1080P", facts["resolution"])
+
+		// Content request proxies same-origin /v1/videos/:id/content with Bearer when no direct URL
+		contentVal, err := plugin.Engine.Call(t.Context(), "buildContentRequest", map[string]any{
+			"artifactKey":    "video",
+			"baseUrl":        "https://apihub.chem-cloud.cn",
+			"apiKey":         "sk-test",
+			"upstreamTaskId": "vid_1",
+			"data":           map[string]any{"id": "vid_1", "status": "completed"},
+			"clientRequest":  map[string]any{"method": "GET"},
+		})
+		require.NoError(t, err)
+		var creq map[string]any
+		cb, _ := common.Marshal(contentVal)
+		require.NoError(t, common.Unmarshal(cb, &creq))
+		assert.Equal(t, "https://apihub.chem-cloud.cn/v1/videos/vid_1/content", creq["url"])
+		assert.Equal(t, "Bearer sk-test", creq["headers"].(map[string]any)["Authorization"])
+	})
+}

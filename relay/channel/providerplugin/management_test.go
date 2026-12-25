@@ -618,6 +618,75 @@ export function convertStreamEvent() { return {}; }
 		assert.Empty(t, httpResp2.Header.Get("X-New-API-TTS-Billable-Chars"))
 		assert.Empty(t, httpResp2.Header.Get("X-New-API-STT-Duration-Seconds"))
 		assert.Zero(t, info2.PluginTTSBillableChars)
+
+		// 3. Token-billed STT plugin headers -> RelayInfo.PluginSTT*Tokens, stripped, and settled on non-JSON response
+		tokPlugin, err := jsplugin.NewRegistry().RegisterFactory(`
+export const meta = {
+  apiVersion: 1, key: "stt-tok-test", name: "STT Tok", version: "1.0.0", author: {name: "Test"},
+  models: ["asr-tok"],
+  relay: [{incoming_path: "/v1/audio/transcriptions", upstream_path: "/transcribe", converter: "plugin"}],
+};
+export function convertRequest(ctx, req) {
+  return {method: "POST", path: "/transcribe", body: {audio: {$file: "file", encoding: "dataUrl", mimeType: "audio/wav"}}};
+}
+export function convertResponse(ctx, res) {
+  return {
+    body: "hello tokens",
+    contentType: "text/plain; charset=utf-8",
+    headers: {"X-New-API-STT-Input-Tokens": "150", "X-New-API-STT-Output-Tokens": "12"},
+  };
+}
+export function convertStreamEvent() { return {}; }
+`, jsplugin.Options{Key: "stt-tok-test"})
+		require.NoError(t, err)
+
+		var gotAudioPrefix string
+		tokUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var parsed map[string]string
+			_ = common.Unmarshal(raw, &parsed)
+			gotAudioPrefix = parsed["audio"]
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-New-API-STT-Input-Tokens", "999999")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Cleanup(tokUpstream.Close)
+
+		rec3 := httptest.NewRecorder()
+		c3, _ := gin.CreateTestContext(rec3)
+		c3.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", bytes.NewReader(formBuf.Bytes()))
+		c3.Request.Header.Set("Content-Type", mw.FormDataContentType())
+		common.SetContextKey(c3, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{Plugin: tokPlugin})
+		info3 := &relaycommon.RelayInfo{
+			RelayFormat:     types.RelayFormatOpenAIAudio,
+			RelayMode:       relayconstant.RelayModeAudioTranscription,
+			OriginModelName: "asr-tok",
+			RequestURLPath:  "/v1/audio/transcriptions",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:          constant.ChannelTypeTaskPlugin,
+				ChannelBaseUrl:       tokUpstream.URL,
+				UpstreamModelName:    "asr-tok",
+				ApiKey:               "sk-stt",
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: tokPlugin.Meta.ChannelRelayConfig(nil)},
+			},
+		}
+		adaptor.Init(info3)
+		respAny3, doErr3 := adaptor.DoRequest(c3, info3, http.NoBody)
+		require.NoError(t, doErr3)
+		httpResp3 := respAny3.(*http.Response)
+		assert.True(t, strings.HasPrefix(gotAudioPrefix, "data:audio/wav;base64,"), "expected $file mimeType override, got %q", gotAudioPrefix)
+		assert.Empty(t, httpResp3.Header.Get("X-New-API-STT-Input-Tokens"))
+		assert.Empty(t, httpResp3.Header.Get("X-New-API-STT-Output-Tokens"))
+		assert.Equal(t, 150, info3.PluginSTTInputTokens)
+		assert.Equal(t, 12, info3.PluginSTTOutputTokens)
+
+		apiErr3, usage3 := openai.OpenaiSTTHandler(c3, httpResp3, info3, "text")
+		require.Nil(t, apiErr3)
+		require.NotNil(t, usage3)
+		assert.Equal(t, 150, usage3.PromptTokens)
+		assert.Equal(t, 12, usage3.CompletionTokens)
+		assert.Equal(t, 162, usage3.TotalTokens)
+		assert.Empty(t, rec3.Header().Get("X-New-API-STT-Input-Tokens"))
 	})
 
 	t.Run("dynamic targets reject private loopback and plain HTTP credentials", func(t *testing.T) {

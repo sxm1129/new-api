@@ -317,13 +317,32 @@ func (token *Token) Insert() error {
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (token *Token) Update() (err error) {
+	return token.UpdateFields(true)
+}
+
+// UpdateFields updates token metadata and omits remain_quota when includeRemainQuota
+// is false so non-quota edits cannot race with concurrent DecreaseTokenQuota calls.
+func (token *Token) UpdateFields(includeRemainQuota bool) error {
 	// 写库前失效缓存并设置 fence，防止并发读者把过期快照重新写回缓存。
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
-	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query").Updates(token).Error
+	columns := []string{
+		"name", "status", "expired_time", "unlimited_quota",
+		"model_limits_enabled", "model_limits", "allow_ips", "group",
+		"cross_group_retry", "auto_groups", "allow_user_quota_query",
+	}
+	if includeRemainQuota {
+		columns = append(columns, "remain_quota")
+	}
+	return DB.Model(token).Select(columns).Updates(token).Error
+}
+
+func (token *Token) UpdateStatus() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
+	}
+	return DB.Model(token).Select("status").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {

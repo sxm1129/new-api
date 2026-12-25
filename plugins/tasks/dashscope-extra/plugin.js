@@ -1,13 +1,47 @@
 const THREE_D_MODELS = ["tripo-h3.1", "tripo-p1.0"];
 const TTS_MODELS = ["cosyvoice-v3.5-flash", "qwen-audio-3.1-tts-plus", "qwen3-tts-flash"];
-const ASR_MODELS = ["qwen3-asr-flash"];
+const ASR_MODELS = ["qwen3-asr-flash", "qwen-audio-3.1-asr-flash"];
 
 const MAX_THREE_D_IMAGE_URLS = 8;
 const MAX_THREE_D_COUNT = 128;
 const MAX_TTS_BILLABLE_CHARS = 10000000;
 const MAX_ASR_DURATION_SECONDS = 86400;
+const MAX_ASR_TOKENS = 100000000;
 const CJK_WEIGHTED_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/;
 const ALLOWED_ASR_RESPONSE_FORMATS = ["json", "verbose_json", "text", "srt", "vtt"];
+
+const MIME_TO_ASR_FORMAT = {
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/flac": "flac",
+  "audio/x-flac": "flac",
+  "audio/ogg": "ogg",
+  "audio/opus": "opus",
+  "audio/webm": "webm",
+  "audio/aac": "aac",
+  "audio/amr": "amr",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+};
+
+const EXT_TO_ASR_MIME = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  opus: "audio/opus",
+  webm: "audio/webm",
+  aac: "audio/aac",
+  amr: "audio/amr",
+};
 
 const THREE_D_COUNT_SCHEMA = {
   type: "number",
@@ -389,6 +423,68 @@ function convertTtsRequest(modelName, body) {
   };
 }
 
+function normalizeAsrAudioMime(file) {
+  const rawMime = trimmed(file && (file.contentType || file.mimeType))
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (rawMime && rawMime !== "application/octet-stream" && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(rawMime)) {
+    return rawMime;
+  }
+  const filename = trimmed(file && file.filename).toLowerCase();
+  const dot = filename.lastIndexOf(".");
+  if (dot >= 0 && dot < filename.length - 1) {
+    const ext = filename.slice(dot + 1);
+    if (Object.prototype.hasOwnProperty.call(EXT_TO_ASR_MIME, ext)) {
+      return EXT_TO_ASR_MIME[ext];
+    }
+  }
+  return "audio/mpeg";
+}
+
+function resolveAsrFormat(mime) {
+  if (Object.prototype.hasOwnProperty.call(MIME_TO_ASR_FORMAT, mime)) {
+    return MIME_TO_ASR_FORMAT[mime];
+  }
+  const slash = mime.indexOf("/");
+  if (slash >= 0) {
+    const sub = mime.slice(slash + 1).replace(/^x-/, "");
+    if (sub) return sub;
+  }
+  return "mp3";
+}
+
+function parseLanguageHints(rawHints, fallbackLang) {
+  const hints = [];
+  if (typeof rawHints === "string") {
+    const trimmedRaw = rawHints.trim();
+    if (trimmedRaw.startsWith("[")) {
+      try {
+        const arr = JSON.parse(trimmedRaw);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (typeof item === "string" && item.trim()) hints.push(item.trim());
+          }
+        }
+      } catch (e) {
+        // Fallback to comma-splitting below
+      }
+    }
+    if (hints.length === 0) {
+      for (const part of trimmedRaw.split(",")) {
+        if (part.trim()) hints.push(part.trim());
+      }
+    }
+  } else if (Array.isArray(rawHints)) {
+    for (const item of rawHints) {
+      if (typeof item === "string" && item.trim()) hints.push(item.trim());
+    }
+  }
+  if (hints.length > 0) return hints;
+  if (fallbackLang) return [fallbackLang];
+  return [];
+}
+
 function convertAsrRequest(modelName, req) {
   const form = req && req.form;
   if (!form || !Array.isArray(form.files) || form.files.length === 0) {
@@ -418,15 +514,83 @@ function convertAsrRequest(modelName, req) {
     throw new Error("Multipart audio field 'file' is required");
   }
 
-  const asrOptions = { enable_itn: false };
-  const language = trimmed(fields.language);
-  if (language) asrOptions.language = language;
-
   const effectiveModel = trimmed(modelName || fields.model) || "qwen3-asr-flash";
   const responseFormat = trimmed(fields.response_format || "json").toLowerCase() || "json";
   if (!ALLOWED_ASR_RESPONSE_FORMATS.includes(responseFormat)) {
     throw new Error("Unsupported response_format: " + responseFormat);
   }
+
+  const language = trimmed(fields.language);
+
+  // 1. Qwen-Audio-ASR (e.g. qwen-audio-3.1-asr-flash) uses DashScope native
+  // multimodal-generation with input.messages, parameters.format, and token billing.
+  if (/^qwen-audio-/i.test(effectiveModel)) {
+    const mime = normalizeAsrAudioMime(targetFile);
+    const format = resolveAsrFormat(mime);
+    const messages = [];
+    const prompt = trimmed(fields.prompt);
+    if (prompt) {
+      messages.push({
+        role: "user",
+        content: [{ type: "input_text", text: prompt }],
+      });
+    }
+    messages.push({
+      role: "user",
+      content: [
+        {
+          type: "input_audio",
+          input_audio: {
+            data: { $file: targetFrom, encoding: "dataUrl", mimeType: mime },
+          },
+        },
+      ],
+    });
+
+    const parameters = { format: format };
+    const hints = parseLanguageHints(fields.language_hints, language);
+    if (hints.length > 0) {
+      parameters.language_hints = hints;
+    }
+    for (const optKey of ["sample_rate", "speaker_diarization_enabled", "keep_dialect", "vocabulary_id", "vocabulary"]) {
+      const rawVal = fields[optKey];
+      if (rawVal === undefined || rawVal === null) continue;
+      if (typeof rawVal === "string") {
+        const s = rawVal.trim();
+        if (!s) continue;
+        if (optKey === "sample_rate") {
+          const n = Number(s);
+          if (Number.isInteger(n) && n > 0) parameters[optKey] = n;
+        } else if (optKey === "speaker_diarization_enabled" || optKey === "keep_dialect") {
+          if (s.toLowerCase() === "true") parameters[optKey] = true;
+          else if (s.toLowerCase() === "false") parameters[optKey] = false;
+        } else {
+          parameters[optKey] = s;
+        }
+      } else {
+        parameters[optKey] = rawVal;
+      }
+    }
+
+    return {
+      method: "POST",
+      path: "/api/v1/services/aigc/multimodal-generation/generation",
+      body: {
+        model: effectiveModel,
+        input: { messages: messages },
+        parameters: parameters,
+      },
+      state: {
+        kind: "asr",
+        isQwenAudio: true,
+        responseFormat: responseFormat,
+      },
+    };
+  }
+
+  // 2. Legacy Qwen3-ASR (e.g. qwen3-asr-flash) uses compatible-mode chat completions.
+  const asrOptions = { enable_itn: false };
+  if (language) asrOptions.language = language;
 
   return {
     method: "POST",
@@ -489,6 +653,29 @@ function resolveExplicitAsrSeconds(raw, message) {
   return null;
 }
 
+function resolveExplicitAsrTokens(raw) {
+  const usage = plainObject(raw && raw.usage);
+  if (!usage) return null;
+  const parseNonNegInt = function (v) {
+    if (typeof v !== "number" && (typeof v !== "string" || !v.trim())) return null;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return null;
+    return Math.min(n, MAX_ASR_TOKENS);
+  };
+  const inputTokens = parseNonNegInt(usage.input_tokens !== undefined ? usage.input_tokens : usage.prompt_tokens);
+  const outputTokens = parseNonNegInt(usage.output_tokens !== undefined ? usage.output_tokens : usage.completion_tokens);
+  const totalTokens = parseNonNegInt(usage.total_tokens);
+  if (inputTokens === null && outputTokens === null && totalTokens === null) return null;
+  const inTok = inputTokens !== null ? inputTokens : 0;
+  const outTok = outputTokens !== null ? outputTokens : 0;
+  const sum = inTok + outTok;
+  if (sum <= 0 && (totalTokens === null || totalTokens <= 0)) return null;
+  if (sum > 0) {
+    return { inputTokens: inTok, outputTokens: outTok, totalTokens: sum };
+  }
+  return { inputTokens: totalTokens, outputTokens: 0, totalTokens: totalTokens };
+}
+
 function convertAsrResponse(res, st) {
   const raw = parseJsonBody(res && res.body);
   if (!raw) {
@@ -498,7 +685,24 @@ function convertAsrResponse(res, st) {
   let text = "";
   let language = "";
   let message = null;
-  if (Array.isArray(raw.choices) && raw.choices.length > 0) {
+  let segments = null;
+  const outputObj = plainObject(raw.output);
+  if (outputObj && typeof outputObj.text === "string") {
+    // DashScope Qwen-Audio-ASR ({ output: { text, sentences? }, usage: { input_tokens, output_tokens, duration } })
+    text = outputObj.text;
+    language = trimmed(outputObj.language);
+    if (Array.isArray(outputObj.sentences)) {
+      segments = outputObj.sentences.map(function (s, idx) {
+        const sObj = plainObject(s) || {};
+        return {
+          id: typeof sObj.sentence_id === "number" ? sObj.sentence_id : idx,
+          start: typeof sObj.begin_time === "number" ? sObj.begin_time / 1000 : 0,
+          end: typeof sObj.end_time === "number" ? sObj.end_time / 1000 : 0,
+          text: typeof sObj.text === "string" ? sObj.text : "",
+        };
+      });
+    }
+  } else if (Array.isArray(raw.choices) && raw.choices.length > 0) {
     message = plainObject(raw.choices[0] && raw.choices[0].message) || {};
     const content = message.content;
     if (typeof content === "string") {
@@ -525,34 +729,76 @@ function convertAsrResponse(res, st) {
     language = trimmed(raw.language);
   }
 
+  const isQwenAudio = Boolean(st && st.isQwenAudio);
+  const tokenUsage = isQwenAudio ? resolveExplicitAsrTokens(raw) : null;
   const seconds = resolveExplicitAsrSeconds(raw, message);
   const responseFormat = trimmed(st && st.responseFormat).toLowerCase() || "json";
-  const durationHeaders = seconds !== null ? { "X-New-API-STT-Duration-Seconds": String(seconds) } : undefined;
+
+  let billingHeaders;
+  if (tokenUsage) {
+    billingHeaders = {
+      "X-New-API-STT-Input-Tokens": String(tokenUsage.inputTokens),
+      "X-New-API-STT-Output-Tokens": String(tokenUsage.outputTokens),
+    };
+  } else if (seconds !== null) {
+    billingHeaders = { "X-New-API-STT-Duration-Seconds": String(seconds) };
+  }
 
   if (responseFormat === "text") {
     const out = {
       body: text,
       contentType: "text/plain; charset=utf-8",
     };
-    if (durationHeaders) out.headers = durationHeaders;
+    if (billingHeaders) out.headers = billingHeaders;
     return out;
   }
   if (responseFormat === "srt") {
     const endSec = seconds !== null ? seconds : 1;
+    let body;
+    if (segments && segments.length > 0) {
+      body = segments
+        .map(function (seg, i) {
+          return (
+            String(i + 1) +
+            "\n" +
+            formatSubtitleTimestamp(seg.start, ",") +
+            " --> " +
+            formatSubtitleTimestamp(seg.end, ",") +
+            "\n" +
+            seg.text +
+            "\n"
+          );
+        })
+        .join("\n");
+    } else {
+      body = "1\n" + formatSubtitleTimestamp(0, ",") + " --> " + formatSubtitleTimestamp(endSec, ",") + "\n" + text + "\n";
+    }
     const out = {
-      body: "1\n" + formatSubtitleTimestamp(0, ",") + " --> " + formatSubtitleTimestamp(endSec, ",") + "\n" + text + "\n",
+      body: body,
       contentType: "text/plain; charset=utf-8",
     };
-    if (durationHeaders) out.headers = durationHeaders;
+    if (billingHeaders) out.headers = billingHeaders;
     return out;
   }
   if (responseFormat === "vtt") {
     const endSec = seconds !== null ? seconds : 1;
+    let body;
+    if (segments && segments.length > 0) {
+      body =
+        "WEBVTT\n\n" +
+        segments
+          .map(function (seg) {
+            return formatSubtitleTimestamp(seg.start, ".") + " --> " + formatSubtitleTimestamp(seg.end, ".") + "\n" + seg.text + "\n";
+          })
+          .join("\n");
+    } else {
+      body = "WEBVTT\n\n" + formatSubtitleTimestamp(0, ".") + " --> " + formatSubtitleTimestamp(endSec, ".") + "\n" + text + "\n";
+    }
     const out = {
-      body: "WEBVTT\n\n" + formatSubtitleTimestamp(0, ".") + " --> " + formatSubtitleTimestamp(endSec, ".") + "\n" + text + "\n",
+      body: body,
       contentType: "text/vtt; charset=utf-8",
     };
-    if (durationHeaders) out.headers = durationHeaders;
+    if (billingHeaders) out.headers = billingHeaders;
     return out;
   }
 
@@ -563,18 +809,35 @@ function convertAsrResponse(res, st) {
   if (language) out.language = language;
   if (seconds !== null) {
     out.duration = seconds;
+  }
+  if (tokenUsage) {
+    out.usage = {
+      type: "tokens",
+      input_tokens: tokenUsage.inputTokens,
+      output_tokens: tokenUsage.outputTokens,
+      total_tokens: tokenUsage.totalTokens,
+    };
+  } else if (seconds !== null) {
     out.usage = {
       type: "duration",
       seconds: seconds,
     };
   }
   if (responseFormat === "verbose_json") {
-    out.segments = text ? [{ id: 0, start: 0, end: seconds !== null ? seconds : 0, text: text }] : [];
+    if (segments) {
+      out.segments = segments;
+    } else {
+      out.segments = text ? [{ id: 0, start: 0, end: seconds !== null ? seconds : 0, text: text }] : [];
+    }
   }
-  return {
+  const resp = {
     body: out,
     contentType: "application/json",
   };
+  if (tokenUsage && billingHeaders) {
+    resp.headers = billingHeaders;
+  }
+  return resp;
 }
 
 function convertTtsResponse(res, st) {

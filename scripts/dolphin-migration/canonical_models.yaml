@@ -37,13 +37,13 @@
 schema_version: 1
 
 metadata:
-  source_date: "2026-12-11"
+  source_date: "2026-12-25"
   active_upstream_provider_count: 25
   disabled_archived_provider_count: 9
-  lf_primary_entry_count: 117
+  lf_primary_entry_count: 123
   # lf/minimax-h3-image (h100_cluster) and lf/minimax-h3-image-pro (minimax_provider)
   # unify onto canonical `minimax-h3-image` so both channels can retry each other cleanly.
-  canonical_primary_model_count: 116
+  canonical_primary_model_count: 122
   secondary_active_model_count: 16
   default_fx_rate_cny_per_usd: 7.3
   quota_per_unit: 500000
@@ -354,6 +354,11 @@ models:
     topology: relay
     modality: text
     legacy_lf_names: ["lf/gpt-6.2-sol"]
+  gpt-6.3-astra:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/gpt-6.3-astra"]
 
   # --- Google Gemini Text (Relay / Token) ---
   gemini-2.5-flash:
@@ -514,11 +519,21 @@ models:
     topology: relay
     modality: text
     legacy_lf_names: ["lf/qwen3.7-max"]
+  qwen3.7-text-rerank:
+    visibility: public_plaza
+    topology: relay
+    modality: rerank
+    legacy_lf_names: ["lf/qwen3.7-text-rerank"]
   qwen3.8-flash:
     visibility: public_plaza
     topology: relay
     modality: text
     legacy_lf_names: ["lf/qwen3.8-flash"]
+  qwen3.8-omni-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: text
+    legacy_lf_names: ["lf/qwen3.8-omni-flash"]
   qwen3.8-max:
     visibility: public_plaza
     topology: relay
@@ -657,6 +672,13 @@ models:
     modality: audio_asr
     relay_plugins: ["dashscope-extra"]
     legacy_lf_names: ["lf/qwen3-asr-flash"]
+  qwen-audio-3.1-asr-flash:
+    visibility: public_plaza
+    topology: relay
+    modality: audio_asr
+    pricing_unit: token
+    relay_plugins: ["dashscope-extra"]
+    legacy_lf_names: ["lf/qwen-audio-3.1-asr-flash"]
   indextts:
     visibility: public_plaza
     topology: relay
@@ -1032,7 +1054,23 @@ models:
     task_plugins: ["h100-cluster"]
     legacy_lf_names: ["lf/mineru-html"]
 
-# Logical Channel Split Templates (46 logical channels across all 25 active upstream providers)
+  # --- TaskPlugin Pool: ChemCloud Domestic OpenAI-Video (Kling 4.5, Magi 2.0) ---
+  kling-4.5-preview:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["chemcloud-video"]
+    resolutions: ["480P", "1080P"]
+    legacy_lf_names: ["lf/kling-4.5-preview"]
+  magi-2.0:
+    visibility: public_plaza
+    topology: task_plugin
+    modality: video
+    task_plugins: ["chemcloud-video"]
+    resolutions: ["1080P"]
+    legacy_lf_names: ["lf/magi-2.0"]
+
+# Logical Channel Split Templates (51 logical channels across all 25 active upstream providers)
 channels:
   # 1. ant-claude-max-pool
   - name: 鲸彩-Claude专线
@@ -1257,7 +1295,38 @@ channels:
     model_mapping: {}
     param_override_template: openai_max_tokens_mutex
 
-  # 10. chemcloud-overseas (split into 3 mutually exclusive tiers: GPT(60), Claude(60), Gemini(1))
+  - name: 芯化和云国内-视频专线
+    provider_code: chemcloud-domestic
+    type: 61
+    task_plugin_key: chemcloud-video
+    base_url: "https://apihub.chem-cloud.cn"
+    tag: "芯化和云国内"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Domestic OpenAI-Video tasks: Kling 4.5 & Magi 2.0 (100% K)"
+    models:
+      - kling-4.5-preview
+      - magi-2.0
+    model_mapping: {}
+
+  # 10. chemcloud-overseas (split into 4 mutually exclusive tiers: GPT6.3(60), GPT(60), Claude(60), Gemini(1))
+  - name: 芯化和云海外-GPT6.3专线
+    provider_code: chemcloud-overseas
+    type: 60
+    base_url: "https://www.tokenfoundryx.com"
+    tag: "芯化和云海外"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.40
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "ChemCloud Overseas Tier 0 GPT-6.3 Astra (40% K)"
+    models:
+      - gpt-6.3-astra
+    model_mapping: {}
+    param_override_template: openai_max_tokens_mutex
+
   - name: 芯化和云海外-GPT档
     provider_code: chemcloud-overseas
     type: 60
@@ -1403,6 +1472,9 @@ channels:
       - qwen3.5-omni-plus
       - qwen3.7-flash
       - qwen3.7-max
+      - qwen3.8-max
+      - qwen3.8-omni-flash
+      - qwen4-max
       - text-embedding-v3
       - text-embedding-v4
       - happyhorse-1.0-t2v
@@ -1438,6 +1510,36 @@ channels:
     model_mapping: {}
     header_override_template: dashscope_header
 
+  - name: 阿里云百炼-万相3.0专线
+    provider_code: dashscope
+    type: 17
+    base_url: "https://dashscope.aliyuncs.com"
+    tag: "阿里云百炼"
+    group: "default,authorized,internal"
+    cost_multiplier: 0.52
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope Wan 3.0 video primary route (52% K; Alibaba plugin bound on Ali(17))"
+    models:
+      - wan3.0-video
+    model_mapping: {}
+    header_override_template: dashscope_header
+
+  - name: 阿里云百炼-专属Rerank
+    provider_code: dashscope
+    type: 17
+    base_url: "https://llm-rx5k4lmcm6ayrex2.cn-beijing.maas.aliyuncs.com"
+    tag: "阿里云百炼"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope dedicated MaaS endpoint for qwen3.7-text-rerank (100% K)"
+    models:
+      - qwen3.7-text-rerank
+    model_mapping: {}
+    header_override_template: dashscope_header
+
   - name: 阿里云百炼-语音与3D扩展
     provider_code: dashscope
     type: 61
@@ -1459,6 +1561,22 @@ channels:
     model_mapping:
       tripo-h3.1: Tripo/Tripo-H3.1
       tripo-p1.0: Tripo/Tripo-P1.0
+    header_override_template: dashscope_header
+
+  - name: 阿里云百炼-专属ASR
+    provider_code: dashscope
+    type: 61
+    task_plugin_key: dashscope-extra
+    base_url: "https://llm-rx5k4lmcm6ayrex2.cn-beijing.maas.aliyuncs.com"
+    tag: "阿里云百炼"
+    group: "default,authorized,internal"
+    cost_multiplier: 1.00
+    weight: 100
+    is_primary_balance_channel: false
+    remark: "DashScope dedicated MaaS endpoint for token-billed qwen-audio-3.1-asr-flash (100% K)"
+    models:
+      - qwen-audio-3.1-asr-flash
+    model_mapping: {}
     header_override_template: dashscope_header
 
   # 12. gemini (Text + gemini-nano-banana-3 ONLY; cross-topology fallback note: official

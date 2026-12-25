@@ -24,7 +24,7 @@ func SetRelayRouter(router *gin.Engine) {
 	modelsRouter.Use(globalAPIRateLimit())
 	modelsRouter.Use(middleware.TokenAuth())
 	{
-		modelsRouter.GET("", func(c *gin.Context) {
+		listModels := func(c *gin.Context) {
 			switch {
 			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
 				controller.ListModels(c, constant.ChannelTypeAnthropic)
@@ -33,9 +33,14 @@ func SetRelayRouter(router *gin.Engine) {
 			default:
 				controller.ListModels(c, constant.ChannelTypeOpenAI)
 			}
-		})
+		}
+		modelsRouter.GET("", listModels)
 
-		modelsRouter.GET("/:model", func(c *gin.Context) {
+		modelsRouter.GET("/*model", func(c *gin.Context) {
+			if strings.TrimPrefix(c.Param("model"), "/") == "" {
+				listModels(c)
+				return
+			}
 			switch {
 			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
 				controller.RetrieveModel(c, constant.ChannelTypeAnthropic)

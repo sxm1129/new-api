@@ -153,7 +153,9 @@ function findButton(text: string, required = true): HTMLButtonElement | null {
   return button ?? null
 }
 
-function getControlByLabel(labelText: 'Name' | 'Quantity'): HTMLInputElement
+function getControlByLabel(
+  labelText: 'Name' | 'Quantity' | 'Quota (USD)'
+): HTMLInputElement
 function getControlByLabel(labelText: 'Group'): HTMLButtonElement
 function getControlByLabel(labelText: 'Auto group order'): HTMLElement
 function getControlByLabel(labelText: string): HTMLElement {
@@ -352,6 +354,7 @@ describe('API key expiry across editing sessions', () => {
           id: 1,
           expired_time: 2000000000,
         })
+        expect(put.mock.calls[0][1]).not.toHaveProperty('remain_quota')
       } else {
         fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
       }
@@ -422,5 +425,79 @@ describe('API keys mutate drawer user quota query switch', () => {
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
     expect(createdPayloads[0]?.allow_user_quota_query).toBe(false)
+  })
+})
+
+describe('API keys mutate drawer finite quota baseline', () => {
+  test('omits remain_quota when untouched against fresh detail and sends remain_quota when restored to stale row value', async () => {
+    installApiFixtures([])
+    const staleRow: ApiKey = {
+      id: 9,
+      name: 'active-key',
+      key: '',
+      status: 1,
+      remain_quota: 500_000,
+      used_quota: 0,
+      unlimited_quota: false,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'default',
+      auto_groups: [],
+      cross_group_retry: false,
+      model_limits_enabled: false,
+      model_limits: '',
+      allow_ips: '',
+      allow_user_quota_query: true,
+    }
+    const freshDetail: ApiKey = {
+      ...staleRow,
+      remain_quota: 400_000,
+    }
+    const getFixture = apiClient.get
+    vi.spyOn(apiClient, 'get').mockImplementation((url) => {
+      if (url === '/api/token/9') {
+        return Promise.resolve({ data: { success: true, data: freshDetail } })
+      }
+      return getFixture(url)
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderedDrawer = { queryClient }
+    const close = vi.fn()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              onOpenChange={close}
+              currentRow={staleRow}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(findButton('Save changes', true)).toBeEnabled())
+    changeInput(getControlByLabel('Name'), 'active-key-renamed')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(put.mock.calls[0][1]).not.toHaveProperty('remain_quota')
+
+    await waitFor(() => expect(findButton('Save changes', true)).toBeEnabled())
+    // Now user explicitly edits quota back to staleRow's $1.00 (500,000 units): must send remain_quota.
+    changeInput(getControlByLabel('Quota (USD)'), '1')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+    expect(put.mock.calls[1][1]).toMatchObject({
+      id: 9,
+      remain_quota: 500_000,
+    })
   })
 })

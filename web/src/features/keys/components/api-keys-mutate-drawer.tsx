@@ -116,6 +116,10 @@ export function ApiKeysMutateDrawer({
   const [initializedTarget, setInitializedTarget] = useState<string | null>(
     null
   )
+  const [openedQuotaBaseline, setOpenedQuotaBaseline] = useState<{
+    unlimitedQuota: boolean
+    remainQuota: number
+  } | null>(null)
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
   // Fetch models
@@ -212,6 +216,7 @@ export function ApiKeysMutateDrawer({
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
       setInitializedTarget(null)
+      setOpenedQuotaBaseline(null)
       return
     }
     if (
@@ -229,19 +234,25 @@ export function ApiKeysMutateDrawer({
     if (initializedTarget === target) return
     if (isUpdate && currentRow) {
       if (apiKeyData?.success && apiKeyData.data) {
-        form.reset(
-          transformApiKeyToFormDefaults(
-            apiKeyData.data,
-            availableAutoGroupNames,
-            maxAutoGroups
-          )
+        const loadedDefaults = transformApiKeyToFormDefaults(
+          apiKeyData.data,
+          availableAutoGroupNames,
+          maxAutoGroups
         )
+        form.reset(loadedDefaults)
+        setOpenedQuotaBaseline({
+          unlimitedQuota: apiKeyData.data.unlimited_quota,
+          remainQuota: apiKeyData.data.unlimited_quota
+            ? 0
+            : (transformFormDataToPayload(loadedDefaults).remain_quota ?? 0),
+        })
         setInitializedTarget(target)
       }
     } else {
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      setOpenedQuotaBaseline(null)
       setInitializedTarget(target)
     }
   }, [
@@ -293,10 +304,22 @@ export function ApiKeysMutateDrawer({
       const basePayload = transformFormDataToPayload(data)
 
       if (isUpdate && currentRow) {
-        const result = await updateApiKey({
+        const payload = {
           ...basePayload,
           id: currentRow.id,
-        })
+        }
+        const baselineUnlimited =
+          openedQuotaBaseline?.unlimitedQuota ?? currentRow.unlimited_quota
+        const openedRemainQuota =
+          openedQuotaBaseline?.remainQuota ??
+          (currentRow.unlimited_quota ? 0 : currentRow.remain_quota)
+        if (
+          data.unlimited_quota === baselineUnlimited &&
+          (basePayload.remain_quota ?? 0) === openedRemainQuota
+        ) {
+          delete payload.remain_quota
+        }
+        const result = await updateApiKey(payload)
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.API_KEY_UPDATED))
           onOpenChange(false)

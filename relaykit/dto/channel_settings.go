@@ -483,7 +483,15 @@ func matchAdvancedCustomIncomingPathTemplate(configuredPath string, requestPath 
 	}
 
 	model := strings.TrimSuffix(strings.TrimPrefix(requestPath, parts[0]), parts[1])
-	return model != "" && !strings.Contains(model, "/")
+	if model == "" || strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || strings.Contains(model, "//") {
+		return false
+	}
+	for segment := range strings.SplitSeq(model, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func IsAdvancedCustomConverterAllowed(converter string) bool {

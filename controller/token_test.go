@@ -1015,3 +1015,91 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+func TestUpdateTokenOmittedRemainQuotaKeepsConsumedValue(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 201, Username: "quota-keep-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-keep", "quota-keep-key")
+	token.UnlimitedQuota = false
+	token.RemainQuota = 40
+	require.NoError(t, db.Save(token).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-keep-renamed",
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, db.First(&updated, token.Id).Error)
+	assert.Equal(t, "quota-keep-renamed", updated.Name)
+	assert.Equal(t, 40, updated.RemainQuota)
+}
+
+func TestUpdateTokenExplicitRemainQuotaStillWrites(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 202, Username: "quota-write-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-write", "quota-write-key")
+	token.UnlimitedQuota = false
+	token.RemainQuota = 40
+	require.NoError(t, db.Save(token).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-write",
+		"remain_quota":    80,
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, db.First(&updated, token.Id).Error)
+	assert.Equal(t, 80, updated.RemainQuota)
+}
+
+func TestUpdateTokenUnlimitedToggleValidatesStoredRemainQuotaAndOmitsColumn(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 203, Username: "quota-bounds-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-bounds", "quota-bounds-key")
+	token.UnlimitedQuota = true
+	token.RemainQuota = -50
+	require.NoError(t, db.Save(token).Error)
+
+	// Toggling unlimited_quota true -> false without remain_quota rejects negative stored quota.
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-bounds",
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	assert.False(t, decodeAPIResponse(t, recorder).Success)
+
+	// UpdateFields(false) preserves concurrent DB remain_quota deductions.
+	token.UnlimitedQuota = false
+	token.RemainQuota = 100
+	require.NoError(t, db.Save(token).Error)
+	staleCopy := *token
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 70).Error)
+	staleCopy.Name = "concurrent-rename"
+	require.NoError(t, staleCopy.UpdateFields(false))
+
+	var reloaded model.Token
+	require.NoError(t, db.First(&reloaded, token.Id).Error)
+	assert.Equal(t, "concurrent-rename", reloaded.Name)
+	assert.Equal(t, 70, reloaded.RemainQuota)
+}

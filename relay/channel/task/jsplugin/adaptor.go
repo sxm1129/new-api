@@ -170,6 +170,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
 				if protocolContext, valid := protocolValue.(pluginruntime.ProtocolRequestContext); valid {
+					if info != nil && info.UpstreamModelName != "" && info.UpstreamModelName != pinned.Model {
+						protocolContext.UpstreamModel = info.UpstreamModelName
+					}
 					if pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
 						var err error
 						protocolContext, err = applyImageProtocolParamOverride(protocolContext, info)

@@ -1007,6 +1007,9 @@ func normalizeChannelRelayBaseURL(channelType int, raw string) string {
 		if index := strings.Index(trimmed, "/api/v1/services/"); index > 0 {
 			trimmed = trimmed[:index]
 		}
+		if index := strings.Index(trimmed, "/compatible-mode/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
 		if index := strings.Index(trimmed, "/api/v3/"); index > 0 {
 			trimmed = trimmed[:index]
 		}
@@ -1085,7 +1088,9 @@ func normalizeChannelRelayBaseURL(channelType int, raw string) string {
 		trimmed = strings.TrimSuffix(trimmed, "/v1/video_generation")
 		trimmed = strings.TrimSuffix(trimmed, "/v2/video_generation")
 		trimmed = strings.TrimSuffix(trimmed, "/v2/query/video_generation")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode")
 		trimmed = strings.TrimSuffix(trimmed, "/api/v3")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1")
 		if strings.HasSuffix(trimmed, "/open/v1") {
 			return trimmed
 		}
@@ -1148,6 +1153,9 @@ func normalizeChannelRelayBaseURL(channelType int, raw string) string {
 		if index := strings.Index(trimmed, "/api/v1/services/"); index > 0 {
 			trimmed = trimmed[:index]
 		}
+		if index := strings.Index(trimmed, "/compatible-mode/"); index > 0 {
+			trimmed = trimmed[:index]
+		}
 		if index := strings.Index(trimmed, "/jimeng/"); index > 0 {
 			trimmed = trimmed[:index]
 		}
@@ -1176,7 +1184,9 @@ func normalizeChannelRelayBaseURL(channelType int, raw string) string {
 			trimmed = trimmed[:index]
 		}
 		trimmed = strings.TrimSuffix(trimmed, "/v1/videos")
+		trimmed = strings.TrimSuffix(trimmed, "/compatible-mode")
 		trimmed = strings.TrimSuffix(trimmed, "/api/v3")
+		trimmed = strings.TrimSuffix(trimmed, "/api/v1")
 		trimmed = strings.TrimSuffix(trimmed, "/v1")
 		trimmed = strings.TrimSuffix(trimmed, "/vertex-ai")
 		trimmed = strings.TrimSuffix(trimmed, "/hailuo")

@@ -739,3 +739,15 @@ func TestChannelOtherSettingsValidateToolLossPolicy(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tool_loss_policy")
 }
+
+func TestMatchAdvancedCustomIncomingPathTemplateNamespacedModels(t *testing.T) {
+	const tmpl = "/v1beta/models/{model}:generateContent"
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/gemini-2.5-pro:generateContent"))
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/gemini-2.5-pro:generateContent"))
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/gemini-2.5-pro:streamGenerateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models//gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf//gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/../gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/:generateContent"))
+}

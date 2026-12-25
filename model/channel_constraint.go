@@ -99,7 +99,16 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 			return true
 		}
 		config := ch.GetOtherSettings().AdvancedCustom
-		return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
+		if config == nil {
+			return false
+		}
+		if config.SupportsPathForModel(filter.RequestPath, modelName) {
+			return true
+		}
+		if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
+			return config.SupportsPathForModel(filter.RequestPath, mapped)
+		}
+		return false
 	case dto.FilterTaskPluginIdentity:
 		if filter.TaskPluginKey == "" {
 			return ch.Type != constant.ChannelTypeTaskPlugin || providerChannelServes(ch, filter.RequestPath, modelName)
@@ -134,12 +143,27 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		case constant.ChannelTypeAdvancedCustom:
 			// The session forwards native Responses events without protocol
 			// conversion, so only a converter-free /v1/responses route qualifies.
-			route, ok := ch.GetOtherSettings().AdvancedCustom.MatchPathForModel("/v1/responses", modelName)
+			config := ch.GetOtherSettings().AdvancedCustom
+			route, ok := config.MatchPathForModel("/v1/responses", modelName)
+			if !ok {
+				if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
+					route, ok = config.MatchPathForModel("/v1/responses", mapped)
+				}
+			}
 			return ok && route.IsNative()
 		case constant.ChannelTypeTaskPlugin:
 			// The same rule on the relay routes of the channel's plugin.
 			plugin, ok := jsplugin.DefaultRegistry.Get(ch.GetSetting().TaskPluginKey)
-			return ok && plugin.Meta.ServesResponsesWebSocket(modelName)
+			if !ok {
+				return false
+			}
+			if plugin.Meta.ServesResponsesWebSocket(modelName) {
+				return true
+			}
+			if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
+				return plugin.Meta.ServesResponsesWebSocket(mapped)
+			}
+			return false
 		default:
 			return false
 		}
@@ -162,6 +186,12 @@ func providerChannelServes(ch *Channel, requestPath, modelName string) bool {
 	if !ok || !plugin.Meta.HasProviderPart() {
 		return false
 	}
-	_, ok = plugin.Meta.RelayRoute(requestPath, modelName)
-	return ok
+	if _, ok := plugin.Meta.RelayRoute(requestPath, modelName); ok {
+		return true
+	}
+	if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
+		_, ok = plugin.Meta.RelayRoute(requestPath, mapped)
+		return ok
+	}
+	return false
 }

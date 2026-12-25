@@ -1589,3 +1589,45 @@ func TestPricingService_GenerateMarginSummary_CurrencyGroupingTruncationAndVendo
 	assert.True(t, ordReport.Truncated)
 	assert.Equal(t, int64(123), ordReport.TotalSaleQuota, "earlier created_at row must be scanned before later created_at row")
 }
+
+func TestEvaluateExpressionQuotaFoldsUnpricedImageCache(t *testing.T) {
+	_, svc := setupPricingTestEnv(t)
+
+	// Inclusive mode with disjoint buckets: prompt=1000 (300 text + 100 cached text + 400 uncached img + 200 cached img).
+	inclusive := UsageEstimateInput{
+		PromptTokens:     1000,
+		CompletionTokens: 100,
+		CacheReadTokens:  100,
+		ImageInputTokens: 400,
+		ImageCacheTokens: 200,
+	}
+	// When img_cr is omitted but cr is priced, cached image tokens fold into cr (not charged at full p rate).
+	// p = 1000 - 300(cr) = 700; cost = (700*5 + 300*1.25 + 100*30) / 1e6 * 500000 = 3437.5 -> 3438
+	resCR, err := svc.EvaluateExpressionQuota(`tier("base", p * 5 + cr * 1.25 + c * 30)`, inclusive)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3438), resCR.Quota)
+
+	// When img_cr is omitted and only img is priced (no cr), cached image tokens fold into img.
+	// p = 1000 - 600(img) = 400; cost = (400*5 + 600*8 + 100*30) / 1e6 * 500000 = 4900
+	resImg, err := svc.EvaluateExpressionQuota(`tier("base", p * 5 + img * 8 + c * 30)`, inclusive)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4900), resImg.Quota)
+
+	// When img_cr IS priced, disjoint breakdown stays exact: (300*5 + 100*1.25 + 400*8 + 200*2 + 100*30)/1e6 * 500000 = 4112.5 -> 4113
+	resAll, err := svc.EvaluateExpressionQuota(`tier("base", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`, inclusive)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4113), resAll.Quota)
+
+	// Exclusive mode: omitting img_cr folds cached image tokens into cr instead of p.
+	exclusive := UsageEstimateInput{
+		ExclusiveSubcategories: true,
+		PromptTokens:           300,
+		CompletionTokens:       100,
+		CacheReadTokens:        100,
+		ImageInputTokens:       400,
+		ImageCacheTokens:       200,
+	}
+	resExcl, err := svc.EvaluateExpressionQuota(`tier("base", p * 5 + cr * 1.25 + c * 30)`, exclusive)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3438), resExcl.Quota)
+}

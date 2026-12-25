@@ -581,4 +581,43 @@ func TestOpenaiAudioDurationAndFormatInference(t *testing.T) {
 			assert.Equal(t, "application/json", header.Get("Content-Type"))
 		}
 	})
+
+	t.Run("ChannelType360 keeps StreamOptions and extracts non-standard cache tokens on Tencent/360", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		includeUsage := true
+		req := &dto.GeneralOpenAIRequest{
+			Model:         "deepseek-v4-flash",
+			Messages:      []dto.Message{{Role: "user", Content: "hi"}},
+			StreamOptions: &dto.StreamOptions{IncludeUsage: &includeUsage},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "deepseek-v4-flash",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType:       constant.ChannelType360,
+				UpstreamModelName: "deepseek-v4-flash",
+			},
+		}
+		converted, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, req)
+		require.NoError(t, err)
+		chat, ok := converted.(*dto.GeneralOpenAIRequest)
+		require.True(t, ok)
+		require.NotNil(t, chat.StreamOptions)
+		assert.True(t, *chat.StreamOptions.IncludeUsage)
+
+		for _, chType := range []int{constant.ChannelTypeTencent, constant.ChannelType360} {
+			u := &dto.Usage{PromptTokens: 1000, PromptCacheHitTokens: 900}
+			applyUsagePostProcessing(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: chType}}, u, nil)
+			assert.Equal(t, 900, u.PromptTokensDetails.CachedTokens, "channel type %d", chType)
+
+			uBody := &dto.Usage{PromptTokens: 1000}
+			applyUsagePostProcessing(
+				&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: chType}},
+				uBody,
+				[]byte(`{"usage":{"cache_read_input_tokens":700,"cache_creation_input_tokens":150}}`),
+			)
+			assert.Equal(t, 700, uBody.PromptTokensDetails.CachedTokens, "channel type %d", chType)
+			assert.Equal(t, 150, uBody.PromptTokensDetails.CacheCreationTokensTotal(), "channel type %d", chType)
+		}
+	})
 }

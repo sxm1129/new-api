@@ -734,6 +734,42 @@ func validateChannelGroupList(groupList string) error {
 	return nil
 }
 
+const maxChannelModelMappingBytes = 65535
+
+func validateChannelModelMapping(raw *string) error {
+	if raw == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" || trimmed == "{}" {
+		return nil
+	}
+	if len(trimmed) > maxChannelModelMappingBytes {
+		return fmt.Errorf("model mapping exceeds %d bytes", maxChannelModelMappingBytes)
+	}
+	modelMap := make(map[string]string)
+	if err := common.Unmarshal([]byte(trimmed), &modelMap); err != nil {
+		return common.NewMessage("Invalid model mapping JSON")
+	}
+	// Detect multi-node cycles (a -> b -> a); self-mapping (a -> a) is allowed.
+	for start := range modelMap {
+		visited := map[string]bool{start: true}
+		current := start
+		for {
+			next, exists := model.LookupMappedModel(modelMap, current)
+			if !exists || next == "" || next == current {
+				break
+			}
+			if visited[next] {
+				return common.NewMessage("Model mapping contains a cycle")
+			}
+			visited[next] = true
+			current = next
+		}
+	}
+	return nil
+}
+
 // validateChannel 通用的渠道校验函数
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
@@ -746,6 +782,9 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 	if err := validateChannelGroupList(channel.Group); err != nil {
+		return err
+	}
+	if err := validateChannelModelMapping(channel.ModelMapping); err != nil {
 		return err
 	}
 	// 校验 channel settings
@@ -1296,6 +1335,10 @@ func EditTagChannels(c *gin.Context) {
 			return
 		}
 	}
+	if err := validateChannelModelMapping(channelTag.ModelMapping); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
 		var message *common.Message
@@ -1410,6 +1453,17 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	// The original snapshot is for validation only. Apply edits to the
+	// current keys and status under the channel lock below.
+	originChannel, err := model.GetChannelById(channel.Id, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	omittedBaseURL := channel.BaseURL == nil
+	if omittedBaseURL {
+		channel.BaseURL = originChannel.BaseURL
+	}
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
 		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
 	// 使用统一的校验函数
@@ -1417,12 +1471,8 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// The original snapshot is for validation only. Apply edits to the
-	// current keys and status under the channel lock below.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	if omittedBaseURL && !baseURLFromPluginDefault {
+		channel.BaseURL = nil
 	}
 	// An omitted type decodes as 0, and validateChannel has already skipped
 	// the empty-address rules. The stored type is what this update keeps.
@@ -1465,6 +1515,15 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	effectiveType := channel.Type
+	if effectiveType == 0 {
+		effectiveType = originChannel.Type
+	}
+	effectiveVertexKeyType := originChannel.GetOtherSettings().VertexKeyType
+	if channel.OtherSettings != "" {
+		effectiveVertexKeyType = channel.GetOtherSettings().VertexKeyType
+	}
+
 	// nextKey is the key the edit sets on a stored key: a submitted key replaces
 	// it, and an empty one keeps it.
 	nextKey := func(stored string) (string, error) { return channel.Key, nil }
@@ -1494,7 +1553,7 @@ func UpdateChannel(c *gin.Context) {
 			}
 
 			// 处理 Vertex AI 的特殊情况
-			if channel.Type == constant.ChannelTypeVertexAi && channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+			if effectiveType == constant.ChannelTypeVertexAi && effectiveVertexKeyType != dto.VertexKeyTypeAPIKey {
 				// 尝试解析新密钥为JSON数组
 				if strings.HasPrefix(strings.TrimSpace(channel.Key), "[") {
 					array, _, err := getVertexArrayKeys(channel.Key)
@@ -1539,6 +1598,24 @@ func UpdateChannel(c *gin.Context) {
 			}
 
 			allKeys := append(existingKeys, dedupedNewKeys...)
+			if effectiveType == constant.ChannelTypeVertexAi && effectiveVertexKeyType != dto.VertexKeyTypeAPIKey {
+				rawItems := make([]json.RawMessage, 0, len(allKeys))
+				for _, key := range allKeys {
+					trimmed := strings.TrimSpace(key)
+					if trimmed == "" {
+						continue
+					}
+					if !json.Valid([]byte(trimmed)) {
+						return "", common.NewMessage("Failed to parse appended keys: {{error}}", map[string]any{"error": "invalid Vertex JSON key"})
+					}
+					rawItems = append(rawItems, json.RawMessage(trimmed))
+				}
+				encoded, err := common.Marshal(rawItems)
+				if err != nil {
+					return "", common.NewMessage("Failed to parse appended keys: {{error}}", map[string]any{"error": err.Error()})
+				}
+				return string(encoded), nil
+			}
 			return strings.Join(allKeys, "\n"), nil
 		}
 	}

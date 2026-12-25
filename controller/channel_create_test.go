@@ -479,6 +479,134 @@ func TestUpdateChannelReportsUnpricedModels(t *testing.T) {
 	require.Equal(t, []string{"kling-v3"}, putUpdate(fmt.Sprintf(`{"id":%d,"models":"gpt-4o-mini,kling-v3"}`, createdChannel.Id)))
 }
 
+func TestUpdateChannelOmittedBaseURLKeepsStoredAzureAddress(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+
+	baseURL := "https://example.openai.azure.com"
+	request, err := common.Marshal(AddChannelRequest{
+		Mode: "single",
+		Channel: &model.Channel{
+			Name:    "azure-keep-url",
+			Type:    constant.ChannelTypeAzure,
+			Key:     "sk-azure-keep-url",
+			Models:  "gpt-4o-mini",
+			Group:   "default",
+			BaseURL: &baseURL,
+		},
+	})
+	require.NoError(t, err)
+	created := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, created.Code)
+	var createdChannel model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "azure-keep-url").First(&createdChannel).Error)
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", rootID)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(fmt.Sprintf(`{"id":%d,"type":%d,"name":"azure-keep-url-renamed"}`, createdChannel.Id, constant.ChannelTypeAzure)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	UpdateChannel(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+
+	var updated model.Channel
+	require.NoError(t, model.DB.First(&updated, createdChannel.Id).Error)
+	assert.Equal(t, "azure-keep-url-renamed", updated.Name)
+	require.NotNil(t, updated.BaseURL)
+	assert.Equal(t, baseURL, *updated.BaseURL)
+}
+
+func TestUpdateChannelVertexMultiKeyAppendWithoutTypeAndRejectsCyclicMapping(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+
+	firstKey := `{"type":"service_account","project_id":"p1","private_key":"k1"}`
+	secondKey := "{\n  \"type\": \"service_account\",\n  \"project_id\": \"p2\",\n  \"private_key\": \"k2\"\n}"
+	channel := &model.Channel{
+		Name:   "vertex-multi",
+		Type:   constant.ChannelTypeVertexAi,
+		Key:    "[" + firstKey + "]",
+		Models: "gemini-2.5-pro",
+		Group:  "default",
+		Other:  `{"default":"us-central1"}`,
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 1,
+		},
+	}
+	require.NoError(t, channel.Insert())
+
+	putUpdate := func(payload string) (bool, string) {
+		gin.SetMode(gin.TestMode)
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", rootID)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(payload))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var result struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+		return result.Success, result.Message
+	}
+
+	// Partial update omitting type and settings appends a multiline JSON key without splitting by newline.
+	appendBody, err := common.Marshal(map[string]any{
+		"id":       channel.Id,
+		"key_mode": "append",
+		"key":      secondKey,
+	})
+	require.NoError(t, err)
+	ok, msg := putUpdate(string(appendBody))
+	require.True(t, ok, msg)
+
+	var updated model.Channel
+	require.NoError(t, model.DB.First(&updated, channel.Id).Error)
+	var storedKeys []map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(updated.Key, &storedKeys))
+	require.Len(t, storedKeys, 2)
+	assert.Equal(t, "p1", storedKeys[0]["project_id"])
+	assert.Equal(t, "p2", storedKeys[1]["project_id"])
+
+	// Invalid JSON and cyclic model_mapping are rejected on save.
+	ok, _ = putUpdate(fmt.Sprintf(`{"id":%d,"model_mapping":"{\"a\":\"b\",}"}`, channel.Id))
+	assert.False(t, ok)
+	ok, _ = putUpdate(fmt.Sprintf(`{"id":%d,"model_mapping":"{\"a\":\"b\",\"b\":\"a\"}"}`, channel.Id))
+	assert.False(t, ok)
+	// Self-map stays valid.
+	ok, msg = putUpdate(fmt.Sprintf(`{"id":%d,"model_mapping":"{\"gemini-2.5-pro\":\"gemini-2.5-pro\"}"}`, channel.Id))
+	assert.True(t, ok, msg)
+
+	// Vertex API-key multi-key channel sending empty settings preserves stored vertex_key_type=api_key on append.
+	apiKeyCh := &model.Channel{
+		Name:          "vertex-api-key-multi",
+		Type:          constant.ChannelTypeVertexAi,
+		Key:           "AIzaKey1\nAIzaKey2",
+		Models:        "gemini-2.5-pro",
+		Group:         "default",
+		OtherSettings: `{"vertex_key_type":"api_key"}`,
+		ChannelInfo:   model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
+	}
+	require.NoError(t, apiKeyCh.Insert())
+	ok, msg = putUpdate(fmt.Sprintf(`{"id":%d,"settings":"","key_mode":"append","key":"AIzaKey3"}`, apiKeyCh.Id))
+	require.True(t, ok, msg)
+	var updatedAPIKey model.Channel
+	require.NoError(t, model.DB.First(&updatedAPIKey, apiKeyCh.Id).Error)
+	assert.Equal(t, "AIzaKey1\nAIzaKey2\nAIzaKey3", updatedAPIKey.Key)
+}
+
 func TestEditTagChannelsReportsUnpricedModels(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	ratio_setting.InitRatioSettings()

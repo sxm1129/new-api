@@ -495,11 +495,27 @@ func copyFile(target io.Writer, header *multipart.FileHeader) error {
 	return err
 }
 
-// fileMarker is a {"$file": ref, "encoding": ...} object of a JSON body, by
-// its byte range.
+// fileMarker is a {"$file": ref, "encoding": ..., "mimeType"?: ...} object of a
+// JSON body, by its byte range.
 type fileMarker struct {
-	start, end    int
-	ref, encoding string
+	start, end              int
+	ref, encoding, mimeType string
+}
+
+func isValidDataURLMimeType(raw string) bool {
+	major, minor, ok := strings.Cut(raw, "/")
+	if !ok || major == "" || minor == "" || strings.Contains(minor, "/") {
+		return false
+	}
+	for _, part := range []string{major, minor} {
+		for i := range len(part) {
+			ch := part[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '+' || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // replaceFileMarkers replaces each $file marker of a JSON body with the
@@ -529,7 +545,8 @@ func replaceFileMarkers(body []byte, files map[string]*multipart.FileHeader) ([]
 		}
 		prefixes[index] = []byte(`"`)
 		if marker.encoding == "dataUrl" {
-			quoted, err := common.Marshal("data:" + cmp.Or(header.Header.Get("Content-Type"), "application/octet-stream") + ";base64,")
+			contentType := cmp.Or(marker.mimeType, header.Header.Get("Content-Type"), "application/octet-stream")
+			quoted, err := common.Marshal("data:" + contentType + ";base64,")
 			if err != nil {
 				return nil, err
 			}
@@ -564,7 +581,7 @@ func replaceFileMarkers(body []byte, files map[string]*multipart.FileHeader) ([]
 func fileMarkers(value gjson.Result, markers []fileMarker) ([]fileMarker, error) {
 	if value.IsObject() {
 		members := 0
-		var ref, encoding gjson.Result
+		var ref, encoding, mimeType gjson.Result
 		value.ForEach(func(key, member gjson.Result) bool {
 			members++
 			switch key.String() {
@@ -572,14 +589,25 @@ func fileMarkers(value gjson.Result, markers []fileMarker) ([]fileMarker, error)
 				ref = member
 			case "encoding":
 				encoding = member
+			case "mimeType":
+				mimeType = member
 			}
 			return true
 		})
 		if ref.Exists() {
-			if members != 2 || ref.Type != gjson.String || ref.Str == "" || encoding.Type != gjson.String || (encoding.Str != "base64" && encoding.Str != "dataUrl") {
+			allowedMembers := 2
+			resolvedMime := ""
+			if mimeType.Exists() {
+				allowedMembers = 3
+				if encoding.Str != "dataUrl" || mimeType.Type != gjson.String || !isValidDataURLMimeType(mimeType.Str) {
+					return nil, errors.New(`a $file marker mimeType must be a valid MIME type with encoding "dataUrl"`)
+				}
+				resolvedMime = strings.ToLower(mimeType.Str)
+			}
+			if members != allowedMembers || ref.Type != gjson.String || ref.Str == "" || encoding.Type != gjson.String || (encoding.Str != "base64" && encoding.Str != "dataUrl") {
 				return nil, errors.New(`a $file marker must be {"$file": "<client file>", "encoding": "base64" or "dataUrl"}`)
 			}
-			return append(markers, fileMarker{start: value.Index, end: value.Index + len(value.Raw), ref: ref.Str, encoding: encoding.Str}), nil
+			return append(markers, fileMarker{start: value.Index, end: value.Index + len(value.Raw), ref: ref.Str, encoding: encoding.Str, mimeType: resolvedMime}), nil
 		}
 	}
 	var err error
@@ -619,7 +647,11 @@ func (a *Adaptor) bind(c *gin.Context, info *relaycommon.RelayInfo) error {
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}
-	route, ok := a.plugin.Meta.RelayRoute(strings.Split(path, "?")[0], info.OriginModelName)
+	cleanPath := strings.Split(path, "?")[0]
+	route, ok := a.plugin.Meta.RelayRoute(cleanPath, info.OriginModelName)
+	if !ok && info.UpstreamModelName != "" && info.UpstreamModelName != info.OriginModelName {
+		route, ok = a.plugin.Meta.RelayRoute(cleanPath, info.UpstreamModelName)
+	}
 	if !ok {
 		return fmt.Errorf("plugin %s has no relay route for %s and model %s", a.plugin.Meta.Key, path, info.OriginModelName)
 	}

@@ -444,11 +444,11 @@ export async function createJob(
   payload: CreateJobPayload,
   signal?: AbortSignal
 ): Promise<MaaSJob> {
-  const idempotencyKey =
-    payload.idempotency_key?.trim() || generateIdempotencyKey()
+  const { idempotency_key: rawIdempotencyKey, ...body } = payload
+  const idempotencyKey = rawIdempotencyKey?.trim() || generateIdempotencyKey()
   const res = await api.post<MaaSApiEnvelope<MaaSJob>>(
     `${MAAS_PUBLIC_BASE}/jobs`,
-    payload,
+    body,
     {
       params: buildProjectScopeParams(scope),
       headers: {

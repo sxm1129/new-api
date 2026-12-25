@@ -62,7 +62,7 @@ def make_complete_pricing_snapshot(ssot: dict[str, Any], currency: str = "CNY") 
                     "output_per_1m": "29.2",
                     "cache_read_per_1m": "0.73",
                 }
-            elif modality == "embedding":
+            elif modality in ("embedding", "rerank"):
                 models_map[model_name] = {
                     "pricing_unit": "token",
                     "input_per_1m": "0.73",
@@ -79,10 +79,17 @@ def make_complete_pricing_snapshot(ssot: dict[str, Any], currency: str = "CNY") 
                     "per_10k_chars": "0.73",
                 }
             elif modality == "audio_asr":
-                models_map[model_name] = {
-                    "pricing_unit": "audio_second",
-                    "per_second": "0.0002",
-                }
+                if meta.get("pricing_unit") == "token":
+                    models_map[model_name] = {
+                        "pricing_unit": "token",
+                        "input_per_1m": "0.8",
+                        "output_per_1m": "2.7",
+                    }
+                else:
+                    models_map[model_name] = {
+                        "pricing_unit": "audio_second",
+                        "per_second": "0.0002",
+                    }
             else:
                 raise AssertionError(f"unexpected relay modality: {modality}")
         else:
@@ -248,7 +255,7 @@ def test_ssot_validates_cleanly_and_matches_locked_contract() -> None:
         for meta in ssot["models"].values()
         for lf_name in (meta.get("legacy_lf_names") or [])
     }
-    assert len(legacy_lf) == 117
+    assert len(legacy_lf) == 123
 
     # Exact locked case-sensitive canonical model names.
     locked_models = {
@@ -841,6 +848,48 @@ def test_parse_upstream_md_in_memory_and_dry_run_zero_secret_leakage(
     assert parsed["shanhai"].api_key == "nova_sk_test_fake_shanhai_secret_987654"
     assert parsed["shanhai"].volc_asset_access_key_id == "AK-TEST-SHANHAI-XYZ999"
     assert parsed["shanhai"].volc_asset_secret_key == "SK-TEST-SHANHAI-SECRET-ABC123"
+
+    # Also support multi-vendor manual format (## 一、..## 七、 with unnumbered headings)
+    multi_vendor_md = tmp_path / "fake_key_vendors.md"
+    multi_vendor_md.write_text(
+        """# 重点上游渠道接入信息手册
+## 一、电信
+### 智云 TokenHub（`tokenhub`）
+- **API Key**：`sk-test-tokenhub-multi-111111`
+
+## 三、阿里云百炼
+### Alibaba Cloud Bailian (DashScope)（`dashscope`）
+- **API Key**：`sk-test-dashscope-multi-222222`
+
+## 六、山海新 Nova
+### Shanhaix Nova（`shanhai`）
+- **API Key**：`nova_sk_test_multi_333333`
+- **素材库 Access Key ID**：`AK-TEST-MULTI-444`
+- **素材库 Secret Key**：`SK-TEST-MULTI-555`
+""",
+        encoding="utf-8",
+    )
+    parsed_multi = ic.parse_upstream_markdown_secrets(multi_vendor_md)
+    assert set(parsed_multi.keys()) == {"tokenhub", "dashscope", "shanhai"}
+    assert parsed_multi["dashscope"].api_key == "sk-test-dashscope-multi-222222"
+    assert parsed_multi["shanhai"].volc_asset_access_key_id == "AK-TEST-MULTI-444"
+    assert parsed_multi["shanhai"].volc_asset_secret_key == "SK-TEST-MULTI-555"
+
+    # Filtered build with subset secrets succeeds for selected providers and still rejects missing selected secrets
+    subset_plans = ic.build_and_validate_channel_plans(
+        ic.load_ssot(SSOT_PATH),
+        parsed_multi,
+        require_secrets=True,
+        channel_filter={"智云TokenHub", "山海Nova-Seedance专线"},
+    )
+    assert {p.name for p in subset_plans} == {"智云TokenHub", "山海Nova-Seedance专线"}
+    with pytest.raises(ic.ValidationError, match="missing runtime API key"):
+        ic.build_and_validate_channel_plans(
+            ic.load_ssot(SSOT_PATH),
+            parsed_multi,
+            require_secrets=True,
+            channel_filter={"鲸彩-Gemini专线"},
+        )
 
     # Run CLI --dry-run with secrets JSON and verify ZERO plaintext leakage in stdout/stderr
     ssot = ic.load_ssot(SSOT_PATH)
@@ -1737,7 +1786,7 @@ def test_ssot_gemini_routing_splits_disjointness_and_zero_k_inversions() -> None
     raw_yaml = SSOT_PATH.read_text(encoding="utf-8")
     m = re.search(r"Logical Channel Split Templates \((\d+) logical channels", raw_yaml)
     assert m is not None
-    assert int(m.group(1)) == len(plans) == 46
+    assert int(m.group(1)) == len(plans) == 51
 
     # Cross-topology fallback routes explicitly documented in YAML comments
     assert "gemini-3.1-flash-image" in raw_yaml
@@ -2670,8 +2719,8 @@ def test_metadata_overlay_100_percent_coverage_and_verified_icons() -> None:
     upstream = make_synthetic_upstream_catalog(ssot, overlay)
 
     vendor_plans, model_plans, vendor_aliases = sm.build_metadata_plans(ssot, overlay, upstream)
-    assert len(model_plans) == len(ssot["models"]) == 132
-    assert len(vendor_plans) == 15
+    assert len(model_plans) == len(ssot["models"]) == 138
+    assert len(vendor_plans) == 16
 
     by_name = {p.model_name: p for p in model_plans}
     # Alias resolution + vendor normalization + icon overrides

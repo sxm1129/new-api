@@ -397,6 +397,9 @@ func (a *Adaptor) resolve(c *gin.Context, info *relaycommon.RelayInfo) error {
 
 	incomingPath := incomingRequestPath(c, info)
 	route, ok := config.MatchPathForModel(incomingPath, info.OriginModelName)
+	if !ok && info.UpstreamModelName != "" && info.UpstreamModelName != info.OriginModelName {
+		route, ok = config.MatchPathForModel(incomingPath, info.UpstreamModelName)
+	}
 	if ok {
 		route.Converter = strings.TrimSpace(route.Converter)
 		if route.Converter == "" {

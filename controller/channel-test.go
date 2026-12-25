@@ -190,7 +190,15 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	// A task plugin channel tests on an endpoint its relay routes serve for the
 	// model: the default one when they serve it, else the first they serve.
 	if providerChannel && endpointType == "" {
-		if endpoint, ok := providerTestEndpoint(plugin.Meta, requestPath, testModel); ok {
+		endpoint, ok := providerTestEndpoint(plugin.Meta, requestPath, testModel)
+		if !ok {
+			if _, served := plugin.Meta.RelayRoute(requestPath, testModel); !served {
+				if mapped := model.FollowChannelModelMapping(channel.GetModelMapping(), testModel); mapped != "" && mapped != testModel {
+					endpoint, ok = providerTestEndpoint(plugin.Meta, requestPath, mapped)
+				}
+			}
+		}
+		if ok {
 			endpointType = string(endpoint)
 			endpointInfo, _ := common.GetDefaultEndpointInfo(endpoint)
 			requestPath = strings.ReplaceAll(endpointInfo.Path, "{model}", testModel)
@@ -280,7 +288,27 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
-	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	effectiveEndpointType := endpointType
+	if effectiveEndpointType == "" {
+		switch relayFormat {
+		case types.RelayFormatEmbedding:
+			effectiveEndpointType = string(constant.EndpointTypeEmbeddings)
+		case types.RelayFormatOpenAIImage:
+			effectiveEndpointType = string(constant.EndpointTypeImageGeneration)
+		case types.RelayFormatRerank:
+			effectiveEndpointType = string(constant.EndpointTypeJinaRerank)
+		case types.RelayFormatOpenAIResponses:
+			effectiveEndpointType = string(constant.EndpointTypeOpenAIResponse)
+		case types.RelayFormatOpenAIResponsesCompaction:
+			effectiveEndpointType = string(constant.EndpointTypeOpenAIResponseCompact)
+		case types.RelayFormatClaude:
+			effectiveEndpointType = string(constant.EndpointTypeAnthropic)
+		case types.RelayFormatGemini:
+			effectiveEndpointType = string(constant.EndpointTypeGemini)
+		}
+	}
+
+	request := buildTestRequest(testModel, effectiveEndpointType, channel, isStream)
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 

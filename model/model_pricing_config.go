@@ -147,6 +147,54 @@ func modelPricingValues(values map[string]map[string]any, name string) PricingVa
 	return result
 }
 
+func lookupPricingMapValue(entries map[string]any, name string) (any, bool) {
+	if entries == nil {
+		return nil, false
+	}
+	if value, exists := entries[name]; exists {
+		return value, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	var matched any
+	found := 0
+	for key, value := range entries {
+		if jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = value
+		found++
+		if found > 1 {
+			return nil, false
+		}
+	}
+	if found == 1 {
+		return matched, true
+	}
+	return nil, false
+}
+
+func lookupPricingAudioValue(entries map[string]any, name string, completion bool) (any, bool) {
+	if value, exists := lookupPricingMapValue(entries, name); exists {
+		return value, true
+	}
+	fallback := ratio_setting.AudioFamilyFallbackName(name)
+	if fallback != name {
+		if value, exists := lookupPricingMapValue(entries, fallback); exists {
+			return value, true
+		}
+	}
+	if !completion {
+		return nil, false
+	}
+	switch fallback {
+	case "gpt-4o-realtime-preview":
+		return lookupPricingMapValue(entries, "gpt-4o-realtime")
+	case "gpt-4o-mini-realtime-preview":
+		return lookupPricingMapValue(entries, "gpt-4o-mini-realtime")
+	}
+	return nil, false
+}
+
 // replaceModelPricing writes one complete model draft into the option maps.
 // Plugin expressions are grouped in the draft and flattened only in storage.
 func replaceModelPricing(values map[string]map[string]any, name string, draft PricingValues) {
@@ -176,14 +224,26 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	alias := ratio_setting.FormatMatchingModelName(name)
 	for _, key := range []string{"ModelPrice", "ModelRatio", "CompletionRatio", "AudioRatio", "AudioCompletionRatio"} {
 		delete(result, key)
-		if value, exists := values[key][alias]; exists {
+		if value, exists := lookupPricingMapValue(values[key], alias); exists {
+			result[key] = value
+			continue
+		}
+		if key != "AudioRatio" && key != "AudioCompletionRatio" {
+			continue
+		}
+		if value, exists := lookupPricingAudioValue(values[key], alias, key == "AudioCompletionRatio"); exists {
 			result[key] = value
 		}
 	}
 	mode, _ := result["billing_setting.billing_mode"].(string)
 	if mode == "" {
 		_, hasPrice := result["ModelPrice"]
-		_, hasRatio := result["ModelRatio"]
+		rawRatio, hasRatio := result["ModelRatio"]
+		if hasRatio {
+			if ratio, ok := rawRatio.(float64); ok && ratio_setting.IsDefaultModelRatioValue(alias, ratio) {
+				hasRatio = false
+			}
+		}
 		if _, builtin := billing_setting.GetBuiltinBillingExpr(name); builtin && !hasPrice && !hasRatio {
 			mode = "tiered_expr"
 		}
@@ -288,6 +348,15 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 			}
 		}
 		plugins := generation.PluginsByModel(name)
+		var aliasPluginModels map[string]string
+		if len(plugins) == 0 {
+			aliasPluginModels = resolveTaskAliasPluginModels(generation, name)
+			for _, key := range slices.Sorted(maps.Keys(aliasPluginModels)) {
+				if plugin, exists := generation.Get(key); exists {
+					plugins = append(plugins, plugin)
+				}
+			}
+		}
 		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
 		if len(plugins) > 0 || len(configuredVariants) > 0 {
 			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
@@ -301,7 +370,15 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				configuredValue, overridden := configuredVariants[key]
 				configuredExpr, _ := configuredValue.(string)
 				plugin, exists := generation.Get(key)
-				if !exists || !slices.Contains(plugin.Meta.Models, name) {
+				declaredModel := name
+				isDeclared := exists && slices.Contains(plugin.Meta.Models, name)
+				if !isDeclared && exists {
+					if mapped, ok := aliasPluginModels[key]; ok {
+						isDeclared = true
+						declaredModel = mapped
+					}
+				}
+				if !isDeclared {
 					variant := ModelPricingPluginVariant{
 						PluginKey: key, PluginName: key, Configured: configuredExpr,
 						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
@@ -312,7 +389,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 					entry.PluginVariants = append(entry.PluginVariants, variant)
 					continue
 				}
-				schema, examples := plugin.Meta.UsageForModel(name)
+				schema, examples := plugin.Meta.UsageForModel(declaredModel)
 				if schema == nil {
 					schema = map[string]jsplugin.UsageFieldSchema{}
 				}
@@ -320,7 +397,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
 					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
 				}
-				relaysModel := plugin.Meta.RelaysModel(name)
+				relaysModel := declaredModel != "" && plugin.Meta.RelaysModel(declaredModel)
 				entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
 					PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
 					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
@@ -504,6 +581,7 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 		return errors.New("model name is required")
 	}
 	generation := jsplugin.DefaultRegistry.Generation()
+	aliasPluginModels := resolveTaskAliasPluginModels(generation, name)
 	previousVariants, _ := previous[billing_setting.PluginBillingExprOption].(map[string]any)
 	variants := map[string]any{}
 	if value, exists := values[billing_setting.PluginBillingExprOption]; exists {
@@ -518,18 +596,25 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 				return fmt.Errorf("model %s: plugin %s: billing expression is required", name, key)
 			}
 			plugin, exists := generation.Get(key)
+			declaredModel := name
 			declared := exists && slices.Contains(plugin.Meta.Models, name)
+			if !declared && exists {
+				if mapped, ok := aliasPluginModels[key]; ok {
+					declared = true
+					declaredModel = mapped
+				}
+			}
 			// An unchanged override stays saveable after its plugin disappears or
 			// stops declaring the model. A sole provider also keeps it after
 			// narrowing its usage profile; relay checks shared models against
 			// each profile, so their prices must follow it.
-			if previousVariants[key] == expression && (!declared || !generation.SharedModel(name)) {
+			if previousVariants[key] == expression && (!declared || (declaredModel != "" && !generation.SharedModel(declaredModel) && len(aliasPluginModels) <= 1)) {
 				continue
 			}
 			if !declared {
 				return fmt.Errorf("model %s: plugin %s does not declare this model", name, key)
 			}
-			schema, _ := plugin.Meta.UsageForModel(name)
+			schema, _ := plugin.Meta.UsageForModel(declaredModel)
 			if err := billing_setting.SmokeTestTaskExpr(expression, schema); err != nil {
 				return fmt.Errorf("model %s: plugin %s: %w", name, key, err)
 			}
@@ -588,18 +673,35 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 				if chatPrice && !unchanged {
 					err = billing_setting.SmokeTestExpr(expression)
 				}
-			} else if target, resolved := ResolveTaskModelAlias(generation, name); resolved {
-				plugin, ok := generation.Get(target.PluginKey)
-				switch {
-				case !ok:
-					err = billing_setting.SmokeTestExpr(expression)
-				case !billing_setting.TaskPriceExpr(expression, false, plugin.Meta.RelaysModel(name)):
-					if !unchanged {
-						err = billing_setting.SmokeTestExpr(expression)
+			} else if len(aliasPluginModels) > 0 {
+				chatPrice := false
+				for _, pluginKey := range slices.Sorted(maps.Keys(aliasPluginModels)) {
+					plugin, ok := generation.Get(pluginKey)
+					if !ok {
+						continue
 					}
-				case !unchanged || generation.SharedModel(target.Declared):
-					schema, _ := plugin.Meta.UsageForModel(target.Declared)
-					err = billing_setting.SmokeTestTaskExpr(expression, schema)
+					declaredModel := aliasPluginModels[pluginKey]
+					_, overridden := variants[pluginKey]
+					_, wasOverridden := previousVariants[pluginKey]
+					isShared := len(aliasPluginModels) > 1 || (declaredModel != "" && generation.SharedModel(declaredModel))
+					if overridden || (unchanged && !wasOverridden && !isShared) {
+						continue
+					}
+					relaysModel := (declaredModel != "" && plugin.Meta.RelaysModel(declaredModel)) || plugin.Meta.RelaysModel(name)
+					if !billing_setting.TaskPriceExpr(expression, false, relaysModel) {
+						chatPrice = true
+						continue
+					}
+					schema, _ := plugin.Meta.UsageForModel(declaredModel)
+					if err = billing_setting.SmokeTestTaskExpr(expression, schema); err != nil {
+						if len(aliasPluginModels) > 1 {
+							return fmt.Errorf("model %s: plugin %s: %w", name, pluginKey, err)
+						}
+						break
+					}
+				}
+				if err == nil && chatPrice && !unchanged {
+					err = billing_setting.SmokeTestExpr(expression)
 				}
 			} else if !unchanged || len(billingexpr.UsedUsageKeys(expression)) == 0 {
 				err = billing_setting.SmokeTestExpr(expression)
@@ -755,4 +857,45 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	RefreshPricing()
 	ratio_setting.InvalidateExposedDataCache()
 	return nil
+}
+
+// resolveTaskAliasPluginModels maps every plugin serving alias name via channel
+// model_mapping to its declared target model. When the same plugin maps the
+// alias to more than one distinct declared model, its entry is "" so callers
+// use the plugin's default usage schema instead of arbitrarily picking one.
+func resolveTaskAliasPluginModels(generation *jsplugin.RoutingGeneration, name string) map[string]string {
+	targets := ResolveTaskModelAliasTargets(generation, name)
+	if len(targets) == 0 {
+		return nil
+	}
+	byPlugin := make(map[string]map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if target.PluginKey == "" || target.Declared == "" {
+			continue
+		}
+		plugin, exists := generation.Get(target.PluginKey)
+		if !exists || !slices.Contains(plugin.Meta.Models, target.Declared) {
+			continue
+		}
+		declareds := byPlugin[target.PluginKey]
+		if declareds == nil {
+			declareds = make(map[string]struct{})
+			byPlugin[target.PluginKey] = declareds
+		}
+		declareds[target.Declared] = struct{}{}
+	}
+	if len(byPlugin) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(byPlugin))
+	for pluginKey, declareds := range byPlugin {
+		if len(declareds) == 1 {
+			for declared := range declareds {
+				result[pluginKey] = declared
+			}
+		} else {
+			result[pluginKey] = ""
+		}
+	}
+	return result
 }

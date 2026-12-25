@@ -1316,6 +1316,7 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 	})
 
 	assert.Equal(t, "us.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "us-east-1"))
+	assert.Equal(t, "us-gov.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "us-gov-west-1"))
 	assert.Equal(t, "global.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "eu-west-1"))
 	assert.Equal(t, "jp.amazon.nova-2-lite-v1:0", awsModernCrossRegionModelID("amazon.nova-2-lite-v1:0", "ap-northeast-1"))
 	assert.Equal(t, "global.anthropic.claude-fable-5-1", awsModernCrossRegionModelID("anthropic.claude-fable-5-1", "eu-west-1"))

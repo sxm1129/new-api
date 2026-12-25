@@ -2,11 +2,14 @@ package model
 
 import (
 	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 )
@@ -131,7 +134,7 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 	}
 
 	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
+	err := DB.Select("id", "type", "models", "model_mapping", "setting").
 		Where("status = ?", common.ChannelStatusEnabled).
 		Find(&channels).Error
 	if err != nil {
@@ -150,6 +153,28 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err != nil {
 			common.SysError(common.LogText("task alias view: channel %d model_mapping: %s", channel.Id, err.Error()))
 			continue
+		}
+		var boundPlugins []*jsplugin.LoadedPlugin
+		explicitBinding := false
+		switch channel.Type {
+		case constant.ChannelTypeTaskPlugin:
+			if key := strings.TrimSpace(channel.GetSetting().TaskPluginKey); key != "" {
+				explicitBinding = true
+				if p, ok := generation.Get(key); ok {
+					boundPlugins = []*jsplugin.LoadedPlugin{p}
+				}
+			}
+		case constant.ChannelTypeNewAPI:
+			if keys := channel.GetSetting().TaskPluginBindings(); len(keys) > 0 {
+				explicitBinding = true
+				for _, key := range keys {
+					if p, ok := generation.Get(key); ok {
+						boundPlugins = append(boundPlugins, p)
+					}
+				}
+			}
+		default:
+			boundPlugins = generation.PluginsByChannelType(channel.Type)
 		}
 		inModels := make(map[string]struct{})
 		for _, modelName := range channel.GetModels() {
@@ -174,8 +199,20 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 			if !ok {
 				continue
 			}
-			plugin, ok := generation.GetByModel(declared)
-			if !ok {
+			matchedPlugins := make([]*jsplugin.LoadedPlugin, 0, len(boundPlugins))
+			for _, p := range boundPlugins {
+				if slices.Contains(p.Meta.Models, declared) {
+					matchedPlugins = append(matchedPlugins, p)
+				}
+			}
+			// Preserve model-level fallback unless the channel explicitly binds
+			// task plugin(s) through TaskPluginKey or TaskPluginBindings.
+			if len(matchedPlugins) == 0 && !explicitBinding {
+				if p, found := generation.GetByModel(declared); found {
+					matchedPlugins = []*jsplugin.LoadedPlugin{p}
+				}
+			}
+			if len(matchedPlugins) == 0 {
 				continue
 			}
 			fold := jsplugin.ASCIIFold(alias)
@@ -185,12 +222,14 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				drafts[fold] = draft
 			}
 			draft.spellings = append(draft.spellings, alias)
-			declareds := draft.byPlugin[plugin.Meta.Key]
-			if declareds == nil {
-				declareds = make(map[string]struct{})
-				draft.byPlugin[plugin.Meta.Key] = declareds
+			for _, plugin := range matchedPlugins {
+				declareds := draft.byPlugin[plugin.Meta.Key]
+				if declareds == nil {
+					declareds = make(map[string]struct{})
+					draft.byPlugin[plugin.Meta.Key] = declareds
+				}
+				declareds[declared] = struct{}{}
 			}
-			declareds[declared] = struct{}{}
 		}
 	}
 
@@ -211,6 +250,12 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 				})
 			}
 		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].PluginKey != candidates[j].PluginKey {
+				return candidates[i].PluginKey < candidates[j].PluginKey
+			}
+			return candidates[i].Declared < candidates[j].Declared
+		})
 		view.claimsByFold[fold] = candidates
 		if len(draft.byPlugin) != 1 {
 			pluginKeys := make([]string, 0, len(draft.byPlugin))

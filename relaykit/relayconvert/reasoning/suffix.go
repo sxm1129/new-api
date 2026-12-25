@@ -154,7 +154,7 @@ func ParseClaudeModelSuffix(modelName string, allowSuffixAlias bool) (string, In
 }
 
 func isKnownClaudeModel(modelName string) bool {
-	baseModel, _, _ := TrimEffortSuffixWithSuffixes(modelName, []string{"-max", "-xhigh", "-high", "-medium", "-low", "-minimal", "-none"})
+	baseModel, _, _ := TrimEffortSuffixWithSuffixes(strings.ToLower(lastModelPathSegment(modelName)), []string{"-max", "-xhigh", "-high", "-medium", "-low", "-minimal", "-none"})
 	if marker := strings.LastIndex(baseModel, "-thinking-"); marker >= 0 {
 		baseModel = baseModel[:marker]
 	} else {
@@ -280,10 +280,12 @@ func parseProviderModelSuffix(modelName string, requiredPrefix string, allowSuff
 // deepseek-flash and deepseek-v4-* onto DeepSeek's thinking switch and
 // effort. A bare name keeps DeepSeek's default (thinking on, effort high).
 func ParseDeepSeekV4ThinkingSuffix(modelName string) (baseModel string, thinkingType string, effort string, ok bool) {
-	baseModel, suffix, ok := TrimEffortSuffixWithSuffixes(modelName, DeepSeekV4EffortSuffixes)
-	if !ok || baseModel != "deepseek-flash" && !strings.HasPrefix(baseModel, "deepseek-v4-") {
+	prefix, bare := splitModelNamespace(modelName)
+	bareBase, suffix, ok := TrimEffortSuffixWithSuffixes(bare, DeepSeekV4EffortSuffixes)
+	if !ok || bareBase != "deepseek-flash" && !strings.HasPrefix(bareBase, "deepseek-v4-") {
 		return modelName, "", "", false
 	}
+	baseModel = prefix + bareBase
 	switch suffix {
 	case "none":
 		return baseModel, "disabled", "", true

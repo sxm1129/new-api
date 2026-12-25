@@ -1290,3 +1290,51 @@ func TestRealtimeTieredTokenParamsNormalizeAudio(t *testing.T) {
 	assert.Equal(t, 3.0, separate.AO)
 	assert.Equal(t, 7.0, separate.Len)
 }
+
+func TestBuildTieredTokenParamsNonClaude1hCacheAndRealtimeDetails(t *testing.T) {
+	// OpenAI-format proxy returning Claude 5m + 1h cache creation breakdown with inclusive prompt_tokens.
+	proxyUsage := &dto.Usage{
+		PromptTokens:                1000,
+		CompletionTokens:            100,
+		ClaudeCacheCreation5mTokens: 100,
+		ClaudeCacheCreation1hTokens: 200,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:         100,
+			CachedCreationTokens: 300,
+		},
+	}
+	with1h := BuildTieredTokenParams(proxyUsage, false, billingexpr.UsedVars("p * 3 + cr * 0.3 + cc * 3.75 + cc1h * 6 + c * 15"))
+	assert.Equal(t, 600.0, with1h.P)
+	assert.Equal(t, 100.0, with1h.CR)
+	assert.Equal(t, 100.0, with1h.CC)
+	assert.Equal(t, 200.0, with1h.CC1h)
+
+	folded1h := BuildTieredTokenParams(proxyUsage, false, billingexpr.UsedVars("p * 3 + cr * 0.3 + cc * 3.75 + c * 15"))
+	assert.Equal(t, 600.0, folded1h.P)
+	assert.Equal(t, 100.0, folded1h.CR)
+	assert.InDelta(t, 100.0+200.0*(6.0/3.75), folded1h.CC, 1e-6)
+	assert.Equal(t, 0.0, folded1h.CC1h)
+
+	// Realtime usage preserves cached_tokens, image_tokens, and cached image breakdown.
+	imgCached := 200
+	rtUsage := &dto.RealtimeUsage{
+		InputTokens:  1000,
+		OutputTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{
+			TextTokens:   400,
+			ImageTokens:  600,
+			CachedTokens: 300,
+			CachedTokensDetails: &dto.CachedTokenDetails{
+				ImageTokens: &imgCached,
+			},
+		},
+		OutputTokenDetails: dto.OutputTokenDetails{
+			TextTokens: 100,
+		},
+	}
+	rtParams := realtimeTieredTokenParams(rtUsage, billingexpr.UsedVars("p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30"))
+	assert.Equal(t, 300.0, rtParams.P)
+	assert.Equal(t, 100.0, rtParams.CR)
+	assert.Equal(t, 400.0, rtParams.Img)
+	assert.Equal(t, 200.0, rtParams.ImgCR)
+}

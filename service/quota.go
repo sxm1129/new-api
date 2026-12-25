@@ -169,6 +169,22 @@ func RealtimeWalletQuotaExceeded(ctx *gin.Context, relayInfo *relaycommon.RelayI
 	return nil
 }
 
+func resolveAudioTokenSplit(total, textTokens, audioTokens int) (int, int) {
+	if total < 0 {
+		total = 0
+	}
+	if textTokens < 0 {
+		textTokens = 0
+	}
+	if audioTokens < 0 {
+		audioTokens = 0
+	}
+	if textTokens == 0 && total > audioTokens {
+		textTokens = total - audioTokens
+	}
+	return textTokens, audioTokens
+}
+
 func estimateRealtimeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
 	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 		used := billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
@@ -177,16 +193,8 @@ func estimateRealtimeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		}
 	}
 	modelName := relayInfo.GetBillingModelName()
-	textIn := usage.InputTokenDetails.TextTokens
-	audioIn := usage.InputTokenDetails.AudioTokens
-	if textIn == 0 && audioIn == 0 {
-		textIn = usage.InputTokens
-	}
-	textOut := usage.OutputTokenDetails.TextTokens
-	audioOut := usage.OutputTokenDetails.AudioTokens
-	if textOut == 0 && audioOut == 0 {
-		textOut = usage.OutputTokens
-	}
+	textIn, audioIn := resolveAudioTokenSplit(usage.InputTokens, usage.InputTokenDetails.TextTokens, usage.InputTokenDetails.AudioTokens)
+	textOut, audioOut := resolveAudioTokenSplit(usage.OutputTokens, usage.OutputTokenDetails.TextTokens, usage.OutputTokenDetails.AudioTokens)
 	groupRatio := ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
 	if autoGroup, exists := common.GetContextKey(ctx, constant.ContextKeyAutoGroup); exists {
@@ -231,11 +239,8 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
-	textInputTokens := usage.InputTokenDetails.TextTokens
-	textOutTokens := usage.OutputTokenDetails.TextTokens
-
-	audioInputTokens := usage.InputTokenDetails.AudioTokens
-	audioOutTokens := usage.OutputTokenDetails.AudioTokens
+	textInputTokens, audioInputTokens := resolveAudioTokenSplit(usage.InputTokens, usage.InputTokenDetails.TextTokens, usage.InputTokenDetails.AudioTokens)
+	textOutTokens, audioOutTokens := resolveAudioTokenSplit(usage.OutputTokens, usage.OutputTokenDetails.TextTokens, usage.OutputTokenDetails.AudioTokens)
 
 	tokenName := ctx.GetString("token_name")
 	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(modelName))
@@ -400,11 +405,8 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	fixedPriceBilling := tieredOk && isFixedPriceSettlement(relayInfo, tieredResult)
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
-	textInputTokens := usage.PromptTokensDetails.TextTokens
-	textOutTokens := usage.CompletionTokenDetails.TextTokens
-
-	audioInputTokens := usage.PromptTokensDetails.AudioTokens
-	audioOutTokens := usage.CompletionTokenDetails.AudioTokens
+	textInputTokens, audioInputTokens := resolveAudioTokenSplit(usage.PromptTokens, usage.PromptTokensDetails.TextTokens, usage.PromptTokensDetails.AudioTokens)
+	textOutTokens, audioOutTokens := resolveAudioTokenSplit(usage.CompletionTokens, usage.CompletionTokenDetails.TextTokens, usage.CompletionTokenDetails.AudioTokens)
 
 	tokenName := ctx.GetString("token_name")
 	billingModelName := relayInfo.GetBillingModelName()

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -774,6 +775,29 @@ func executeTaskSubmissionWith(
 				}
 				if settleErr := service.SettleBilling(c, relayInfo, quota); settleErr != nil {
 					common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+				} else {
+					relayInfo.PriceData.Quota = quota
+					if model.DB != nil && (model.LOG_DB != nil || model.LogSink != nil || !common.LogConsumeEnabled) {
+						var platform constant.TaskPlatform
+						if result != nil && result.Platform != "" {
+							platform = result.Platform
+						}
+						fallbackTask := model.InitTask(platform, relayInfo)
+						if result != nil {
+							fallbackTask.PrivateData.UpstreamTaskID = result.UpstreamTaskID
+						}
+						fallbackTask.PrivateData.BillingSource = relayInfo.BillingSource
+						fallbackTask.PrivateData.SubscriptionId = relayInfo.SubscriptionId
+						fallbackTask.PrivateData.TokenId = relayInfo.TokenId
+						fallbackTask.PrivateData.NodeName = common.NodeName
+						fallbackTask.PrivateData.SubmitBilling = service.NewTaskSubmitBilling(relayInfo, quota)
+						fallbackTask.Action = relayInfo.Action
+						fallbackTask.Quota = quota
+						if failed := service.LogTaskConsumption(c, relayInfo, fallbackTask); len(failed) != 0 {
+							logger.LogError(c, common.LogText("delivered task without a task row needs review (source=%s, reserved=%d, target=%d, accounting_errors=%v)",
+								relayInfo.BillingSource, fallbackTask.PrivateData.SubmitBilling.PreConsumedQuota, quota, failed))
+						}
+					}
 				}
 			} else {
 				diagnostics.refund(stage)
@@ -895,7 +919,7 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
-		if requestErr := c.Request.Context().Err(); requestErr != nil {
+		if requestErr := c.Request.Context().Err(); requestErr != nil && !(c.Writer.Written() && taskErr == nil && result != nil) {
 			diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 			break
@@ -960,9 +984,11 @@ func executeTaskSubmissionWith(
 		diagnostics.failed("submit", "missing_result", taskErr, false)
 		return nil, taskErr
 	}
-	if requestErr := c.Request.Context().Err(); requestErr != nil {
-		diagnostics.cancelled("before_reserve", retryParam.GetRetry()+1)
-		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+	if !c.Writer.Written() {
+		if requestErr := c.Request.Context().Err(); requestErr != nil {
+			diagnostics.cancelled("before_reserve", retryParam.GetRetry()+1)
+			return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+		}
 	}
 
 	// Reserve any submit-time upward billing adjustment before persistence.
@@ -984,9 +1010,11 @@ func executeTaskSubmissionWith(
 			diagnostics.reserve("reserve_complete", result.Quota)
 		}
 	}
-	if requestErr := c.Request.Context().Err(); requestErr != nil {
-		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
-		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+	if !c.Writer.Written() {
+		if requestErr := c.Request.Context().Err(); requestErr != nil {
+			diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
+			return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+		}
 	}
 
 	stage = "insert"
@@ -1048,7 +1076,11 @@ func executeTaskSubmissionWith(
 		}
 	}
 	diagnostics.insertStart(task)
-	if insertErr := task.InsertWithContext(c.Request.Context(), insertOmits...); insertErr != nil {
+	insertCtx := c.Request.Context()
+	if c.Writer.Written() {
+		insertCtx = context.WithoutCancel(insertCtx)
+	}
+	if insertErr := task.InsertWithContext(insertCtx, insertOmits...); insertErr != nil {
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
 		diagnostics.failed("insert", "database_error", taskErr, false)
@@ -1059,6 +1091,7 @@ func executeTaskSubmissionWith(
 				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 				return nil, taskErr
 			}
+			relayInfo.PriceData.Quota = result.Quota
 			task.Quota = result.Quota
 			if failed := service.LogTaskConsumption(c, relayInfo, task); len(failed) != 0 {
 				logger.LogError(c, common.LogText("delivered task without a task row needs review (source=%s, reserved=%d, target=%d, accounting_errors=%v)",

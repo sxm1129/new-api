@@ -1842,7 +1842,9 @@ func responseHeadersMember(object map[string]any, name, subject string) (map[str
 		}
 		if strings.HasPrefix(lower, "x-new-api-") &&
 			lower != "x-new-api-tts-billable-chars" &&
-			lower != "x-new-api-stt-duration-seconds" {
+			lower != "x-new-api-stt-duration-seconds" &&
+			lower != "x-new-api-stt-input-tokens" &&
+			lower != "x-new-api-stt-output-tokens" {
 			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
 		}
 		switch lower {

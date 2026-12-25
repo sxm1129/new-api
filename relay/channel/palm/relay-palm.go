@@ -99,7 +99,7 @@ func palmStreamHandler(c *gin.Context, resp *http.Response) (*types.NewAPIError,
 	select {
 	case res = <-resultChan:
 	case <-c.Request.Context().Done():
-		return nil, ""
+		return types.NewError(c.Request.Context().Err(), types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry()), ""
 	}
 	if res.err != nil {
 		return res.err, ""

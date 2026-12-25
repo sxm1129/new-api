@@ -311,7 +311,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
 		{[]string{v20, "doubao-seedance-2.0"}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, "doubao-seedance-2.0-fast", mini20, "doubao-seedance-2.0-mini", "doubao-seedance-2.5-flash", "doubao-seedance-2-5-flash-261115"}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{v25, "doubao-seedance-2.5"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25, "doubao-seedance-2-5", "doubao-seedance-2.5"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
@@ -1558,4 +1558,42 @@ func TestDoubaoTerminalSuccessWithoutDownloadURL(t *testing.T) {
 		assert.Equal(t, "SUCCESS", got["status"])
 		assert.Equal(t, "https://cdn.example/v.mp4", got["url"])
 	})
+}
+
+func TestDoubaoOpenAIVideoRejectsFractionalSecondsAndDeclaresSeedance25(t *testing.T) {
+	source, err := builtinplugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao"})
+	require.NoError(t, err)
+
+	assert.Contains(t, plugin.Meta.Models, "doubao-seedance-2-5")
+
+	// JSON fractional seconds must be rejected instead of reserving 0.001s while sending metadata.duration.
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "doubao-seedance-2-0-260128",
+		"body": map[string]any{
+			"kind": "json",
+			"value": map[string]any{
+				"model":    "doubao-seedance-2-0-260128",
+				"prompt":   "a cat",
+				"seconds":  0.001,
+				"metadata": map[string]any{"duration": 15},
+			},
+		},
+	})
+	require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
+
+	// Multipart fractional seconds must also be rejected.
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "doubao-seedance-2-0-260128",
+		"body": map[string]any{
+			"kind": "multipart",
+			"fields": map[string]any{
+				"model":   []string{"doubao-seedance-2-0-260128"},
+				"prompt":  []string{"a cat"},
+				"seconds": []string{"0.5"},
+			},
+		},
+	})
+	require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
 }

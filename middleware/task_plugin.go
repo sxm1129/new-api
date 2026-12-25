@@ -581,11 +581,36 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 	lookupModel, pinModel, mappedModel := modelName, modelName, ""
 	if declared, ok := generation.CanonicalModel(modelName); ok {
 		lookupModel, pinModel = declared, declared
-	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok {
-		if target.Declared == "" {
+	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok && target.Declared != "" {
+		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+	} else if targets := model.ResolveTaskModelAliasTargets(generation, modelName); len(targets) > 0 {
+		// Aggregate endpoint candidates across multi-plugin or multi-target aliases
+		// (e.g. lf/seedream-5.5 mapped across doubao and qihu360-media) without dropping the alias.
+		seenPlugins := make(map[string]bool, len(targets))
+		var aggregated []pluginruntime.ProtocolBinding
+		for _, t := range targets {
+			if t.Declared == "" || t.PluginKey == "" {
+				continue
+			}
+			if pinModel == modelName && t.Alias != "" {
+				pinModel = t.Alias
+			}
+			for _, candidate := range generation.LookupEndpointCandidates(method, path, t.Declared) {
+				if candidate.Plugin.Meta.Key != t.PluginKey || seenPlugins[t.PluginKey] {
+					continue
+				}
+				seenPlugins[t.PluginKey] = true
+				aggregated = append(aggregated, candidate)
+			}
+		}
+		if len(aggregated) == 0 {
 			return pluginruntime.PinnedEndpoint{}, false
 		}
-		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+		binding := aggregated[0]
+		return pluginruntime.PinnedEndpoint{
+			Generation: generation, Plugin: binding.Plugin, Protocol: binding.Protocol,
+			Operation: binding.Operation, Model: pinModel, MappedModel: "", Candidates: aggregated,
+		}, true
 	}
 	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
 	if len(candidates) == 0 {
@@ -876,6 +901,11 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			candidateContext := protocolContext
 			candidateContext.Protocol = candidate.Protocol
 			candidateContext.Operation = candidate.Operation.Name
+			candidateMapped := pinned.MappedModel
+			if candidateMapped == "" && candidate.Model != "" && candidate.Model != pinned.Model {
+				candidateMapped = candidate.Model
+			}
+			candidateContext.UpstreamModel = candidateMapped
 			// Parsing belongs to durable submission; disconnecting only stops
 			// the later Responses observation.
 			resolvedValue, requestBodyText, callErr := candidate.Plugin.Engine.CallPathWithMemberJSON(
@@ -901,7 +931,9 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			} else if model, _ := result["model"].(string); strings.TrimSpace(model) == "" {
 				reason = "invalid_model"
 				detail = "decoded request is missing a model"
-			} else if model != pinned.Model || (pinned.MappedModel == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
+			} else if model != pinned.Model ||
+				(candidateMapped == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) ||
+				(candidateMapped != "" && !slices.Contains(candidate.Plugin.Meta.Models, candidateMapped)) {
 				reason = "resolved_model_not_owned"
 				detail = fmt.Sprintf("model %q is not served by this plugin", model)
 			}
@@ -934,6 +966,9 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		pinned.Plugin = accepted[0].Plugin
 		pinned.Protocol = accepted[0].Protocol
 		pinned.Operation = accepted[0].Operation
+		if pinned.MappedModel == "" && accepted[0].Model != "" && accepted[0].Model != pinned.Model {
+			pinned.MappedModel = accepted[0].Model
+		}
 		c.Set(pluginruntime.ContextKeyPinnedEndpoint, pinned)
 		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: pinned.Generation, Plugin: pinned.Plugin})
 		c.Set(pluginruntime.ContextKeyProtocolRequest, protocolContext)

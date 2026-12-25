@@ -257,8 +257,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAzure &&
-		info.ChannelType != constant.ChannelTypeOpenRouter && info.ChannelType != constant.ChannelTypeXinference {
+	if !info.SupportStreamOptions && !relaycommon.ChannelSupportsStreamOptions(info.ChannelType) {
 		request.StreamOptions = nil
 	}
 	// Nested reasoning is an OpenRouter-compatible input dialect and needs

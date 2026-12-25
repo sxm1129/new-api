@@ -378,7 +378,7 @@ def allowed_plugin_usage_keys(
         if modality == "image":
             return frozenset({"image_count", "quality"})
         return frozenset({"seconds", "resolution"})
-    if plugin_key == "shanhai-wan":
+    if plugin_key in ("shanhai-wan", "chemcloud-video"):
         return frozenset({"seconds", "resolution"})
     if plugin_key == "h100-cluster":
         if modality == "video":
@@ -575,14 +575,14 @@ def _adapt_pg_price_entry(
             if in_dec > 0:
                 entry["per_1m_chars"] = entry["input_per_1m"]
 
-    # 4. Hybrid text/embedding relay mode -> token relay pricing.
-    if raw_unit == "hybrid" and modality in ("text", "embedding"):
+    # 4. Hybrid text/embedding/rerank relay mode -> token relay pricing.
+    if raw_unit == "hybrid" and modality in ("text", "embedding", "rerank"):
         entry["pricing_unit"] = "token"
 
     # 5. Flat `image_unit_price` fallbacks for `audio_second`, `video_second`, and `request` (`3d`, `document`).
     img_unit = entry.get("image_unit_price")
     if img_unit is not None:
-        if modality == "audio_asr" or raw_unit == "audio_second":
+        if (modality == "audio_asr" and raw_unit != "token") or raw_unit == "audio_second":
             if entry.get("per_second") is None and entry.get("unit_price") is None:
                 entry["per_second"] = img_unit
         elif modality == "video" and "doubao" not in task_plugins:
@@ -606,7 +606,7 @@ def _adapt_pg_price_entry(
     # 7. Adapt raw PG `pricing_tiers` JSONB.
     pricing_tiers = entry.get("pricing_tiers")
     if isinstance(pricing_tiers, Mapping) and pricing_tiers:
-        if modality in ("text", "embedding") and not entry.get("tiers"):
+        if modality in ("text", "embedding", "rerank") and not entry.get("tiers"):
             parsed_bands: list[tuple[int, float, int | None, str, Mapping[str, Any]]] = []
             for key, band_val in pricing_tiers.items():
                 key_str = str(key).strip()
@@ -645,7 +645,7 @@ def _adapt_pg_price_entry(
                         tier_obj["output_per_1m"] = _scale_per_unit_to_1m(
                             band_val["output_unit_price"], f"{model_name}.pricing_tiers.{key_str}.output_unit_price"
                         )
-                    elif modality == "embedding":
+                    elif modality in ("embedding", "rerank"):
                         tier_obj["output_per_1m"] = 0
 
                     if band_val.get("cache_read_per_1m") is not None:
@@ -810,7 +810,7 @@ def _build_token_leaf_terms(
 
     if allow_zero_output:
         if in_usd <= 0:
-            raise PricingValidationError(f"model {model_name}: input_per_1m must be > 0 for embedding model")
+            raise PricingValidationError(f"model {model_name}: input_per_1m must be > 0 for input-only token model")
     else:
         if in_usd <= 0 or out_usd <= 0:
             raise PricingValidationError(
@@ -877,7 +877,7 @@ def build_relay_expression(
 
     if pricing_unit == "token":
         tiers = entry.get("tiers")
-        allow_zero_out = modality == "embedding"
+        allow_zero_out = modality in ("embedding", "rerank")
         if isinstance(tiers, list) and tiers:
             # Build chained ternary over `len <= max_len`.
             expr_parts: list[str] = []

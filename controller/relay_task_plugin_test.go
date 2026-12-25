@@ -1385,3 +1385,57 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
 }
+
+func TestExecuteTaskSubmissionDeliveredStreamDisconnectStillPersistsAndLogs(t *testing.T) {
+	t.Run("disconnect after full stream persists task and logs consumption", func(t *testing.T) {
+		db := setupTaskSettlementDatabase(t)
+		c, info := reservedTaskSubmission(t, db, "stream-disconnect-ok")
+		reqCtx, cancel := context.WithCancel(c.Request.Context())
+		c.Request = c.Request.WithContext(reqCtx)
+		info.PriceData.Quota = 60
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			c.SSEvent("result", "ready")
+			cancel()
+			return &relay.TaskSubmitResult{
+				Platform:       "plugin",
+				Quota:          60,
+				UpstreamTaskID: "up-stream-1",
+				Immediate:      &relaycommon.TaskInfo{Status: model.TaskStatusSuccess},
+			}, nil
+		})
+		require.Nil(t, taskErr)
+		require.NotNil(t, outcome)
+		var user model.User
+		require.NoError(t, db.First(&user, info.UserId).Error)
+		assert.Equal(t, 940, user.Quota)
+		assert.Equal(t, 60, user.UsedQuota)
+		assert.Equal(t, 1, user.RequestCount)
+		var logs []model.Log
+		require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, 60, logs[0].Quota)
+	})
+
+	t.Run("error after partial stream settles and records consumption log in defer", func(t *testing.T) {
+		db := setupTaskSettlementDatabase(t)
+		c, info := reservedTaskSubmission(t, db, "stream-disconnect-partial")
+		info.PriceData.Quota = 60
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			c.SSEvent("chunk", "partial")
+			return nil, service.TaskErrorWrapperLocal(errors.New("client closed"), "stream_aborted", http.StatusBadGateway)
+		})
+		require.Nil(t, outcome)
+		require.NotNil(t, taskErr)
+		var user model.User
+		require.NoError(t, db.First(&user, info.UserId).Error)
+		assert.Equal(t, 900, user.Quota)
+		assert.Equal(t, 100, user.UsedQuota)
+		assert.Equal(t, 1, user.RequestCount)
+		var logs []model.Log
+		require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, 100, logs[0].Quota)
+	})
+}

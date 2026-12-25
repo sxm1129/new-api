@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -575,6 +576,114 @@ func TestRealtimeSessionChargesOnce(t *testing.T) {
 	assert.Equal(t, user.UsedQuota, log.Quota)
 }
 
+func TestPostWssConsumeQuotaUsesAggregateTokensWhenDetailsMissing(t *testing.T) {
+	openRealtimeBillingDB(t)
+	const starting = 5_000_000
+	user := model.User{Username: "rt_aggregate", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "rt-agg"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rt-agg-key", Name: "rt-agg", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "rt-agg", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "rt-agg",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: "gpt-4o-realtime-preview"},
+		OriginModelName: "gpt-4o-realtime-preview", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 2.5, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, service.PreConsumeBilling(ctx, 50, info))
+
+	service.PostWssConsumeQuota(ctx, info, info.OriginModelName, &dto.RealtimeUsage{
+		TotalTokens: 1100, InputTokens: 1000, OutputTokens: 100,
+	}, nil)
+
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Take(&log).Error)
+	assert.Greater(t, log.Quota, 1)
+	assert.Equal(t, starting-user.Quota, log.Quota)
+}
+
+func TestPostAudioAndWssConsumeQuotaPreserveTextTokensOnAsymmetricDetails(t *testing.T) {
+	openRealtimeBillingDB(t)
+	ratio_setting.InitRatioSettings()
+	const starting = 5_000_000
+	user := model.User{Username: "audio_asym", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "aud-asym"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "aud-asym-key", Name: "aud-asym", RemainQuota: starting, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "aud-asym", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+
+	newInfo := func(modelName, reqID string) (*gin.Context, *relaycommon.RelayInfo) {
+		gin.SetMode(gin.TestMode)
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		ctx.Set(common.RequestIdKey, reqID)
+		info := &relaycommon.RelayInfo{
+			UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: reqID,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: modelName},
+			OriginModelName: modelName, UsingGroup: "default", UserGroup: "default",
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+			StartTime:   time.Now(),
+			PriceData: hosttypes.PriceData{
+				ModelRatio: 2.0, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+			},
+		}
+		require.Nil(t, service.PreConsumeBilling(ctx, 10, info))
+		return ctx, info
+	}
+
+	// Text prompt (audio=0, text_tokens omitted) -> audio reply (audio=100): prompt text tokens must still be billed.
+	ctx1, info1 := newInfo("gpt-4o-audio-preview", "aud-text-in")
+	service.PostAudioConsumeQuota(ctx1, info1, &dto.Usage{
+		PromptTokens:     1000,
+		CompletionTokens: 100,
+		TotalTokens:      1100,
+		CompletionTokenDetails: dto.OutputTokenDetails{
+			AudioTokens: 100,
+		},
+	}, nil)
+	var log1 model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "aud-text-in").Take(&log1).Error)
+	// 1000 prompt text * 2.0 = 2000 + 100 audio out * 16 * 1 * 2.0 = 3200 => 5200 (would be 3200 if prompt text dropped)
+	assert.GreaterOrEqual(t, log1.Quota, 5000)
+
+	// Pure-text aggregate-only call routed via Responses gpt-4o-audio-preview must not collapse to quota=1.
+	ctx2, info2 := newInfo("gpt-4o-audio-preview", "aud-agg-only")
+	service.PostAudioConsumeQuota(ctx2, info2, &dto.Usage{
+		PromptTokens:     1000,
+		CompletionTokens: 200,
+		TotalTokens:      1200,
+	}, nil)
+	var log2 model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "aud-agg-only").Take(&log2).Error)
+	assert.Greater(t, log2.Quota, 2000)
+
+	// Realtime mixed-modality with partial details (audio=400, text_tokens=0, total=1000) must bill remaining 600 text tokens.
+	ctx3, info3 := newInfo("gpt-4o-realtime-preview", "rt-partial-text")
+	service.PostWssConsumeQuota(ctx3, info3, info3.OriginModelName, &dto.RealtimeUsage{
+		TotalTokens:  1000,
+		InputTokens:  1000,
+		OutputTokens: 0,
+		InputTokenDetails: dto.InputTokenDetails{
+			AudioTokens: 400,
+		},
+	}, nil)
+	var log3 model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id = ?", "rt-partial-text").Take(&log3).Error)
+	// 600 text * 2.0 (1200) + 400 audio * 8 * 2.0 (6400) = 7600 (would be 6400 if 600 text tokens dropped)
+	assert.Equal(t, 7600, log3.Quota)
+}
+
 // A socket failure before settlement returns an error and refunds the
 // pre-consume. It must not settle the in-flight usage.
 func TestRealtimeSocketFailureRefundsUnsettledPreConsume(t *testing.T) {
@@ -1102,4 +1211,64 @@ func websocketPair(t *testing.T) (dialed, accepted *websocket.Conn) {
 		_ = accepted.Close()
 	})
 	return dialed, accepted
+}
+
+func TestRealtimePreConsumeUsagePreservesImageAndCachedDetailsWithoutAliasing(t *testing.T) {
+	total := &dto.RealtimeUsage{}
+	turn1 := &dto.RealtimeUsage{
+		TotalTokens:  500,
+		InputTokens:  400,
+		OutputTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{
+			TextTokens:       100,
+			ImageTokens:      300,
+			CachedTokens:     200,
+			CacheWriteTokens: 50,
+			CachedTokensDetails: &dto.CachedTokenDetails{
+				ImageTokens: common.GetPointer(150),
+				TextTokens:  common.GetPointer(50),
+			},
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL30mTokens: 30,
+				TTL12hTokens: 20,
+			},
+		},
+		OutputTokenDetails: dto.OutputTokenDetails{
+			TextTokens:  80,
+			ImageTokens: 20,
+		},
+	}
+	_, err := preConsumeUsage(turn1, total)
+	require.NoError(t, err)
+
+	// Projecting a rejected next turn onto a shallow copy with cloned InputTokenDetails
+	// must never mutate the committed session total.
+	projected := *total
+	projected.InputTokenDetails = total.InputTokenDetails.Clone()
+	turn2 := &dto.RealtimeUsage{
+		TotalTokens: 200,
+		InputTokens: 200,
+		InputTokenDetails: dto.InputTokenDetails{
+			ImageTokens:  200,
+			CachedTokens: 100,
+			CachedTokensDetails: &dto.CachedTokenDetails{
+				ImageTokens: common.GetPointer(100),
+			},
+		},
+	}
+	_, err = preConsumeUsage(turn2, &projected)
+	require.NoError(t, err)
+	assert.Equal(t, 500, projected.InputTokenDetails.ImageTokens)
+	require.NotNil(t, projected.InputTokenDetails.CachedTokensDetails)
+	require.NotNil(t, projected.InputTokenDetails.CachedTokensDetails.ImageTokens)
+	assert.Equal(t, 250, *projected.InputTokenDetails.CachedTokensDetails.ImageTokens)
+
+	// Committed total remains unchanged by projected mutation.
+	assert.Equal(t, 300, total.InputTokenDetails.ImageTokens)
+	assert.Equal(t, 20, total.OutputTokenDetails.ImageTokens)
+	require.NotNil(t, total.InputTokenDetails.CachedTokensDetails)
+	assert.Equal(t, 150, *total.InputTokenDetails.CachedTokensDetails.ImageTokens)
+	assert.Equal(t, 50, *total.InputTokenDetails.CachedTokensDetails.TextTokens)
+	require.NotNil(t, total.InputTokenDetails.CacheWriteTokensDetails)
+	assert.Equal(t, 20, total.InputTokenDetails.CacheWriteTokensDetails.TTL12hTokens)
 }

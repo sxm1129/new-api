@@ -591,6 +591,17 @@ func (s *PricingService) EvaluateExpressionQuota(exprStr string, usage UsageEsti
 	}
 
 	if usage.ExclusiveSubcategories {
+		if !usedVars["img_cr"] && imgCR > 0 {
+			switch {
+			case usedVars["cr"]:
+				cr += imgCR
+			case usedVars["img"]:
+				img += imgCR
+			default:
+				p += imgCR
+			}
+			imgCR = 0
+		}
 		if !usedVars["cr"] {
 			p += cr
 		}
@@ -610,10 +621,6 @@ func (s *PricingService) EvaluateExpressionQuota(exprStr string, usage UsageEsti
 			p += img
 			img = 0
 		}
-		if !usedVars["img_cr"] {
-			p += imgCR
-			imgCR = 0
-		}
 		if !usedVars["ai"] {
 			p += ai
 			ai = 0
@@ -627,6 +634,15 @@ func (s *PricingService) EvaluateExpressionQuota(exprStr string, usage UsageEsti
 			ao = 0
 		}
 	} else {
+		if !usedVars["img_cr"] && imgCR > 0 {
+			switch {
+			case usedVars["cr"]:
+				cr += imgCR
+			case usedVars["img"]:
+				img += imgCR
+			}
+			imgCR = 0
+		}
 		if usedVars["cr"] {
 			p -= cr
 		}

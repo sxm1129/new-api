@@ -39,6 +39,8 @@ type tokenRequest struct {
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 	// 指针区分“未传”和显式 false：auto 分组新建时未传即开启跨组重试，更新时未传则保留原值。
 	CrossGroupRetry *bool `json:"cross_group_retry"`
+	// 指针区分“未传”和显式额度：更新时未传则保留库里的剩余额度，避免过期快照把已消耗额度写回去。
+	RemainQuota *int `json:"remain_quota"`
 }
 
 type tokenResponse struct {
@@ -306,13 +308,16 @@ func AddToken(c *gin.Context) {
 		return
 	}
 	token := request.Token
+	if request.RemainQuota != nil {
+		token.RemainQuota = *request.RemainQuota
+	}
 	if len(token.Name) > 50 {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
 	params := tokenAuditParams(c)
 	params["name"] = token.Name
-	// 非无限额度时，检查额度值是否超出有效范围
+	// 非无限额度时检查额度有效范围；无限额度新建时不落库越界额度值。
 	if !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
@@ -323,6 +328,8 @@ func AddToken(c *gin.Context) {
 			common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}", map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
 			return
 		}
+	} else if token.RemainQuota < 0 || token.RemainQuota > maxTokenQuota() {
+		token.RemainQuota = 0
 	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
@@ -416,6 +423,9 @@ func UpdateToken(c *gin.Context) {
 		return
 	}
 	token := request.Token
+	if request.RemainQuota != nil {
+		token.RemainQuota = *request.RemainQuota
+	}
 	params := tokenAuditParams(c)
 	if token.Id > 0 {
 		params["id"] = token.Id
@@ -424,7 +434,7 @@ func UpdateToken(c *gin.Context) {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
-	if !token.UnlimitedQuota {
+	if request.RemainQuota != nil && !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
 			return
@@ -452,13 +462,30 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
+	includeRemainQuota := false
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
+		if !token.UnlimitedQuota && request.RemainQuota == nil && previous.UnlimitedQuota {
+			if cleanToken.RemainQuota < 0 {
+				common.ApiErrorT(c, "Quota value cannot be negative")
+				return
+			}
+			maxQuotaValue := maxTokenQuota()
+			if cleanToken.RemainQuota > maxQuotaValue {
+				common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}", map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
+				return
+			}
+		}
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
-		cleanToken.RemainQuota = token.RemainQuota
+		if request.RemainQuota != nil {
+			if !token.UnlimitedQuota || (*request.RemainQuota >= 0 && *request.RemainQuota <= maxTokenQuota()) {
+				cleanToken.RemainQuota = *request.RemainQuota
+				includeRemainQuota = true
+			}
+		}
 		cleanToken.UnlimitedQuota = token.UnlimitedQuota
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
@@ -481,7 +508,11 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	err = cleanToken.Update()
+	if statusOnly != "" {
+		err = cleanToken.UpdateStatus()
+	} else {
+		err = cleanToken.UpdateFields(includeRemainQuota)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

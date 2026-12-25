@@ -2,6 +2,7 @@ package billing_setting_test
 
 import (
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -291,4 +292,62 @@ func TestOfficialCatalogBuiltinBilling(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(encoded)))
 	assert.Equal(t, "ratio", billing_setting.GetBillingMode("gpt-5.4"))
+}
+
+func TestDefaultModelRatioDoesNotShadowBuiltinExpr(t *testing.T) {
+	ratio_setting.InitRatioSettings()
+	assert.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode("gpt-5.6-luna"))
+	assert.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode("gpt-5.6-terra"))
+	assert.Equal(t, billing_setting.BillingModeTieredExpr, billing_setting.GetBillingMode("openai/gpt-oss-120b"))
+
+	encoded, err := common.Marshal(map[string]float64{"gpt-5.6-luna": 1.75})
+	require.NoError(t, err)
+	saved := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(saved))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(encoded)))
+	assert.Equal(t, billing_setting.BillingModeRatio, billing_setting.GetBillingMode("gpt-5.6-luna"))
+}
+
+func TestBillingSettingConcurrentReadWriteAndFoldedPluginExpr(t *testing.T) {
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":        `{"MiniMax-H3":"tiered_expr"}`,
+		"billing_setting.billing_expr":        `{"MiniMax-H3":"u(\"seconds\") * 0.1"}`,
+		"billing_setting.plugin_billing_expr": `{"qihu360-media::MiniMax-H3":"u(\"seconds\") * 0.2"}`,
+	}))
+
+	expr, ok := billing_setting.GetPluginBillingExpr("qihu360-media", "minimax-h3")
+	require.True(t, ok)
+	assert.Equal(t, `u("seconds") * 0.2`, expr)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				_ = billing_setting.GetBillingMode("minimax-h3")
+				_, _ = billing_setting.GetBillingExpr("minimax-h3")
+				_, _ = billing_setting.GetPluginBillingExpr("qihu360-media", "minimax-h3")
+				_ = billing_setting.GetPluginBillingExprCopy()
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range 50 {
+			val := `{"qihu360-media::MiniMax-H3":"u(\"seconds\") * 0.2"}`
+			if i%2 == 1 {
+				val = `{"qihu360-media::MiniMax-H3":"u(\"seconds\") * 0.25"}`
+			}
+			_ = config.GlobalConfig.LoadFromDB(map[string]string{
+				"billing_setting.billing_mode":        `{"MiniMax-H3":"tiered_expr"}`,
+				"billing_setting.billing_expr":        `{"MiniMax-H3":"u(\"seconds\") * 0.1"}`,
+				"billing_setting.plugin_billing_expr": val,
+			})
+		}
+	})
+	wg.Wait()
 }

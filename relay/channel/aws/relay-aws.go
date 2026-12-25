@@ -231,7 +231,7 @@ func awsModelCrossRegion(awsModelId, awsRegionPrefix string) string {
 func awsGeoPrefix(region string) string {
 	switch {
 	case strings.HasPrefix(region, "us-gov"):
-		return "us"
+		return "us-gov"
 	case strings.HasPrefix(region, "us-"), strings.HasPrefix(region, "ca-"):
 		return "us"
 	case strings.HasPrefix(region, "eu-"):
@@ -253,7 +253,7 @@ func awsModernCrossRegionModelID(awsModelId, region string) string {
 		return prefix + "." + awsModelId
 	}
 	if strings.HasPrefix(region, "us-gov") {
-		return "us." + awsModelId
+		return "us-gov." + awsModelId
 	}
 	return "global." + awsModelId
 }

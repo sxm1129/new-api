@@ -365,3 +365,22 @@ func TestImageRequestPreserveGPTImage26Fields(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, string(raw), string(encoded))
 }
+
+func TestOpenAIChatCapabilitiesStripNamespacePrefix(t *testing.T) {
+	assert.True(t, IsOpenAIReasoningOModel("lf/o3-mini"))
+	assert.True(t, IsOpenAIGPT5Model("openai/gpt-5.4"))
+
+	caps := GetOpenAIChatCapabilities("lf/gpt-5.4", "high")
+	assert.True(t, caps.UseMaxCompletionTokens)
+	assert.True(t, caps.UseDeveloperRole)
+	assert.False(t, caps.SupportsTemperature)
+
+	capsNoEffort := GetOpenAIChatCapabilities("openai/gpt-5.4", "none")
+	assert.True(t, capsNoEffort.UseMaxCompletionTokens)
+	assert.True(t, capsNoEffort.SupportsTemperature)
+
+	o3Caps := GetOpenAIChatCapabilities("lf/o3-mini", "")
+	assert.True(t, o3Caps.UseMaxCompletionTokens)
+	assert.True(t, o3Caps.UseDeveloperRole)
+	assert.False(t, o3Caps.SupportsTemperature)
+}

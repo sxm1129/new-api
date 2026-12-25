@@ -509,21 +509,31 @@ def load_secrets_json(secrets_path: Path | str) -> dict[str, ProviderSecret]:
 
 
 def parse_upstream_markdown_secrets(md_path: Path | str) -> dict[str, ProviderSecret]:
-    """Extract active provider secrets from local untracked `上游渠道信息.md` in memory ONLY."""
+    """Extract active provider secrets from local untracked upstream markdown in memory ONLY.
+
+    Supports both:
+    - Legacy `上游渠道信息.md` (`## 二、已启用渠道详情` ... `## 三、已停用...`, headings `### 1. Name（`code`）`)
+    - Multi-vendor manual `重点上游渠道NewAPI接入信息.md` (`## 一、`..`## 七、`, headings `### Name（`code`）`)
+    """
     text = Path(md_path).read_text(encoding="utf-8")
-    # Only parse enabled providers (Section 2); never load Section 3 disabled channels.
-    active_section = text.split("## 三、")[0]
-    section_two = active_section.split("## 二、", 1)[1] if "## 二、" in active_section else active_section
+    # Never load disabled/archived channels if a legacy disabled section exists.
+    disabled_section_re = re.compile(r"^##\s+三、\s*(?:已)?停用", re.MULTILINE)
+    m_disabled = disabled_section_re.search(text)
+    if m_disabled:
+        active_text = text[: m_disabled.start()]
+        active_text = active_text.split("## 二、", 1)[1] if "## 二、" in active_text else active_text
+    else:
+        active_text = text
 
     secrets: dict[str, ProviderSecret] = {}
     current_code: str | None = None
 
-    heading_re = re.compile(r"^###\s+\d+\.\s+.*?（`([^`]+)`）\s*$")
+    heading_re = re.compile(r"^###\s+(?:\d+\.\s+)?.*?（`([^`]+)`）\s*$")
     api_key_re = re.compile(r"^\s*-\s+\*\*API Key\*\*：`([^`]*)`")
     ak_re = re.compile(r"^\s*-\s+\*\*素材库 Access Key ID\*\*：`([^`]*)`")
     sk_re = re.compile(r"^\s*-\s+\*\*素材库 Secret Key\*\*：`([^`]*)`")
 
-    for line in section_two.splitlines():
+    for line in active_text.splitlines():
         m_head = heading_re.match(line)
         if m_head:
             current_code = m_head.group(1).strip()
@@ -781,9 +791,16 @@ def build_and_validate_channel_plans(
             param_override.update(ch["param_override"])
 
         # Resolve runtime credentials (in memory only).
+        # Enforce missing-secret checks on selected channels so subset imports
+        # (e.g. --provider / --channel with a focused vendor manual) do not require
+        # unrelated providers' credentials while full SSOT topology/disjointness
+        # validation still runs globally.
+        is_selected = (not provider_filter or provider_code in provider_filter) and (
+            not channel_filter or name in channel_filter
+        )
         provider_secret = secrets.get(provider_code) if secrets else None
         api_key = provider_secret.api_key if provider_secret else ""
-        if require_secrets and not api_key:
+        if require_secrets and is_selected and not api_key:
             raise ValidationError(f"channel {name}: missing runtime API key for provider {provider_code!r}")
 
         volc_asset_payload: dict[str, Any] | None = None
@@ -795,7 +812,7 @@ def build_and_validate_channel_plans(
                 )
             ak = provider_secret.volc_asset_access_key_id if provider_secret else ""
             sk = provider_secret.volc_asset_secret_key if provider_secret else ""
-            if require_secrets and (not ak or not sk):
+            if require_secrets and is_selected and (not ak or not sk):
                 raise ValidationError(
                     f"channel {name}: missing runtime VolcAsset access_key_id / secret_key for provider {provider_code!r}"
                 )

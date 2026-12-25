@@ -17,12 +17,15 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -30,6 +33,7 @@ import (
 
 const (
 	defaultTimeoutSeconds       = 10
+	maxRatioSyncTimeoutSeconds  = 60
 	defaultEndpoint             = "/api/pricing"
 	maxConcurrentFetches        = 8
 	maxRatioConfigBytes         = 10 << 20 // 10MB
@@ -221,6 +225,8 @@ func FetchUpstreamRatios(c *gin.Context) {
 
 	if req.Timeout <= 0 {
 		req.Timeout = defaultTimeoutSeconds
+	} else if req.Timeout > maxRatioSyncTimeoutSeconds {
+		req.Timeout = maxRatioSyncTimeoutSeconds
 	}
 
 	var upstreams []dto.UpstreamDTO
@@ -287,7 +293,22 @@ func FetchUpstreamRatios(c *gin.Context) {
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			// Never follow redirects when carrying a stored channel credential.
+			if req.Header.Get("Authorization") != "" {
+				return http.ErrUseLastResponse
+			}
+			if system_setting.GetFetchSetting().EnableSSRFProtection {
+				return service.ValidateSSRFProtectedFetchURL(req.URL.String())
+			}
+			return nil
+		},
+	}
 
 	for _, chn := range upstreams {
 		wg.Add(1)
@@ -298,43 +319,38 @@ func FetchUpstreamRatios(c *gin.Context) {
 			defer func() { <-sem }()
 
 			isOpenRouter := chItem.Endpoint == "openrouter"
-
-			endpoint := chItem.Endpoint
-			var fullURL string
-			if isOpenRouter {
-				fullURL = chItem.BaseURL + "/v1/models"
-			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
-				fullURL = endpoint
-			} else {
-				if endpoint == "" {
-					endpoint = defaultEndpoint
-				} else if !strings.HasPrefix(endpoint, "/") {
-					endpoint = "/" + endpoint
-				}
-				fullURL = chItem.BaseURL + endpoint
-			}
-			isModelsDev := isModelsDevAPIEndpoint(fullURL)
-
 			uniqueName := chItem.Name
 			if chItem.ID != 0 {
 				uniqueName = fmt.Sprintf("%s(%d)", chItem.Name, chItem.ID)
 			}
 
-			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(req.Timeout)*time.Second)
-			defer cancel()
-
-			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-			if err != nil {
-				logger.LogWarn(c.Request.Context(), common.LogText("build request failed: %s", err.Error()))
-				ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
-				return
-			}
-
-			// OpenRouter requires Bearer token auth
-			if isOpenRouter && chItem.ID != 0 {
+			endpoint := chItem.Endpoint
+			var fullURL string
+			var authHeader string
+			if isOpenRouter {
+				if chItem.ID <= 0 {
+					ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter requires a valid channel with API key"}
+					return
+				}
 				dbCh, err := model.GetChannelById(chItem.ID, true)
 				if err != nil {
 					ch <- upstreamResult{Name: uniqueName, Err: "failed to get channel key: " + err.Error()}
+					return
+				}
+				if dbCh.Type != constant.ChannelTypeOpenRouter {
+					ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter ratio sync requires an OpenRouter channel"}
+					return
+				}
+				storedBase := strings.TrimRight(strings.TrimSpace(dbCh.GetBaseURL()), "/")
+				if storedBase == "" {
+					storedBase = strings.TrimRight(constant.GetChannelBaseURL(constant.ChannelTypeOpenRouter), "/")
+				}
+				if storedBase == "" || (!strings.HasPrefix(storedBase, "http://") && !strings.HasPrefix(storedBase, "https://")) {
+					ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter channel has no valid base URL"}
+					return
+				}
+				if reqBase := strings.TrimRight(strings.TrimSpace(chItem.BaseURL), "/"); reqBase != "" && !strings.EqualFold(reqBase, storedBase) {
+					ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter base URL does not match stored channel"}
 					return
 				}
 				key, _, apiErr := dbCh.GetNextEnabledKey()
@@ -346,10 +362,37 @@ func FetchUpstreamRatios(c *gin.Context) {
 					ch <- upstreamResult{Name: uniqueName, Err: "no API key configured for this channel"}
 					return
 				}
-				httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
-			} else if isOpenRouter {
-				ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter requires a valid channel with API key"}
+				fullURL = storedBase + "/v1/models"
+				authHeader = "Bearer " + strings.TrimSpace(key)
+			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
+				fullURL = endpoint
+			} else {
+				if endpoint == "" {
+					endpoint = defaultEndpoint
+				} else if !strings.HasPrefix(endpoint, "/") {
+					endpoint = "/" + endpoint
+				}
+				fullURL = chItem.BaseURL + endpoint
+			}
+			if system_setting.GetFetchSetting().EnableSSRFProtection {
+				if err := service.ValidateSSRFProtectedFetchURL(fullURL); err != nil {
+					ch <- upstreamResult{Name: uniqueName, Err: "blocked upstream URL: " + err.Error()}
+					return
+				}
+			}
+			isModelsDev := isModelsDevAPIEndpoint(fullURL)
+
+			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(req.Timeout)*time.Second)
+			defer cancel()
+
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+			if err != nil {
+				logger.LogWarn(c.Request.Context(), common.LogText("build request failed: %s", err.Error()))
+				ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
 				return
+			}
+			if authHeader != "" {
+				httpReq.Header.Set("Authorization", authHeader)
 			}
 
 			// 简单重试：最多 3 次，指数退避

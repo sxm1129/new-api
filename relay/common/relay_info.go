@@ -228,11 +228,13 @@ type RelayInfo struct {
 	// upstream that bills page fetches under its own price list; empty keeps
 	// the protocol default web_fetch.
 	WebFetchBillingKey string
-	// PluginTTSBillableChars and PluginSTTDurationSeconds carry plugin-computed
-	// audio billing quantities in-process from providerplugin to OpenAI audio
-	// handlers so billing metadata never travels through untrusted HTTP headers.
+	// PluginTTSBillableChars, PluginSTTDurationSeconds, and PluginSTT*Tokens carry
+	// plugin-computed audio billing quantities in-process from providerplugin to
+	// OpenAI audio handlers so billing metadata never travels through untrusted HTTP headers.
 	PluginTTSBillableChars   int
 	PluginSTTDurationSeconds float64
+	PluginSTTInputTokens     int
+	PluginSTTOutputTokens    int
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
@@ -353,6 +355,14 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		!channelMeta.ChannelSetting.PassThroughBodyEnabled &&
 		c.Request != nil && c.Request.URL != nil {
 		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, info.OriginModelName)
+		if !matched && channelMeta.UpstreamModelName != "" && channelMeta.UpstreamModelName != info.OriginModelName {
+			route, matched = channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, channelMeta.UpstreamModelName)
+		}
+		if !matched {
+			if mapped := resolveMappedModelForRoute(c.GetString("model_mapping"), info.OriginModelName); mapped != "" && mapped != info.OriginModelName {
+				route, matched = channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, mapped)
+			}
+		}
 		if matched && route.PassThroughBodyEnabled {
 			channelMeta.ChannelSetting.PassThroughBodyEnabled = true
 		}
@@ -373,6 +383,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.WebFetchBillingKey = ""
 	info.PluginTTSBillableChars = 0
 	info.PluginSTTDurationSeconds = 0
+	info.PluginSTTInputTokens = 0
+	info.PluginSTTOutputTokens = 0
 	if info.requestInferredToolKey != "" && info.ResponsesUsageInfo != nil {
 		delete(info.ResponsesUsageInfo.BuiltInTools, info.requestInferredToolKey)
 	}
@@ -496,11 +508,16 @@ var streamSupportedChannels = map[int]bool{
 	constant.ChannelTypeVLLM:           true,
 	constant.ChannelTypeSGLang:         true,
 	constant.ChannelTypeTencent:        true,
+	constant.ChannelType360:            true,
 	// OpenRouter accepts stream_options and always returns usage; the
 	// include_usage flag is deprecated and ignored. Xinference reads
 	// stream_options.include_usage and emits the final usage chunk.
 	constant.ChannelTypeOpenRouter: true,
 	constant.ChannelTypeXinference: true,
+}
+
+func ChannelSupportsStreamOptions(channelType int) bool {
+	return streamSupportedChannels[channelType]
 }
 
 // NonIdempotentUpstream reports image, audio, and speech posts that must not
@@ -1402,4 +1419,78 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 		}
 	}
 	return doc.Bytes(), nil
+}
+
+// resolveMappedModelForRoute walks a channel's JSON model_mapping the same way
+// model.FollowChannelModelMapping and helper.ModelMappedHelper do: exact key
+// first, then unambiguous ASCII case-fold, then @modifier base fallback, with
+// visited-set cycle detection.
+func resolveMappedModelForRoute(rawMap, start string) string {
+	if rawMap == "" || rawMap == "{}" || start == "" {
+		return ""
+	}
+	var mapping map[string]string
+	if err := common.UnmarshalJsonStr(rawMap, &mapping); err != nil || len(mapping) == 0 {
+		return ""
+	}
+	asciiFold := func(s string) string {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := range len(s) {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+		}
+		return b.String()
+	}
+	lookup := func(name string) (string, bool) {
+		if mapped, ok := mapping[name]; ok {
+			return mapped, mapped != ""
+		}
+		folded := asciiFold(name)
+		matched := ""
+		found := 0
+		for key, mapped := range mapping {
+			if mapped == "" || asciiFold(key) != folded {
+				continue
+			}
+			matched = mapped
+			found++
+			if found > 1 {
+				return "", false
+			}
+		}
+		return matched, found == 1
+	}
+	current := start
+	visited := map[string]bool{current: true}
+	for {
+		mapped, exists := lookup(current)
+		hopKey := current
+		if !exists || mapped == "" {
+			baseModel := kitreasoning.ParseModelModifiers(current).Base
+			if baseModel == "" || baseModel == current {
+				return current
+			}
+			mapped, exists = lookup(baseModel)
+			if !exists || mapped == "" {
+				return current
+			}
+			hopKey = baseModel
+			visited[baseModel] = true
+		}
+		if visited[mapped] {
+			if mapped == current {
+				return current
+			}
+			if mapped == hopKey {
+				return hopKey
+			}
+			return ""
+		}
+		visited[mapped] = true
+		current = mapped
+	}
 }

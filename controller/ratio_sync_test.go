@@ -1,18 +1,22 @@
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"net/http"
-	"net/http/httptest"
 )
 
 func TestPricingSyncExpressionPriority(t *testing.T) {
@@ -68,6 +72,11 @@ func TestRatioConfigExportsEffectiveExpressions(t *testing.T) {
 }
 
 func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
+	fetchSetting := system_setting.GetFetchSetting()
+	prevSSRF := fetchSetting.EnableSSRFProtection
+	fetchSetting.EnableSSRFProtection = false
+	t.Cleanup(func() { fetchSetting.EnableSSRFProtection = prevSSRF })
+
 	before := config.GlobalConfig.ExportAllConfigs()
 	oldRatios, oldCompletion := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
 	t.Cleanup(func() {
@@ -148,4 +157,60 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	assert.NotContains(t, response.Data.Prices, "sync-unpriced")
 	assert.NotContains(t, response.Data.Prices, "sync-invalid-expression")
 	assert.NotContains(t, response.Data.Differences, "sync-already")
+}
+
+func TestFetchUpstreamRatiosBlocksChannelKeyExfiltration(t *testing.T) {
+	setupChannelCreateTest(t)
+
+	var hits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer attacker.Close()
+
+	openaiCh := &model.Channel{
+		Name:   "secret-openai",
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "sk-must-never-leak-openai",
+		Models: "gpt-4o",
+		Group:  "default",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, openaiCh.Insert())
+
+	storedORBase := "https://openrouter.example"
+	orCh := &model.Channel{
+		Name:    "secret-openrouter",
+		Type:    constant.ChannelTypeOpenRouter,
+		Key:     "sk-or-must-never-leak",
+		BaseURL: &storedORBase,
+		Models:  "openai/gpt-4o",
+		Group:   "default",
+		Status:  common.ChannelStatusEnabled,
+	}
+	require.NoError(t, orCh.Insert())
+
+	var response struct {
+		Success bool
+		Data    struct {
+			TestResults []dto.TestResult `json:"test_results"`
+		}
+	}
+	body := map[string]any{"upstreams": []map[string]any{
+		{"id": openaiCh.Id, "name": "steal-openai", "base_url": attacker.URL, "endpoint": "openrouter"},
+		{"id": orCh.Id, "name": "redirect-or", "base_url": attacker.URL, "endpoint": "openrouter"},
+		{"id": 0, "name": "ssrf-metadata", "base_url": "http://169.254.169.254", "endpoint": "/latest/meta-data/"},
+	}}
+	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
+	require.True(t, response.Success, recorder.Body.String())
+	require.Len(t, response.Data.TestResults, 3)
+	byName := make(map[string]dto.TestResult, len(response.Data.TestResults))
+	for _, res := range response.Data.TestResults {
+		assert.Equal(t, "error", res.Status)
+		byName[res.Name] = res
+	}
+	assert.Contains(t, byName["ssrf-metadata"].Error, "blocked upstream URL")
+	assert.Zero(t, hits.Load(), "stored channel credentials must never be sent to an arbitrary base_url")
 }
