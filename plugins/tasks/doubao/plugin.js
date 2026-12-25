@@ -460,10 +460,17 @@ function rewriteDraftTaskContent(content, originTasks) {
 
 function normalizeResolution(value) {
   const raw = trimmed(value).toLowerCase();
-  if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
-  const parts = raw.replace("*", "x").split("x");
-  if (parts.length !== 2) return "720p";
-  const max = Math.max(Number(parts[0]), Number(parts[1]));
+  if (SEEDANCE_RESOLUTIONS.includes(raw)) return raw;
+  const parts = raw.replace(/[×*]/g, "x").split("x");
+  if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+    throw new Error("Invalid resolution format: " + raw);
+  }
+  const width = Number(parts[0]);
+  const height = Number(parts[1]);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    throw new Error("Invalid resolution dimensions: " + raw);
+  }
+  const max = Math.max(width, height);
   if (max >= 3840) return "4k";
   if (max >= 1920) return "1080p";
   if (max >= 1280) return "720p";
@@ -502,7 +509,8 @@ function videoResolution(ctx) {
   const metadata = req.vendorBody || req.metadata || {};
   const profile = videoProfile(ctx);
   const raw = trimmed(metadata.resolution || req.resolution || req.size).toLowerCase();
-  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || raw.replace("*", "x").split("x").length === 2;
+  const hasDimSep = /[x×*]/.test(raw);
+  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || hasDimSep;
   if (!recognized) {
     if (requiresExplicitDefault720p(ctx)) return "720p";
     return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
@@ -1221,7 +1229,10 @@ export const protocols = {
       if (!prompt && images.length === 0) throw new Error("input is required");
       const metadata = Object.assign({}, req.metadata || {});
       if (Object.prototype.hasOwnProperty.call(req, "resolution")) metadata.resolution = req.resolution;
-      else if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size);
+      else if (req.size && !metadata.resolution) {
+        const sizeToken = trimmed(req.size).toLowerCase();
+        if (SEEDANCE_RESOLUTIONS.includes(sizeToken) || /[x×*]/.test(sizeToken)) metadata.resolution = normalizeResolution(sizeToken);
+      }
       const requestBody = { model: model, prompt: prompt, metadata: metadata };
       if (images.length) requestBody.images = images;
       if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.seconds = req.seconds;

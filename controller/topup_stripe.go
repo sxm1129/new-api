@@ -69,7 +69,8 @@ type stripeTopUpQuote struct {
 }
 
 func quoteStripeTopUp(amount int64, group string) (stripeTopUpQuote, error) {
-	if minimum := minimumTopUp(setting.StripeMinTopUp); amount < minimum {
+	stripeSettings := setting.GetStripeSettings()
+	if minimum := minimumTopUp(stripeSettings.MinTopUp); amount < minimum {
 		return stripeTopUpQuote{}, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": minimum})
 	}
 	q, err := unroundedTopUpQuantity(amount)
@@ -85,7 +86,7 @@ func quoteStripeTopUp(amount int64, group string) (stripeTopUpQuote, error) {
 		}
 		return stripeTopUpQuote{}, common.NewMessage("Top-up amount cannot exceed {{max}}", map[string]any{"max": maximum})
 	}
-	unitPrice := setting.StripeUnitPrice
+	unitPrice := stripeSettings.UnitPrice
 	ratio, total := q.paymentTerms(unitPrice, group)
 	total = total.Round(2)
 	if total.LessThanOrEqual(decimal.New(1, -2)) {
@@ -128,14 +129,15 @@ func checkedStripeQuote(c *gin.Context, id int, amount int64, group string) (str
 func (a *StripeAdaptor) previewCurrency(ctx context.Context) stripe.Currency {
 	a.currencyMu.Lock()
 	defer a.currencyMu.Unlock()
-	id := setting.StripePriceId
+	stripeCfg := setting.GetStripeSettings()
+	id := stripeCfg.PriceId
 	if id == a.priceID && (a.currency != "" || time.Now().Before(a.retryAfter)) {
 		return a.currency
 	}
 	// Share the lookup across previews even if the first one is superseded.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	p, err := stripeTopUpPrice(ctx, id)
+	p, err := stripeTopUpPrice(ctx, id, stripeCfg.ApiSecret)
 	a.priceID = id
 	if err != nil || p == nil || p.Currency == "" {
 		a.currency = ""
@@ -221,6 +223,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		CreditQuota:     &quote.creditQuota,
 		Money:           quote.creditUnits,
 		CheckoutMoney:   &chargedMoney,
+		Currency:        strings.ToUpper(strings.TrimSpace(string(checkout.Currency))),
 		TradeNo:         referenceId,
 		PaymentMethod:   model.PaymentMethodStripe,
 		PaymentProvider: model.PaymentProviderStripe,
@@ -264,7 +267,8 @@ func RequestStripePay(c *gin.Context) {
 
 func StripeWebhook(c *gin.Context) {
 	ctx := c.Request.Context()
-	if !isStripeWebhookEnabled() {
+	webhookSecret := strings.TrimSpace(setting.GetStripeSettings().WebhookSecret)
+	if !isStripeWebhookEnabled() || webhookSecret == "" {
 		logger.LogWarn(ctx, common.LogText("Stripe webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
 		c.AbortWithStatus(http.StatusForbidden)
 		return
@@ -278,7 +282,7 @@ func StripeWebhook(c *gin.Context) {
 	}
 
 	signature := c.GetHeader("Stripe-Signature")
-	event, err := webhook.ConstructEventWithOptions(payload, signature, setting.StripeWebhookSecret, webhook.ConstructEventOptions{
+	event, err := webhook.ConstructEventWithOptions(payload, signature, webhookSecret, webhook.ConstructEventOptions{
 		IgnoreAPIVersionMismatch: true,
 	})
 
@@ -401,24 +405,36 @@ func stripeCurrencyMinorScale(currency string) int32 {
 	}
 }
 
-func stripeEventMinorField(event stripe.Event, field string) (decimal.Decimal, string, bool) {
+func stripeEventMinorField(event stripe.Event, field string) (decimal.Decimal, string, bool, bool) {
 	rawField := ""
+	present := false
+	isNumber := true
 	if event.Data != nil && len(event.Data.Raw) > 0 {
 		val := gjson.GetBytes(event.Data.Raw, field)
-		if val.Exists() && val.Type == gjson.Number {
-			rawField = strings.TrimSpace(val.Raw)
+		if val.Exists() && val.Type != gjson.Null {
+			present = true
+			if val.Type == gjson.Number {
+				rawField = strings.TrimSpace(val.Raw)
+			} else {
+				isNumber = false
+				rawField = strings.TrimSpace(val.String())
+			}
 		}
 	} else {
-		rawField = strings.TrimSpace(event.GetObjectValue(field))
+		rawField = strings.TrimSpace(event.GetObjectValue(strings.Split(field, ".")...))
+		present = rawField != ""
 	}
-	if rawField == "" || len(rawField) > 64 || strings.ContainsAny(rawField, "eE") {
-		return decimal.Zero, rawField, false
+	if !present {
+		return decimal.Zero, "", false, false
+	}
+	if !isNumber || rawField == "" || len(rawField) > 64 || strings.ContainsAny(rawField, "eE") {
+		return decimal.Zero, rawField, true, false
 	}
 	d, err := decimal.NewFromString(rawField)
 	if err != nil || !d.IsInteger() || d.IsNegative() {
-		return decimal.Zero, rawField, false
+		return decimal.Zero, rawField, true, false
 	}
-	return d, rawField, true
+	return d, rawField, true, true
 }
 
 func stripeEventPaidAmountCovers(event stripe.Event, expectedMoney float64, expectedCurrency string) (bool, string) {
@@ -440,7 +456,7 @@ func stripeEventPaidAmountCovers(event stripe.Event, expectedMoney float64, expe
 
 	// Read amount_total directly from raw JSON so large integers (>= 1e6) are not
 	// converted to scientific notation (e.g. "1e+06") via float64 formatting.
-	amountMinor, amountTotalRaw, ok := stripeEventMinorField(event, "amount_total")
+	amountMinor, amountTotalRaw, _, ok := stripeEventMinorField(event, "amount_total")
 	if !ok || amountMinor.IsNegative() {
 		return false, fmt.Sprintf("non-positive or invalid amount_total %q", amountTotalRaw)
 	}
@@ -452,9 +468,9 @@ func stripeEventPaidAmountCovers(event stripe.Event, expectedMoney float64, expe
 	// When Stripe promotion codes are enabled, accept discounted Checkout payments
 	// only when amount_total + total_details.amount_discount covers amount_subtotal
 	// and amount_subtotal covers the expected pre-discount order price.
-	if setting.StripePromotionCodesEnabled {
-		if subtotalMinor, _, subOK := stripeEventMinorField(event, "amount_subtotal"); subOK && subtotalMinor.IsPositive() {
-			discountMinor, _, discOK := stripeEventMinorField(event, "total_details.amount_discount")
+	if setting.GetStripeSettings().PromotionCodesEnabled {
+		if subtotalMinor, _, _, subOK := stripeEventMinorField(event, "amount_subtotal"); subOK && subtotalMinor.IsPositive() {
+			discountMinor, _, _, discOK := stripeEventMinorField(event, "total_details.amount_discount")
 			if discOK && discountMinor.IsPositive() && amountMinor.Add(discountMinor).GreaterThanOrEqual(subtotalMinor) {
 				subMajor := subtotalMinor.Div(divisor).StringFixed(scale)
 				if !decimal.RequireFromString(subMajor).LessThan(expectedDec) {
@@ -499,9 +515,16 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId, rawSessi
 			return subLookupErr
 		}
 		if subLookupErr == nil && subOrder.PaymentProvider == model.PaymentProviderStripe && subOrder.Status == common.TopUpStatusPending {
-			expectedCurrency := ""
-			if plan, planErr := model.GetSubscriptionPlanById(subOrder.PlanId); planErr == nil && plan != nil {
-				expectedCurrency = plan.Currency
+			expectedCurrency := strings.ToUpper(strings.TrimSpace(subOrder.Currency))
+			if expectedCurrency == "" {
+				plan, planErr := model.GetSubscriptionPlanById(subOrder.PlanId)
+				if planErr != nil {
+					logger.LogError(ctx, common.LogText("Stripe subscription plan lookup failed trade_no=%s plan_id=%d event_type=%s client_ip=%s error=%q", referenceId, subOrder.PlanId, string(event.Type), callerIp, planErr.Error()))
+					return planErr
+				}
+				if plan != nil {
+					expectedCurrency = plan.Currency
+				}
 			}
 			if ok, reason := stripeEventPaidAmountCovers(event, subOrder.Money, expectedCurrency); !ok {
 				logger.LogWarn(ctx, common.LogText("Stripe subscription order rejected due to payment mismatch trade_no=%s event_type=%s client_ip=%s reason=%q", referenceId, string(event.Type), callerIp, reason))
@@ -540,7 +563,7 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId, rawSessi
 			// Enforce CheckoutMoney (or Money for legacy orders), never live StripeUnitPrice.
 			// Zero-decimal (e.g. JPY/KRW/CLP) and 3-decimal (e.g. KWD/BHD) currencies are scaled
 			// consistently by stripeCurrencyMinorScale inside stripeEventPaidAmountCovers.
-			if ok, reason := stripeEventPaidAmountCovers(event, topUpOrder.PaymentAmount(), ""); !ok {
+			if ok, reason := stripeEventPaidAmountCovers(event, topUpOrder.PaymentAmount(), topUpOrder.Currency); !ok {
 				logger.LogWarn(ctx, common.LogText("Stripe top-up order rejected due to payment mismatch trade_no=%s event_type=%s client_ip=%s reason=%q", referenceId, string(event.Type), callerIp, reason))
 				return nil
 			}
@@ -612,8 +635,14 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 	}
 
 	currency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
-	amountTotalRaw := strings.TrimSpace(event.GetObjectValue("amount_total"))
-	auditPayload := common.GetJsonString(map[string]any{
+	amountTotalCents, amountTotalRaw, _, amountParseOK := stripeEventMinorField(event, "amount_total")
+	taxCents, taxRaw, taxPresent, taxParseOK := stripeEventMinorField(event, "total_details.amount_tax")
+	taxInvalid := taxPresent && (!taxParseOK || (amountParseOK && taxCents.GreaterThan(amountTotalCents)))
+	netAmountCents := amountTotalCents
+	if amountParseOK && taxParseOK && !taxInvalid && taxCents.IsPositive() {
+		netAmountCents = amountTotalCents.Sub(taxCents)
+	}
+	auditMap := map[string]any{
 		"maas_org_id":    maasOrgPublicID,
 		"session_id":     sessionID,
 		"payment_intent": paymentIntentID,
@@ -621,7 +650,14 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		"amount_total":   amountTotalRaw,
 		"currency":       currency,
 		"event_type":     string(event.Type),
-	})
+	}
+	if taxRaw != "" {
+		auditMap["amount_tax"] = taxRaw
+	}
+	if amountParseOK {
+		auditMap["net_amount_cents"] = netAmountCents.String()
+	}
+	auditPayload := common.GetJsonString(auditMap)
 
 	ledgerSvc := maas.NewLedgerService(model.DB, nil)
 	recordRejected := func(orgID, amountQuota int64, sourceAmount, reason string) error {
@@ -650,9 +686,8 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		quotaConvErr    error
 		hasValidQuota   bool
 	)
-	amountTotalCents, amountParseErr := decimal.NewFromString(amountTotalRaw)
-	if amountParseErr == nil && amountTotalCents.IsPositive() {
-		sourceAmountDec := amountTotalCents.Div(decimal.NewFromInt(100))
+	if amountParseOK && !taxInvalid && netAmountCents.IsPositive() {
+		sourceAmountDec := netAmountCents.Div(decimal.NewFromInt(100))
 		sourceAmountStr = sourceAmountDec.StringFixed(2)
 		quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
 		var q int
@@ -687,9 +722,14 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 		return recordRejected(org.ID, parsedQuota, sourceAmountStr, reason)
 	}
 
-	if amountParseErr != nil || !amountTotalCents.IsPositive() {
-		reason := fmt.Sprintf("invalid amount_total %q", amountTotalRaw)
-		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: invalid amount_total=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountTotalRaw, maasOrgPublicID, org.ID, eventID, callerIp))
+	if taxInvalid {
+		reason := fmt.Sprintf("invalid amount_tax %q for amount_total %q", taxRaw, amountTotalRaw)
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: invalid amount_tax=%q amount_total=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", taxRaw, amountTotalRaw, maasOrgPublicID, org.ID, eventID, callerIp))
+		return recordRejected(org.ID, 0, amountTotalRaw, reason)
+	}
+	if !amountParseOK || !netAmountCents.IsPositive() {
+		reason := fmt.Sprintf("invalid amount_total %q (net_cents=%s)", amountTotalRaw, netAmountCents.String())
+		logger.LogWarn(ctx, common.LogText("Stripe MaaS org deposit rejected: invalid amount_total=%q net_cents=%s org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountTotalRaw, netAmountCents.String(), maasOrgPublicID, org.ID, eventID, callerIp))
 		return recordRejected(org.ID, 0, amountTotalRaw, reason)
 	}
 	if !hasValidQuota {
@@ -743,7 +783,7 @@ func fulfillMaaSStripeDeposit(ctx context.Context, event stripe.Event, maasOrgPu
 var lookupStripeReversalTradeNo = fetchStripeReversalTradeNo
 
 func fetchStripeReversalTradeNo(ctx context.Context, paymentIntentID, chargeID string) (string, error) {
-	secret := strings.TrimSpace(setting.StripeApiSecret)
+	secret := strings.TrimSpace(setting.GetStripeSettings().ApiSecret)
 	if !strings.HasPrefix(secret, "sk_") && !strings.HasPrefix(secret, "rk_") {
 		return "", nil
 	}
@@ -918,8 +958,13 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 
 	var (
 		reversalType        string
+		amountCents         decimal.Decimal
 		amountCentsRaw      string
+		amountPresent       bool
+		amountParseOK       bool
+		chargeTotalCents    decimal.Decimal
 		chargeTotalCentsRaw string
+		chargeTotalOK       bool
 		chargeRef           string
 		freezeAccount       bool
 		freezeReason        string
@@ -927,12 +972,12 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	switch event.Type {
 	case stripe.EventTypeChargeRefunded:
 		reversalType = maas.BillingOpTypeAdjustment
-		amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount_refunded"))
-		if amountCentsRaw == "" || amountCentsRaw == "0" {
+		amountCents, amountCentsRaw, amountPresent, amountParseOK = stripeEventMinorField(event, "amount_refunded")
+		if !amountPresent || (amountParseOK && amountCents.IsZero()) {
 			logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund ignored (zero amount_refunded) org_public_id=%s event_id=%s charge_id=%s client_ip=%s", maasOrgPublicID, eventID, objectID, callerIp))
 			return nil
 		}
-		chargeTotalCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
+		chargeTotalCents, chargeTotalCentsRaw, _, chargeTotalOK = stripeEventMinorField(event, "amount")
 		chargeRef = objectID
 		if chargeRef == "" {
 			chargeRef = paymentIntentID
@@ -940,7 +985,7 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		freezeAccount = false
 	case stripe.EventTypeChargeDisputeCreated:
 		reversalType = maas.BillingOpTypeChargeback
-		amountCentsRaw = strings.TrimSpace(event.GetObjectValue("amount"))
+		amountCents, amountCentsRaw, amountPresent, amountParseOK = stripeEventMinorField(event, "amount")
 		chargeRef = chargeID
 		if chargeRef == "" {
 			chargeRef = paymentIntentID
@@ -965,12 +1010,10 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	currency := strings.ToUpper(strings.TrimSpace(event.GetObjectValue("currency")))
 
 	var chargeTotalQuota int64
-	if chargeTotalCentsRaw != "" {
-		if totalCents, totalErr := decimal.NewFromString(chargeTotalCentsRaw); totalErr == nil && totalCents.IsPositive() {
-			totalQuotaDec := totalCents.Div(decimal.NewFromInt(100)).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
-			if tq, tqErr := common.WalletQuotaFromDecimalStrict(totalQuotaDec); tqErr == nil && tq > 0 {
-				chargeTotalQuota = int64(tq)
-			}
+	if chargeTotalCentsRaw != "" && chargeTotalOK && chargeTotalCents.IsPositive() {
+		totalQuotaDec := chargeTotalCents.Div(decimal.NewFromInt(100)).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+		if tq, tqErr := common.WalletQuotaFromDecimalStrict(totalQuotaDec); tqErr == nil && tq > 0 {
+			chargeTotalQuota = int64(tq)
 		}
 	}
 
@@ -994,12 +1037,7 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		quotaConvErr    error
 		hasValidQuota   bool
 	)
-	amountCents, amountParseErr := decimal.NewFromString(amountCentsRaw)
-	if event.Type == stripe.EventTypeChargeRefunded && amountParseErr == nil && !amountCents.IsPositive() {
-		logger.LogInfo(ctx, common.LogText("Stripe MaaS org refund ignored (non-positive amount_refunded=%q) org_public_id=%s event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, eventID, callerIp))
-		return nil
-	}
-	if amountParseErr == nil && amountCents.IsPositive() {
+	if amountParseOK && amountCents.IsPositive() {
 		sourceAmountDec := amountCents.Div(decimal.NewFromInt(100))
 		sourceAmountStr = sourceAmountDec.StringFixed(2)
 		quotaDec := sourceAmountDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
@@ -1046,13 +1084,20 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 		}
 	}
 
+	if event.Type == stripe.EventTypeChargeDisputeCreated && org.ID > 0 && (currency != "USD" || !amountParseOK || !amountCents.IsPositive() || !hasValidQuota) {
+		if freezeErr := ledgerSvc.FreezeAccountForDispute(ctx, org.ID, freezeReason); freezeErr != nil {
+			logger.LogError(ctx, common.LogText("Stripe MaaS org dispute failed to freeze billing account before rejecting event org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, freezeErr.Error()))
+			return freezeErr
+		}
+	}
+
 	if currency != "USD" {
 		reason := fmt.Sprintf("unsupported currency %q: only USD is supported", currency)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: unsupported currency=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", currency, maasOrgPublicID, org.ID, eventID, callerIp))
 		return recordRejected(org.ID, parsedQuota, sourceAmountStr, reason)
 	}
 
-	if amountParseErr != nil || !amountCents.IsPositive() {
+	if !amountParseOK || !amountCents.IsPositive() {
 		reason := fmt.Sprintf("invalid reversal amount %q", amountCentsRaw)
 		logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected: invalid amount=%q org_public_id=%s org_id=%d event_id=%s client_ip=%s", amountCentsRaw, maasOrgPublicID, org.ID, eventID, callerIp))
 		return recordRejected(org.ID, 0, amountCentsRaw, reason)
@@ -1092,6 +1137,12 @@ func handleMaaSStripeReversal(ctx context.Context, event stripe.Event, callerIp 
 	})
 	if err != nil {
 		if errors.Is(err, maas.ErrBillingIntentMismatch) || errors.Is(err, maas.ErrInvalidInput) {
+			if event.Type == stripe.EventTypeChargeDisputeCreated && org.ID > 0 {
+				if freezeErr := ledgerSvc.FreezeAccountForDispute(ctx, org.ID, freezeReason); freezeErr != nil {
+					logger.LogError(ctx, common.LogText("Stripe MaaS org dispute failed to freeze billing account after ledger rejection org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, freezeErr.Error()))
+					return freezeErr
+				}
+			}
 			logger.LogWarn(ctx, common.LogText("Stripe MaaS org reversal rejected org_public_id=%s org_id=%d event_id=%s client_ip=%s error=%q", maasOrgPublicID, org.ID, eventID, callerIp, err.Error()))
 			return recordRejected(org.ID, requestedQuota, sourceAmountStr, err.Error())
 		}
@@ -1177,8 +1228,7 @@ func stripeMinorAmount(amount decimal.Decimal, currency stripe.Currency) (int64,
 	return amount.IntPart(), nil
 }
 
-func stripeTopUpPrice(ctx context.Context, id string) (*stripe.Price, error) {
-	key := setting.StripeApiSecret
+func stripeTopUpPrice(ctx context.Context, id, key string) (*stripe.Price, error) {
 	if id == "" || (!strings.HasPrefix(key, "sk_") && !strings.HasPrefix(key, "rk_")) {
 		return nil, errors.New("invalid Stripe price configuration")
 	}
@@ -1192,15 +1242,15 @@ func (q stripeTopUpQuote) usesConfiguredPrice() bool {
 	return q.amount > 0 && q.unitPrice.Mul(decimal.NewFromInt(q.amount)).Equal(q.total)
 }
 
-func (q stripeTopUpQuote) lineItem(ctx context.Context) (*stripe.CheckoutSessionLineItemParams, error) {
-	priceID := setting.StripePriceId
+func (q stripeTopUpQuote) lineItem(ctx context.Context, stripeSettings setting.StripeSettings) (*stripe.CheckoutSessionLineItemParams, error) {
+	priceID := stripeSettings.PriceId
 	// Ordinary whole-unit purchases keep using the configured Price directly.
 	if q.usesConfiguredPrice() {
 		return &stripe.CheckoutSessionLineItemParams{Price: stripe.String(priceID), Quantity: stripe.Int64(q.amount)}, nil
 	}
 	// Use the adjusted total without changing the number of units purchased.
 	// Keep the configured product, currency and tax behavior for the inline price.
-	p, err := stripeTopUpPrice(ctx, priceID)
+	p, err := stripeTopUpPrice(ctx, priceID, stripeSettings.ApiSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -1231,10 +1281,11 @@ func (q stripeTopUpQuote) lineItem(ctx context.Context) (*stripe.CheckoutSession
 }
 
 func createStripeTopUpSession(ctx context.Context, customerId, email string, quote stripeTopUpQuote, successURL, cancelURL string) (*stripe.CheckoutSession, error) {
-	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
+	stripeSettings := setting.GetStripeSettings()
+	if !strings.HasPrefix(stripeSettings.ApiSecret, "sk_") && !strings.HasPrefix(stripeSettings.ApiSecret, "rk_") {
 		return nil, errors.New("invalid Stripe API key")
 	}
-	item, err := quote.lineItem(ctx)
+	item, err := quote.lineItem(ctx, stripeSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -1252,11 +1303,11 @@ func createStripeTopUpSession(ctx context.Context, customerId, email string, quo
 		CancelURL:           stripe.String(cancelURL),
 		LineItems:           []*stripe.CheckoutSessionLineItemParams{item},
 		Mode:                stripe.String(string(stripe.CheckoutSessionModePayment)),
-		AllowPromotionCodes: stripe.Bool(setting.StripePromotionCodesEnabled),
+		AllowPromotionCodes: stripe.Bool(stripeSettings.PromotionCodesEnabled),
 	}
 
 	params.Context = ctx
-	checkout, err := createStripeCheckoutSession(params, customerId, email)
+	checkout, err := createStripeCheckoutSession(params, customerId, email, stripeSettings.ApiSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -1264,7 +1315,7 @@ func createStripeTopUpSession(ctx context.Context, customerId, email string, quo
 	expected, err := stripeMinorAmount(quote.total, checkout.Currency)
 	if err != nil || checkout.AmountSubtotal != expected {
 		if checkout.Status == stripe.CheckoutSessionStatusOpen {
-			client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: setting.StripeApiSecret}
+			client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: stripeSettings.ApiSecret}
 			expire := &stripe.CheckoutSessionExpireParams{}
 			expire.Context = ctx
 			if _, expireErr := client.Expire(checkout.ID, expire); expireErr != nil {
@@ -1276,7 +1327,7 @@ func createStripeTopUpSession(ctx context.Context, customerId, email string, quo
 	return checkout, nil
 }
 
-func createStripeCheckoutSession(params *stripe.CheckoutSessionParams, customerId, email string) (*stripe.CheckoutSession, error) {
+func createStripeCheckoutSession(params *stripe.CheckoutSessionParams, customerId, email, apiSecret string) (*stripe.CheckoutSession, error) {
 	if customerId == "" {
 		if email != "" {
 			params.CustomerEmail = stripe.String(email)
@@ -1287,7 +1338,7 @@ func createStripeCheckoutSession(params *stripe.CheckoutSessionParams, customerI
 		params.Customer = stripe.String(customerId)
 	}
 
-	client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: setting.StripeApiSecret}
+	client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: apiSecret}
 	checkout, err := client.New(params)
 	if err != nil {
 		return nil, err
@@ -1302,10 +1353,11 @@ func createStripeCheckoutSession(params *stripe.CheckoutSessionParams, customerI
 // deposit, tagging session metadata with {"maas_org_id": orgPublicID} so the Stripe webhook
 // credits the organization's MaaS ledger account on payment completion.
 func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgName string, actorUserID int, amountUSD float64, successURL, cancelURL string) (string, string, error) {
+	stripeSettings := setting.GetStripeSettings()
 	orgPublicID = strings.TrimSpace(orgPublicID)
 	minAmountUSD := 0.50
-	if setting.StripeMinTopUp > 0 && float64(setting.StripeMinTopUp) > minAmountUSD {
-		minAmountUSD = float64(setting.StripeMinTopUp)
+	if stripeSettings.MinTopUp > 0 && float64(stripeSettings.MinTopUp) > minAmountUSD {
+		minAmountUSD = float64(stripeSettings.MinTopUp)
 	}
 	if orgPublicID == "" || math.IsNaN(amountUSD) || math.IsInf(amountUSD, 0) || amountUSD < minAmountUSD {
 		return "", "", maas.ErrInvalidInput
@@ -1360,7 +1412,7 @@ func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgNam
 		}
 	}
 
-	stripeSecret := setting.StripeApiSecret
+	stripeSecret := stripeSettings.ApiSecret
 	if !strings.HasPrefix(stripeSecret, "sk_") && !strings.HasPrefix(stripeSecret, "rk_") {
 		return "", "", fmt.Errorf("%w: stripe api key not configured", maas.ErrMaaSUnavailable)
 	}
@@ -1400,7 +1452,7 @@ func CreateMaaSOrgStripeCheckoutSession(ctx context.Context, orgPublicID, orgNam
 				Quantity: stripe.Int64(1),
 			},
 		},
-		AllowPromotionCodes: stripe.Bool(setting.StripePromotionCodesEnabled),
+		AllowPromotionCodes: stripe.Bool(stripeSettings.PromotionCodesEnabled),
 	}
 
 	if actorUserID > 0 && model.DB != nil {

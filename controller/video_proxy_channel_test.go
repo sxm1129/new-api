@@ -262,3 +262,30 @@ func TestTaskMediaChannelOriginComparison(t *testing.T) {
 		})
 	}
 }
+
+func TestUntrustedTaskMediaSkipsChannelProxyAndEnforcesSSRF(t *testing.T) {
+	task := setupPrivateChannelMediaTest(t)
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	// Channel points to provider.example with a proxy; task media URL points to loopback
+	// (untrusted origin). SSRF protection must reject it BEFORE touching the channel proxy.
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", task.ChannelId).Updates(map[string]any{
+		"base_url": "https://provider.example",
+		"setting":  `{"proxy":"` + proxySrv.URL + `"}`,
+	}).Error)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/videos/"+task.TaskID+"/content", nil)
+
+	err := proxyTaskMedia(c, task, &relaychannel.TaskContentRequest{
+		URL: "http://127.0.0.1:8080/internal-secret.mp4",
+	})
+	require.Error(t, err)
+	assert.Equal(t, int32(0), proxyHits.Load(), "untrusted external ResultURL must never route through channel proxy")
+}

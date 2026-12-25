@@ -2947,6 +2947,67 @@ func (s *LedgerService) RefundCharge(ctx context.Context, input RefundChargeInpu
 	return &result, nil
 }
 
+// FreezeAccountForDispute immediately freezes an organization's billing account
+// on a payment dispute while preserving an existing drift freeze reason.
+func (s *LedgerService) FreezeAccountForDispute(ctx context.Context, orgID int64, freezeReason string) error {
+	if orgID <= 0 {
+		return nil
+	}
+	db, err := s.requireDB(ctx)
+	if err != nil {
+		return err
+	}
+	reason := ledgerTruncateBytes(strings.TrimSpace(freezeReason), ledgerMaxFreezeReason)
+	if reason == "" {
+		reason = ledgerFreezeReasonReversal
+	}
+	for attempt := range 2 {
+		err = db.Transaction(func(tx *gorm.DB) error {
+			var acct BillingAccount
+			txErr := lockForUpdate(tx).Where("organization_id = ?", orgID).First(&acct).Error
+			if errors.Is(txErr, gorm.ErrRecordNotFound) {
+				created, ensureErr := s.ensureAccountTx(tx, orgID, s.currentUnix())
+				if ensureErr != nil {
+					return ensureErr
+				}
+				acct = *created
+			} else if txErr != nil {
+				return fmt.Errorf("%w: load billing account for dispute freeze: %v", ErrMaaSUnavailable, txErr)
+			}
+			targetReason := reason
+			if acct.FreezeReason == ledgerFreezeReasonDrift {
+				targetReason = ledgerFreezeReasonDrift
+			}
+			if acct.Status == BillingAccountStatusFrozen && acct.FreezeReason == targetReason {
+				return nil
+			}
+			now, nowErr := s.monotonicAccountNowTx(tx, &acct)
+			if nowErr != nil {
+				return nowErr
+			}
+			if updErr := tx.Model(&BillingAccount{}).
+				Where("id = ?", acct.ID).
+				Updates(map[string]any{
+					"status":        BillingAccountStatusFrozen,
+					"freeze_reason": targetReason,
+					"version":       acct.Version + 1,
+					"updated_at":    now,
+				}).Error; updErr != nil {
+				return fmt.Errorf("%w: freeze billing account for dispute: %v", ErrMaaSUnavailable, updErr)
+			}
+			return nil
+		})
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 && (isRetryableDeadlockError(err) || isUniqueConstraintError(err)) {
+			continue
+		}
+		return err
+	}
+	return err
+}
+
 // ApplyPaymentReversal handles a payment refund, chargeback, or dispute by debiting at most
 // AvailableQuota (never producing a negative balance), recording any UncoveredQuota, freezing
 // the account when UncoveredQuota > 0 or FreezeAccount is set, and appending a LedgerEntry

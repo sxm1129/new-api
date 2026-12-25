@@ -2473,3 +2473,79 @@ func TestMaaSWorkersRegressions(t *testing.T) {
 		assert.Equal(t, OutboxStateCompleted, cancelEvt2.State)
 	})
 }
+
+func TestVideoWorkersWave2CancelPendingGuardAndUnknownSubmitStatus(t *testing.T) {
+	t.Cleanup(func() { SetDefaultVideoJobExecutors(nil, nil, nil) })
+	const (
+		saleExpr = `u("seconds") * 0.10`
+		costExpr = `u("seconds") * 0.05`
+	)
+	ctx := context.Background()
+	fx := setupVideoWorkerTestFixture(t, saleExpr, costExpr, 1_000_000)
+
+	// W2-P1-5: requirePending rejects cancel-and-release inside tx when attempt is no longer pending,
+	// rolling back reservation release so reserved funds stay protected.
+	job1, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "idem_w2_guard_1",
+		DurationSeconds: 5,
+		Body:            []byte(`{"prompt":"sunset"}`),
+	})
+	require.NoError(t, err)
+	var op1 Operation
+	require.NoError(t, fx.db.First(&op1, job1.OperationID).Error)
+	var att1 OperationAttempt
+	require.NoError(t, fx.db.Where("operation_id = ?", op1.ID).First(&att1).Error)
+	require.NoError(t, fx.db.Model(&OperationAttempt{}).Where("id = ?", att1.ID).Updates(map[string]any{
+		"submit_state":     AttemptSubmitSubmitting,
+		"provider_task_id": "prov_inflight_1",
+	}).Error)
+
+	cancelErr := cancelAndReleaseVideoOperation(ctx, fx.db, op1, att1.ID, "cancelled_before_submit", true)
+	require.ErrorIs(t, cancelErr, ErrConflict)
+	require.NoError(t, fx.db.First(&op1, job1.OperationID).Error)
+	assert.Equal(t, FundingStateReserved, op1.FundingState)
+	assert.NotEqual(t, ExecStateCancelled, op1.ExecutionState)
+
+	// W2-P1-6: unrecognized submit status escalates to outcome_unknown (keeping funds reserved),
+	// whereas explicit "failed" releases funds via FailAndReleaseLanguageOperation.
+	jobUnknown, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "idem_w2_unknown_status",
+		DurationSeconds: 5,
+		Body:            []byte(`{"prompt":"storm"}`),
+	})
+	require.NoError(t, err)
+	SetDefaultVideoJobExecutors(func(_ context.Context, req VideoJobSubmitRequest) (*VideoJobSubmitResult, error) {
+		if req.OperationID == jobUnknown.OperationID {
+			return &VideoJobSubmitResult{Status: "vendor_weird_pending_state", ProviderTaskID: "prov_weird_1", HTTPStatus: 200}, nil
+		}
+		return &VideoJobSubmitResult{Status: "failed", HTTPStatus: 400}, nil
+	}, nil, nil)
+	_, err = RunOutboxTick(ctx, fx.db, 20)
+	require.NoError(t, err)
+	var opUnknown Operation
+	require.NoError(t, fx.db.First(&opUnknown, jobUnknown.OperationID).Error)
+	assert.Equal(t, ExecStateOutcomeUnknown, opUnknown.ExecutionState)
+	assert.Equal(t, FundingStateReserved, opUnknown.FundingState)
+
+	jobFailed, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "idem_w2_failed_status",
+		DurationSeconds: 5,
+		Body:            []byte(`{"prompt":"rain"}`),
+	})
+	require.NoError(t, err)
+	_, err = RunOutboxTick(ctx, fx.db, 20)
+	require.NoError(t, err)
+	var opFailed Operation
+	require.NoError(t, fx.db.First(&opFailed, jobFailed.OperationID).Error)
+	assert.Equal(t, ExecStateFailed, opFailed.ExecutionState)
+	assert.Equal(t, FundingStateReleased, opFailed.FundingState)
+}

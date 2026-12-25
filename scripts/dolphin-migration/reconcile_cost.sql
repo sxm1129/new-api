@@ -353,6 +353,9 @@ task_logs_dedup AS (
     MIN(tl.created_at) AS first_ts, MAX(tl.created_at) AS last_ts,
     MAX(tl.model_name) AS log_model_name, MAX(tl.upstream_model) AS log_upstream_model,
     MAX(tl.upstream_id) AS log_upstream_id, MAX(tl.funding) AS log_source,
+    COUNT(*) AS log_rows,
+    COUNT(tl.model_name) AS nn_models, COUNT(tl.upstream_model) AS nn_upstream_models,
+    COUNT(tl.upstream_id) AS nn_upstream_ids, COUNT(tl.funding) AS nn_sources,
     COUNT(DISTINCT tl.model_name) AS models, COUNT(DISTINCT tl.upstream_model) AS upstream_models,
     COUNT(DISTINCT tl.upstream_id) AS upstream_ids, COUNT(DISTINCT tl.funding) AS sources,
     SUM(CASE WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota ELSE 0 END) AS net_quota,
@@ -396,11 +399,15 @@ evidence AS (
 ),
 classified AS (
   SELECT v.*,
-    CASE WHEN sources > 1 OR log_source <> task_source THEN 'conflict'
+    CASE WHEN sources > 1 OR (sources = 1 AND log_rows > nn_sources) OR log_source IS DISTINCT FROM task_source THEN 'conflict'
          ELSE COALESCE(task_source, log_source, 'unknown') END AS billing_source,
     CASE
-      WHEN task_pk IS NULL OR models <> 1 OR upstream_ids > 1 OR upstream_models > 1
-        OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
+      WHEN task_pk IS NULL OR models <> 1 OR log_rows > nn_models
+        OR upstream_ids > 1 OR (upstream_ids = 1 AND log_rows > nn_upstream_ids)
+        OR upstream_models > 1 OR (upstream_models = 1 AND log_rows > nn_upstream_models)
+        OR origin_model IS DISTINCT FROM log_model_name
+        OR upstream_model IS DISTINCT FROM log_upstream_model
+        OR upstream_id IS DISTINCT FROM log_upstream_id
         THEN 'identity_unknown'
       WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
       -- An unconfirmed queued submission can have a terminal failure.
@@ -1059,6 +1066,9 @@ task_logs_dedup AS (
     MIN(tl.created_at) AS first_ts, MAX(tl.created_at) AS last_ts,
     MAX(tl.model_name) AS log_model_name, MAX(tl.upstream_model) AS log_upstream_model,
     MAX(tl.upstream_id) AS log_upstream_id, MAX(tl.funding) AS log_source,
+    COUNT(*) AS log_rows,
+    COUNT(tl.model_name) AS nn_models, COUNT(tl.upstream_model) AS nn_upstream_models,
+    COUNT(tl.upstream_id) AS nn_upstream_ids, COUNT(tl.funding) AS nn_sources,
     COUNT(DISTINCT tl.model_name) AS models, COUNT(DISTINCT tl.upstream_model) AS upstream_models,
     COUNT(DISTINCT tl.upstream_id) AS upstream_ids, COUNT(DISTINCT tl.funding) AS sources,
     SUM(CASE WHEN tl.type = 2 THEN tl.quota WHEN tl.type = 6 THEN -tl.quota ELSE 0 END) AS net_quota,
@@ -1100,11 +1110,15 @@ evidence AS (
 ),
 classified AS (
   SELECT v.*,
-    CASE WHEN sources > 1 OR log_source <> task_source THEN 'conflict'
+    CASE WHEN sources > 1 OR (sources = 1 AND log_rows > nn_sources) OR NOT (log_source <=> task_source) THEN 'conflict'
          ELSE COALESCE(task_source, log_source, 'unknown') END AS billing_source,
     CASE
-      WHEN task_pk IS NULL OR models <> 1 OR upstream_ids > 1 OR upstream_models > 1
-        OR origin_model <> log_model_name OR upstream_model <> log_upstream_model OR upstream_id <> log_upstream_id
+      WHEN task_pk IS NULL OR models <> 1 OR log_rows > nn_models
+        OR upstream_ids > 1 OR (upstream_ids = 1 AND log_rows > nn_upstream_ids)
+        OR upstream_models > 1 OR (upstream_models = 1 AND log_rows > nn_upstream_models)
+        OR NOT (origin_model <=> log_model_name)
+        OR NOT (upstream_model <=> log_upstream_model)
+        OR NOT (upstream_id <=> log_upstream_id)
         THEN 'identity_unknown'
       WHEN submit_time < p.start_ts OR finish_time >= p.end_ts OR submit_ts >= p.end_ts OR final_ts >= p.end_ts THEN 'outside_window'
       -- An unconfirmed queued submission can have a terminal failure.

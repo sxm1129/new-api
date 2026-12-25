@@ -2500,3 +2500,50 @@ func TestPreWssConsumeQuotaUsesTieredSnapshot(t *testing.T) {
 	require.NoError(t, database.First(&storedUser, user.Id).Error)
 	assert.Equal(t, 100000-2800, storedUser.Quota)
 }
+
+func TestCalculateTextQuotaClampsNegativeUsageAndCache12h(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	relayInfo := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		PriceData: hosttypes.PriceData{
+			ModelRatio:            1,
+			CompletionRatio:       2,
+			CacheRatio:            0.5,
+			CacheCreationRatio:    1.25,
+			CacheCreation12hRatio: 2,
+			GroupRatioInfo:        hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	usage := &dto.Usage{
+		PromptTokens:     -50,
+		CompletionTokens: -20,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:         -5,
+			CachedCreationTokens: 10,
+			ImageTokens:          -3,
+			AudioTokens:          -2,
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL12hTokens: -10,
+			},
+		},
+	}
+	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+	assert.GreaterOrEqual(t, summary.PromptTokens, 0)
+	assert.GreaterOrEqual(t, summary.CompletionTokens, 0)
+	assert.GreaterOrEqual(t, summary.CacheTokens, 0)
+	assert.GreaterOrEqual(t, summary.CacheCreationTokens12h, 0)
+	assert.Equal(t, summary.PromptTokens+summary.CompletionTokens, summary.TotalTokens)
+	assert.GreaterOrEqual(t, summary.Quota, 0)
+
+	// CacheCreationTokens12h > CacheCreationTokens must not create negative short-cache delta.
+	usage.PromptTokens = 100
+	usage.CompletionTokens = 10
+	usage.PromptTokensDetails.CachedTokens = 0
+	usage.PromptTokensDetails.CachedCreationTokens = 20
+	usage.PromptTokensDetails.CacheWriteTokensDetails = &dto.CacheWriteTokenDetails{
+		TTL12hTokens: 50,
+	}
+	summary2 := calculateTextQuotaSummary(ctx, relayInfo, usage)
+	assert.GreaterOrEqual(t, summary2.Quota, 0)
+}

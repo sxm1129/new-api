@@ -2319,12 +2319,19 @@ def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None
     selection = selection.replace("'{}'::jsonb", "'{}'").replace("JSON_LENGTH(task_facts) = 0", "task_facts = '{}'")
     selection = selection.replace("JSON_LENGTH(log_facts) = 0", "log_facts = '{}'")
     selection = selection.replace("CAST(task_facts AS JSON) = CAST(log_facts AS JSON)", "task_facts = log_facts")
+    if dialect == "PostgreSQL":
+        selection = selection.replace("IS DISTINCT FROM", "IS NOT")
+    else:
+        assert "IS DISTINCT FROM" not in selection, "MySQL 8.0+ does not support IS DISTINCT FROM"
+        selection = re.sub(r"NOT \(([^()]+?) <=> ([^()]+?)\)", r"(\1 IS NOT \2)", selection)
     selection = re.sub(r"c.name AS channel_name,.*? AS channel_cost_multiplier,", "", selection, flags=re.S)
     selection = selection.replace(" LEFT JOIN channels c ON c.id = v.channel_id", "")
     submitted = '{"seconds":20}'
     completed = '{"seconds":10}'
     task = dict(
-        channel_id=1, platform="test", task_pk=42, task_status="SUCCESS", models=1, upstream_ids=0,
+        channel_id=1, platform="test", task_pk=42, task_status="SUCCESS", log_rows=1,
+        nn_models=1, nn_upstream_models=0, nn_upstream_ids=0, nn_sources=0,
+        models=1, upstream_ids=0,
         upstream_models=0, origin_model="video", log_model_name="video", upstream_model=None,
         log_upstream_model=None, upstream_id=None, log_upstream_id=None, sources=0, log_source=None,
         task_source=None, submit_time=10, finish_time=19, first_ts=10, submits=1, submitted=100,
@@ -2371,8 +2378,14 @@ def test_reconcile_task_facts_and_tier_belong_to_one_event(dialect: str) -> None
             (dict(plus, task_tier="low"), "write_conflict", None, None),
             (dict(plus, final_state=None, task_quota=100, task_facts=submitted, task_tier="low"),
              "historical_conflict", completed, "high"),
+            ({"log_rows": 2, "upstream_ids": 1, "nn_upstream_ids": 1}, "identity_unknown", None, None),
+            ({"origin_model": None}, "identity_unknown", None, None),
         ]:
             assert db.execute(query, {**task, **changes}).fetchone() == (source, facts, tier, "unknown")
+        # Mixed NULL vs non-NULL billing source must be flagged as conflict.
+        assert db.execute(query, {**task, "task_source": "user", "log_source": None}).fetchone() == (
+            "zero_delta", completed, "high", "conflict"
+        )
         assert db.execute(query, dict(task, task_source="subscription", log_source="wallet")).fetchone()[3] == "conflict"
     finally:
         db.close()

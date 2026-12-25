@@ -1207,3 +1207,37 @@ func TestHailuoNativeFileIDIsTheTaskAndRetrieveReturnsTheGatewayDownload(t *test
 	require.NoError(t, err)
 	assert.NotContains(t, h3Status, "file_id")
 }
+
+func TestHailuoRejectsInvalidDurationAndComboOnV1Submit(t *testing.T) {
+	plugin := loadHailuoPlugin(t)
+	for _, tc := range []struct {
+		name     string
+		model    string
+		duration any
+		res      string
+		wantErr  string
+	}{
+		{"bool_duration", "MiniMax-Hailuo-2.3", true, "768P", "duration must be a positive integer"},
+		{"array_duration", "MiniMax-Hailuo-2.3", []any{6}, "768P", "duration must be a positive integer"},
+		{"hex_duration", "MiniMax-Hailuo-2.3", "0x6", "768P", "duration must be a positive integer"},
+		{"fractional_duration", "MiniMax-Hailuo-2.3", 6.5, "768P", "duration must be a positive integer"},
+		{"oversized_duration", "MiniMax-Hailuo-2.3", 999, "768P", "duration must be a positive integer"},
+		{"invalid_v1_combo_10s_1080p", "MiniMax-Hailuo-2.3", 10, "1080P", "duration 10 only allows resolution 768P"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model":         tc.model,
+				"upstreamModel": tc.model,
+				"apiKey":        "k",
+				"baseUrl":       "https://api.minimax.io",
+				"requestBody": map[string]any{
+					"model":      tc.model,
+					"prompt":     "ocean wave",
+					"duration":   tc.duration,
+					"resolution": tc.res,
+				},
+			})
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

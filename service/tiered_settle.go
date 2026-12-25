@@ -30,10 +30,10 @@ type TieredResultWrapper = billingexpr.TieredResult
 // costs a fixed multiple of the short write price: it is billed in cc, or in
 // p when cc has no price either.
 func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVars map[string]bool) billingexpr.TokenParams {
-	p := float64(usage.PromptTokens)
-	c := float64(usage.CompletionTokens)
-	cr := float64(usage.PromptTokensDetails.CachedTokens)
-	cc := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
+	p := max(float64(usage.PromptTokens), 0)
+	c := max(float64(usage.CompletionTokens), 0)
+	cr := max(float64(usage.PromptTokensDetails.CachedTokens), 0)
+	cc := max(float64(usage.PromptTokensDetails.CacheCreationTokensTotal()), 0)
 	cc1h := float64(0)
 	cc12h := float64(0)
 
@@ -41,15 +41,15 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		// Upstreams may report the cache-write total without a full 5m/1h
 		// split; the unlabelled remainder is billed as 5m writes.
 		split5m, split1h := relayconvert.NormalizeCacheCreationSplit(
-			usage.PromptTokensDetails.CacheCreationTokensTotal(),
-			usage.ClaudeCacheCreation5mTokens,
-			usage.ClaudeCacheCreation1hTokens,
+			max(usage.PromptTokensDetails.CacheCreationTokensTotal(), 0),
+			max(usage.ClaudeCacheCreation5mTokens, 0),
+			max(usage.ClaudeCacheCreation1hTokens, 0),
 		)
-		cc = float64(split5m)
-		cc1h = float64(split1h)
+		cc = max(float64(split5m), 0)
+		cc1h = max(float64(split1h), 0)
 	}
 
-	img := float64(usage.PromptTokensDetails.ImageTokens)
+	img := max(float64(usage.PromptTokensDetails.ImageTokens), 0)
 	imgCR := float64(0)
 	if usedVars["img_cr"] && !isClaudeUsageSemantic {
 		details := usage.PromptTokensDetails.CachedTokensDetails
@@ -81,9 +81,9 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 			}
 		}
 	}
-	ai := float64(usage.PromptTokensDetails.AudioTokens)
-	imgO := float64(usage.CompletionTokenDetails.ImageTokens)
-	ao := float64(usage.CompletionTokenDetails.AudioTokens)
+	ai := max(float64(usage.PromptTokensDetails.AudioTokens), 0)
+	imgO := max(float64(usage.CompletionTokenDetails.ImageTokens), 0)
+	ao := max(float64(usage.CompletionTokenDetails.AudioTokens), 0)
 
 	// len = total input context length for tier condition evaluation.
 	// Non-Claude: prompt_tokens already includes everything.
@@ -114,7 +114,7 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		// prompt_tokens counts every cache write once. Long-lived writes (1h/12h)
 		// without their own price join cc at their multiplier; ccTokens keeps the
 		// real count that cc takes out of p, and an unpriced cc leaves p the extra.
-		cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
+		cc12h = max(float64(usage.PromptTokensDetails.CacheWrite12hTokens()), 0)
 		if cc >= cc12h {
 			cc -= cc12h
 		} else {
@@ -160,13 +160,18 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 
 	// OpenAI cache-write usage reports unadjusted prefix counts, so cr + cc can
-	// exceed the prompt and drive the remainder negative. Clamp at zero.
-	if p < 0 {
-		p = 0
-	}
-	if c < 0 {
-		c = 0
-	}
+	// exceed the prompt and drive the remainder negative. Clamp every category at zero.
+	p = max(p, 0)
+	c = max(c, 0)
+	cr = max(cr, 0)
+	cc = max(cc, 0)
+	cc1h = max(cc1h, 0)
+	cc12h = max(cc12h, 0)
+	img = max(img, 0)
+	imgCR = max(imgCR, 0)
+	ai = max(ai, 0)
+	imgO = max(imgO, 0)
+	ao = max(ao, 0)
 
 	return billingexpr.TokenParams{
 		P:     p,

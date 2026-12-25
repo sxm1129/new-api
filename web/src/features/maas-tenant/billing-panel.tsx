@@ -54,6 +54,10 @@ import {
   formatBillingCurrencyFromUSD,
   getCurrencyDisplay,
 } from '@/lib/currency'
+import {
+  getSafeExternalHttpUrl,
+  openExternalUrlWithStatus,
+} from '@/lib/dom-utils'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
@@ -456,6 +460,8 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
   const [stripeFallbackUrl, setStripeFallbackUrl] = React.useState<
     string | null
   >(null)
+  const activeOrgIdRef = React.useRef(activeOrgId)
+  activeOrgIdRef.current = activeOrgId
 
   React.useEffect(() => {
     setLedgerPage(1)
@@ -604,17 +610,35 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
       createOrgStripeCheckout(input.organizationId, {
         amount_usd: input.amount_usd,
       }),
-    onSuccess: (result) => {
-      if (typeof window !== 'undefined' && result.checkout_url) {
-        const popup = window.open(
-          result.checkout_url,
-          '_blank',
-          'noopener,noreferrer'
+    onSuccess: (result, input) => {
+      if (input.organizationId !== activeOrgIdRef.current) {
+        return
+      }
+      const safeCheckoutUrl = result.checkout_url
+        ? getSafeExternalHttpUrl(result.checkout_url)
+        : null
+      if (!safeCheckoutUrl) {
+        setStripeFallbackUrl(null)
+        toast.error(
+          t(
+            'Stripe checkout is not available right now. Please contact an administrator.'
+          )
         )
-        if (!popup) {
-          setStripeFallbackUrl(result.checkout_url)
-          return
-        }
+        return
+      }
+      const openStatus = openExternalUrlWithStatus(safeCheckoutUrl)
+      if (openStatus === 'invalid') {
+        setStripeFallbackUrl(null)
+        toast.error(
+          t(
+            'Stripe checkout is not available right now. Please contact an administrator.'
+          )
+        )
+        return
+      }
+      if (openStatus === 'blocked') {
+        setStripeFallbackUrl(safeCheckoutUrl)
+        return
       }
       setStripeFallbackUrl(null)
       setStripeDialogOpen(false)
@@ -1576,6 +1600,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                 disabled={!account || !isOrgActive || isNonUsdAccount}
                 onClick={() => {
                   if (account && !isNonUsdAccount) {
+                    setStripeFallbackUrl(null)
                     setStripeDialogOpen(true)
                   }
                 }}
@@ -2128,7 +2153,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
             />
           </div>
 
-          {stripeFallbackUrl && (
+          {stripeFallbackUrl && getSafeExternalHttpUrl(stripeFallbackUrl) && (
             <Alert data-testid='maas-stripe-popup-fallback'>
               <AlertTriangle className='size-4' aria-hidden='true' />
               <AlertTitle>{t('Popup blocked by browser')}</AlertTitle>
@@ -2139,7 +2164,7 @@ export function MaaSBillingPanel(props: MaaSBillingPanelProps) {
                   )}
                 </span>
                 <a
-                  href={stripeFallbackUrl}
+                  href={getSafeExternalHttpUrl(stripeFallbackUrl) ?? undefined}
                   target='_blank'
                   rel='noopener noreferrer'
                   className='text-primary font-medium underline underline-offset-4'

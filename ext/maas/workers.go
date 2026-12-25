@@ -1003,7 +1003,14 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 	}
 	if op.ExecutionState == ExecStateCancelRequested {
 		var curAttempt OperationAttempt
-		if err := db.WithContext(ctx).Where("id = ? AND operation_id = ?", req.AttemptID, req.OperationID).First(&curAttempt).Error; err == nil && curAttempt.SubmitState != AttemptSubmitPending {
+		attErr := db.WithContext(ctx).Where("id = ? AND operation_id = ?", req.AttemptID, req.OperationID).First(&curAttempt).Error
+		if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, fmt.Sprintf("load attempt %d: %v", req.AttemptID, attErr), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("load attempt %d for operation %d: %w", req.AttemptID, req.OperationID, attErr)
+		}
+		if attErr == nil && curAttempt.SubmitState != AttemptSubmitPending {
 			jobSvc := NewJobService(db, nil)
 			if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, "cancel requested after submit RPC was already initiated"); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
 				if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
@@ -1017,7 +1024,21 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			}
 			return true, nil
 		}
-		if cancelErr := cancelAndReleaseVideoOperation(ctx, db, op, req.AttemptID, "cancelled_before_submit"); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
+		if cancelErr := cancelAndReleaseVideoOperation(ctx, db, op, req.AttemptID, "cancelled_before_submit", true); cancelErr != nil && !errors.Is(cancelErr, ErrNotFound) {
+			if errors.Is(cancelErr, ErrConflict) {
+				jobSvc := NewJobService(db, nil)
+				if markErr := jobSvc.MarkJobOutcomeUnknown(ctx, req.OrganizationID, req.OperationID, req.AttemptID, "cancel conflicted with concurrent submit initiation"); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+					if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+						return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+					}
+					return false, fmt.Errorf("mark video operation %d outcome_unknown after cancel conflict: %w", req.OperationID, markErr)
+				}
+				InvalidateJobStatusCache(ctx, op.OrganizationID, op.ProjectID, op.PublicID)
+				if completeErr := outboxSvc.MarkOutboxCompleted(ctx, evt.ID, evt.LeaseVersion); completeErr != nil {
+					return false, fmt.Errorf("complete outbox event %d: %w", evt.ID, completeErr)
+				}
+				return true, nil
+			}
 			if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, cancelErr.Error(), 0); failErr != nil {
 				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
@@ -1308,7 +1329,7 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 
 	case ExecStateCancelled:
-		if cancelErr := cancelAndReleaseVideoOperation(settleCtx, db, op, req.AttemptID, "provider_cancelled_on_submit"); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
+		if cancelErr := cancelAndReleaseVideoOperation(settleCtx, db, op, req.AttemptID, "provider_cancelled_on_submit", false); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
 			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, cancelErr.Error(), 0); failErr != nil {
 				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
@@ -1316,7 +1337,7 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 
-	default:
+	case ExecStateFailed:
 		if failOpErr := admissionSvc.FailAndReleaseLanguageOperation(settleCtx, FailLanguageInput{
 			OrganizationID:    req.OrganizationID,
 			OperationID:       req.OperationID,
@@ -1334,6 +1355,16 @@ func handleVideoJobSubmitOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
 			return false, fmt.Errorf("fail and release video operation %d: %w", req.OperationID, failOpErr)
+		}
+		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
+
+	default:
+		jobSvc := NewJobService(db, nil)
+		if markErr := jobSvc.MarkJobOutcomeUnknown(settleCtx, req.OrganizationID, req.OperationID, req.AttemptID, truncateText(fmt.Sprintf("video job submit returned unrecognized status %q", res.Status), workerErrorMessageMaxBytes)); markErr != nil && !errors.Is(markErr, ErrConflict) && !errors.Is(markErr, ErrNotFound) {
+			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, markErr.Error(), 0); failErr != nil {
+				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
+			}
+			return false, fmt.Errorf("mark video operation %d outcome_unknown for unrecognized status %q: %w", req.OperationID, res.Status, markErr)
 		}
 		InvalidateJobStatusCache(settleCtx, op.OrganizationID, op.ProjectID, op.PublicID)
 	}
@@ -1498,7 +1529,10 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 			return false, nil
 		}
 		if attemptLoaded && attempt.SubmitState == AttemptSubmitPending {
-			if cancelErr := cancelAndReleaseVideoOperation(ctx, db, op, req.AttemptID, req.Reason); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
+			if cancelErr := cancelAndReleaseVideoOperation(ctx, db, op, req.AttemptID, req.Reason, true); cancelErr != nil && !errors.Is(cancelErr, ErrNotFound) {
+				if errors.Is(cancelErr, ErrConflict) {
+					return escalateCancelToOutcomeUnknown(ctx, "video job submit state changed concurrently before unsubmitted cancel could commit")
+				}
 				if failErr := outboxSvc.MarkOutboxFailed(ctx, evt.ID, evt.LeaseVersion, cancelErr.Error(), 0); failErr != nil {
 					return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 				}
@@ -1610,7 +1644,7 @@ func handleVideoJobCancelOutboxEvent(ctx context.Context, db *gorm.DB, outboxSvc
 	}
 
 	if res.ConfirmedCancelled {
-		if releaseErr := cancelAndReleaseVideoOperation(settleCtx, db, op, req.AttemptID, req.Reason); releaseErr != nil && !errors.Is(releaseErr, ErrConflict) && !errors.Is(releaseErr, ErrNotFound) {
+		if releaseErr := cancelAndReleaseVideoOperation(settleCtx, db, op, req.AttemptID, req.Reason, false); releaseErr != nil && !errors.Is(releaseErr, ErrConflict) && !errors.Is(releaseErr, ErrNotFound) {
 			if failErr := outboxSvc.MarkOutboxFailed(settleCtx, evt.ID, evt.LeaseVersion, releaseErr.Error(), 0); failErr != nil {
 				return false, fmt.Errorf("fail outbox event %d: %w", evt.ID, failErr)
 			}
@@ -1759,7 +1793,7 @@ func finalizePostRPCSettlementFailure(
 	return nil
 }
 
-func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operation, attemptID int64, reason string) error {
+func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operation, attemptID int64, reason string, requirePending bool) error {
 	releaseReason := strings.TrimSpace(reason)
 	if releaseReason == "" {
 		releaseReason = "video_job_cancelled"
@@ -1768,13 +1802,20 @@ func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operati
 	ledgerSvc := NewLedgerService(db, nil)
 	now := time.Now().UTC().Unix()
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod -> Operation.
+		// Global lock order: BillingAccount -> FundReservation -> BudgetPeriod -> Operation -> OperationAttempt.
+		// Check attempt state right after locking Operation (and rollback release if conflict).
 		if _, err := ledgerSvc.releaseReservationOrExpiredTx(tx, ReleaseReservationInput{
 			BusinessKey:    fmt.Sprintf("release:op:%d", op.ID),
 			OrganizationID: op.OrganizationID,
 			OperationID:    op.ID,
 			Reason:         releaseReason,
 		}); err != nil && !errors.Is(err, ErrNotFound) {
+			if errors.Is(err, ErrBillingIntentMismatch) {
+				var curOp Operation
+				if opErr := lockForUpdate(tx).Where("id = ? AND organization_id = ?", op.ID, op.OrganizationID).First(&curOp).Error; opErr == nil && curOp.ExecutionState == ExecStateCancelled {
+					return nil
+				}
+			}
 			return err
 		}
 
@@ -1791,6 +1832,24 @@ func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operati
 			}
 			return fmt.Errorf("%w: operation %d is already in terminal state %s", ErrConflict, lockedOp.ID, lockedOp.ExecutionState)
 		}
+
+		var (
+			lockedAttempt OperationAttempt
+			attemptFound  bool
+		)
+		if attemptID > 0 {
+			attErr := lockForUpdate(tx).Where("id = ? AND operation_id = ?", attemptID, lockedOp.ID).First(&lockedAttempt).Error
+			if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: lock attempt %d for cancel release: %v", ErrMaaSUnavailable, attemptID, attErr)
+			}
+			attemptFound = attErr == nil
+		}
+		if requirePending {
+			if !attemptFound || lockedAttempt.SubmitState != AttemptSubmitPending || strings.TrimSpace(lockedAttempt.ProviderTaskID) != "" {
+				return fmt.Errorf("%w: operation %d attempt %d is no longer pending without provider_task_id", ErrConflict, lockedOp.ID, attemptID)
+			}
+		}
+
 		opRes := tx.Model(&Operation{}).
 			Where("id = ? AND version = ?", lockedOp.ID, lockedOp.Version).
 			Updates(map[string]any{
@@ -1807,27 +1866,20 @@ func cancelAndReleaseVideoOperation(ctx context.Context, db *gorm.DB, op Operati
 			return ErrVersionConflict
 		}
 
-		if attemptID > 0 {
-			var lockedAttempt OperationAttempt
-			attErr := lockForUpdate(tx).Where("id = ? AND operation_id = ?", attemptID, lockedOp.ID).First(&lockedAttempt).Error
-			if attErr != nil && !errors.Is(attErr, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w: lock attempt %d for cancel release: %v", ErrMaaSUnavailable, attemptID, attErr)
+		if attemptFound {
+			attUpdates := map[string]any{
+				"next_run_at":   int64(0),
+				"lease_version": lockedAttempt.LeaseVersion + 1,
+				"updated_at":    now,
 			}
-			if attErr == nil {
-				attUpdates := map[string]any{
-					"next_run_at":   int64(0),
-					"lease_version": lockedAttempt.LeaseVersion + 1,
-					"updated_at":    now,
-				}
-				if lockedAttempt.SubmitState != AttemptSubmitSucceeded && lockedAttempt.SubmitState != AttemptSubmitFailed {
-					attUpdates["submit_state"] = AttemptSubmitFailed
-					attUpdates["error_message"] = releaseReason
-				}
-				if err := tx.Model(&OperationAttempt{}).
-					Where("id = ? AND lease_version = ?", lockedAttempt.ID, lockedAttempt.LeaseVersion).
-					Updates(attUpdates).Error; err != nil {
-					return fmt.Errorf("%w: update attempt %d for cancel release: %v", ErrMaaSUnavailable, lockedAttempt.ID, err)
-				}
+			if lockedAttempt.SubmitState != AttemptSubmitSucceeded && lockedAttempt.SubmitState != AttemptSubmitFailed {
+				attUpdates["submit_state"] = AttemptSubmitFailed
+				attUpdates["error_message"] = releaseReason
+			}
+			if err := tx.Model(&OperationAttempt{}).
+				Where("id = ? AND lease_version = ?", lockedAttempt.ID, lockedAttempt.LeaseVersion).
+				Updates(attUpdates).Error; err != nil {
+				return fmt.Errorf("%w: update attempt %d for cancel release: %v", ErrMaaSUnavailable, lockedAttempt.ID, err)
 			}
 		}
 		return nil
@@ -2029,7 +2081,7 @@ func processClaimedVideoPollItem(
 		return true, nil
 
 	case ExecStateCancelled:
-		if cancelErr := cancelAndReleaseVideoOperation(settleCtx, db, item.op, item.attempt.ID, res.ErrorMessage); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
+		if cancelErr := cancelAndReleaseVideoOperation(settleCtx, db, item.op, item.attempt.ID, res.ErrorMessage, false); cancelErr != nil && !errors.Is(cancelErr, ErrConflict) && !errors.Is(cancelErr, ErrNotFound) {
 			_ = rescheduleVideoAttemptPoll(settleCtx, db, item.attempt.ID, item.attempt.LeaseVersion, pollNow+videoPollBackoffSeconds, pollNow)
 			return false, fmt.Errorf("cancel polled video operation %d: %w", item.op.ID, cancelErr)
 		}

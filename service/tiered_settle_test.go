@@ -1338,3 +1338,35 @@ func TestBuildTieredTokenParamsNonClaude1hCacheAndRealtimeDetails(t *testing.T) 
 	assert.Equal(t, 400.0, rtParams.Img)
 	assert.Equal(t, 200.0, rtParams.ImgCR)
 }
+
+func TestBuildTieredTokenParamsClampsNegativeTokens(t *testing.T) {
+	usage := &dto.Usage{
+		PromptTokens:     -100,
+		CompletionTokens: -50,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:         -10,
+			CachedCreationTokens: 20,
+			ImageTokens:          -5,
+			AudioTokens:          -3,
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL12hTokens: -25,
+			},
+		},
+		CompletionTokenDetails: dto.OutputTokenDetails{
+			ImageTokens: -2,
+			AudioTokens: -1,
+		},
+	}
+	params := BuildTieredTokenParams(usage, false, map[string]bool{
+		"cr": true, "cc": true, "cc12h": true, "img": true, "ai": true, "img_o": true, "ao": true,
+	})
+	assert.GreaterOrEqual(t, params.P, 0.0)
+	assert.GreaterOrEqual(t, params.C, 0.0)
+	assert.GreaterOrEqual(t, params.CR, 0.0)
+	assert.Equal(t, 20.0, params.CC)
+	assert.Equal(t, 0.0, params.CC12h)
+	assert.Equal(t, 0.0, params.Img)
+	assert.Equal(t, 0.0, params.AI)
+	assert.Equal(t, 0.0, params.ImgO)
+	assert.Equal(t, 0.0, params.AO)
+}

@@ -873,3 +873,226 @@ func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
 	require.NoError(t, fetchErr)
 	assert.Equal(t, "sub_ref_underpaid", gotTradeNo)
 }
+
+func TestStripeWave2TaxNettingCurrencySnapshotDisputeFreezeAndLargeInt(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+
+	oldDB := model.DB
+	oldLogDB := model.LOG_DB
+	oldQuotaPerUnit := common.QuotaPerUnit
+	oldAPISecret, oldWebhookSecret, oldPriceID := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	oldUnitPrice, oldMinTopUp, oldPromo := setting.StripeUnitPrice, setting.StripeMinTopUp, setting.StripePromotionCodesEnabled
+	t.Cleanup(func() {
+		model.DB = oldDB
+		model.LOG_DB = oldLogDB
+		common.QuotaPerUnit = oldQuotaPerUnit
+		common.OptionMapRWMutex.Lock()
+		setting.StripeApiSecret = oldAPISecret
+		setting.StripeWebhookSecret = oldWebhookSecret
+		setting.StripePriceId = oldPriceID
+		setting.StripeUnitPrice = oldUnitPrice
+		setting.StripeMinTopUp = oldMinTopUp
+		setting.StripePromotionCodesEnabled = oldPromo
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	common.OptionMapRWMutex.Lock()
+	setting.StripeApiSecret = "sk_test_w2"
+	setting.StripeWebhookSecret = "whsec_test_w2"
+	setting.StripePriceId = "price_test_w2"
+	setting.StripeUnitPrice = 2.5
+	setting.StripeMinTopUp = 5
+	setting.StripePromotionCodesEnabled = true
+	common.OptionMapRWMutex.Unlock()
+	snap := setting.GetStripeSettings()
+	assert.Equal(t, "sk_test_w2", snap.ApiSecret)
+	assert.Equal(t, "whsec_test_w2", snap.WebhookSecret)
+	assert.Equal(t, 2.5, snap.UnitPrice)
+	assert.Equal(t, 5, snap.MinTopUp)
+	assert.True(t, snap.PromotionCodesEnabled)
+
+	common.QuotaPerUnit = 500000
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.Log{}))
+	require.NoError(t, maas.MigrateMaaS(db))
+	model.DB = db
+	model.LOG_DB = db
+	t.Cleanup(func() {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	// P1-1: large integer amount_total (>= 1e6) with total_details.amount_tax nets tax out cleanly.
+	org := maas.Organization{
+		PublicID:    "org_w2_tax",
+		Name:        "W2 Tax Org",
+		OwnerUserID: 901,
+		Status:      maas.StatusActive,
+		Version:     1,
+		CreatedAt:   time.Now().Unix(),
+		UpdatedAt:   time.Now().Unix(),
+	}
+	require.NoError(t, db.Create(&org).Error)
+	ledgerSvc := maas.NewLedgerService(db, nil)
+	_, err = ledgerSvc.EnsureAccount(context.Background(), org.ID)
+	require.NoError(t, err)
+
+	depositRaw := []byte(`{"object":{"id":"cs_tax_1","payment_intent":"pi_tax_1","currency":"usd","amount_total":1020000,"total_details":{"amount_tax":20000}}}`)
+	var depositEvent stripe.Event
+	require.NoError(t, common.Unmarshal(depositRaw, &depositEvent.Data))
+	depositEvent.ID = "evt_w2_tax_1"
+	depositEvent.Type = stripe.EventTypeCheckoutSessionCompleted
+	depositEvent.Data.Raw = []byte(`{"id":"cs_tax_1","payment_intent":"pi_tax_1","currency":"usd","amount_total":1020000,"total_details":{"amount_tax":20000}}`)
+	require.NoError(t, common.Unmarshal(depositEvent.Data.Raw, &depositEvent.Data.Object))
+
+	require.NoError(t, fulfillMaaSStripeDeposit(context.Background(), depositEvent, org.PublicID, "cs_tax_1", "127.0.0.1"))
+	var acct maas.BillingAccount
+	require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+	// $10,200 gross - $200 tax = $10,000 net -> 10000 * 500000 quota.
+	assert.Equal(t, int64(10000*500000), acct.AvailableQuota)
+	var depPE maas.PaymentEvent
+	require.NoError(t, db.Where("provider_event_id = ?", "evt_w2_tax_1").First(&depPE).Error)
+	assert.Contains(t, depPE.Payload, `"amount_tax":"20000"`)
+	assert.Contains(t, depPE.Payload, `"net_amount_cents":"1000000"`)
+
+	// P1-2: persisted TopUp.Currency and SubscriptionOrder.Currency prevent USD webhooks from settling EUR orders,
+	// even if the SubscriptionPlan currency is mutated after checkout creation.
+	user := model.User{Username: "w2_curr_user", DisplayName: "W2", Password: "x", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{Title: "EUR Plan", PriceAmount: 10, Currency: "USD", Enabled: true}
+	require.NoError(t, db.Create(&plan).Error)
+	subOrder := model.SubscriptionOrder{
+		UserId:          user.Id,
+		PlanId:          plan.Id,
+		Money:           10,
+		Currency:        "EUR",
+		TradeNo:         "cs_sub_eur_snap",
+		PaymentProvider: model.PaymentProviderStripe,
+		Status:          common.TopUpStatusPending,
+		CreateTime:      time.Now().Unix(),
+	}
+	require.NoError(t, db.Create(&subOrder).Error)
+	subEvent := stripe.Event{ID: "evt_sub_usd_mismatch", Type: stripe.EventTypeCheckoutSessionCompleted, Data: &stripe.EventData{Raw: []byte(`{"id":"cs_sub_eur_snap","currency":"usd","amount_total":1000}`)}}
+	require.NoError(t, common.Unmarshal(subEvent.Data.Raw, &subEvent.Data.Object))
+	require.NoError(t, fulfillOrder(context.Background(), subEvent, "cs_sub_eur_snap", "cs_sub_eur_snap", "cus_1", "127.0.0.1"))
+	require.NoError(t, db.Where("trade_no = ?", "cs_sub_eur_snap").First(&subOrder).Error)
+	assert.Equal(t, common.TopUpStatusPending, subOrder.Status)
+
+	topUpEUR := model.TopUp{
+		UserId:          user.Id,
+		Amount:          10,
+		Money:           10,
+		Currency:        "EUR",
+		TradeNo:         "cs_topup_eur_snap",
+		PaymentMethod:   model.PaymentMethodStripe,
+		PaymentProvider: model.PaymentProviderStripe,
+		Status:          common.TopUpStatusPending,
+		CreateTime:      time.Now().Unix(),
+	}
+	require.NoError(t, db.Create(&topUpEUR).Error)
+	topUpEvent := stripe.Event{ID: "evt_topup_usd_mismatch", Type: stripe.EventTypeCheckoutSessionCompleted, Data: &stripe.EventData{Raw: []byte(`{"id":"cs_topup_eur_snap","currency":"usd","amount_total":1000}`)}}
+	require.NoError(t, common.Unmarshal(topUpEvent.Data.Raw, &topUpEvent.Data.Object))
+	require.NoError(t, fulfillOrder(context.Background(), topUpEvent, "cs_topup_eur_snap", "cs_topup_eur_snap", "cus_1", "127.0.0.1"))
+	require.NoError(t, db.Where("trade_no = ?", "cs_topup_eur_snap").First(&topUpEUR).Error)
+	assert.Equal(t, common.TopUpStatusPending, topUpEUR.Status)
+
+	// W2-P1-4: non-USD dispute must freeze the org BillingAccount before recording rejection.
+	disputeEUR := stripe.Event{
+		ID:   "evt_dispute_eur_w2",
+		Type: stripe.EventTypeChargeDisputeCreated,
+		Data: &stripe.EventData{Raw: []byte(`{"id":"dp_eur_1","charge":"ch_eur_1","payment_intent":"pi_tax_1","currency":"eur","amount":5000,"metadata":{"maas_org_id":"org_w2_tax"}}`)},
+	}
+	require.NoError(t, common.Unmarshal(disputeEUR.Data.Raw, &disputeEUR.Data.Object))
+	require.NoError(t, handleMaaSStripeReversal(context.Background(), disputeEUR, "127.0.0.1"))
+	require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+	assert.Equal(t, maas.BillingAccountStatusFrozen, acct.Status)
+	assert.Equal(t, "stripe_dispute", acct.FreezeReason)
+
+	// Existing drift freeze reason must be preserved on subsequent invalid dispute.
+	require.NoError(t, db.Model(&maas.BillingAccount{}).Where("id = ?", acct.ID).Update("freeze_reason", "ledger_drift_detected").Error)
+	disputeBadAmt := stripe.Event{
+		ID:   "evt_dispute_bad_amt_w2",
+		Type: stripe.EventTypeChargeDisputeCreated,
+		Data: &stripe.EventData{Raw: []byte(`{"id":"dp_bad_1","charge":"ch_bad_1","payment_intent":"pi_tax_1","currency":"usd","amount":-100,"metadata":{"maas_org_id":"org_w2_tax"}}`)},
+	}
+	require.NoError(t, common.Unmarshal(disputeBadAmt.Data.Raw, &disputeBadAmt.Data.Object))
+	require.NoError(t, handleMaaSStripeReversal(context.Background(), disputeBadAmt, "127.0.0.1"))
+	require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+	assert.Equal(t, maas.BillingAccountStatusFrozen, acct.Status)
+	assert.Equal(t, "ledger_drift_detected", acct.FreezeReason)
+
+	// R1 S2: malformed or excessive total_details.amount_tax must reject (never credit gross amount_total).
+	for _, tc := range []struct {
+		id  string
+		raw string
+	}{
+		{"evt_tax_neg", `{"id":"cs_tax_neg","payment_intent":"pi_tax_neg","currency":"usd","amount_total":10000,"total_details":{"amount_tax":-500}}`},
+		{"evt_tax_str", `{"id":"cs_tax_str","payment_intent":"pi_tax_str","currency":"usd","amount_total":10000,"total_details":{"amount_tax":"500"}}`},
+		{"evt_tax_over", `{"id":"cs_tax_over","payment_intent":"pi_tax_over","currency":"usd","amount_total":10000,"total_details":{"amount_tax":12000}}`},
+	} {
+		ev := stripe.Event{ID: tc.id, Type: stripe.EventTypeCheckoutSessionCompleted, Data: &stripe.EventData{Raw: []byte(tc.raw)}}
+		require.NoError(t, common.Unmarshal(ev.Data.Raw, &ev.Data.Object))
+		require.NoError(t, fulfillMaaSStripeDeposit(context.Background(), ev, org.PublicID, tc.id, "127.0.0.1"))
+		var pe maas.PaymentEvent
+		require.NoError(t, db.Where("provider_event_id = ?", tc.id).First(&pe).Error)
+		assert.Equal(t, maas.PaymentEventStateFailed, pe.State)
+	}
+	require.NoError(t, db.Where("organization_id = ?", org.ID).First(&acct).Error)
+	assert.Equal(t, int64(10000*500000), acct.AvailableQuota)
+
+	// R1 S2: non-numeric amount_refunded on charge.refunded must record a failed PaymentEvent (not drop silently).
+	badRefund := stripe.Event{
+		ID:   "evt_bad_refund_str",
+		Type: stripe.EventTypeChargeRefunded,
+		Data: &stripe.EventData{Raw: []byte(`{"id":"ch_bad_ref","payment_intent":"pi_tax_1","currency":"usd","amount":1000,"amount_refunded":"bad","metadata":{"maas_org_id":"org_w2_tax"}}`)},
+	}
+	require.NoError(t, common.Unmarshal(badRefund.Data.Raw, &badRefund.Data.Object))
+	require.NoError(t, handleMaaSStripeReversal(context.Background(), badRefund, "127.0.0.1"))
+	var refPE maas.PaymentEvent
+	require.NoError(t, db.Where("provider_event_id = ?", "evt_bad_refund_str").First(&refPE).Error)
+	assert.Equal(t, maas.PaymentEventStateFailed, refPE.State)
+
+	// R1 S2: valid USD dispute against an active EUR billing account fails ApplyPaymentReversal
+	// with ErrInvalidInput — account MUST still be frozen before returning 200 OK.
+	eurOrg := maas.Organization{
+		PublicID:    "org_w2_eur_dispute",
+		Name:        "EUR Dispute Org",
+		OwnerUserID: 902,
+		Status:      maas.StatusActive,
+		Version:     1,
+		CreatedAt:   time.Now().Unix(),
+		UpdatedAt:   time.Now().Unix(),
+	}
+	require.NoError(t, db.Create(&eurOrg).Error)
+	eurAcct := maas.BillingAccount{
+		PublicID:       "ba_w2_eur_dispute",
+		OrganizationID: eurOrg.ID,
+		Currency:       "EUR",
+		Status:         maas.BillingAccountStatusActive,
+		NextEntrySeq:   1,
+		Version:        1,
+		CreatedAt:      time.Now().Unix(),
+		UpdatedAt:      time.Now().Unix(),
+	}
+	require.NoError(t, db.Create(&eurAcct).Error)
+	usdDisputeOnEUR := stripe.Event{
+		ID:   "evt_usd_dispute_on_eur",
+		Type: stripe.EventTypeChargeDisputeCreated,
+		Data: &stripe.EventData{Raw: []byte(`{"id":"dp_eur_acct_1","charge":"ch_eur_acct_1","payment_intent":"pi_eur_acct_1","currency":"usd","amount":5000,"metadata":{"maas_org_id":"org_w2_eur_dispute"}}`)},
+	}
+	require.NoError(t, common.Unmarshal(usdDisputeOnEUR.Data.Raw, &usdDisputeOnEUR.Data.Object))
+	require.NoError(t, handleMaaSStripeReversal(context.Background(), usdDisputeOnEUR, "127.0.0.1"))
+	require.NoError(t, db.Where("organization_id = ?", eurOrg.ID).First(&eurAcct).Error)
+	assert.Equal(t, maas.BillingAccountStatusFrozen, eurAcct.Status)
+	assert.Equal(t, "stripe_dispute", eurAcct.FreezeReason)
+
+	// R1 S2: dotted stripeEventMinorField fallback when event.Data.Raw is empty.
+	dottedEv := stripe.Event{Data: &stripe.EventData{Object: map[string]any{"total_details": map[string]any{"amount_tax": float64(250)}}}}
+	gotTax, gotTaxRaw, gotPresent, gotOK := stripeEventMinorField(dottedEv, "total_details.amount_tax")
+	assert.True(t, gotPresent)
+	assert.True(t, gotOK)
+	assert.Equal(t, "250", gotTaxRaw)
+	assert.Equal(t, "250", gotTax.String())
+}

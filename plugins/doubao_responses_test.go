@@ -1659,3 +1659,24 @@ func TestDoubaoOpenAIVideoRejectsFractionalSecondsAndDeclaresSeedance25(t *testi
 	})
 	require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
 }
+
+func TestDoubaoRejectsMalformedWxHResolution(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	for _, badSize := range []string{"1920xabc", "0x720", "1080x", "1920x1080x2", "abcxdef", "1920×abc"} {
+		t.Run(badSize, func(t *testing.T) {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model":         "doubao-seedance-2-0-260128",
+				"upstreamModel": "doubao-seedance-2-0-260128",
+				"apiKey":        "k",
+				"baseUrl":       "https://ark.example",
+				"requestBody": map[string]any{
+					"model":   "doubao-seedance-2-0-260128",
+					"prompt":  "a cat",
+					"seconds": 5,
+					"size":    badSize,
+				},
+			})
+			require.ErrorContains(t, err, "Invalid resolution")
+		})
+	}
+}

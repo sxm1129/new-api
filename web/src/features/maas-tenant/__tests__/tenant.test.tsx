@@ -2744,8 +2744,7 @@ describe('MaaSTenantWorkspace', () => {
       await waitFor(() => {
         expect(windowOpenSpy).toHaveBeenCalledWith(
           'https://checkout.stripe.com/c/pay/cs_test_123',
-          '_blank',
-          'noopener,noreferrer'
+          '_blank'
         )
       })
 
@@ -2763,6 +2762,127 @@ describe('MaaSTenantWorkspace', () => {
       expect(fallbackLink).toHaveAttribute('rel', 'noopener noreferrer')
     } finally {
       windowOpenSpy.mockRestore()
+    }
+  })
+
+  test('rejects unsafe Stripe checkout_url without calling window.open and keeps dialog open', async () => {
+    const windowOpenSpy = vi
+      .spyOn(window, 'open')
+      .mockImplementation(() => null)
+    const toastErrorSpy = vi.spyOn(toast, 'error')
+    mockedApi.get.mockImplementation((url: string) => {
+      if (url === '/api/maas/v1/organizations') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [orgAlpha], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha') {
+        return Promise.resolve({
+          data: { success: true, data: orgAlphaDetail },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/projects') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [projectOne], total: 1, page: 1, size: 20 },
+          },
+        })
+      }
+      if (url === '/api/maas/v1/projects/proj_one') {
+        return Promise.resolve({
+          data: { success: true, data: projectOneDetail },
+        })
+      }
+      if (url === '/api/maas/v1/organizations/org_alpha/billing/account') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              account: {
+                id: 10,
+                public_id: 'ba_org_alpha',
+                organization_id: 1,
+                currency: 'USD',
+                available_quota: 50000,
+                reserved_quota: 0,
+                low_balance_threshold_quota: 10000,
+                next_entry_seq: 1,
+                status: 'active',
+                freeze_reason: '',
+                version: 1,
+                created_at: 1700000000,
+                updated_at: 1700000000,
+              },
+              low_balance_warning: false,
+            },
+          },
+        })
+      }
+      if (
+        url.endsWith('/keys') ||
+        url.endsWith('/ledger') ||
+        url.endsWith('/operations')
+      ) {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: { items: [], total: 0, page: 1, size: 20 },
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          checkout_url: 'javascript:alert(1)',
+          session_id: 'cs_bad',
+        },
+      },
+    })
+
+    try {
+      renderWorkspace({
+        initialOrganizationId: 'org_alpha',
+        initialProjectId: 'proj_one',
+      })
+      fireEvent.click(
+        await screen.findByRole('tab', { name: 'Billing & Operations' })
+      )
+      const topUpBtn = await screen.findByRole('button', {
+        name: /Top Up via Stripe/i,
+      })
+      await waitFor(() => {
+        expect(topUpBtn).toBeEnabled()
+      })
+      fireEvent.click(topUpBtn)
+      expect(
+        await screen.findByTestId('maas-stripe-checkout-form')
+      ).toBeInTheDocument()
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Proceed to Checkout' })
+      )
+      await waitFor(() => {
+        expect(mockedApi.post).toHaveBeenCalled()
+      })
+      expect(windowOpenSpy).not.toHaveBeenCalled()
+      expect(toastErrorSpy).toHaveBeenCalledWith(
+        'Stripe checkout is not available right now. Please contact an administrator.'
+      )
+      expect(
+        screen.getByTestId('maas-stripe-checkout-form')
+      ).toBeInTheDocument()
+      expect(
+        screen.queryByTestId('maas-stripe-popup-fallback')
+      ).not.toBeInTheDocument()
+    } finally {
+      windowOpenSpy.mockRestore()
+      toastErrorSpy.mockRestore()
     }
   })
 

@@ -578,7 +578,7 @@ func TestStripeCheckoutQuote(t *testing.T) {
 	setting.StripePriceId = "price_dinar"
 	q, err := quoteStripeTopUp(750000, "default")
 	require.NoError(t, err)
-	item, err := q.lineItem(t.Context())
+	item, err := q.lineItem(t.Context(), setting.GetStripeSettings())
 	require.NoError(t, err)
 	require.NotNil(t, item.PriceData)
 	assert.Equal(t, stripe.Int64(1500), item.PriceData.UnitAmount)

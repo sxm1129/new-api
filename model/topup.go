@@ -29,6 +29,7 @@ type TopUp struct {
 	// Stripe's Money holds credited units for older fulfillment nodes. Keep
 	// the local-currency checkout price separate so they cannot credit it.
 	CheckoutMoney   *float64 `json:"-"`
+	Currency        string   `json:"currency,omitempty" gorm:"type:varchar(16);default:''"`
 	TradeNo         string   `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string   `json:"payment_method" gorm:"type:varchar(50)"`
 	PaymentProvider string   `json:"payment_provider" gorm:"type:varchar(50);default:''"`

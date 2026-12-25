@@ -246,9 +246,22 @@ function resolutionFor(size, model) {
 }
 
 function outboundDuration(req) {
-  const n = Number(req && req.duration);
-  if (Number.isFinite(n) && n > 0) return n;
-  return 6;
+  const raw = req && req.duration;
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return 6;
+  let n;
+  if (typeof raw === "number") {
+    n = raw;
+  } else if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!/^\d+$/.test(s)) throw new Error("duration must be a positive integer between 1 and 60");
+    n = Number(s);
+  } else {
+    throw new Error("duration must be a positive integer");
+  }
+  if (!Number.isInteger(n) || n <= 0 || n > 60) {
+    throw new Error("duration must be a positive integer between 1 and 60");
+  }
+  return n;
 }
 
 function outboundResolution(req, model) {
@@ -725,16 +738,19 @@ export function buildSubmitRequest(ctx) {
   let body;
   if (req.vendorBody) {
     const vendorBody = req.vendorBody;
-    const duration = vendorBody.duration === undefined || vendorBody.duration === null ? undefined : Number(vendorBody.duration);
+    const duration = vendorBody.duration === undefined || vendorBody.duration === null ? undefined : outboundDuration(vendorBody);
     validateHailuoCombo(model, duration, undefined, hasHailuoImage({ metadata: vendorBody }, false));
     body = Object.assign({}, vendorBody, { model: model });
   } else {
+    const duration = outboundDuration(req);
+    const resolution = outboundResolution(req, model);
+    validateHailuoCombo(model, duration, resolution, hasHailuoImage(req, false));
     body = Object.assign(
       {
         model: model,
         prompt: req.prompt || undefined,
-        duration: outboundDuration(req),
-        resolution: outboundResolution(req, model),
+        duration: duration,
+        resolution: resolution,
       },
       definedFields(metadata, V1_METADATA_FIELDS)
     );

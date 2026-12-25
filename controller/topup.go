@@ -31,7 +31,7 @@ func GetTopUpInfo(c *gin.Context) {
 
 	// 获取支付方式
 	payMethods := slices.Clone(operation_setting.PayMethods)
-	stripeMin := minimumTopUp(setting.StripeMinTopUp)
+	stripeMin := minimumTopUp(setting.GetStripeSettings().MinTopUp)
 	if !complianceConfirmed {
 		payMethods = []map[string]string{}
 	}

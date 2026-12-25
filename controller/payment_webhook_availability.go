@@ -15,13 +15,14 @@ func isStripeTopUpEnabled() bool {
 	if !isPaymentComplianceConfirmed() {
 		return false
 	}
-	return strings.TrimSpace(setting.StripeApiSecret) != "" &&
-		strings.TrimSpace(setting.StripeWebhookSecret) != "" &&
-		strings.TrimSpace(setting.StripePriceId) != ""
+	cfg := setting.GetStripeSettings()
+	return strings.TrimSpace(cfg.ApiSecret) != "" &&
+		strings.TrimSpace(cfg.WebhookSecret) != "" &&
+		strings.TrimSpace(cfg.PriceId) != ""
 }
 
 func isStripeWebhookConfigured() bool {
-	return strings.TrimSpace(setting.StripeWebhookSecret) != ""
+	return strings.TrimSpace(setting.GetStripeSettings().WebhookSecret) != ""
 }
 
 func isStripeWebhookEnabled() bool {
