@@ -989,6 +989,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--base-url and --token (or NEW_API_BASE_URL / NEW_API_TOKEN) are required unless --validate-only")
 
     client = NewAPIMetadataClient(args.base_url, args.token, user_id=args.user_id)
+    known_secrets = {args.token} if args.token and len(args.token) >= 6 else set()
     try:
         report = reconcile_metadata(
             client,
@@ -1007,9 +1008,19 @@ def main(argv: list[str] | None = None) -> int:
             "error": str(exc),
             "completed_progress": exc.report.to_dict(),
         }
-        print(json.dumps(sanitize_for_log(error_payload), ensure_ascii=False, indent=2), file=sys.stderr)
+        print(json.dumps(sanitize_for_log(error_payload, known_secrets=known_secrets), ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
-    print(json.dumps(sanitize_for_log(report.to_dict()), ensure_ascii=False, indent=2))
+    except (ValidationError, APIError, OSError, yaml.YAMLError, json.JSONDecodeError) as exc:
+        print(
+            json.dumps(
+                sanitize_for_log({"status": "error", "error": str(exc)}, known_secrets=known_secrets),
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(sanitize_for_log(report.to_dict(), known_secrets=known_secrets), ensure_ascii=False, indent=2))
     return 0
 
 

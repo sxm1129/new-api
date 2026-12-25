@@ -103,7 +103,7 @@ PRIORITY_STEP_POINTS = 50
 
 SAFE_MASK_PREFIXES = ("sk-api-", "sk-or-v1-", "sk-", "ark-", "nova_sk_", "AK", "fk")
 SENSITIVE_FIELD_RE = re.compile(
-    r"(?:^|_)(?:key|api_key|secret|secret_key|access_key_id|token|authorization|password)$",
+    r"(?:^|[_-])(?:key|api_key|secret|secret_key|access_key_id|token|authorization|password)$",
     re.IGNORECASE,
 )
 
@@ -516,26 +516,38 @@ def parse_upstream_markdown_secrets(md_path: Path | str) -> dict[str, ProviderSe
     - Multi-vendor manual `重点上游渠道NewAPI接入信息.md` (`## 一、`..`## 七、`, headings `### Name（`code`）`)
     """
     text = Path(md_path).read_text(encoding="utf-8")
-    # Never load disabled/archived channels if a legacy disabled section exists.
-    disabled_section_re = re.compile(r"^##\s+三、\s*(?:已)?停用", re.MULTILINE)
-    m_disabled = disabled_section_re.search(text)
-    if m_disabled:
-        active_text = text[: m_disabled.start()]
-        active_text = active_text.split("## 二、", 1)[1] if "## 二、" in active_text else active_text
-    else:
-        active_text = text
-
     secrets: dict[str, ProviderSecret] = {}
     current_code: str | None = None
+    in_disabled_section = False
 
-    heading_re = re.compile(r"^###\s+(?:\d+\.\s+)?.*?（`([^`]+)`）\s*$")
-    api_key_re = re.compile(r"^\s*-\s+\*\*API Key\*\*：`([^`]*)`")
-    ak_re = re.compile(r"^\s*-\s+\*\*素材库 Access Key ID\*\*：`([^`]*)`")
-    sk_re = re.compile(r"^\s*-\s+\*\*素材库 Secret Key\*\*：`([^`]*)`")
+    section_re = re.compile(r"^##\s+")
+    subheading_re = re.compile(r"^###\s+")
+    heading_re = re.compile(r"^###\s+(?:\d+\.\s+)?.*?[（(]`([^`]+)`[）)]\s*$")
+    api_key_re = re.compile(r"^\s*-\s+\*\*API Key\*\*[：:]\s*`([^`]*)`")
+    ak_re = re.compile(r"^\s*-\s+\*\*素材库 Access Key ID\*\*[：:]\s*`([^`]*)`")
+    sk_re = re.compile(r"^\s*-\s+\*\*素材库 Secret Key\*\*[：:]\s*`([^`]*)`")
 
-    for line in active_text.splitlines():
-        m_head = heading_re.match(line)
-        if m_head:
+    def _assign_secret(code: str, field_name: str, value: str) -> None:
+        if not value:
+            return
+        entry = secrets[code]
+        existing = getattr(entry, field_name)
+        if existing and existing != value:
+            raise ValidationError(f"conflicting duplicate {field_name} for provider {code!r} in upstream markdown")
+        setattr(entry, field_name, value)
+
+    for line in text.splitlines():
+        if section_re.match(line):
+            current_code = None
+            in_disabled_section = "停用" in line
+            continue
+        if in_disabled_section:
+            continue
+        if subheading_re.match(line):
+            m_head = heading_re.match(line)
+            if not m_head or "停用" in line:
+                current_code = None
+                continue
             current_code = m_head.group(1).strip()
             secrets.setdefault(current_code, ProviderSecret(api_key=""))
             continue
@@ -543,15 +555,15 @@ def parse_upstream_markdown_secrets(md_path: Path | str) -> dict[str, ProviderSe
             continue
         m_key = api_key_re.match(line)
         if m_key:
-            secrets[current_code].api_key = m_key.group(1).strip()
+            _assign_secret(current_code, "api_key", m_key.group(1).strip())
             continue
         m_ak = ak_re.match(line)
         if m_ak:
-            secrets[current_code].volc_asset_access_key_id = m_ak.group(1).strip()
+            _assign_secret(current_code, "volc_asset_access_key_id", m_ak.group(1).strip())
             continue
         m_sk = sk_re.match(line)
         if m_sk:
-            secrets[current_code].volc_asset_secret_key = m_sk.group(1).strip()
+            _assign_secret(current_code, "volc_asset_secret_key", m_sk.group(1).strip())
             continue
 
     return secrets

@@ -3139,3 +3139,151 @@ def test_sync_metadata_fail_closed_prune_case_insensitive_vendor_and_partial_err
     up = {"gpt-test": {"model_name": "gpt-test", "vendor_name": "OpenAI", "icon": "OpenAI", "description": "Test", "tags": "x"}}
     _, plans, _ = sm.build_metadata_plans(ssot, overlay, up)
     assert plans[0].tags == ""
+
+
+def test_batch3_markdown_parser_asr_token_tiers_and_new_models(tmp_path: Path) -> None:
+    # 1. P1-15: markdown parser resets current_code on unmatched/disabled headings,
+    # skips any disabled section, ignores duplicate empty keys, and rejects conflicts.
+    md = tmp_path / "synthetic_channels.md"
+    md.write_text(
+        "\n".join(
+            [
+                "## 一、启用渠道",
+                "### 渠道A（`prov_a`）",
+                "- **API Key**：`sk-secret-aaa-111111`",
+                "### 未识别标题没有括号",
+                "- **API Key**：`sk-must-not-bleed-000`",
+                "### 渠道B (`prov_b`)",
+                "- **API Key**: `sk-secret-bbb-222222`",
+                "### 渠道A（`prov_a`）",
+                "- **API Key**：``",
+                "### 渠道C（`prov_c`）（已停用）",
+                "- **API Key**：`sk-disabled-inline-333`",
+                "## 四、已停用渠道",
+                "### 渠道D（`prov_d`）",
+                "- **API Key**：`sk-disabled-sec-444`",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed = ic.parse_upstream_markdown_secrets(md)
+    assert set(parsed.keys()) == {"prov_a", "prov_b"}
+    assert parsed["prov_a"].api_key == "sk-secret-aaa-111111"
+    assert parsed["prov_b"].api_key == "sk-secret-bbb-222222"
+
+    conflict_md = tmp_path / "conflict.md"
+    conflict_md.write_text(
+        "## 一、启用\n### 渠道A（`prov_a`）\n- **API Key**：`sk-111111`\n### 渠道A（`prov_a`）\n- **API Key**：`sk-222222`\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ic.ValidationError, match="conflicting duplicate"):
+        ic.parse_upstream_markdown_secrets(conflict_md)
+
+    # Hyphenated header redaction & known_secrets sanitization
+    sanitized = ic.sanitize_for_log(
+        {
+            "header_override": {
+                "X-Api-Key": "sk-raw-secret-123456",
+                "X-Auth-Token": "tok-raw-secret-123456",
+                "Authorization": "Bearer sk-auth-123456",
+            },
+            "error": "GET failed with pat_super_secret_token_987654",
+        },
+        known_secrets={"pat_super_secret_token_987654"},
+    )
+    assert "sk-raw-secret-123456" not in json.dumps(sanitized)
+    assert "tok-raw-secret-123456" not in json.dumps(sanitized)
+    assert "pat_super_secret_token_987654" not in json.dumps(sanitized)
+
+    # 2. P1-16: qwen-audio-3.1-asr-flash honors SSOT pricing_unit=token and rejects audio_second conflict
+    ssot = ic.load_ssot(SSOT_PATH)
+    asr_meta = ssot["models"]["qwen-audio-3.1-asr-flash"]
+    assert asr_meta["pricing_unit"] == "token"
+    asr_expr = sp.build_relay_expression(
+        "qwen-audio-3.1-asr-flash",
+        asr_meta,
+        {"input_per_1m": "7.3", "output_per_1m": "14.6"},
+        "CNY",
+        Decimal("7.3"),
+    )
+    assert asr_expr == 'tier("base", p * 1 + c * 2)'
+    with pytest.raises(sp.PricingValidationError, match="conflicts with SSOT pricing_unit"):
+        sp.build_relay_expression(
+            "qwen-audio-3.1-asr-flash",
+            asr_meta,
+            {"pricing_unit": "audio_second", "image_unit_price": "0.005"},
+            "CNY",
+            Decimal("7.3"),
+        )
+
+    # 3. P1-17: context pricing_tiers inherit top-level cache/image/audio rates
+    #    while preserving explicit per-tier overrides (including explicit "0").
+    tiered_expr = sp.build_relay_expression(
+        "claude-opus-4.7",
+        ssot["models"]["claude-opus-4.7"],
+        {
+            "pricing_unit": "token",
+            "cache_read_per_1m": "1.5",
+            "cache_write_per_1m": "18.75",
+            "cache_write_1h_per_1m": "20",
+            "image_input_per_1m": "12",
+            "modality_prices": {"audio_input_per_1m": "20", "audio_output_per_1m": "40"},
+            "pricing_tiers": {
+                "0_200000": {"input_per_1m": "15", "output_per_1m": "75"},
+                "200000_inf": {
+                    "input_per_1m": "30",
+                    "output_per_1m": "112.5",
+                    "cache_read_per_1m": "3",
+                    "cache_write_1h_per_1m": "40",
+                    "image_input_per_1m": "24",
+                    "audio_input_per_1m": "0",
+                    "audio_output_per_1m": "80",
+                },
+            },
+        },
+        "USD",
+        Decimal("7.3"),
+    )
+    assert 'tier("ctx_0_200000", p * 15 + c * 75 + cr * 1.5 + cc * 18.75 + cc1h * 20 + img * 12 + ai * 20 + ao * 40)' in tiered_expr
+    assert 'tier("ctx_200000_inf", p * 30 + c * 112.5 + cr * 3 + cc * 18.75 + cc1h * 40 + img * 24 + ao * 80)' in tiered_expr
+
+    # 4. End-to-end SSOT / channel / pricing / metadata plans for chemcloud-video,
+    #    kling-4.5-preview, magi-2.0, and qwen-audio-3.1-asr-flash
+    channel_plans = ic.build_and_validate_channel_plans(ssot, require_secrets=False)
+    chem_channels = [
+        cp
+        for cp in channel_plans
+        if cp.setting.get("task_plugin_key") == "chemcloud-video"
+        or cp.settings.get("task_plugin_key") == "chemcloud-video"
+    ]
+    assert chem_channels
+    assert {"kling-4.5-preview", "magi-2.0"}.issubset(set(chem_channels[0].models))
+    assert any("qwen-audio-3.1-asr-flash" in cp.models for cp in channel_plans)
+
+    pricing_plans = {
+        p.model_name: p
+        for p in sp.build_pricing_plans(
+            ssot,
+            {
+                "currency": "USD",
+                "fx_usd_cny": 7.2,
+                "models": {
+                    "kling-4.5-preview": {"pricing_unit": "video_second", "per_second": "0.10"},
+                    "magi-2.0": {"pricing_unit": "video_second", "per_second": "0.20"},
+                    "qwen-audio-3.1-asr-flash": {"pricing_unit": "token", "input_per_1m": "1.0", "output_per_1m": "2.0"},
+                },
+            },
+            model_filter={"kling-4.5-preview", "magi-2.0", "qwen-audio-3.1-asr-flash"},
+        )
+    }
+    assert "chemcloud-video" in pricing_plans["kling-4.5-preview"].plugin_billing_expr
+    assert "chemcloud-video" in pricing_plans["magi-2.0"].plugin_billing_expr
+    assert pricing_plans["qwen-audio-3.1-asr-flash"].billing_expr == 'tier("base", p * 1 + c * 2)'
+
+    overlay = sm.load_metadata_overlay(Path(__file__).resolve().parent / "model_metadata.yaml")
+    custom_models = overlay["custom_models"]
+    vendors = overlay["vendors"]
+    for mname in ("kling-4.5-preview", "magi-2.0", "qwen-audio-3.1-asr-flash"):
+        assert mname in custom_models
+        assert custom_models[mname]["vendor"] in vendors
+

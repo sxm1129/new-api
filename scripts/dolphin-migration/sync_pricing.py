@@ -506,7 +506,18 @@ def _adapt_pg_price_entry(
     entry: dict[str, Any] = dict(price_entry)
     modality = str(model_meta.get("modality") or "")
     task_plugins = set(model_meta.get("task_plugins") or [])
+    ssot_unit = str(model_meta.get("pricing_unit") or "").strip().lower()
     raw_unit = str(entry.get("pricing_unit") or "").strip().lower()
+    if not raw_unit and ssot_unit:
+        raw_unit = ssot_unit
+        entry["pricing_unit"] = ssot_unit
+    elif raw_unit and ssot_unit and raw_unit != ssot_unit:
+        compatible_aliases = {("character", "audio_char"), ("audio_char", "character")}
+        is_hybrid_token = raw_unit == "hybrid" and ssot_unit == "token" and modality in ("text", "embedding", "rerank")
+        if (raw_unit, ssot_unit) not in compatible_aliases and not is_hybrid_token:
+            raise PricingValidationError(
+                f"model {model_name}: snapshot pricing_unit {raw_unit!r} conflicts with SSOT pricing_unit {ssot_unit!r}"
+            )
 
     # 1. Scale raw PG per-single-unit columns (`*_unit_price`) when `*_per_1m` is absent.
     if raw_unit in ("token", "video_token", "hybrid", "character"):
@@ -667,6 +678,48 @@ def _adapt_pg_price_entry(
                             band_val["cached_write_unit_price"],
                             f"{model_name}.pricing_tiers.{key_str}.cached_write_unit_price",
                         )
+
+                    band_mod = band_val.get("modality_prices") if isinstance(band_val.get("modality_prices"), Mapping) else {}
+                    for opt_key in ("cache_write_1h_per_1m", "cache_write_12h_per_1m"):
+                        if band_val.get(opt_key) is not None:
+                            tier_obj[opt_key] = band_val[opt_key]
+                    for dst_key, p1m_alias, unit_alias in (
+                        ("image_input_per_1m", "image_input_price_1m", "image_input_unit_price"),
+                        ("audio_input_per_1m", "audio_input_price_1m", "audio_input_unit_price"),
+                        ("audio_output_per_1m", "audio_output_price_1m", "audio_output_unit_price"),
+                    ):
+                        if band_val.get(dst_key) is not None:
+                            tier_obj[dst_key] = band_val[dst_key]
+                        elif band_val.get(p1m_alias) is not None:
+                            tier_obj[dst_key] = band_val[p1m_alias]
+                        elif band_val.get(unit_alias) is not None:
+                            tier_obj[dst_key] = _scale_per_unit_to_1m(
+                                band_val[unit_alias],
+                                f"{model_name}.pricing_tiers.{key_str}.{unit_alias}",
+                                allow_zero=True,
+                            )
+                        elif band_mod.get(dst_key) is not None:
+                            tier_obj[dst_key] = band_mod[dst_key]
+                        elif band_mod.get(p1m_alias) is not None:
+                            tier_obj[dst_key] = band_mod[p1m_alias]
+                        elif band_mod.get(unit_alias) is not None:
+                            tier_obj[dst_key] = _scale_per_unit_to_1m(
+                                band_mod[unit_alias],
+                                f"{model_name}.pricing_tiers.{key_str}.modality_prices.{unit_alias}",
+                                allow_zero=True,
+                            )
+
+                    for inherit_key in (
+                        "cache_read_per_1m",
+                        "cache_write_per_1m",
+                        "cache_write_1h_per_1m",
+                        "cache_write_12h_per_1m",
+                        "image_input_per_1m",
+                        "audio_input_per_1m",
+                        "audio_output_per_1m",
+                    ):
+                        if tier_obj.get(inherit_key) is None and entry.get(inherit_key) is not None:
+                            tier_obj[inherit_key] = entry[inherit_key]
 
                     adapted_tiers.append(tier_obj)
                 entry["tiers"] = adapted_tiers
