@@ -182,6 +182,7 @@ func syncCreditUserQuotaCache(userId int, quota int, operation string) {
 			common.SysLog(common.LogText("failed to drop user quota cache after %s credit sync error: %s", operation, delErr.Error()))
 		}
 	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
 // Helper functions to get individual fields if needed

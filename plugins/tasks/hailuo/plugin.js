@@ -59,7 +59,8 @@ const HAILUO_01_USAGE_SCHEMA = {
   seconds: VIDEO_SECONDS_FIELD,
 };
 
-// MiniMax serves the H3 family on its /v2 video API and every other model on /v1.
+// MiniMax serves the H3 family on its /v2 video API and every other model on /v1
+// (resolutions ordered cheapest to dearest: platform.minimax.io/docs/api-reference/video-generation-v2-create).
 const H3_MODEL_SPECS = {
   "MiniMax-H3": { minDuration: 4, maxDuration: 15, resolutions: ["768P", "2K"], defaultResolution: "768P" },
   "MiniMax-H3-Highspeed": { minDuration: 4, maxDuration: 15, resolutions: ["480P", "768P"], defaultResolution: "768P" },
@@ -108,7 +109,7 @@ export const meta = {
     en: "MiniMax Hailuo and H3 video generation from text, images or references",
     zh: "MiniMax 海螺视频生成（文生视频、图生视频、MiniMax-H3 多模态参考生视频）",
   },
-  version: "1.4.0",
+  version: "1.5.0",
   author: { name: "QuantumNous" },
   channelTypes: [35],
   models: H3_MODELS.concat(V1_MODELS),

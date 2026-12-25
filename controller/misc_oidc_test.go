@@ -183,6 +183,14 @@ func setupPasswordResetFixture(t *testing.T) (*miniredis.Miniredis, *model.User,
 	server := useVerificationRedis(t)
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousType := common.MainDatabaseType()
+	previousRegister := common.RegisterEnabled
+	previousPasswordRegister := common.PasswordRegisterEnabled
+	previousEmailVerification := common.EmailVerificationEnabled
+	previousPasswordLogin := common.PasswordLoginEnabled
+	common.RegisterEnabled = true
+	common.PasswordRegisterEnabled = true
+	common.EmailVerificationEnabled = true
+	common.PasswordLoginEnabled = true
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
@@ -208,7 +216,14 @@ func setupPasswordResetFixture(t *testing.T) (*miniredis.Miniredis, *model.User,
 		gin.SetMode(previousMode)
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetMainDatabaseType(previousType)
+		common.RegisterEnabled = previousRegister
+		common.PasswordRegisterEnabled = previousPasswordRegister
+		common.EmailVerificationEnabled = previousEmailVerification
+		common.PasswordLoginEnabled = previousPasswordLogin
 		_ = sqlDB.Close()
+	})
+	t.Cleanup(func() {
+		_ = WaitForAccountEmails(t.Context())
 	})
 	return server, user, hash
 }
@@ -410,6 +425,7 @@ func TestSendEmailVerificationDoesNotRevealTakenAddress(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	_, user, _ := setupPasswordResetFixture(t)
 	taken := readPasswordReset(t, sendEmailVerification(user.Email))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	assert.True(t, taken.Success)
 	assert.Empty(t, taken.Message)
 	assert.NotContains(t, taken.Message, "already in use")
@@ -438,6 +454,7 @@ func TestSendEmailVerificationStoreWriteFailureDoesNotRevealAddress(t *testing.T
 
 	unknown := readPasswordReset(t, sendEmailVerification("new-user@example.com"))
 	known := readPasswordReset(t, sendEmailVerification(user.Email))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	assert.True(t, unknown.Success)
 	assert.True(t, known.Success)
 	assert.Empty(t, unknown.Message)
@@ -454,6 +471,7 @@ func TestSendEmailVerificationHidesSMTPError(t *testing.T) {
 	logs := captureServerLogs(t)
 	fresh := readPasswordReset(t, sendEmailVerification("fresh@example.com"))
 	taken := readPasswordReset(t, sendEmailVerification(user.Email))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	assert.True(t, fresh.Success)
 	assert.True(t, taken.Success)
 	assert.Equal(t, fresh.Message, taken.Message)
@@ -461,7 +479,7 @@ func TestSendEmailVerificationHidesSMTPError(t *testing.T) {
 	assert.NotContains(t, fresh.Message, "SMTP")
 	assert.NotContains(t, fresh.Message, "fresh@example.com")
 	assert.NotContains(t, taken.Message, "already in use")
-	assert.Contains(t, logs.String(), "failed to send verification email")
+	assert.Contains(t, logs.String(), "Registration email delivery failed")
 	assert.NotContains(t, logs.String(), "fresh@example.com")
 	assert.NotContains(t, logs.String(), user.Email)
 }
@@ -541,6 +559,7 @@ func TestSendPasswordResetEmailEscapesPlusInResetLink(t *testing.T) {
 	require.NoError(t, model.DB.Model(user).Update("email", plusEmail).Error)
 
 	response := sendPasswordResetEmail(plusEmail)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	body := readPasswordReset(t, response)
 	assert.True(t, body.Success)
 

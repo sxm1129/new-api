@@ -100,6 +100,30 @@ func stopReasonCohere2OpenAI(reason string) string {
 	}
 }
 
+// Cohere reports the stop reason on the final stream frame or in its
+// nested response. An empty COMPLETE is a valid answer.
+func observeCohereOutcome(info *relaycommon.RelayInfo, reason string, hasOutput bool) {
+	if info == nil {
+		return
+	}
+	info.Generation.HasOutput = info.Generation.HasOutput || hasOutput
+	switch {
+	case reason == "ERROR_TOXIC":
+		info.PerformanceBusinessRejection = true
+		info.StreamStatus.MarkCompleted()
+	case strings.HasPrefix(reason, "ERROR") || reason == "TIMEOUT":
+		if info.StreamStatus == nil {
+			info.Generation.JSONUnfinished = true
+		} else {
+			info.StreamStatus.MarkFailed(reason, "", 0)
+		}
+	case reason == "USER_CANCEL":
+		info.StreamStatus.MarkCancelled()
+	default:
+		info.StreamStatus.MarkCompleted()
+	}
+}
+
 func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(errors.New("invalid response"), types.ErrorCodeBadResponse, http.StatusBadGateway)
@@ -142,6 +166,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	}
 	scanner := helper.NewStreamScanner(resp.Body)
+	defer helper.TrackGenerationStream(c, info, scanner)()
 	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		if atEOF && len(data) == 0 {
 			return 0, nil, nil
@@ -226,6 +251,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				}
 				return false
 			}
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
 			return false
 		}
@@ -235,7 +261,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return true
 		}
 		var cohereResp CohereStreamEvent
-		err := common.Unmarshal([]byte(payload), &cohereResp)
+		err := common.UnmarshalJsonStr(payload, &cohereResp)
 		if err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			return true
@@ -258,7 +284,11 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 		}
 		isFinished := cohereResp.Type == "message-end"
+		info.Generation.HasOutput = info.Generation.HasOutput || deltaText != ""
 		if strings.HasPrefix(finishReason, "ERROR") || deltaError != "" || (cohereResp.Message != "" && deltaText == "" && !isFinished && cohereResp.Type == "") {
+			if finishReason == "ERROR_TOXIC" || deltaError == "ERROR_TOXIC" {
+				info.PerformanceBusinessRejection = true
+			}
 			errMsg := deltaError
 			if errMsg == "" {
 				errMsg = cohereResp.Message
@@ -273,6 +303,9 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
 			}
 			return false
+		}
+		if isFinished {
+			observeCohereOutcome(info, finishReason, finishedUnits != nil && finishedUnits.OutputTokens > 0)
 		}
 		if !isFinished && deltaText == "" {
 			return true
@@ -311,6 +344,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		event := common.CustomEvent{Data: "data: " + string(jsonStr)}
 		if err := event.Render(c.Writer); err != nil {
 			streamErr = err
+			info.Generation.DownstreamStopped = true
 			if readCtx.Err() == nil {
 				markFailed(types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
 			}
@@ -318,6 +352,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		if err := helper.FlushWriter(c); err != nil {
 			streamErr = err
+			info.Generation.DownstreamStopped = true
 			if readCtx.Err() == nil {
 				markFailed(types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
 			}
@@ -343,6 +378,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		wroteChunk = true
 		return true
 	})
+	info.Generation.DownstreamStopped = info.Generation.DownstreamStopped || clientGone
 	if streamErr == nil {
 		if err := readCtx.Err(); err != nil {
 			streamErr = err
@@ -388,6 +424,7 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	observeCohereOutcome(info, cohereResp.FinishReason, cohereResponseText(cohereResp.Message.Content) != "" || cohereResp.Usage.BilledUnits.OutputTokens > 0)
 	usage := dto.Usage{}
 	usage.PromptTokens = cohereResp.Usage.BilledUnits.InputTokens
 	usage.CompletionTokens = cohereResp.Usage.BilledUnits.OutputTokens

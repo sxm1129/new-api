@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
-	"gorm.io/gorm"
 )
 
 // ErrWaffoPancakeOrderLookupFailed means the local order row could not be read.
@@ -206,6 +205,9 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 	}, nil
 }
 
+// ErrWaffoPancakeOrderLookup aliases ErrWaffoPancakeOrderLookupFailed for callers using the upstream name.
+var ErrWaffoPancakeOrderLookup = ErrWaffoPancakeOrderLookupFailed
+
 // ResolveWaffoPancakeTradeNo maps a verified webhook event to a local TopUp
 // trade_no via OrderMerchantExternalID, and rejects buyer-identity mismatches.
 func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error) {
@@ -216,11 +218,8 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	if tradeNo == "" {
 		return "", fmt.Errorf("missing webhook orderMerchantExternalId")
 	}
-	topUp, err := model.GetTopUpByTradeNo(tradeNo)
+	topUp, err := model.FindTopUpByTradeNo(tradeNo)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
-		}
 		return "", fmt.Errorf("%w: waffo pancake order lookup failed for tradeNo=%s: %w", ErrWaffoPancakeOrderLookupFailed, tradeNo, err)
 	}
 	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
@@ -249,11 +248,8 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	if tradeNo == "" {
 		return "", fmt.Errorf("missing webhook orderMerchantExternalId")
 	}
-	order, err := model.GetSubscriptionOrderByTradeNo(tradeNo)
+	order, err := model.FindSubscriptionOrderByTradeNo(tradeNo)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
-		}
 		return "", fmt.Errorf("%w: waffo pancake subscription order lookup failed for tradeNo=%s: %w", ErrWaffoPancakeOrderLookupFailed, tradeNo, err)
 	}
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {

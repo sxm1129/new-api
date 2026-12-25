@@ -20,6 +20,7 @@ import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 
 declare global {
   interface Window {
@@ -49,7 +50,7 @@ export function Turnstile(props: TurnstileProps) {
 
   useEffect(() => {
     const element = ref.current
-    if (failed || !element) return
+    if (!props.siteKey || failed || !element) return
 
     let active = true
     let widgetId: string | undefined
@@ -105,6 +106,16 @@ export function Turnstile(props: TurnstileProps) {
       if (widgetId !== undefined) window.turnstile?.remove(widgetId)
     }
   }, [props.siteKey, failed])
+
+  if (!props.siteKey) {
+    return (
+      <Alert variant='destructive'>
+        <AlertDescription>
+          {t('Turnstile is enabled but site key is empty.')}
+        </AlertDescription>
+      </Alert>
+    )
+  }
 
   if (failed) {
     return (

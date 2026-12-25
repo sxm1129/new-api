@@ -17,8 +17,8 @@ type FundingSource interface {
 	Source() string
 	// PreConsume 从该资金来源预扣 amount 额度
 	PreConsume(amount int) error
-	// Settle 根据差额调整资金来源（正数补扣，负数退还）
-	Settle(delta int) error
+	// Settle 在同一事务内调整资金来源和令牌（正数补扣，负数退还）
+	Settle(delta int, token *model.SettlementToken) error
 	// Refund 退还所有预扣费
 	Refund() error
 }
@@ -56,8 +56,8 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	return nil
 }
 
-func (w *WalletFunding) Settle(delta int) error {
-	return w.writes.ApplyUserQuotaDelta(w.userId, -delta)
+func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
+	return w.writes.SettleWalletQuota(w.userId, delta, token)
 }
 
 func (w *WalletFunding) Refund() error {
@@ -74,12 +74,14 @@ func (w *WalletFunding) Refund() error {
 // ---------------------------------------------------------------------------
 
 type SubscriptionFunding struct {
+	writes         model.QuotaWriteMode
 	requestId      string
 	userId         int
 	modelName      string
 	amount         int64 // 预扣的订阅额度（subConsume）
 	subscriptionId int
 	preConsumed    int64
+	settledDelta   int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal     int64
 	AmountUsedAfter int64
@@ -107,11 +109,13 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	return nil
 }
 
-func (s *SubscriptionFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
+func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
+	applied, err := s.writes.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	if err != nil {
+		return err
 	}
-	return model.PostConsumeUserSubscriptionDelta(s.subscriptionId, int64(delta))
+	s.settledDelta = applied
+	return nil
 }
 
 func (s *SubscriptionFunding) Refund() error {

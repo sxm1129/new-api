@@ -189,7 +189,10 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				pendingOutputText := 0
 				pendingOutputAudio := 0
 				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
-					realtimeUsage := realtimeEvent.Response.Usage
+					var realtimeUsage *dto.RealtimeUsage
+					if realtimeEvent.Response != nil {
+						realtimeUsage = realtimeEvent.Response.Usage
+					}
 					upstreamUsage := false
 					if realtimeUsage != nil {
 						if realtimeUsage.TotalTokens == 0 {
@@ -376,8 +379,8 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 
 	// Client input can be counted after it reaches upstream. That usage is
 	// settled only once a server frame has been written back. Otherwise an
-	// error return refunds the pre-consume.
-	if !clientGotFrame.Load() {
+	// error return refunds the pre-consume (unless commit state is unknown).
+	if !clientGotFrame.Load() && !info.RealtimeCommitUnknown {
 		if sessionErr == nil {
 			sessionErr = fmt.Errorf("realtime response was not delivered")
 			if c.Request != nil {
@@ -404,7 +407,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	// Events already forwarded to the client are settled once. An error return
 	// would skip settlement and refund the pre-consume. Return a copy so a
 	// reader that is still exiting cannot change the settled totals.
-	if settledUsage.TotalTokens > 0 {
+	if settledUsage.TotalTokens > 0 || info.RealtimeCommitUnknown {
 		return nil, &settledUsage
 	}
 	if sessionErr != nil || !socketClosed {

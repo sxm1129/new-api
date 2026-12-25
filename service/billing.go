@@ -9,6 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
@@ -61,42 +63,87 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // SettleBilling — 后结算辅助函数
 // ---------------------------------------------------------------------------
 
-// SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
+func settlementToken(info *relaycommon.RelayInfo) *model.SettlementToken {
+	// Legacy wallet-only calls can have neither a session nor a token.
+	if info.IsPlayground || (info.Billing == nil && info.TokenId == 0 && info.TokenKey == "") {
+		return nil
+	}
+	return &model.SettlementToken{ID: info.TokenId, Key: info.TokenKey}
+}
+
+// isEmptyGenerationFailure 只识别生成失败且没有实际产出的请求。
+// 禁止仅凭输出 Token 为 0 免扣费。Embedding、重排、审核等接口本来就可能只计输入，
+// Gemini 的生成和向量接口还共用同一个 RelayMode，必须按原始请求类型区分。
+func isEmptyGenerationFailure(info *relaycommon.RelayInfo, usage *dto.Usage) bool {
+	if info.Generation.HasOutput || info.Generation.DownstreamStopped || info.PerformanceBusinessRejection {
+		return false
+	}
+	switch info.RelayFormat {
+	case types.RelayFormatOpenAI:
+		if info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayMode != relayconstant.RelayModeCompletions {
+			return false
+		}
+	case types.RelayFormatClaude, types.RelayFormatOpenAIResponses:
+		// Messages and Responses are generation protocols.
+	case types.RelayFormatGemini:
+		if _, ok := info.Request.(*dto.GeminiChatRequest); !ok || info.RelayMode != relayconstant.RelayModeGemini {
+			return false
+		}
+	default:
+		return false
+	}
+	failed := info.Generation.JSONUnfinished
+	if info.StreamStatus != nil {
+		failed = info.StreamStatus.FailedOrInterrupted()
+	}
+	return failed && !hasBillableOutput(info, usage)
+}
+
+// settleUsageQuota 在定价后、扣款和更新用量前统一判断「无输出失败不扣费」。
+// 协议层只记录响应事实，不能为免扣费改写响应或触发重试。命中后仍须以 0 结算，
+// 提前返回会留下预扣额度。消费日志必须使用本函数返回的实际扣费金额。
+//
+// 结算回滚时只扣了预扣额。提交结果未知时保留预扣额和预期扣费金额，供管理员核对。
+func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, quota int, billable bool) (int, map[string]any) {
+	info.EmptyFailure = isEmptyGenerationFailure(info, usage)
+	if info.EmptyFailure && info.HasChannelMeta() && info.ChannelSetting.NoChargeEmptyFailure {
+		quota, billable = 0, false
+	}
+	var admin map[string]any
+	if err := SettleBilling(ctx, info, quota); err != nil {
+		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+		reserved := info.FinalPreConsumedQuota
+		if info.Billing != nil {
+			reserved = info.Billing.GetPreConsumedQuota()
+		}
+		unknown := errors.Is(err, model.ErrSettlementCommitUnknown)
+		admin = map[string]any{
+			"settlement_failure": map[string]any{
+				"expected_quota": quota, "pre_consumed_quota": reserved, "commit_unknown": unknown,
+			},
+		}
+		if !unknown {
+			quota = reserved
+		}
+	}
+	if quota < 0 {
+		quota = 0
+	}
+	if billable || quota > 0 {
+		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, quota)
+		model.UpdateChannelUsedQuota(info.ChannelId, quota)
+	}
+	rememberPostedUsage(info, ctx, quota, billable || quota > 0)
+	return quota, admin
+}
+
+// SettleBilling 执行调用方确定的最终扣款。不要在这里重新判断免扣费，
+// 否则扣款会和 settleUsageQuota 记录的用量、消费日志不一致。
+// 如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
 	_, err := settleBilling(ctx, relayInfo, actualQuota)
 	return err
-}
-
-// postedSettleQuota settles actualQuota and returns the amount funding
-// actually holds. A failure before fundingSettled leaves only the pre-consumed
-// amount posted, and callers must record that amount rather than actualQuota.
-func postedSettleQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) int {
-	if actualQuota < 0 {
-		actualQuota = 0
-	}
-	funded, err := settleBilling(ctx, relayInfo, actualQuota)
-	posted := actualQuota
-	if err != nil && !funded {
-		posted = preConsumedBillingQuota(relayInfo)
-	}
-	if posted < 0 {
-		posted = 0
-	}
-	if err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
-	}
-	return posted
-}
-
-func preConsumedBillingQuota(relayInfo *relaycommon.RelayInfo) int {
-	if relayInfo == nil {
-		return 0
-	}
-	if relayInfo.Billing != nil {
-		return relayInfo.Billing.GetPreConsumedQuota()
-	}
-	return relayInfo.FinalPreConsumedQuota
 }
 
 // PanicSettlementQuota is the amount to keep when a handler panics after the
@@ -131,9 +178,17 @@ func textCompletionFormat(format types.RelayFormat) bool {
 	}
 }
 
-// Funding can succeed even when the token adjustment fails. A caller must
-// never refund a second time to compensate for a token error.
+// Funding and token updates commit together via SettleWalletQuota /
+// SettleSubscriptionQuota / PostConsumeSubscriptionQuota. A failure before
+// COMMIT leaves both unchanged; ErrSettlementCommitUnknown leaves the outcome
+// unknown so callers must not claim confirmation or retry the money move.
 func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) (fundingApplied bool, err error) {
+	if relayInfo.RealtimeCommitUnknown {
+		return false, model.ErrSettlementCommitUnknown
+	}
+	if actualQuota < 0 {
+		return false, errors.New("actual quota cannot be negative")
+	}
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := actualQuota - preConsumed
@@ -157,12 +212,7 @@ func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		}
 
 		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
-			if session, ok := relayInfo.Billing.(*BillingSession); ok {
-				session.mu.Lock()
-				fundingApplied = session.fundingSettled
-				session.mu.Unlock()
-			}
-			return fundingApplied, err
+			return false, err
 		}
 
 		// 发送额度通知（订阅计费使用订阅剩余额度）
@@ -170,7 +220,7 @@ func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			if relayInfo.BillingSource == BillingSourceSubscription {
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
 			} else {
-				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)
+				checkAndSendQuotaNotify(relayInfo)
 			}
 		}
 		return true, nil
@@ -179,8 +229,9 @@ func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 	// 回退：无 BillingSession 时使用旧路径
 	quotaDelta := actualQuota - relayInfo.FinalPreConsumedQuota
 	if quotaDelta != 0 {
-		result, err := postConsumeQuotaWithResult(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
-		return result.FundingApplied, err
+		if err := PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

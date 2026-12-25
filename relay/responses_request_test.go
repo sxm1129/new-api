@@ -256,7 +256,7 @@ func TestResponsesHelperHandlesNilUsageWithoutPanic(t *testing.T) {
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 	common.SetContextKey(c, constant.ContextKeyChannelKey, "secret")
 	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
-		AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil),
+		AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil),
 	})
 	common.SetContextKey(c, constant.ContextKeyProviderPlugin, jsplugin.PinnedPlugin{
 		Generation: jsplugin.DefaultRegistry.Generation(),

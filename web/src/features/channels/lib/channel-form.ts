@@ -306,6 +306,7 @@ const channelFormBase = z
       .number({ message: COST_MULTIPLIER_RANGE_ERROR })
       .refine(isValidCostMultiplier, COST_MULTIPLIER_RANGE_ERROR)
       .optional(),
+    no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -335,6 +336,9 @@ const channelFormBase = z
     upstream_model_update_ignored_models: z.string().optional(),
     // The bound plugin's channel settings (type 61, stored in settings JSON)
     plugin_config: z.record(z.string(), z.unknown()).optional(),
+    // Switches of the bound plugin's relay routes that differ from their
+    // defaults (type 61, stored in settings JSON)
+    plugin_routes: z.record(z.string(), z.boolean()).optional(),
     // Their values as typed, null until edited (not sent to backend)
     plugin_config_draft: z
       .record(z.string(), z.unknown())
@@ -475,8 +479,11 @@ const channelFormBase = z
 export type ChannelFormValues = z.infer<typeof channelFormBase>
 type RoutingDefaults = Pick<ChannelFormValues, 'weight' | 'priority'>
 
-export function channelFormForEdit(original?: RoutingDefaults) {
-  return channelFormBase.superRefine((data, ctx) => {
+function withRoutingLimits<T extends z.ZodType<ChannelFormValues>>(
+  schema: T,
+  original?: RoutingDefaults
+) {
+  return schema.superRefine((data, ctx) => {
     for (const field of ['priority', 'weight'] as const) {
       const value = data[field]
       if (
@@ -490,7 +497,21 @@ export function channelFormForEdit(original?: RoutingDefaults) {
   })
 }
 
+export function channelFormForEdit(original?: RoutingDefaults) {
+  return withRoutingLimits(channelFormBase, original)
+}
+
 export const channelFormSchema = channelFormForEdit()
+
+// Routing-only edits omit provider configuration. Keep the individual field
+// constraints without validating a set of routes the operator cannot read.
+const routingFormBase = z.object(channelFormBase.shape)
+
+export function routingFormForEdit(original?: RoutingDefaults) {
+  return withRoutingLimits(routingFormBase, original)
+}
+
+export const routingFormSchema = routingFormForEdit()
 
 // ============================================================================
 // Default Form Values
@@ -533,6 +554,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   http2_connection_shards: 1,
   tls_insecure_skip_verify: false,
   cost_multiplier: undefined,
+  no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -561,6 +583,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
   plugin_config: {},
+  plugin_routes: {},
   plugin_config_draft: null,
 }
 
@@ -586,6 +609,7 @@ export function transformChannelToFormDefaults(
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
     cost_multiplier: undefined as number | undefined,
+    no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -621,6 +645,7 @@ export function transformChannelToFormDefaults(
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
         cost_multiplier: costMultiplier,
+        no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -656,6 +681,7 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
   let pluginConfig: Record<string, unknown> = {}
+  let pluginRoutes: Record<string, boolean> = {}
 
   if (channel.settings) {
     try {
@@ -692,6 +718,13 @@ export function transformChannelToFormDefaults(
       }
       if (isJsonObjectValue(parsed.plugin_config)) {
         pluginConfig = parsed.plugin_config
+      }
+      if (isJsonObjectValue(parsed.plugin_routes)) {
+        pluginRoutes = Object.fromEntries(
+          Object.entries(parsed.plugin_routes).filter(
+            (entry): entry is [string, boolean] => typeof entry[1] === 'boolean'
+          )
+        )
       }
     } catch (error) {
       // eslint-disable-next-line no-console
@@ -750,6 +783,7 @@ export function transformChannelToFormDefaults(
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
     plugin_config: pluginConfig,
+    plugin_routes: pluginRoutes,
     plugin_config_draft: null,
   }
 }
@@ -832,6 +866,11 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     settingObj.cost_multiplier = formData.cost_multiplier
   } else {
     delete settingObj.cost_multiplier
+  }
+  if (formData.no_charge_empty_failure === true) {
+    settingObj.no_charge_empty_failure = true
+  } else {
+    delete settingObj.no_charge_empty_failure
   }
 
   return JSON.stringify(settingObj)
@@ -1011,6 +1050,14 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   } else {
     delete settingsObj.plugin_config
   }
+  if (
+    formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
+    Object.keys(formData.plugin_routes ?? {}).length > 0
+  ) {
+    settingsObj.plugin_routes = formData.plugin_routes
+  } else {
+    delete settingsObj.plugin_routes
+  }
 
   return JSON.stringify(settingsObj)
 }
@@ -1152,7 +1199,10 @@ export const CHANNEL_SNAPSHOT_FIELDS = [
 
 export type ChannelSnapshotField = (typeof CHANNEL_SNAPSHOT_FIELDS)[number]
 
-export type ChannelFieldBaseline = Record<ChannelSnapshotField | 'other', string>
+export type ChannelFieldBaseline = Record<
+  ChannelSnapshotField | 'other',
+  string
+>
 
 function channelFieldText(
   payload: Partial<Channel>,

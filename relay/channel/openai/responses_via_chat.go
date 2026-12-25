@@ -30,14 +30,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	var chatResp dto.OpenAITextResponse
-	if err := common.Unmarshal(body, &chatResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if apiErr := decodeChatResponse(c, info, resp.StatusCode, body, &chatResp); apiErr != nil {
+		return nil, apiErr
 	}
-	if oaiError := chatResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-
-	info.ObserveResponseModel(chatResp.Model)
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -137,10 +132,11 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 	failResponsesStream := func(err error) bool {
-		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
+		failureResults, handled := service.FailResponsesStream(c, state, err)
 		if !handled {
 			return false
 		}
+		info.StreamStatus.MarkFailed("", "", 0)
 		for _, result := range failureResults {
 			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 			if !ok {
@@ -154,6 +150,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		responseFailedWritten = len(failureResults) > 0
 		return true
 	}
+
+	seenStreamToolCalls := make(map[string]struct{})
+	var streamFunctionCallNames []string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
@@ -216,20 +215,19 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 		}
-		// Usage is stored before the chunk's events are sent. Keep it only
-		// after every event in that chunk has flushed.
+		// Usage, tool calls, and completion are recorded only after every event
+		// in that chunk has flushed. An unsent chunk must not pollute settlement.
 		if chunkSent {
+			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			for _, name := range streamFunctionCallNames {
+				info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
+			}
+			streamFunctionCallNames = streamFunctionCallNames[:0]
 			if usage := state.Usage(); usage != nil && usage.TotalTokens > 0 {
 				committedUsage = usage
 			}
-			for _, choice := range chunk.Choices {
-				if choice.FinishReason != nil && *choice.FinishReason != "" {
-					info.StreamStatus.MarkCompleted()
-					break
-				}
-			}
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
 	info.StreamStatus.RequireTerminal()
 	if c != nil && info.StreamStatus != nil {
@@ -289,6 +287,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 		if committedUsage != nil && committedUsage.TotalTokens > 0 {
 			usage = committedUsage
+			service.EstimateForwardedOutput(info, info.Generation.Usage, deliveredText.String)
 		} else {
 			usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		}
@@ -301,6 +300,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return nil, types.NewOpenAIError(fmt.Errorf("request context done: %w", requestContextErr()), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
 		if committedUsage != nil && committedUsage.TotalTokens > 0 {
+			service.EstimateForwardedOutput(info, info.Generation.Usage, deliveredText.String)
 			return committedUsage, nil
 		}
 		return service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
@@ -310,6 +310,8 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		// write. Settlement uses only text whose flush succeeded.
 		usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else {
+		service.EstimateForwardedOutput(info, info.Generation.Usage, deliveredText.String)
 	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
@@ -395,6 +397,8 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if noUpstreamUsage {
 		usage = service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else {
+		service.EstimateForwardedOutput(info, info.Generation.Usage, deliveredText.String)
 	}
 
 	return usage, nil

@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,11 +17,13 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -585,7 +589,10 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
+	if dialect == common.DatabaseTypeSQLite {
+		// SQLite :memory: databases are private to each connection.
+		sqlDB.SetMaxOpenConns(1)
+	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(models...))
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(models...)) })
@@ -601,7 +608,18 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 
 func setupTaskSettlementDatabase(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, _ := openTaskDialectDatabase(t, &model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}, &model.VolcAssetCredential{}, &model.Token{})
+	db, _ := openTaskDialectDatabase(
+		t,
+		&model.User{},
+		&model.Channel{},
+		&model.Task{},
+		&model.Log{},
+		&model.VolcAssetCredential{},
+		&model.Token{},
+		&model.SubscriptionPlan{},
+		&model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{},
+	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
 	model.DB, model.LOG_DB = db, db
@@ -609,6 +627,7 @@ func setupTaskSettlementDatabase(t *testing.T) *gorm.DB {
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
+		_ = model.PurgeSubscriptionPlanCache()
 	})
 	return db
 }
@@ -762,11 +781,16 @@ func TestExecuteTaskSubmissionImmediateFailure(t *testing.T) {
 		balance   int
 		token     int
 		logs      int64
+		settled   bool
 	}{
-		{"User", model.TaskSubmitFundingError, 100, 900, 900, 0},
-		{"Token", model.TaskSubmitTokenError, 0, 1000, 900, 0},
-		{"deleted token", model.TaskSubmitTokenError, 0, 1000, 900, 0},
-		{"Task", model.TaskSubmitPending, 100, 1000, 1000, 1},
+		{"User", model.TaskSubmitFundingError, 100, 900, 900, 0, false},
+		// settleQuota updates funding and token in one SQL transaction, so a
+		// token update error rolls back the wallet refund as well.
+		{"Token", model.TaskSubmitFundingError, 100, 900, 900, 0, false},
+		// Soft-deleting a token during an in-flight task must not block its
+		// atomic settlement/refund via tx.Unscoped().
+		{"deleted token", model.TaskSubmitSettled, 0, 1000, 1000, 1, true},
+		{"Task", model.TaskSubmitPending, 100, 1000, 1000, 1, false},
 	} {
 		t.Run("failure at "+tc.failModel, func(t *testing.T) {
 			c, info := reservedTaskSubmission(t, db, fmt.Sprintf("fail_%d", index))
@@ -783,14 +807,19 @@ func TestExecuteTaskSubmissionImmediateFailure(t *testing.T) {
 			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
 				return &relay.TaskSubmitResult{Platform: "plugin", Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusFailure}}, nil
 			})
-			require.Nil(t, outcome)
-			require.NotNil(t, taskErr)
-			assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			if tc.settled {
+				require.NotNil(t, outcome)
+				require.Nil(t, taskErr)
+			} else {
+				require.Nil(t, outcome)
+				require.NotNil(t, taskErr)
+				assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			}
 			var stored model.Task
 			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
 			assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), stored.Status)
 			assert.Equal(t, tc.taskQuota, stored.Quota)
-			assert.True(t, stored.SubmitBillingPending())
+			assert.Equal(t, !tc.settled, stored.SubmitBillingPending())
 			submit := stored.PrivateData.SubmitBilling
 			require.NotNil(t, submit)
 			assert.Equal(t, tc.state, submit.State)
@@ -798,7 +827,7 @@ func TestExecuteTaskSubmissionImmediateFailure(t *testing.T) {
 			assert.Zero(t, submit.TargetQuota)
 			require.NotNil(t, submit.TokenConsumed)
 			assert.Equal(t, 100, *submit.TokenConsumed)
-			if tc.state == model.TaskSubmitTokenError {
+			if tc.settled {
 				require.NotNil(t, submit.ConfirmedQuota)
 				assert.Zero(t, *submit.ConfirmedQuota)
 			} else {
@@ -1051,6 +1080,34 @@ func TestExecuteTaskSubmissionRedisBatchSettlement(t *testing.T) {
 	}
 }
 
+type taskRefillConnPool struct {
+	*sql.DB
+	afterCommit func() error
+}
+
+func (p *taskRefillConnPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &taskRefillTx{Tx: tx, afterCommit: p.afterCommit}, nil
+}
+
+type taskRefillTx struct {
+	*sql.Tx
+	afterCommit func() error
+}
+
+func (tx *taskRefillTx) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	if tx.afterCommit != nil {
+		return tx.afterCommit()
+	}
+	return nil
+}
+
 func TestStaleTokenCannotGrantTrustAfterTaskReserve(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	db := setupTaskSettlementDatabase(t)
@@ -1106,24 +1163,24 @@ func TestTaskReserveAfterCacheLoss(t *testing.T) {
 			case "refund during refill":
 				model.FlushBatchUpdate()
 				require.NoError(t, common.RDB.Del(t.Context(), keys...).Err())
-				// A reader fills each cold hash between commit and cache publication.
-				require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:refill", func(tx *gorm.DB) {
-					if tx.Statement.Schema == nil {
-						return
-					}
-					switch tx.Statement.Schema.Name {
-					case "User":
-						amount, err := model.GetUserQuota(info.UserId, false)
-						require.NoError(t, err)
-						assert.Equal(t, 1000, amount)
-					case "Token":
-						token, err := model.GetTokenByKey(info.TokenKey, false)
-						require.NoError(t, err)
-						assert.Equal(t, 1000, token.RemainQuota)
-					}
-				}))
-				require.NoError(t, info.Billing.Settle(0))
-				require.NoError(t, db.Callback().Update().Remove("test:refill"))
+				// A reader fills each cold hash between transaction commit and cache publication.
+				// Hook Commit instead of gorm:commit_or_rollback_transaction so SQLite's single
+				// connection is released before the refill queries run.
+				sqlDB, err := db.DB()
+				require.NoError(t, err)
+				originalPool := db.Statement.ConnPool
+				db.Statement.ConnPool = &taskRefillConnPool{DB: sqlDB, afterCommit: func() error {
+					amount, err := model.GetUserQuota(info.UserId, false)
+					require.NoError(t, err)
+					assert.Equal(t, 1000, amount)
+					token, err := model.GetTokenByKey(info.TokenKey, false)
+					require.NoError(t, err)
+					assert.Equal(t, 1000, token.RemainQuota)
+					return nil
+				}}
+				err = info.Billing.Settle(0)
+				db.Statement.ConnPool = originalPool
+				require.NoError(t, err)
 				wallet, err := model.GetUserQuota(info.UserId, false)
 				require.NoError(t, err)
 				assert.Equal(t, 1000, wallet)
@@ -1215,7 +1272,7 @@ func TestExecuteTaskSubmissionInlineResultAfterWriteFailure(t *testing.T) {
 	}{
 		{"write only", "", 940},
 		{"funding failed", "User", 900},
-		{"token and receipt failed", "Token", 940},
+		{"token and receipt failed", "Token", 900},
 		{"deleted token", "deleted", 940},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1248,14 +1305,18 @@ func TestExecuteTaskSubmissionInlineResultAfterWriteFailure(t *testing.T) {
 			assert.True(t, stored.PrivateData.ResultDiscarded)
 			assert.Empty(t, stored.Data)
 			require.NotNil(t, stored.PrivateData.SubmitBilling)
-			if tc.alsoFail == "deleted" {
-				assert.Equal(t, model.TaskSubmitTokenError, stored.PrivateData.SubmitBilling.State)
+			switch tc.alsoFail {
+			case "deleted":
+				// tx.Unscoped() settles the soft-deleted token atomically with the wallet.
+				assert.Equal(t, model.TaskSubmitSettled, stored.PrivateData.SubmitBilling.State)
 				assert.Equal(t, new(60), stored.PrivateData.SubmitBilling.ConfirmedQuota)
-			} else {
+			default:
+				// When the Task receipt write also fails, the stored marker stays pending;
+				// for "Token", atomic settlement still rolls back the wallet refund (checked below).
 				assert.Equal(t, model.TaskSubmitPending, stored.PrivateData.SubmitBilling.State)
 			}
 			assert.Error(t, service.SettleTaskSubmission(c, info, &stored))
-			if tc.alsoFail != "User" {
+			if tc.alsoFail != "User" && tc.alsoFail != "Token" {
 				assert.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 				assert.Contains(t, recorder.Body.String(), "https://cdn.example/inline.png")
 				if tc.alsoFail == "" {
@@ -1278,6 +1339,211 @@ func TestExecuteTaskSubmissionInlineResultAfterWriteFailure(t *testing.T) {
 			wallet, err := model.GetUserQuota(info.UserId, true)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wallet, wallet)
+		})
+	}
+}
+
+// Exercise real route preparation, channel re-pinning and wallet/token/
+// subscription accounting. Only selection of the second channel is
+// deterministic here.
+func TestStructuredTaskRetryDatabase(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	previousRetries, previousDisable, previousLog := common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled
+	common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = 1, false, false
+	t.Cleanup(func() {
+		common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = previousRetries, previousDisable, previousLog
+	})
+	service.InitHttpClient()
+	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": `tier("fixed",0.01)`})
+	const source = `
+export const meta={apiVersion:1,key:"KEY",name:"Retry test",version:"1.0.0",author:{name:"Test"},models:["document-model"],fetchMode:"per_task",
+routes:[{method:"POST",path:"/plugin/submit",type:"submit",decode:"create",render:"show"OPT}]};
+export const native={
+  create(ctx){return {kind:"submit",model:ctx.body.value.model,requestBody:ctx.body.value};},
+  show(ctx,task){return {id:task.task_id};},
+  error(ctx,e){return {by:meta.key,upstream:e.upstream || null,message:e.message};}
+};
+export function buildSubmitRequest(ctx){return {url:ctx.baseUrl+"/"+meta.key,body:ctx.requestBody};}
+export function parseSubmitResponse(ctx,resp){return {taskId:resp.body.id,taskData:resp.body};}
+export function buildQueryRequest(){return {};}
+export function parseTaskResult(){return {status:"SUCCESS"};}
+`
+	registry := pluginruntime.NewRegistry()
+	for _, spec := range []struct {
+		key string
+		opt string
+	}{
+		{"retry-alpha", `,upstreamError:"structured"`},
+		{"retry-beta", `,upstreamError:"structured"`},
+		{"retry-plain", ""},
+	} {
+		code := strings.Replace(strings.Replace(source, "KEY", spec.key, 1), "OPT", spec.opt, 1)
+		_, err := registry.Register(code, pluginruntime.Options{})
+		require.NoError(t, err)
+	}
+	gen := registry.Generation()
+	candidates := gen.LookupDeclaredRoutes("POST", "/plugin/submit")
+	require.Len(t, candidates, 3)
+	for i, tc := range []struct {
+		name        string
+		secondIdx   int
+		status      int
+		billingPref string
+		want        string
+	}{
+		{"final HTTP failure", 1, 400, "wallet_only", `{"by":"retry-beta","upstream":{"status":400,"code":2101,"retryAfter":"2"},"message":"Invalid request"}`},
+		{"retry switches to non-structured plugin", 2, 400, "wallet_only", `{"by":"retry-plain","upstream":null,"message":"{\"error\":{\"code\":2101,\"message\":\"last-private\"}}"}`},
+		{"local failure", 1, 0, "wallet_only", `{"by":"retry-beta","upstream":null,"message":"Task request failed"}`},
+		{"retry succeeds", 1, 200, "wallet_only", ""},
+		{"subscription final failure refunds", 1, 503, "subscription_only", `{"by":"retry-beta","upstream":{"status":503,"retryAfter":"2"},"message":"Task request failed"}`},
+		{"subscription retry succeeds and settles idempotently", 1, 200, "subscription_only", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.billingPref == "subscription_only" && tc.status != 200 && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+				// model.RefundSubscriptionPreConsume opens a nested DB.Transaction,
+				// which deadlocks on a single-connection SQLite :memory: pool.
+				t.Skip("subscription refund requires multi-connection DB (verified on MySQL and PostgreSQL)")
+			}
+			initial := int(20 * common.QuotaPerUnit)
+			charge := common.QuotaRound(0.01 * common.QuotaPerUnit)
+			user := model.User{Username: fmt.Sprintf("retry_user_%d", i), AffCode: fmt.Sprintf("retry_%d", i), Quota: initial}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("retry-token-%d", i), RemainQuota: initial}
+			require.NoError(t, db.Create(&token).Error)
+			var sub *model.UserSubscription
+			if tc.billingPref == "subscription_only" {
+				plan := model.SubscriptionPlan{
+					Title:               fmt.Sprintf("RetryPlan-%d", i),
+					DurationUnit:        model.SubscriptionDurationDay,
+					DurationValue:       1,
+					TotalAmount:         int64(initial),
+					QuotaResetPeriod:    model.SubscriptionResetNever,
+					AllowWalletOverflow: common.GetPointer(false),
+					Enabled:             true,
+				}
+				require.NoError(t, db.Create(&plan).Error)
+				now := model.GetDBTimestamp()
+				created := model.UserSubscription{
+					UserId:              user.Id,
+					PlanId:              plan.Id,
+					AmountTotal:         int64(initial),
+					AmountUsed:          0,
+					StartTime:           now,
+					EndTime:             now + 3600,
+					Status:              "active",
+					AllowWalletOverflow: false,
+				}
+				require.NoError(t, db.Create(&created).Error)
+				sub = &created
+			}
+			secondKey := candidates[tc.secondIdx].Plugin.Meta.Key
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if sub != nil {
+					var heldSub model.UserSubscription
+					assert.NoError(t, db.First(&heldSub, sub.Id).Error)
+					assert.Equal(t, int64(charge), heldSub.AmountUsed)
+				} else {
+					var held model.User
+					assert.NoError(t, db.First(&held, user.Id).Error)
+					assert.Equal(t, initial-charge, held.Quota)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) == 1 {
+					assert.Equal(t, "/retry-alpha", r.URL.Path)
+					w.Header().Set("Retry-After", "9")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"code":123,"message":"first-private"}`))
+					return
+				}
+				assert.Equal(t, "/"+secondKey, r.URL.Path)
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(tc.status)
+				if tc.status == 200 {
+					_, _ = w.Write([]byte(`{"id":"vendor-job"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"error":{"code":2101,"message":"last-private"}}`))
+			}))
+			defer server.Close()
+			channels := make([]model.Channel, len(candidates))
+			for j, candidate := range candidates {
+				channels[j] = model.Channel{Name: candidate.Plugin.Meta.Key, Type: constant.ChannelTypeTaskPlugin, Key: "test", BaseURL: &server.URL}
+				channels[j].SetSetting(kitdto.ChannelSettings{TaskPluginKey: candidate.Plugin.Meta.Key})
+				require.NoError(t, db.Create(&channels[j]).Error)
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/plugin/submit", strings.NewReader(`{"model":"document-model"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("group", "default")
+			c.Set("username", user.Username)
+			c.Set("id", user.Id)
+			c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{Generation: gen, Plugin: candidates[0].Plugin, Route: candidates[0].Route, Candidates: candidates})
+			middleware.PrepareTaskPluginRoute()(c)
+			require.False(t, c.IsAborted(), rec.Body.String())
+			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "document-model"))
+			info := taskSubmissionRelayInfo(nil)
+			info.RequestId = fmt.Sprintf("retry-req-%d", i)
+			info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+			info.UserGroup, info.OriginModelName = "default", "document-model"
+			info.UserSetting.BillingPreference = tc.billingPref
+			info.PublicTaskID, info.LockedChannel = model.GenerateTaskID(), &channels[0]
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(ctx *gin.Context, ri *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				if ri.RetryIndex == 1 && tc.status == 0 {
+					return nil, service.TaskErrorWrapperLocal(errors.New("local failure"), "local", 500)
+				}
+				result, err := relay.RelayTaskSubmit(ctx, ri)
+				if err != nil && tc.secondIdx != 2 {
+					assert.NotContains(t, fmt.Sprint(err.Error, err.Message), "private")
+				}
+				ri.LockedChannel = &channels[tc.secondIdx]
+				return result, err
+			})
+			require.False(t, c.Writer.Written())
+			expectedCalls := int32(2)
+			if tc.status == 0 {
+				expectedCalls = 1
+			}
+			require.Equal(t, expectedCalls, calls.Load(), "%+v", taskErr)
+			var tasks int64
+			require.NoError(t, db.Model(&model.Task{}).Where("user_id = ?", user.Id).Count(&tasks).Error)
+			if tc.status == 200 {
+				require.Nil(t, taskErr)
+				require.NotNil(t, outcome)
+				assert.Equal(t, int64(1), tasks)
+				require.NoError(t, info.Billing.Settle(charge))
+				info.Billing.Refund(c)
+			} else {
+				require.NotNil(t, taskErr)
+				assert.Nil(t, outcome)
+				assert.Zero(t, tasks)
+				respondTaskSubmissionError(c, taskErr)
+				assert.Equal(t, taskErr.StatusCode, rec.Code)
+				assert.JSONEq(t, tc.want, rec.Body.String())
+				charge = 0
+			}
+			require.Eventually(t, func() bool {
+				var u model.User
+				var tok model.Token
+				if db.First(&u, user.Id).Error != nil || db.First(&tok, token.Id).Error != nil {
+					return false
+				}
+				if sub != nil {
+					var s model.UserSubscription
+					if db.First(&s, sub.Id).Error != nil {
+						return false
+					}
+					if tc.status != 200 {
+						var recRow model.SubscriptionPreConsumeRecord
+						if db.Where("request_id = ?", info.RequestId).First(&recRow).Error != nil || recRow.Status != "refunded" {
+							return false
+						}
+					}
+					return s.AmountUsed == int64(charge) && u.Quota == initial && u.UsedQuota == charge && tok.RemainQuota == initial-charge && tok.UsedQuota == charge
+				}
+				return u.Quota == initial-charge && u.UsedQuota == charge && tok.RemainQuota == initial-charge && tok.UsedQuota == charge
+			}, 3*time.Second, 10*time.Millisecond)
 		})
 	}
 }
@@ -1345,6 +1611,24 @@ func TestExecuteTaskSubmissionPanicAfterWriteSettlesWithoutRefund(t *testing.T) 
 	require.NotNil(t, taskErr)
 	assert.Equal(t, "data: delivered\n\n", recorder.Body.String())
 	assert.NotContains(t, recorder.Body.String(), "task stream panic")
+}
+
+func TestStructuredSubmitPreservesRetryPolicy(t *testing.T) {
+	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
+		Route: pluginruntime.Route{Type: pluginruntime.RouteTypeSubmit, UpstreamError: pluginruntime.RouteUpstreamErrorStructured},
+	})
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{400, "stop"}, {408, "stop"}, {504, "stop"}, {524, "stop"},
+		{401, "retry"}, {403, "retry"}, {429, "retry"}, {503, "retry"},
+	} {
+		taskErr := &dto.TaskError{StatusCode: tc.status, Upstream: &dto.TaskUpstreamError{Status: tc.status}}
+		assert.Equal(t, tc.want, decideTaskRetry(c, taskErr, 1).Action, tc.status)
+		assert.Equal(t, "stop", decideTaskRetry(c, taskErr, 0).Action, tc.status)
+	}
 }
 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {

@@ -126,7 +126,11 @@ func taskAdjustFunding(task *model.Task, delta int) error {
 		if task.PrivateData.SubscriptionId <= 0 {
 			return fmt.Errorf("missing subscription for task %d", task.ID)
 		}
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		// Cap subscription overrun to AmountTotal and log the uncovered part,
+		// matching SubscriptionFunding.Settle so exhausted plans stop passing
+		// subsequent small pre-consumes while token/usage record the full cost.
+		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		return err
 	}
 	if task.PrivateData.BillingSource != "" && task.PrivateData.BillingSource != BillingSourceWallet {
 		return fmt.Errorf("unknown funding source for task %d", task.ID)

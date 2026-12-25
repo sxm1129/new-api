@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -21,6 +22,30 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// A handler that outlives the drain deadline can still submit a refund.
+// Each non-empty period has its own completion signal, so a late submission
+// can never race a WaitGroup being reused by a previous waiter.
+var billingRefunds struct {
+	mu     sync.Mutex
+	active int
+	idle   chan struct{}
+}
+
+// WaitBillingRefunds joins accepted refunds after their producers stop.
+func WaitBillingRefunds(ctx context.Context) error {
+	for {
+		billingRefunds.mu.Lock()
+		idle := billingRefunds.idle
+		billingRefunds.mu.Unlock()
+		if idle == nil {
+			return nil
+		}
+		if err := common.WaitForShutdown(ctx, idle); err != nil {
+			return err
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // BillingSession — 统一计费会话
 // ---------------------------------------------------------------------------
@@ -35,7 +60,8 @@ type BillingSession struct {
 	tokenConsumed    int    // 令牌额度实际扣减量
 	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool   // 是否命中信任额度旁路
-	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
+	settlementDelta  int    // 开始结算后固定差额，不能再追加预扣或退回预扣
+	commitErr        error  // 提交结果不明时禁止重放非幂等增量
 	settled          bool   // Settle 全部完成（资金 + 令牌）
 	refunded         bool   // Refund 已调用
 	reversed         bool   // 已结算后的终帧没有送达，额度已回滚
@@ -49,44 +75,46 @@ type BillingSession struct {
 }
 
 // Settle 根据实际消耗额度进行结算。
-// 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
-// 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
+// 事务回滚后可重试相同的差额。已交付的请求不能再按失败请求退款。
 func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.settled {
+	if s.settled || s.refunded {
 		return nil
 	}
-	delta := actualQuota - s.preConsumedQuota
-	s.settledActual = actualQuota
-	s.settledDelta = delta
+	if s.relayInfo.RealtimeCommitUnknown {
+		return model.ErrSettlementCommitUnknown
+	}
+	if s.commitErr != nil {
+		return s.commitErr
+	}
+	if actualQuota < 0 {
+		return errors.New("actual quota cannot be negative")
+	}
+	delta := actualQuota - s.GetPreConsumedQuota()
+	if s.settlementDelta != 0 && delta != s.settlementDelta {
+		return errors.New("cannot change quota during settlement retry")
+	}
 	if delta == 0 {
+		s.settledActual = actualQuota
+		s.settledDelta = 0
 		s.settled = true
 		return nil
 	}
-	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
-	if !s.fundingSettled {
-		if err := s.funding.Settle(delta); err != nil {
-			return err
+	s.settlementDelta = delta
+	if err := s.funding.Settle(delta, settlementToken(s.relayInfo)); err != nil {
+		if errors.Is(err, model.ErrSettlementCommitUnknown) {
+			s.commitErr = err
 		}
-		s.fundingSettled = true
+		return err
 	}
-	// 2) 调整令牌额度
-	var tokenErr error
-	if !s.relayInfo.IsPlayground {
-		tokenErr = s.writes.ApplyTokenQuotaDelta(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
-		}
-	}
-	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
-	if s.funding.Source() == BillingSourceSubscription {
-		s.relayInfo.SubscriptionPostDelta += int64(delta)
+	s.settledActual = actualQuota
+	s.settledDelta = delta
+	if sub, ok := s.funding.(*SubscriptionFunding); ok {
+		s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 	}
 	s.settled = true
-	return tokenErr
+	return nil
 }
 
 func rememberPostedUsage(info *relaycommon.RelayInfo, c *gin.Context, posted int, counted bool) {
@@ -230,7 +258,22 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
 
+	billingRefunds.mu.Lock()
+	if billingRefunds.active == 0 {
+		billingRefunds.idle = make(chan struct{})
+	}
+	billingRefunds.active++
+	billingRefunds.mu.Unlock()
 	gopool.Go(func() {
+		defer func() {
+			billingRefunds.mu.Lock()
+			billingRefunds.active--
+			if billingRefunds.active == 0 {
+				close(billingRefunds.idle)
+				billingRefunds.idle = nil
+			}
+			billingRefunds.mu.Unlock()
+		}()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
@@ -257,8 +300,7 @@ func (s *BillingSession) NeedsRefund() bool {
 }
 
 func (s *BillingSession) needsRefundLocked() bool {
-	if s.settled || s.refunded || s.fundingSettled {
-		// fundingSettled 时资金来源已提交结算，不能再退预扣费
+	if s.settled || s.refunded || s.settlementDelta != 0 || s.relayInfo.RealtimeCommitUnknown {
 		return false
 	}
 	if s.tokenConsumed > 0 {
@@ -273,7 +315,7 @@ func (s *BillingSession) needsRefundLocked() bool {
 
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
-	return s.preConsumedQuota
+	return s.preConsumedQuota + s.relayInfo.RealtimeChargedQuota
 }
 
 func (s *BillingSession) Reserve(targetQuota int) error {
@@ -293,7 +335,7 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
 	}
-	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+	if s.settled || s.refunded || s.settlementDelta != 0 || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
 		return nil
 	}
 
@@ -400,7 +442,8 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 		// 全额无条件扣减，余额不足的部分记为欠费（余额可为负），不中断请求，
 		// 保证日志记录的预扣额度与用户余额的实际变动始终对账一致。
 		// DecreaseUserQuota 仅在数据库错误时失败。
-		if err := funding.Settle(delta); err != nil {
+		// Token quota is reserved separately by reserveToken right after this call.
+		if err := funding.Settle(delta, nil); err != nil {
 			return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 		}
 		funding.consumed += delta
@@ -424,7 +467,7 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
-		if err := funding.Settle(-delta); err != nil {
+		if err := funding.Settle(-delta, nil); err != nil {
 			common.SysLog(common.LogText("error rolling back wallet funding reserve: %s", err.Error()))
 		} else {
 			funding.consumed -= delta
@@ -562,6 +605,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			relayInfo: relayInfo,
 			lang:      i18n.StatedLang(c),
 			funding: &SubscriptionFunding{
+				writes:    writes,
 				requestId: relayInfo.RequestId,
 				userId:    relayInfo.UserId,
 				modelName: relayInfo.GetBillingModelName(),

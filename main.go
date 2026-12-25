@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -205,10 +207,14 @@ func main() {
 		common.SysLog(common.LogText("MaaS background workers started"))
 	}
 
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		common.BatchUpdateEnabled = true
+	shutdown := accountingShutdown{
+		stopTasks:   service.StopSystemTaskRunner,
+		waitEmails:  controller.WaitForAccountEmails,
+		waitRefunds: service.WaitBillingRefunds,
+	}
+	if common.BatchUpdateEnabled {
 		common.SysLog(common.LogText("batch update enabled with interval %ss", strconv.Itoa(common.BatchUpdateInterval)))
-		model.InitBatchUpdater()
+		shutdown.flush = model.InitBatchUpdater()
 	}
 
 	host := os.Getenv("HOST")
@@ -270,11 +276,16 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
+	handlers := &httpAccountingDrain{handler: middleware.ProtectChannelSearchURLs(server)}
+	shutdown.drainHandlers = handlers.Drain
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(host, port),
-		Handler:           middleware.ProtectChannelSearchURLs(server),
+		Handler:           handlers,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, httpConnectionContextKey{}, conn)
+		},
 	}
 
 	go func() {
@@ -299,10 +310,14 @@ func main() {
 	defer httpCancel()
 	if err := srv.Shutdown(httpCtx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+		_ = srv.Close()
 	}
 	if maasWorkerCancel != nil {
 		maasWorkerCancel()
 	}
+	// Allow container stop grace for HTTP/SSE plus 15s for producers, 5s for
+	// submitted work and 30s for the periodic writer to finish and flush.
+	err = shutdownAccounting(shutdown, 15*time.Second, 5*time.Second, 30*time.Second)
 	if maasWorkerWait != nil {
 		workerDone := make(chan struct{})
 		go func() {
@@ -317,22 +332,118 @@ func main() {
 		}
 	}
 
-	// Use an independent timeout context for post-HTTP drain so an exhausted HTTP
-	// shutdown deadline does not starve batch/scale/buffer flushing.
-	drainTimeout := shutdownDuration("SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 30)
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
-	defer drainCancel()
-	if common.BatchUpdateEnabled {
-		model.FlushBatchUpdate()
-	}
-	if err := scalebootstrap.Shutdown(drainCtx); err != nil {
-		common.SysError(common.LogText("failed to shutdown scale extensions: %v", err))
-	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
 	}
-	common.SysLog(common.LogText("server exited"))
+	// Use an independent timeout context for post-HTTP drain so an exhausted HTTP
+	// shutdown deadline does not starve scale/buffer flushing.
+	drainTimeout := shutdownDuration("SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 30)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer drainCancel()
+	if scaleErr := scalebootstrap.Shutdown(drainCtx); scaleErr != nil {
+		common.SysError(common.LogText("failed to shutdown scale extensions: %v", scaleErr))
+	}
+	if err != nil {
+		common.SysError(common.LogText("server exited with incomplete accounting drain: %v", err))
+	} else {
+		common.SysLog(common.LogText("server exited"))
+	}
+}
+
+type httpConnectionContextKey struct{}
+
+// Server.Close can return before disconnected handlers finish settlement.
+// Only upgraded connections need to be closed here.
+type httpAccountingDrain struct {
+	handler  http.Handler
+	mu       sync.RWMutex
+	active   sync.WaitGroup
+	upgraded sync.Map
+	done     chan struct{}
+}
+
+func (d *httpAccountingDrain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Stop admission before Wait, even on the forced-close path.
+	d.mu.RLock()
+	if d.done != nil {
+		d.mu.RUnlock()
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	d.active.Add(1)
+	defer d.active.Done()
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if conn, ok := r.Context().Value(httpConnectionContextKey{}).(net.Conn); ok {
+			d.upgraded.Store(conn, struct{}{})
+			defer d.upgraded.Delete(conn)
+		}
+	}
+	d.mu.RUnlock()
+	d.handler.ServeHTTP(w, r)
+}
+
+func (d *httpAccountingDrain) Drain(ctx context.Context) error {
+	d.mu.Lock()
+	if d.done == nil {
+		d.done = make(chan struct{})
+		go func() {
+			d.upgraded.Range(func(key, _ any) bool {
+				_ = key.(net.Conn).Close()
+				return true
+			})
+			d.active.Wait()
+			close(d.done)
+		}()
+	}
+	done := d.done
+	d.mu.Unlock()
+	return common.WaitForShutdown(ctx, done)
+}
+
+type accountingShutdown struct {
+	drainHandlers, stopTasks func(context.Context) error
+	waitEmails, waitRefunds  func(context.Context) error
+	flush                    func(context.Context) error
+}
+
+// A stuck WebSocket must not delay cancellation of the task runner or consume
+// the deadline for already submitted work. Always reserve a fresh SQL window.
+func shutdownAccounting(s accountingShutdown, producerTimeout, workerTimeout, persistTimeout time.Duration) error {
+	producers, cancelProducers := context.WithTimeout(context.Background(), producerTimeout)
+	var wg sync.WaitGroup
+	var tasksErr, emailsErr, refundsErr, flushErr error
+	wg.Go(func() { tasksErr = s.stopTasks(producers) })
+	handlersErr := s.drainHandlers(producers)
+	wg.Wait()
+	cancelProducers()
+
+	workers, cancelWorkers := context.WithTimeout(context.Background(), workerTimeout)
+	wg.Go(func() { emailsErr = s.waitEmails(workers) })
+	wg.Go(func() { refundsErr = s.waitRefunds(workers) })
+	wg.Wait()
+	cancelWorkers()
+
+	if s.flush != nil {
+		persist, cancel := context.WithTimeout(context.Background(), persistTimeout)
+		flushErr = s.flush(persist)
+		cancel()
+	}
+
+	var errs []error
+	for _, stage := range []struct {
+		name string
+		err  error
+	}{
+		{"HTTP handlers", handlersErr}, {"system tasks", tasksErr},
+		{"account emails", emailsErr}, {"billing refunds", refundsErr},
+		{"batch flush", flushErr},
+	} {
+		if stage.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", stage.name, stage.err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func shutdownDuration(envKey string, defaultSeconds int) time.Duration {

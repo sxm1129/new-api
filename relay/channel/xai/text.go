@@ -60,6 +60,8 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			return
 		}
 
+		openai.ObserveChatStreamOutcome(info, data)
+		// 把 xAI 的usage转换为 OpenAI 的usage
 		frameUsage := *usage
 		if xAIResp.Usage != nil {
 			frameUsage.PromptTokens = xAIResp.Usage.PromptTokens
@@ -72,6 +74,7 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
 			writeErr = err
+			info.Generation.DownstreamStopped = true
 			sr.Stop(err)
 			return
 		}
@@ -95,6 +98,9 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	})
 
+	if info.StreamStatus != nil {
+		info.StreamStatus.RequireTerminal()
+	}
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
@@ -121,7 +127,6 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			return nil, helper.UpstreamStreamCutOffError()
 		}
 	}
-
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
@@ -147,6 +152,7 @@ func xAIHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	openai.ObserveChatOutcome(c, info, responseBody, xaiResponse.Choices, xaiResponse.Usage)
 	if xaiResponse.Usage != nil {
 		xaiResponse.Usage.CompletionTokens = max(xaiResponse.Usage.TotalTokens-xaiResponse.Usage.PromptTokens, 0)
 		xaiResponse.Usage.CompletionTokenDetails.TextTokens = max(xaiResponse.Usage.CompletionTokens-xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens, 0)
@@ -160,5 +166,21 @@ func xAIHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response
 
 	service.IOCopyBytesGracefully(c, resp, encodeJson)
 
-	return xaiResponse.Usage, nil
+	if xaiResponse.Usage != nil {
+		return xaiResponse.Usage, nil
+	}
+	// 缺少 usage 时，已交付的内容仍要计费。估算只用于结算，保留响应里的 null。
+	if !info.Generation.HasOutput && info.Generation.JSONUnfinished {
+		return &dto.Usage{}, nil
+	}
+	var output strings.Builder
+	for _, choice := range xaiResponse.Choices {
+		output.WriteString(choice.Message.StringContent())
+		output.WriteString(choice.Message.GetReasoningContent())
+		for _, tool := range choice.Message.ParseToolCalls() {
+			output.WriteString(tool.Function.Name)
+			output.WriteString(tool.Function.Arguments)
+		}
+	}
+	return service.ResponseText2Usage(c, output.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 }

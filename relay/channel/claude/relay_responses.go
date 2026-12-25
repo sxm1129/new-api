@@ -3,11 +3,9 @@ package claude
 import (
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -18,263 +16,171 @@ import (
 )
 
 func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
-	responseID := helper.GetResponseID(c)
-	created := common.GetTimestamp()
+	stream := NewStream(c, info)
 	state, err := relayconvert.NewResponseStreamState(types.RelayFormatClaude, types.RelayFormatOpenAIResponses, relayconvert.ResponseStreamOptions{
-		ID:                 responseID,
-		Model:              info.UpstreamModelName,
-		Created:            created,
+		ID:                 stream.ResponseId,
+		Model:              stream.Model,
+		Created:            stream.Created,
 		EmitSequenceNumber: true,
 	})
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	hostedBridge := relayconvert.NewClaudeHostedStreamBridge()
-
-	claudeInfo := &ClaudeResponseInfo{
-		ResponseId:   responseID,
-		Created:      created,
-		Model:        info.UpstreamModelName,
-		ResponseText: strings.Builder{},
-		Usage:        &dto.Usage{},
-	}
-	var streamErr *types.NewAPIError
-	// streamFailed means a Responses-native terminal error was sent successfully.
-	// In that case the scanner stops without a transport error and any genuinely
-	// delivered partial upstream output remains billable.
-	streamFailed := false
-	hasDeliveredOutput := false
-
-	stopResponsesStream := func(sr *helper.StreamResult, apiErr *types.NewAPIError) {
-		if apiErr == nil {
-			sr.Stop(nil)
-			return
-		}
-		sr.Stop(apiErr)
-	}
-	sendResponsesEvent := func(eventType string, payload dto.ResponsesStreamResponse) bool {
-		payload.Type = eventType
-		data, err := common.Marshal(payload)
-		if err != nil {
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
-			return false
-		}
-		if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, string(data)); err != nil {
-			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
-				if info.StreamStatus != nil {
-					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-				}
-				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
-			} else {
-				streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			}
-			return false
-		}
-		return true
-	}
-	sendResult := func(result relayconvert.ResponseResult) bool {
-		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
-		if !ok {
-			streamErr = types.NewOpenAIError(
-				fmt.Errorf("expected OpenAI Responses stream event, got %T", result.Value),
-				types.ErrorCodeBadResponse,
-				http.StatusInternalServerError,
-			)
-			return false
-		}
-		return sendResponsesEvent(event.Type, event.Payload)
-	}
-	failResponsesStream := func(err error, apiErr *types.NewAPIError) bool {
-		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
-		if !handled {
-			return false
-		}
-		for _, result := range failureResults {
-			if !sendResult(result) {
-				return true
-			}
-		}
-		streamFailed = true
-		markStreamFailed(c, info, apiErr)
-		return true
-	}
-
+	var upstreamErr, writeErr *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var claudeResponse dto.ClaudeResponse
-		if err := common.UnmarshalJsonStr(data, &claudeResponse); err != nil {
-			logger.LogError(c, common.LogText("failed to unmarshal Claude stream event: %s", err.Error()))
-			unmarshalErr := types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-			if failResponsesStream(err, unmarshalErr) {
-				// A nil streamErr here is intentional: the protocol-level failure
-				// event was delivered, so only the scanner needs to stop.
-				stopResponsesStream(sr, streamErr)
-				return
-			}
-			streamErr = unmarshalErr
-			stopResponsesStream(sr, streamErr)
+		_, upstreamErr = stream.decodeEvent(c, info, data, &claudeResponse)
+		if upstreamErr != nil {
+			sr.Stop(upstreamErr)
 			return
 		}
-		if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
-			claudeAPIErr := types.WithClaudeError(*claudeError, http.StatusInternalServerError)
-			if failResponsesStream(fmt.Errorf("%s", claudeError.Message), claudeAPIErr) {
-				stopResponsesStream(sr, streamErr)
-				return
-			}
-			streamErr = claudeAPIErr
-			stopResponsesStream(sr, streamErr)
-			return
-		}
-
-		if claudeResponse.StopReason != "" {
-			maybeMarkClaudeRefusal(c, info, claudeResponse.StopReason)
-		}
-		if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
-			maybeMarkClaudeRefusal(c, info, *claudeResponse.Delta.StopReason)
-		}
-		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
-			info.ObserveResponseModel(claudeResponse.Message.Model)
-			if claudeResponse.Message.Model != "" {
-				info.UpstreamModelName = claudeResponse.Message.Model
-			}
+		if info.HasChannelMeta() && claudeResponse.Type == "message_start" && claudeResponse.Message != nil && claudeResponse.Message.Model != "" {
+			info.UpstreamModelName = claudeResponse.Message.Model
 		}
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
 		if err != nil {
-			convertAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			if failResponsesStream(err, convertAPIErr) {
-				stopResponsesStream(sr, streamErr)
-				return
-			}
-			streamErr = convertAPIErr
-			stopResponsesStream(sr, streamErr)
+			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			sr.Stop(upstreamErr)
 			return
 		}
 		for _, event := range hostedEvents {
-			if !sendResponsesEvent(event.Type, event.Payload) {
-				stopResponsesStream(sr, streamErr)
+			if writeErr = stream.sendResponsesEvent(c, info, event); writeErr != nil {
+				sr.Stop(writeErr)
 				return
 			}
 		}
 		if consumed {
-			FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
-			chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
-			countClaudeStreamBillableTools(info, &claudeResponse)
-			if claudeResponse.Type == "message_stop" {
-				info.StreamStatus.MarkCompleted()
-			}
-			if chunkDeliversOutput && len(hostedEvents) > 0 {
-				hasDeliveredOutput = true
-			}
+			stream.acceptBlock(info, &claudeResponse)
 			return
 		}
 
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &claudeResponse)
 		if err != nil {
-			convertAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			if failResponsesStream(err, convertAPIErr) {
-				stopResponsesStream(sr, streamErr)
-				return
-			}
-			streamErr = convertAPIErr
-			stopResponsesStream(sr, streamErr)
+			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			sr.Stop(upstreamErr)
 			return
 		}
-		for _, result := range results {
-			if !sendResult(result) {
-				stopResponsesStream(sr, streamErr)
-				return
-			}
+		if writeErr = stream.sendResponsesResults(c, info, results); writeErr != nil {
+			sr.Stop(writeErr)
+			return
 		}
-		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
-		chunkDeliversOutput := observeClaudeDeliveredOutput(&claudeResponse, claudeInfo)
-		countClaudeStreamBillableTools(info, &claudeResponse)
-		if claudeResponse.Type == "message_stop" {
-			info.StreamStatus.MarkCompleted()
-		}
-		if chunkDeliversOutput && len(results) > 0 {
-			hasDeliveredOutput = true
-		}
+		stream.acceptBlock(info, &claudeResponse)
 	})
 	info.StreamStatus.RequireTerminal()
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
-	if streamErr != nil {
-		if hasDeliveredOutput && info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
-			FinalizeStreamUsage(c, info, claudeInfo)
-			return claudeInfo.Usage, nil
-		}
-		markStreamFailed(c, info, streamErr)
-		// Output already sent to the client must be settled. An error return
-		// skips settlement and refunds the whole pre-consume.
-		if hasDeliveredOutput {
-			FinalizeStreamUsage(c, info, claudeInfo)
-			return claudeInfo.Usage, nil
-		}
-		return nil, streamErr
-	}
-	if streamFailed {
-		if !hasDeliveredOutput {
-			// response.failed is already on the wire. A non-nil error makes
-			// Relay append another error and [DONE] and refunds the hold.
-			// Zero usage keeps that delivered failure on the settlement path.
-			return &dto.Usage{}, nil
-		}
-		FinalizeStreamUsage(c, info, claudeInfo)
-		return claudeInfo.Usage, nil
-	}
-	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
-		cutOffErr := helper.UpstreamStreamCutOffError()
-		if !hasDeliveredOutput {
-			markStreamFailed(c, info, cutOffErr)
-			return nil, cutOffErr
-		}
-		FinalizeStreamUsage(c, info, claudeInfo)
-		helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, cutOffErr)
-		return claudeInfo.Usage, nil
-	}
 	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
-		if !hasDeliveredOutput {
-			cancelErr := types.NewOpenAIError(fmt.Errorf("client disconnected before response output"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
-			markStreamFailed(c, info, cancelErr)
-			return nil, cancelErr
+		info.Generation.DownstreamStopped = true
+		if upstreamErr == nil && writeErr == nil {
+			if !stream.sentOutput {
+				cancelErr := types.NewOpenAIError(fmt.Errorf("client disconnected before response output"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+				markStreamFailed(c, info, cancelErr)
+				return nil, cancelErr
+			}
+			completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
+			info.StreamStatus.MarkResponseFailed()
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			return stream.Usage, nil
 		}
-		FinalizeStreamUsage(c, info, claudeInfo)
-		return claudeInfo.Usage, nil
+	}
+	if upstreamErr == nil && writeErr == nil && info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		upstreamErr = helper.UpstreamStreamCutOffError()
+		info.StreamStatus.RecordError(upstreamErr.Error())
+		markStreamFailed(c, info, upstreamErr)
+	}
+	if stream.sentOutput || upstreamErr == nil && writeErr == nil {
+		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
+	}
+	if upstreamErr == nil && writeErr == nil {
+		usage := buildOpenAIStyleUsageFromClaudeUsage(stream.Usage)
+		state.SetUsage(&usage)
+		results, err := service.FinalizeStreamResponse(c, info, state)
+		if err == nil {
+			writeErr = stream.sendResponsesResults(c, info, results)
+		} else {
+			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			markStreamFailed(c, info, upstreamErr)
+		}
 	}
 
-	HandleStreamFinalResponse(c, info, claudeInfo)
-	openAIUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage)
-	state.SetUsage(&openAIUsage)
-	finalResults, err := service.FinalizeStreamResponse(c, info, state)
+	if upstreamErr != nil {
+		markStreamFailed(c, info, upstreamErr)
+		if !stream.started || info.Generation.DownstreamStopped {
+			if info.Generation.DownstreamStopped {
+				types.ErrOptionWithSkipRetry()(upstreamErr)
+			}
+			if !stream.sentOutput {
+				return nil, upstreamErr
+			}
+			return stream.Usage, nil
+		}
+		types.ErrOptionWithSkipRetry()(upstreamErr)
+		results, handled := service.FailResponsesStream(c, state, upstreamErr)
+		if !handled {
+			return nil, upstreamErr
+		}
+		writeErr = stream.sendResponsesResults(c, info, results)
+		if writeErr == nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		// A zero usage object can still incur a fixed charge. Return the
+		// actual failure so the relay refunds the reservation.
+		if !stream.sentOutput {
+			return nil, upstreamErr
+		}
+	}
+	if writeErr != nil {
+		// A failed terminal write cannot undo output delivered earlier.
+		markStreamFailed(c, info, writeErr)
+		if !stream.sentOutput {
+			return nil, writeErr
+		}
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	return stream.Usage, nil
+}
+
+func (s *Stream) sendResponsesResults(c *gin.Context, info *relaycommon.RelayInfo, results []relayconvert.ResponseResult) *types.NewAPIError {
+	for _, result := range results {
+		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
+		if !ok {
+			return types.NewOpenAIError(fmt.Errorf("expected OpenAI Responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
+		}
+		if err := s.sendResponsesEvent(c, info, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Stream) sendResponsesEvent(c *gin.Context, info *relaycommon.RelayInfo, event relayconvert.ChatToResponsesStreamEvent) *types.NewAPIError {
+	event.Payload.Type = event.Type
+	data, err := common.Marshal(event.Payload)
 	if err != nil {
-		finalAPIErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-		if failResponsesStream(err, finalAPIErr) && streamFailed {
-			if !hasDeliveredOutput {
-				return &dto.Usage{}, nil
-			}
-			FinalizeStreamUsage(c, info, claudeInfo)
-			return claudeInfo.Usage, nil
-		}
-		if hasDeliveredOutput {
-			FinalizeStreamUsage(c, info, claudeInfo)
-			return claudeInfo.Usage, nil
-		}
-		return nil, finalAPIErr
+		return types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
-	for _, result := range finalResults {
-		if !sendResult(result) {
-			if hasDeliveredOutput {
-				FinalizeStreamUsage(c, info, claudeInfo)
-				return claudeInfo.Usage, nil
+	if err := helper.ResponseChunkData(c, event.Payload, string(data)); err != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			if info != nil && info.StreamStatus != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			}
-			// Nothing reached the client and response.failed was not fully
-			// written (streamFailed is still false). Surface the write error.
-			if streamErr == nil {
-				streamErr = types.NewOpenAIError(fmt.Errorf("failed to write the responses stream"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+			if info != nil {
+				info.Generation.DownstreamStopped = true
 			}
-			markStreamFailed(c, info, streamErr)
-			return nil, streamErr
+			return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
+		return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
-	return claudeInfo.Usage, nil
+	s.started = true
+	// Text and reasoning items start as empty placeholders. Tool calls
+	// carry their identity on the item itself, before the first argument.
+	if event.Payload.Delta != "" {
+		s.sentOutput = true
+	}
+	if item := event.Payload.Item; event.Type == dto.ResponsesOutputTypeItemAdded && item != nil && item.Type != "message" && item.Type != "reasoning" {
+		s.sentOutput = true
+	}
+	return nil
 }

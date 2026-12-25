@@ -146,6 +146,12 @@ func ConsumeVerificationCode(key string, code string, purpose string) error {
 	return nil
 }
 
+// ConsumeCodeWithKey atomically verifies and removes a single-use code so
+// concurrent requests cannot replay the same token.
+func ConsumeCodeWithKey(key string, code string, purpose string) bool {
+	return ConsumeVerificationCode(key, code, purpose) == nil
+}
+
 func DeleteKey(key string, purpose string) {
 	if key == "" || purpose == "" {
 		return

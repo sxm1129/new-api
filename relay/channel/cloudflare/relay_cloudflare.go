@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -38,6 +39,7 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	defer service.CloseResponseBodyGracefully(resp)
 
 	scanner := helper.NewStreamScanner(resp.Body)
+	defer helper.TrackGenerationStream(c, info, scanner)()
 	scanner.Split(bufio.ScanLines)
 
 	helper.SetEventStreamHeaders(c)
@@ -62,11 +64,13 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 
 		if data == "[DONE]" {
 			sawTerminal = true
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 			break
 		}
 
+		openai.ObserveChatStreamOutcome(info, data)
 		var response dto.ChatCompletionsStreamResponse
-		err := common.Unmarshal([]byte(data), &response)
+		err := common.UnmarshalJsonStr(data, &response)
 		if err != nil {
 			logger.LogError(c, common.LogText("error_unmarshalling_stream_response: %s", err.Error()))
 			continue
@@ -82,6 +86,7 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		if err != nil {
 			logger.LogError(c, common.LogText("error_rendering_stream_response: %s", err.Error()))
 			writeErr = err
+			info.Generation.DownstreamStopped = true
 			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 				clientCanceled = true
 			}
@@ -119,7 +124,9 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, writeErr)
 		info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "server_error", http.StatusBadGateway)
 	case sawTerminal:
-		info.StreamStatus.MarkCompleted()
+		if info.Generation.HasOutput || responseText != "" {
+			info.StreamStatus.MarkCompleted()
+		}
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	case scanErr != nil:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
@@ -187,6 +194,7 @@ func cfHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
 	}
+	openai.ObserveChatOutcome(c, info, responseBody, response.Choices, &response.Usage)
 	response.Model = info.UpstreamModelName
 	var responseText string
 	for _, choice := range response.Choices {

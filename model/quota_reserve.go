@@ -9,8 +9,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// QuotaWriteMode controls statistical updates. Balance updates always commit
-// synchronously, including when ordinary usage statistics are batched.
+// QuotaWriteMode controls balance and statistical updates. DirectQuotaWrites
+// always commits balance and usage updates synchronously to SQL; DefaultQuotaWrites
+// may queue settlement deltas via the batch updater when common.BatchUpdateEnabled
+// is true (while reservations always commit synchronously against SQL).
 type QuotaWriteMode uint8
 
 const (
@@ -30,27 +32,33 @@ const (
 	cacheQuotaMiss
 )
 
-// A freshly populated hash is only a SQL snapshot and may have survived a
-// Redis outage. Let SQL decide and evict it after the write. If the live counter
-// was lowered independently (or predates the marker), the legacy migration or
-// an older replica may hold a reservation. Preserve that additional guard.
-// Compare decimal strings exactly, including balances above Lua's 2^53 limit.
+// A single Redis can serve both direct and batch writers. Only the batch
+// writer knows when its queue has drained, so keep this marker for the
+// lifetime of the counter. Neither marker creates a missing user hash.
+const claimWalletCounter = `
+redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[4])
+if ARGV[5] == '1' then
+  redis.call('HSETNX', KEYS[1], 'BatchQuota', '1')
+end
+`
+
 const userQuotaReserveScript = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
-  return -1
+  return 'miss'
 end
 local value = redis.call('HGET', KEYS[1], 'Quota')
-if value == redis.call('HGET', KEYS[1], 'QuotaSnapshot') then
-  return -1
+if value == redis.call('HGET', KEYS[1], 'QuotaSnapshot') and redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  return 'miss'
 end
 local quota = tonumber(value)
 if quota == nil or quota < tonumber(ARGV[1]) then
-  return 0
+  return 'insufficient'
 end
 redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
-return 1`
+` + claimWalletCounter + `
+return redis.call('HGET', KEYS[1], 'QuotaGeneration')`
 
 const userQuotaDeltaScript = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
@@ -59,7 +67,16 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   return -1
 end
 redis.call('HINCRBY', KEYS[1], 'Quota', ARGV[1])
+` + claimWalletCounter + `
 return 1`
+
+// Reload a stale direct-only balance from SQL. If this counter also
+// includes queued changes, undo only the rejected reservation.
+const rejectedWalletReservationScript = matchQuotaGeneration + `
+if redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  return redis.call('DEL', KEYS[1])
+end
+` + userQuotaDeltaScript
 
 const tokenQuotaReserveScript = `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
@@ -80,6 +97,17 @@ redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 return 1`
 
+const tokenQuotaDeltaScript = `
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
+  return -1
+end
+redis.call('HINCRBY', KEYS[1], 'RemainQuota', tonumber(ARGV[1]))
+redis.call('HINCRBY', KEYS[1], 'UsedQuota', -tonumber(ARGV[1]))
+redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+return 1`
+
 func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 	if err != nil {
 		return cacheQuotaMiss, err
@@ -95,20 +123,29 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 }
 
 var (
-	userQuotaReserveLua  = redis.NewScript(userQuotaReserveScript)
-	userQuotaDeltaLua    = redis.NewScript(userQuotaDeltaScript)
-	tokenQuotaReserveLua = redis.NewScript(tokenQuotaReserveScript)
+	userQuotaReserveLua            = redis.NewScript(userQuotaReserveScript)
+	userQuotaDeltaLua              = redis.NewScript(userQuotaDeltaScript)
+	rejectedWalletReservationLua   = redis.NewScript(rejectedWalletReservationScript)
+	compensateWalletReservationLua = redis.NewScript(matchQuotaGeneration + userQuotaDeltaScript)
+	tokenQuotaReserveLua           = redis.NewScript(tokenQuotaReserveScript)
+	tokenQuotaDeltaLua             = redis.NewScript(tokenQuotaDeltaScript)
 )
 
-func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, error) {
+func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, string, error) {
 	result, err := userQuotaReserveLua.Run(context.Background(), common.RDB,
-		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion).Int()
-	return quotaResultFromLua(result, err)
+		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion, common.GetUUID(), common.BatchUpdateEnabled).Text()
+	if err != nil || result == "miss" {
+		return cacheQuotaMiss, "", err
+	}
+	if result == "insufficient" {
+		return cacheQuotaInsufficient, "", nil
+	}
+	return cacheQuotaOK, result, nil
 }
 
 func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error) {
 	result, err := userQuotaDeltaLua.Run(context.Background(), common.RDB,
-		[]string{getUserCacheKey(userID)}, delta, userID, userCacheSchemaVersion).Int()
+		[]string{getUserCacheKey(userID)}, delta, userID, userCacheSchemaVersion, common.GetUUID(), common.BatchUpdateEnabled).Int()
 	return quotaResultFromLua(result, err)
 }
 
@@ -118,9 +155,14 @@ func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResu
 	return quotaResultFromLua(result, err)
 }
 
-// Spendable balances are shared across gateway replicas. Only statistics can
-// wait in the process-local batch queue: after eviction or failover that queue
-// cannot be reconstructed from the primary. Never authorize spending in Redis.
+func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResult, error) {
+	result, err := tokenQuotaDeltaLua.Run(context.Background(), common.RDB,
+		[]string{getTokenCacheKey(key)}, delta, id, common.GetTimestamp()).Int()
+	return quotaResultFromLua(result, err)
+}
+
+// Spendable balances are shared across gateway replicas. Reservations commit
+// synchronously to SQL so stale Redis balances cannot approve spending.
 func invalidateQuotaSnapshot(key string) {
 	if !common.RedisEnabled {
 		return
@@ -158,6 +200,45 @@ func reservationResult(result *gorm.DB, account any, id int, key string, cached 
 	return false, nil
 }
 
+func applyUserQuotaDelta(tx *gorm.DB, id, delta int) error {
+	result := tx.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota + ?", delta))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+func applyTokenQuotaDelta(tx *gorm.DB, id, delta int) error {
+	result := tx.Model(&Token{}).Where("id = ?", id).Updates(
+		map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+			"used_quota":    gorm.Expr("used_quota - ?", delta),
+			"accessed_time": common.GetTimestamp(),
+		},
+	)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+func reserveUserQuotaDB(id int, quota int) (bool, error) {
+	result := DB.Model(&User{}).
+		Where("id = ? AND quota >= ?", id, quota).
+		Update("quota", gorm.Expr("quota - ?", quota))
+	return result.RowsAffected == 1, result.Error
+}
+
+// TryReserveUserQuota atomically checks and deducts a user's wallet quota.
+// Redis vetoes spend against live counters (including queued batch charges),
+// while SQL authoritatively verifies and commits every reservation so stale
+// Redis balances cannot authorize overspend and balances stay durable.
 func TryReserveUserQuota(id int, quota int) (bool, error) {
 	return DefaultQuotaWrites.TryReserveUserQuota(id, quota)
 }
@@ -169,22 +250,52 @@ func (QuotaWriteMode) TryReserveUserQuota(id int, quota int) (bool, error) {
 	if quota == 0 {
 		return true, nil
 	}
-	// A lower cached amount can reflect another in-flight debit (including
-	// legacy balance migration). It can veto a reservation, never approve one.
-	cached := cacheQuotaMiss
-	if common.RedisEnabled {
-		var err error
-		cached, err = cacheTryReserveUserQuota(id, int64(quota))
+	if !common.RedisEnabled {
+		dbRes := DB.Model(&User{}).Where("id = ? AND quota >= ?", id, quota).
+			Update("quota", gorm.Expr("quota - ?", quota))
+		return reservationResult(dbRes, &User{}, id, getUserCacheKey(id), cacheQuotaMiss)
+	}
+
+	result, generation, err := cacheTryReserveUserQuota(id, int64(quota))
+	if err == nil && result == cacheQuotaMiss {
+		if _, hydrateErr := GetUserCache(id); hydrateErr == nil {
+			result, generation, err = cacheTryReserveUserQuota(id, int64(quota))
+		}
+	}
+	if err != nil || result == cacheQuotaMiss {
 		if err != nil {
 			common.SysLog(common.LogText("user quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
-		if cached == cacheQuotaInsufficient {
-			return false, nil
-		}
+		dbRes := DB.Model(&User{}).Where("id = ? AND quota >= ?", id, quota).
+			Update("quota", gorm.Expr("quota - ?", quota))
+		return reservationResult(dbRes, &User{}, id, getUserCacheKey(id), cacheQuotaMiss)
 	}
-	result := DB.Model(&User{}).Where("id = ? AND quota >= ?", id, quota).
-		Update("quota", gorm.Expr("quota - ?", quota))
-	return reservationResult(result, &User{}, id, getUserCacheKey(id), cached)
+	if result == cacheQuotaInsufficient {
+		return false, nil
+	}
+
+	reserved, err := reserveUserQuotaDB(id, quota)
+	if reserved && err == nil {
+		return true, nil
+	}
+	if err == nil {
+		// Only a rejected UPDATE needs to distinguish a deleted user from
+		// insufficient funds. Never refund the reservation into a newer hash.
+		err = DB.Select("id").Take(&User{}, "id = ?", id).Error
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		invalidateQuotaSnapshot(getUserCacheKey(id))
+		return false, err
+	}
+	luaScript := compensateWalletReservationLua
+	if err == nil {
+		luaScript = rejectedWalletReservationLua
+	}
+	if cacheErr := luaScript.Run(context.Background(), common.RDB, []string{getUserCacheKey(id)},
+		quota, id, userCacheSchemaVersion, generation).Err(); cacheErr != nil {
+		common.SysError(common.LogText("failed to sync settlement for user %d: %s", id, cacheErr))
+	}
+	return false, err
 }
 
 func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, error) {

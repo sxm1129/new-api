@@ -30,6 +30,7 @@ func PanicRecover() gin.HandlerFunc {
 	return gin.CustomRecoveryWithWriter(common.ErrorLogWriter, func(c *gin.Context, err any) {
 		common.SysLog(common.LogText("panic detected: %v", err))
 		writePanicResponse(c)
+		c.Abort()
 	})
 }
 

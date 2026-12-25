@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
@@ -92,25 +91,18 @@ func formatWaffoAmount(amount float64, currency string) string {
 	return decimal.NewFromFloat(amount).StringFixed(scale)
 }
 
-// getWaffoPayMoney converts the user-facing amount to USD for Waffo payment.
-// Waffo only accepts USD, so this function handles the conversion from different
-// display types (USD/CNY/TOKENS) to the actual USD amount to charge.
-func getWaffoPayMoney(amount float64, group string) float64 {
-	originalAmount := amount
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		amount = amount / common.QuotaPerUnit
+// Use the exact string sent to Waffo for both the quote and the local order.
+func (q topUpQuantity) waffoAmount(group, currency string) (string, float64) {
+	amount := q.payMoney(setting.WaffoUnitPrice, group)
+	if isWaffoAmountTooLow(amount, currency) {
+		return "", 0
 	}
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
+	formatted := formatWaffoAmount(amount, currency)
+	money, err := strconv.ParseFloat(formatted, 64)
+	if err != nil || money <= 0 {
+		return "", 0
 	}
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
-		}
-	}
-	return amount * setting.WaffoUnitPrice * topupGroupRatio * discount
+	return formatted, money
 }
 
 type WaffoPayRequest struct {
@@ -127,13 +119,9 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	waffoMinTopup := int64(setting.WaffoMinTopUp)
-	if req.Amount < waffoMinTopup {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": waffoMinTopup}))
-		return
-	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoMinTopUp))
+	if !ok {
 		return
 	}
 
@@ -143,23 +131,13 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	chargeAmount := float64(req.Amount)
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		units := decimal.NewFromInt(req.Amount).Div(decimal.NewFromFloat(common.QuotaPerUnit)).IntPart()
-		if units <= 0 {
-			paymentError(c, common.NewMessage("Payment amount is too low"))
-			return
-		}
-		chargeAmount = float64(units) * common.QuotaPerUnit
-	}
-	payMoney := getWaffoPayMoney(chargeAmount, group)
-	currency := getWaffoCurrency()
-	if isWaffoAmountTooLow(payMoney, currency) {
+	amount, _ := quantity.waffoAmount(group, getWaffoCurrency())
+	if amount == "" {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": formatWaffoAmount(payMoney, currency)})
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": amount})
 }
 
 // RequestWaffoPay 创建 Waffo 支付订单
@@ -174,13 +152,9 @@ func RequestWaffoPay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	waffoMinTopup := int64(setting.WaffoMinTopUp)
-	if req.Amount < waffoMinTopup {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": waffoMinTopup}))
-		return
-	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoMinTopUp))
+	if !ok {
 		return
 	}
 
@@ -222,20 +196,9 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 	// resolvedPayMethodType/Name 为空时，Waffo 自动选择支付方式
 
-	group, _ := model.GetUserGroup(id, true)
-	// Token 模式下先按整单位归一化，确保实付金额与实际入账额度严格一致
-	amount := req.Amount
-	chargeAmount := float64(req.Amount)
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		amount = decimal.NewFromInt(req.Amount).Div(decimal.NewFromFloat(common.QuotaPerUnit)).IntPart()
-		chargeAmount = float64(amount) * common.QuotaPerUnit
-	}
-	if amount <= 0 {
-		paymentError(c, common.NewMessage("Payment amount is too low"))
-		return
-	}
-	payMoney := getWaffoPayMoney(chargeAmount, group)
-	if isWaffoAmountTooLow(payMoney, getWaffoCurrency()) {
+	currency := getWaffoCurrency()
+	amount, payMoney := quantity.waffoAmount(user.Group, currency)
+	if amount == "" {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
@@ -245,16 +208,7 @@ func RequestWaffoPay(c *gin.Context) {
 	paymentRequestId := merchantOrderId
 
 	// 创建本地订单
-	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          amount,
-		Money:           payMoney,
-		TradeNo:         merchantOrderId,
-		PaymentMethod:   model.PaymentMethodWaffo,
-		PaymentProvider: model.PaymentProviderWaffo,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
-	}
+	topUp := quantity.pendingOrder(id, merchantOrderId, model.PaymentProviderWaffo, model.PaymentMethodWaffo, payMoney)
 	if err := topUp.Insert(); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, merchantOrderId, req.Amount, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))
@@ -280,12 +234,11 @@ func RequestWaffoPay(c *gin.Context) {
 		returnUrl = setting.WaffoReturnUrl
 	}
 
-	currency := getWaffoCurrency()
-	goodsInfo := buildWaffoTopUpGoodsInfo(int64(chargeAmount))
+	goodsInfo := buildWaffoTopUpGoodsInfo(req.Amount)
 	createParams := &order.CreateOrderParams{
 		PaymentRequestID: paymentRequestId,
 		MerchantOrderID:  merchantOrderId,
-		OrderAmount:      formatWaffoAmount(payMoney, currency),
+		OrderAmount:      amount,
 		OrderCurrency:    currency,
 		OrderDescription: goodsInfo.GoodsName,
 		OrderRequestedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
@@ -324,7 +277,7 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 
 	orderData := resp.GetData()
-	logger.LogInfo(c.Request.Context(), common.LogText("Waffo top-up order created user_id=%d trade_no=%s amount=%d money=%.2f pay_method_type=%s pay_method_name=%q", id, merchantOrderId, int64(chargeAmount), payMoney, resolvedPayMethodType, resolvedPayMethodName))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo top-up order created user_id=%d trade_no=%s amount=%d money=%.2f pay_method_type=%s pay_method_name=%q", id, merchantOrderId, req.Amount, payMoney, resolvedPayMethodType, resolvedPayMethodName))
 
 	paymentUrl := orderData.FetchRedirectURL()
 	if paymentUrl == "" {
@@ -494,7 +447,7 @@ func sendWaffoWebhookResponse(c *gin.Context, wh *core.WebhookHandler, success b
 	if success {
 		body, sig = wh.BuildSuccessResponse()
 	} else {
-		body, sig = wh.BuildFailedResponse(msg)
+		body, sig = wh.BuildFailedResponse(common.PublicErrorText(msg))
 	}
 	c.Header("X-SIGNATURE", sig)
 	c.Data(http.StatusOK, "application/json", []byte(body))

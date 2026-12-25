@@ -311,8 +311,13 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	stream := awsResp.GetStream()
 	defer stream.Close()
 
+	// Bedrock uses the SDK event reader instead of StreamScannerHandler.
+	// Keep the same per-attempt status for policy, logs and rate limiting.
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
 	sseHeadersSet := false
 	ensureSSEHeaders := func() {
 		if !sseHeadersSet && c != nil {
@@ -320,19 +325,7 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 			sseHeadersSet = true
 		}
 	}
-	if c != nil {
-		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-	}
-
-	claudeInfo := &claude.ClaudeResponseInfo{
-		ResponseId:   helper.GetResponseID(c),
-		Created:      common.GetTimestamp(),
-		Model:        info.UpstreamModelName,
-		ResponseText: strings.Builder{},
-		Usage:        &dto.Usage{},
-	}
-
-	hasDeliveredOutput := false
+	output := claude.NewStream(c, info)
 	var streamErr *types.NewAPIError
 	events := stream.Events()
 streamLoop:
@@ -356,75 +349,73 @@ streamLoop:
 				if err := common.Unmarshal(v.Value.Bytes, &chunkEnvelope); err != nil || chunkEnvelope.Type != "error" {
 					ensureSSEHeaders()
 				}
-				delivered, respErr := claude.HandleStreamResponseChunk(c, info, claudeInfo, string(v.Value.Bytes))
-				if delivered {
-					hasDeliveredOutput = true
+				streamErr = output.HandleData(c, info, string(v.Value.Bytes))
+				if output.SentOutput() {
 					info.SetFirstResponseTime()
-				}
-				if respErr != nil {
-					streamErr = respErr
-					break streamLoop
 				}
 			case *bedrockruntimeTypes.UnknownUnionMember:
 				fmt.Println(common.LogText("unknown tag: %v", v.Tag))
 				streamErr = types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest)
-				break streamLoop
 			default:
 				fmt.Println(common.LogText("union is nil or unknown type"))
 				streamErr = types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest)
+			}
+			if streamErr != nil {
 				break streamLoop
 			}
 		}
 	}
 
-	if streamErr == nil && requestContext.Err() == nil {
-		if sErr := stream.Err(); sErr != nil {
-			streamErr = newAwsInvokeError(requestContext, sErr, "InvokeModelWithResponseStream")
-		} else if ctx.Err() != nil {
-			streamErr = newAwsInvokeError(requestContext, ctx.Err(), "InvokeModelWithResponseStream")
-		}
+	switch {
+	case requestContext.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
+		info.Generation.DownstreamStopped = true
+	case streamErr != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, streamErr)
+	case ctx.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, ctx.Err())
+		streamErr = newAwsInvokeError(requestContext, ctx.Err(), "InvokeModelWithResponseStream")
+	case stream.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, stream.Err())
+		streamErr = newAwsInvokeError(requestContext, stream.Err(), "InvokeModelWithResponseStream")
+	default:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	}
-
 	_ = stream.Close()
-	if streamErr != nil {
-		if !hasDeliveredOutput {
-			info.StreamStatus.MarkResponseFailed()
-			info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), streamErr.ToOpenAIError().Type, streamErr.StatusCode)
-			return streamErr, nil
-		}
-		ensureSSEHeaders()
-		claude.HandleMidStreamError(c, info, claudeInfo, streamErr)
-		return nil, claudeInfo.Usage
-	}
 
 	if requestContext.Err() != nil {
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
-		if !hasDeliveredOutput {
-			info.StreamStatus.MarkResponseFailed()
+		if !output.SentOutput() {
 			cancelErr := types.NewError(errors.New("client disconnected before response output"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
-			info.StreamStatus.MarkFailed(string(cancelErr.GetErrorCode()), cancelErr.ToOpenAIError().Type, cancelErr.StatusCode)
+			info.StreamStatus.MarkFailed(string(cancelErr.GetErrorCode()), string(cancelErr.GetErrorType()), cancelErr.StatusCode)
 			return cancelErr, nil
 		}
 		info.StreamStatus.MarkResponseFailed()
-		claude.FinalizeStreamUsage(c, info, claudeInfo)
-		return nil, claudeInfo.Usage
+		output.FinalizeUsage(c, info)
+		return nil, output.Usage
 	}
 
-	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
-	if info.StreamStatus.CutOff() {
-		cutOffErr := helper.UpstreamStreamCutOffError()
-		if !hasDeliveredOutput {
-			info.StreamStatus.MarkResponseFailed()
-			info.StreamStatus.MarkFailed(string(cutOffErr.GetErrorCode()), cutOffErr.ToOpenAIError().Type, cutOffErr.StatusCode)
-			return cutOffErr, nil
+	if streamErr == nil && info.StreamStatus.CutOff() {
+		streamErr = helper.UpstreamStreamCutOffError()
+	}
+	if streamErr != nil {
+		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
+		if !output.SentOutput() {
+			if output.Started() {
+				types.ErrOptionWithSkipRetry()(streamErr)
+			}
+			return streamErr, nil
 		}
 		ensureSSEHeaders()
-		claude.HandleMidStreamError(c, info, claudeInfo, cutOffErr)
-		return nil, claudeInfo.Usage
+		if !info.Generation.DownstreamStopped {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+		}
+		output.FinalizeUsage(c, info)
+		return nil, output.Usage
 	}
+
 	ensureSSEHeaders()
-	claude.HandleStreamFinalResponse(c, info, claudeInfo)
-	return nil, claudeInfo.Usage
+	usage, finishErr := output.Finish(c, info, nil)
+	return finishErr, usage
 }
 
 // Nova模型处理函数

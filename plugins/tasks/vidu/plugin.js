@@ -7,7 +7,7 @@ export const meta = {
     en: "Shengshu Vidu video generation (text-to-video, image-to-video, first-and-last-frame, and reference-to-video)",
     zh: "生数 Vidu 视频生成（文生视频、图生视频、首尾帧、参考生视频）",
   },
-  version: "1.2.0",
+  version: "1.2.1",
   author: { name: "QuantumNous" },
   channelTypes: [52],
   models: [
@@ -426,12 +426,18 @@ export function buildQueryRequest(ctx) {
   };
 }
 
+function creationVideoURL(creations) {
+  if (!Array.isArray(creations) || !creations.length || !creations[0] || typeof creations[0] !== "object") return "";
+  const watermarked = typeof creations[0].watermarked_url === "string" ? creations[0].watermarked_url.trim() : "";
+  if (watermarked) return watermarked;
+  return typeof creations[0].url === "string" ? creations[0].url.trim() : "";
+}
+
 export function parseTaskResult(ctx, body) {
   const statuses = { created: "SUBMITTED", queueing: "SUBMITTED", processing: "IN_PROGRESS", success: "SUCCESS", failed: "FAILURE" };
   const status = statuses[body.state];
   if (!status) return { status: "UNKNOWN", reason: "unknown task state: " + String(body.state || "") };
-  const rawURL = body.creations && body.creations.length ? body.creations[0].url || "" : "";
-  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  const url = creationVideoURL(body.creations);
   if (status === "SUCCESS" && !url) return { status: "FAILURE", reason: "video task succeeded without a video url" };
   const result = { status: status, reason: body.state === "failed" ? body.err_code || "" : "" };
   if (url) result.url = url;
@@ -445,8 +451,7 @@ function artifactData(ctx) {
 }
 
 function artifactVideoURL(ctx) {
-  const creations = artifactData(ctx).creations;
-  return Array.isArray(creations) && creations.length ? String(creations[0].url || "").trim() : "";
+  return creationVideoURL(artifactData(ctx).creations);
 }
 
 export function listArtifacts(task) {

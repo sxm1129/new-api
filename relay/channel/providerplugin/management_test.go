@@ -46,7 +46,7 @@ export const meta = {
 let exchanges = 0;
 export function exchangeKey(ctx) {
   exchanges++;
-  return {token: {value: ctx.apiKey + "-" + exchanges}, expiresAt: Math.floor(Date.now() / 1000) + 3600};
+  return {token: {value: ctx.apiKey + "-" + exchanges}};
 }
 export function signRequest(ctx) { return {headers: {"X-Token": ctx.token.value}}; }
 export function convertResponse(ctx, res) {
@@ -56,6 +56,52 @@ export function convertResponse(ctx, res) {
   return {body: {object: "list", data: ids.map((id) => ({id: id, object: "model"}))}};
 }
 `
+
+func TestReadResourceRenewsOnceAndPreservesEscapedPath(t *testing.T) {
+	// A token without an expiry stays cached until a rejection invalidates it.
+	plugin, err := jsplugin.NewRegistry().Register(pagedModelsPlugin, jsplugin.Options{})
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+		ChannelType: constant.ChannelTypeTaskPlugin, ChannelId: 910_004,
+		ChannelBaseUrl: "https://example.invalid/base%2Ftenant/", ApiKey: "test-read",
+	}}
+	var seen []string
+	client := ManagementClient{
+		Override: func(http.Header, string) error { return nil },
+		Send: func(r *http.Request) (*http.Response, error) {
+			assert.Equal(t, "/base%2Ftenant/voices/a%2Fb?lang=en", r.URL.RequestURI())
+			assert.Equal(t, http.MethodGet, r.Method)
+			seen = append(seen, r.Header.Get("X-Token"))
+			rec := httptest.NewRecorder()
+			switch len(seen) {
+			case 2, 3:
+				_, _ = rec.WriteString(`{"items":[]}`)
+			default:
+				rec.WriteHeader(http.StatusUnauthorized)
+			}
+			return rec.Result(), nil
+		},
+	}
+	const path = "/voices/a%2Fb?lang=en"
+	for range 2 {
+		status, body, err := ReadResource(t.Context(), plugin, info, path, client)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, status)
+		assert.JSONEq(t, `{"items":[]}`, string(body))
+	}
+	// Even the token rejected on the second attempt must be dropped.
+	for range 2 {
+		status, body, err := ReadResource(t.Context(), plugin, info, path, client)
+		require.Error(t, err)
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Empty(t, body)
+	}
+	assert.Equal(t, []string{
+		"test-read-1", "test-read-2", "test-read-2",
+		"test-read-2", "test-read-3",
+		"test-read-4", "test-read-5",
+	}, seen)
+}
 
 // A model list fetch follows the plugin's pages, and a 401 exchanges the key
 // again once and sends the rejected page again.
@@ -89,7 +135,7 @@ func TestFetchModelListPagesAndExchangesAgainOn401(t *testing.T) {
 			ChannelId:            910_001,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-paged",
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 		},
 	}
 
@@ -131,7 +177,7 @@ export function convertResponse() { return {next: {path: "/models"}}; }
 			ChannelId:            910_002,
 			ChannelBaseUrl:       upstream.URL,
 			ApiKey:               "sk-endless",
-			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+			ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 		},
 	}
 
@@ -217,7 +263,7 @@ export function parseBalance(ctx, res) { return {amount: JSON.parse(res.body).us
 				ChannelId:            910_003,
 				ChannelBaseUrl:       base.URL,
 				ApiKey:               "sk-balance",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		return QueryBalance(context.Background(), plugin, info, ManagementClient{
@@ -317,7 +363,7 @@ export function convertStreamEvent() { return {}; }
 			ChannelMeta: &relaycommon.ChannelMeta{
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				UpstreamModelName:    "upstream-img",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor := &Adaptor{}
@@ -350,7 +396,7 @@ export function convertStreamEvent() { return {}; }
 			ChannelMeta: &relaycommon.ChannelMeta{
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				UpstreamModelName:    "indextts-2.5",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor := &Adaptor{}
@@ -419,7 +465,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       upstream.URL,
 				UpstreamModelName:    "indextts-2.5",
 				ApiKey:               "sk-tts",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: plugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		info.SetEstimatePromptTokens(4)
@@ -567,7 +613,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       upstream.URL,
 				UpstreamModelName:    "asr-1",
 				ApiKey:               "sk-stt",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		info.SetEstimatePromptTokens(0)
@@ -605,7 +651,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       upstream.URL,
 				UpstreamModelName:    "tts-1",
 				ApiKey:               "sk-tts",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: sttPlugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor.Init(info2)
@@ -667,7 +713,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       tokUpstream.URL,
 				UpstreamModelName:    "asr-tok",
 				ApiKey:               "sk-stt",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: tokPlugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: tokPlugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor.Init(info3)
@@ -749,7 +795,7 @@ export function convertStreamEvent() { return {}; }
 					ChannelBaseUrl:       baseServer.URL,
 					UpstreamModelName:    "m",
 					ApiKey:               "sk-chain",
-					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil, nil)},
 				},
 			}
 			a := &Adaptor{}
@@ -837,7 +883,7 @@ export function convertResponse(ctx, res) {
 					ChannelId:            910_101,
 					ChannelBaseUrl:       baseServer.URL,
 					ApiKey:               "sk-model-secret",
-					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+					ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil, nil)},
 				},
 			}
 			return FetchModelList(context.Background(), p, info, ManagementClient{
@@ -960,7 +1006,7 @@ export function convertStreamEvent() { return {}; }
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-top-secret",
 				HeadersOverride:      map[string]any{"X-Chan-Override": "secret-{api_key}"},
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStrip.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStrip.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor := &Adaptor{}
@@ -1005,7 +1051,7 @@ export function convertStreamEvent() { return {}; }
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-proxy",
 				ChannelSetting:       dto.ChannelSettings{Proxy: proxyServer.URL},
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pProxy.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pProxy.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		adaptor2 := &Adaptor{}
@@ -1063,7 +1109,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-ws",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: wsPlugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: wsPlugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aWS := &Adaptor{}
@@ -1097,7 +1143,7 @@ export function prepareRequest() { return {url: %q}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-prep",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: prepPlugin.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: prepPlugin.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aPrep := &Adaptor{}
@@ -1168,7 +1214,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       upstream.URL,
 				UpstreamModelName:    "tts-1",
 				ApiKey:               "sk-renew",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pRenew.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pRenew.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aRenew := &Adaptor{}
@@ -1266,7 +1312,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-sign-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pChainSign.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pChainSign.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a1 := &Adaptor{}
@@ -1312,7 +1358,7 @@ export function signRequest(ctx) {
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-prep-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pPrepSign.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pPrepSign.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a2 := &Adaptor{}
@@ -1357,7 +1403,7 @@ export function signRequest(ctx) {
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-ws-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSSign.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSSign.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a3 := &Adaptor{}
@@ -1420,7 +1466,7 @@ export const meta = {
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				ChannelBaseUrl:       sameOriginRedirector.URL,
 				ApiKey:               "sk-step0-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStep0SSRF.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStep0SSRF.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		_, err = FetchModelList(context.Background(), pStep0SSRF, infoStep0, ManagementClient{
@@ -1446,7 +1492,7 @@ export const meta = {
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				ChannelBaseUrl:       "https://api.vendor.example",
 				ApiKey:               "sk-super-secret-query-cred",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDowngradeModels.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDowngradeModels.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		_, err = FetchModelList(context.Background(), pDowngradeModels, infoDowngradeModels, ManagementClient{
@@ -1474,7 +1520,7 @@ export function parseBalance() { return {amount: 1, currency: "USD"}; }
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				ChannelBaseUrl:       "https://api.vendor.example",
 				ApiKey:               "sk-balance-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDowngradeBalance.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDowngradeBalance.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		_, err = QueryBalance(context.Background(), pDowngradeBalance, infoDowngradeBalance, ManagementClient{
@@ -1507,19 +1553,22 @@ export function parseBalance(ctx, res) {
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				ChannelBaseUrl:       sameOriginRedirector.URL,
 				ApiKey:               "sk-do-not-forward-on-302",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pSameRedir.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pSameRedir.Meta.ChannelRelayConfig(nil, nil)},
 			},
+		}
+		noRedirectClient := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 		_, err = FetchModelList(context.Background(), pSameRedir, infoSameRedir, ManagementClient{
 			Override: func(h http.Header, k string) error { h.Set("X-Api-Key", k); return nil },
-			Send:     http.DefaultClient.Do,
+			Send:     noRedirectClient.Do,
 		})
 		require.ErrorContains(t, err, "status code: 302")
 		assert.Zero(t, redirectLeakHits.Load())
 
 		_, err = QueryBalance(context.Background(), pSameRedir, infoSameRedir, ManagementClient{
 			Override: func(h http.Header, k string) error { h.Set("X-Api-Key", k); return nil },
-			Send:     http.DefaultClient.Do,
+			Send:     noRedirectClient.Do,
 		})
 		require.ErrorContains(t, err, "unexpected status 302")
 		assert.Zero(t, redirectLeakHits.Load())
@@ -1612,7 +1661,7 @@ export function convertStreamEvent(ctx, ev) {
 				ChannelBaseUrl:       upstream.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-stream-tools",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStreamTools.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStreamTools.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a := &Adaptor{}
@@ -1690,7 +1739,7 @@ export function prepareRequest() { return {url: %q}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-stream-ssrf",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStreamSSRF.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pStreamSSRF.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a := &Adaptor{}
@@ -1757,7 +1806,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-native-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDynamicCross.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pDynamicCross.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a1 := &Adaptor{}
@@ -1826,7 +1875,7 @@ export function convertStreamEvent() { return {}; }
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-chain-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pChainCross.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pChainCross.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a3 := &Adaptor{}
@@ -1878,7 +1927,7 @@ export const meta = {
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-ws-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossDisallowed.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossDisallowed.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aWS1 := &Adaptor{}
@@ -1913,7 +1962,7 @@ export const meta = {
 				ChannelBaseUrl:       baseServer.URL,
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-ws-secret",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossSSRF.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSCrossSSRF.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aWS2 := &Adaptor{}
@@ -1954,7 +2003,7 @@ export const meta = {
 				UpstreamModelName:    "m",
 				ApiKey:               credLine,
 				HeadersOverride:      map[string]any{"X-Custom-Key": "prefix-{api_key}"},
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSSame.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pWSSame.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		aWS3 := &Adaptor{}
@@ -2011,7 +2060,7 @@ export function parseBalance(ctx, res) {
 				ChannelType:          constant.ChannelTypeTaskPlugin,
 				ChannelBaseUrl:       sameHostServer.URL,
 				ApiKey:               "sk-same-origin-3xx",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pSameOrigin3xx.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: pSameOrigin3xx.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		modelsBody, err := FetchModelList(context.Background(), pSameOrigin3xx, info, ManagementClient{
@@ -2051,7 +2100,7 @@ export const meta = {
 				ChannelBaseUrl:       "http://127.0.0.1:1",
 				UpstreamModelName:    "m",
 				ApiKey:               "sk-test",
-				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil)},
+				ChannelOtherSettings: dto.ChannelOtherSettings{AdvancedCustom: p.Meta.ChannelRelayConfig(nil, nil)},
 			},
 		}
 		a := &Adaptor{}

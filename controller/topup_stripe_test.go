@@ -77,7 +77,7 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 		UserId:          101,
 		Amount:          10,
 		Money:           10,
-		TradeNo:         "ref_already_done",
+		TradeNo:         stripeTradeNo("cs_already_done"),
 		PaymentMethod:   model.PaymentMethodStripe,
 		PaymentProvider: model.PaymentProviderStripe,
 		CreateTime:      time.Now().Unix(),
@@ -88,7 +88,7 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 		UserId:          101,
 		Amount:          10,
 		Money:           10,
-		TradeNo:         "ref_pending_transient",
+		TradeNo:         stripeTradeNo("cs_pending_transient"),
 		PaymentMethod:   model.PaymentMethodStripe,
 		PaymentProvider: model.PaymentProviderStripe,
 		CreateTime:      time.Now().Unix(),
@@ -111,18 +111,18 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 	now := time.Now().Unix()
 
 	t.Run("invalid signature returns 400", func(t *testing.T) {
-		payload := `{"id":"evt_bad_sig","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_already_done","status":"complete","payment_status":"paid"}}}`
+		payload := `{"id":"evt_bad_sig","type":"checkout.session.completed","data":{"object":{"id":"cs_already_done","status":"complete","payment_status":"paid"}}}`
 		rec := sendWebhook(payload, "t=12345,v1=deadbeef")
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 	})
 
 	t.Run("already processed order returns 200 idempotently", func(t *testing.T) {
-		payload := `{"id":"evt_dup","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_already_done","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
+		payload := `{"id":"evt_dup","type":"checkout.session.completed","data":{"object":{"id":"cs_already_done","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
 		rec := sendWebhook(payload, signStripeWebhookPayload(payload, webhookSecret, now))
 		assert.Equal(t, http.StatusOK, rec.Code)
 	})
 
-	t.Run("transient DB error during fulfillment returns 500", func(t *testing.T) {
+	t.Run("transient DB error during fulfillment returns 503", func(t *testing.T) {
 		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("stripe-test:fail-update", func(tx *gorm.DB) {
 			tx.AddError(errors.New("transient database write error"))
 		}))
@@ -130,12 +130,12 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 			require.NoError(t, db.Callback().Update().Remove("stripe-test:fail-update"))
 		}()
 
-		payload := `{"id":"evt_transient","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_pending_transient","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
+		payload := `{"id":"evt_transient","type":"checkout.session.completed","data":{"object":{"id":"cs_pending_transient","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
 		rec := sendWebhook(payload, signStripeWebhookPayload(payload, webhookSecret, now))
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 
-	t.Run("transient DB error on subscription order lookup returns 500", func(t *testing.T) {
+	t.Run("transient DB error on subscription order lookup returns 503", func(t *testing.T) {
 		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("stripe-test:fail-sub-query", func(tx *gorm.DB) {
 			if tx.Statement == nil {
 				return
@@ -148,22 +148,22 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 			require.NoError(t, db.Callback().Query().Remove("stripe-test:fail-sub-query"))
 		}()
 
-		completePayload := `{"id":"evt_sub_transient","type":"checkout.session.completed","data":{"object":{"client_reference_id":"sub_transient_only","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
+		completePayload := `{"id":"evt_sub_transient","type":"checkout.session.completed","data":{"object":{"id":"cs_sub_transient_only","customer":"cus_1","status":"complete","payment_status":"paid","amount_total":1000,"currency":"usd"}}}`
 		rec := sendWebhook(completePayload, signStripeWebhookPayload(completePayload, webhookSecret, now))
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 
-		expirePayload := `{"id":"evt_sub_expire_transient","type":"checkout.session.expired","data":{"object":{"client_reference_id":"sub_transient_only","status":"expired"}}}`
+		expirePayload := `{"id":"evt_sub_expire_transient","type":"checkout.session.expired","data":{"object":{"id":"cs_sub_transient_only","status":"expired"}}}`
 		rec = sendWebhook(expirePayload, signStripeWebhookPayload(expirePayload, webhookSecret, now))
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 
 	t.Run("async payment failed does not overwrite succeeded order", func(t *testing.T) {
-		payload := `{"id":"evt_async_fail_done","type":"checkout.session.async_payment_failed","data":{"object":{"client_reference_id":"ref_already_done"}}}`
+		payload := `{"id":"evt_async_fail_done","type":"checkout.session.async_payment_failed","data":{"object":{"id":"cs_already_done"}}}`
 		rec := sendWebhook(payload, signStripeWebhookPayload(payload, webhookSecret, now))
 		assert.Equal(t, http.StatusOK, rec.Code)
 
 		var topUp model.TopUp
-		require.NoError(t, db.Where("trade_no = ?", "ref_already_done").First(&topUp).Error)
+		require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_already_done")).First(&topUp).Error)
 		assert.Equal(t, common.TopUpStatusSuccess, topUp.Status)
 	})
 
@@ -180,12 +180,12 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 			require.NoError(t, db.Callback().Query().Remove("stripe-test:fail-async-query"))
 		}()
 
-		payload := `{"id":"evt_async_fail_query","type":"checkout.session.async_payment_failed","data":{"object":{"client_reference_id":"ref_pending_transient"}}}`
+		payload := `{"id":"evt_async_fail_query","type":"checkout.session.async_payment_failed","data":{"object":{"id":"cs_pending_transient"}}}`
 		rec := sendWebhook(payload, signStripeWebhookPayload(payload, webhookSecret, now))
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 
-	t.Run("transient DB error during async payment failed returns 500", func(t *testing.T) {
+	t.Run("transient DB error during async payment failed returns 503", func(t *testing.T) {
 		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("stripe-test:fail-async-update", func(tx *gorm.DB) {
 			tx.AddError(errors.New("transient database write error"))
 		}))
@@ -193,9 +193,9 @@ func TestStripeWebhookRetryableErrorsAndIdempotency(t *testing.T) {
 			require.NoError(t, db.Callback().Update().Remove("stripe-test:fail-async-update"))
 		}()
 
-		payload := `{"id":"evt_async_fail","type":"checkout.session.async_payment_failed","data":{"object":{"client_reference_id":"ref_pending_transient"}}}`
+		payload := `{"id":"evt_async_fail","type":"checkout.session.async_payment_failed","data":{"object":{"id":"cs_pending_transient"}}}`
 		rec := sendWebhook(payload, signStripeWebhookPayload(payload, webhookSecret, now))
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 }
 
@@ -635,7 +635,7 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 
 		earlyRefund := `{"id":"evt_delta_early_ref_1","type":"charge.refunded","data":{"object":{"id":"ch_early_1","amount":1000,"amount_refunded":500,"currency":"usd","metadata":{"maas_org_id":"org_stripe_no_acct_1"}}}}`
 		rec := sendWebhook(earlyRefund)
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 
 		// Must NOT permanently mark as failed PaymentEvent so Stripe retry succeeds after checkout.session.completed.
 		var peCount int64
@@ -658,7 +658,7 @@ func TestStripeWebhookMaaSIncrementalRefundsDisputeFallbackAndMetadata(t *testin
 
 		disputeNoMeta := `{"id":"evt_delta_fallback_err","type":"charge.dispute.created","data":{"object":{"id":"dp_err_1","charge":"ch_delta_1","payment_intent":"pi_maas_delta_1","amount":1000,"currency":"usd","metadata":{}}}}`
 		rec := sendWebhook(disputeNoMeta)
-		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 
 	t.Run("cross-type refund+dispute cap at original deposit and zero-delta persists applied PaymentEvent", func(t *testing.T) {
@@ -754,13 +754,13 @@ func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
 	require.NoError(t, model.PurgeSubscriptionPlanCache())
 	require.NoError(t, db.Create(&model.User{Id: 501, Username: "stripe_guard_user", Quota: 0, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, db.Create(&model.TopUp{
-		UserId: 501, Amount: 10, Money: 10, TradeNo: "ref_zero_promo",
+		UserId: 501, Amount: 10, Money: 10, TradeNo: stripeTradeNo("cs_zero_promo"),
 		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
 	}).Error)
 	plan := &model.SubscriptionPlan{Title: "Pro", PriceAmount: 20, Currency: "USD", TotalAmount: 1000, Enabled: true}
 	require.NoError(t, db.Create(plan).Error)
 	require.NoError(t, db.Create(&model.SubscriptionOrder{
-		UserId: 501, PlanId: plan.Id, Money: 20, TradeNo: "sub_ref_underpaid",
+		UserId: 501, PlanId: plan.Id, Money: 20, TradeNo: stripeTradeNo("cs_sub_underpaid"),
 		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
 	}).Error)
 
@@ -775,20 +775,46 @@ func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
 		return rec
 	}
 
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_zero","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":0,"currency":"usd"}}}`).Code)
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_short","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_zero","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":0,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_short","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
 	setting.StripeUnitPrice = 0.5
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_unit_price_drop","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_jpy_zero_dec","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_zero_promo","status":"complete","payment_status":"paid","amount_total":10,"currency":"jpy"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_unit_price_drop","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":500,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_jpy_short","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":9,"currency":"jpy"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_clp_short","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":9,"currency":"clp"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_kwd_10x_short","type":"checkout.session.completed","data":{"object":{"id":"cs_zero_promo","status":"complete","payment_status":"paid","amount_total":1000,"currency":"kwd"}}}`).Code)
+	// Promotion code enabled: discounted amount_total (800) + amount_discount (200) == amount_subtotal (1000) covers order (10.00).
 	setting.StripeUnitPrice = 1.0
 	var topUp model.TopUp
-	require.NoError(t, db.Where("trade_no = ?", "ref_zero_promo").First(&topUp).Error)
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_zero_promo")).First(&topUp).Error)
 	assert.Equal(t, common.TopUpStatusPending, topUp.Status)
 
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_cur","type":"checkout.session.completed","data":{"object":{"client_reference_id":"sub_ref_underpaid","status":"complete","payment_status":"paid","amount_total":2000,"currency":"eur"}}}`).Code)
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_low","type":"checkout.session.completed","data":{"object":{"client_reference_id":"sub_ref_underpaid","status":"complete","payment_status":"paid","amount_total":100,"currency":"usd"}}}`).Code)
+	oldPromo := setting.StripePromotionCodesEnabled
+	setting.StripePromotionCodesEnabled = true
+	t.Cleanup(func() { setting.StripePromotionCodesEnabled = oldPromo })
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10, Money: 10, TradeNo: stripeTradeNo("cs_valid_promo"),
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_valid_promo","type":"checkout.session.completed","data":{"object":{"id":"cs_valid_promo","status":"complete","payment_status":"paid","amount_total":800,"amount_subtotal":1000,"total_details":{"amount_discount":200},"currency":"usd"}}}`).Code)
+	var promoTopUp model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_valid_promo")).First(&promoTopUp).Error)
+	assert.Equal(t, common.TopUpStatusSuccess, promoTopUp.Status)
+	setting.StripePromotionCodesEnabled = false
+
+	// Paid zero-decimal JPY order credits cleanly when amount_total == 1000 JPY for money=1000.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 1000, Money: 1000, TradeNo: stripeTradeNo("cs_valid_jpy"),
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_valid_jpy","type":"checkout.session.completed","data":{"object":{"id":"cs_valid_jpy","status":"complete","payment_status":"paid","amount_total":1000,"currency":"jpy"}}}`).Code)
+	var jpyTopUp model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_valid_jpy")).First(&jpyTopUp).Error)
+	assert.Equal(t, common.TopUpStatusSuccess, jpyTopUp.Status)
+
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_cur","type":"checkout.session.completed","data":{"object":{"id":"cs_sub_underpaid","status":"complete","payment_status":"paid","amount_total":2000,"currency":"eur"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_sub_low","type":"checkout.session.completed","data":{"object":{"id":"cs_sub_underpaid","status":"complete","payment_status":"paid","amount_total":100,"currency":"usd"}}}`).Code)
 	var subOrder model.SubscriptionOrder
-	require.NoError(t, db.Where("trade_no = ?", "sub_ref_underpaid").First(&subOrder).Error)
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_sub_underpaid")).First(&subOrder).Error)
 	assert.Equal(t, common.TopUpStatusPending, subOrder.Status)
 
 	oldLookup := lookupStripeReversalTradeNo
@@ -811,12 +837,12 @@ func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
 
 	// Large integer amount_total (>= 1e6) must not be rejected due to float64 "1e+06" formatting.
 	require.NoError(t, db.Create(&model.TopUp{
-		UserId: 501, Amount: 10000, Money: 10000, TradeNo: "ref_large_10k",
+		UserId: 501, Amount: 10000, Money: 10000, TradeNo: stripeTradeNo("cs_large_10k"),
 		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
 	}).Error)
-	assert.Equal(t, http.StatusOK, send(`{"id":"evt_large_10k","type":"checkout.session.completed","data":{"object":{"client_reference_id":"ref_large_10k","status":"complete","payment_status":"paid","amount_total":1000000,"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_large_10k","type":"checkout.session.completed","data":{"object":{"id":"cs_large_10k","status":"complete","payment_status":"paid","amount_total":1000000,"currency":"usd"}}}`).Code)
 	var largeTopUp model.TopUp
-	require.NoError(t, db.Where("trade_no = ?", "ref_large_10k").First(&largeTopUp).Error)
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_large_10k")).First(&largeTopUp).Error)
 	assert.Equal(t, common.TopUpStatusSuccess, largeTopUp.Status)
 
 	// Real fetchStripeReversalTradeNo falls back past a failing PaymentIntent lookup

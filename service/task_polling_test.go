@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -578,10 +579,12 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 	slowTask := seedPollingTask(t, slowChannelID, "task_public_slow", "upstream_slow_1")
 	fastFirst := seedPollingTask(t, fastChannelID, "task_public_fast_1", "upstream_fast_parallel_1")
 	fastSecond := seedPollingTask(t, fastChannelID, "task_public_fast_2", "upstream_fast_parallel_2")
+	slowID := slowTask.GetUpstreamTaskID()
+	firstID, secondID := fastFirst.GetUpstreamTaskID(), fastSecond.GetUpstreamTaskID()
 
 	adaptor := &taskPollingFetchAdaptor{
 		fetched:      make(chan string, 4),
-		blockTaskID:  slowTask.GetUpstreamTaskID(),
+		blockTaskID:  slowID,
 		blockStarted: make(chan struct{}),
 		releaseBlock: make(chan struct{}),
 	}
@@ -600,16 +603,16 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 	gopool.Go(func() {
 		errCh <- UpdateVideoTasks(context.Background(), constant.TaskPlatform("kling"), map[int][]string{
 			slowChannelID: {
-				slowTask.GetUpstreamTaskID(),
+				slowID,
 			},
 			fastChannelID: {
-				fastFirst.GetUpstreamTaskID(),
-				fastSecond.GetUpstreamTaskID(),
+				firstID,
+				secondID,
 			},
 		}, map[string]*model.Task{
-			slowTask.GetUpstreamTaskID():   slowTask,
-			fastFirst.GetUpstreamTaskID():  fastFirst,
-			fastSecond.GetUpstreamTaskID(): fastSecond,
+			slowID:   slowTask,
+			firstID:  fastFirst,
+			secondID: fastSecond,
 		})
 	})
 
@@ -619,21 +622,19 @@ func TestUpdateVideoTasksSlowChannelDoesNotBlockOtherChannels(t *testing.T) {
 		t.Fatal("slow channel did not start blocking")
 	}
 
-	for _, expected := range []string{"upstream_fast_parallel_1", "upstream_fast_parallel_2"} {
-		select {
-		case id := <-adaptor.fetched:
-			require.Equal(t, expected, id)
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("fast channel blocked behind the slow channel")
-		}
-	}
+	require.Eventually(t, func() bool {
+		fetchedTaskIDs := adaptor.fetchedTaskIDs()
+		return len(fetchedTaskIDs) == 2 &&
+			fetchedTaskIDs[0] == firstID &&
+			fetchedTaskIDs[1] == secondID
+	}, 500*time.Millisecond, 10*time.Millisecond)
 
 	releaseBlockedTask()
 	require.NoError(t, <-errCh)
 	assert.ElementsMatch(t, []string{
-		slowTask.GetUpstreamTaskID(),
-		fastFirst.GetUpstreamTaskID(),
-		fastSecond.GetUpstreamTaskID(),
+		slowID,
+		firstID,
+		secondID,
 	}, adaptor.fetchedTaskIDs())
 }
 
@@ -1219,12 +1220,20 @@ func TestUpdateBatchTasksPreservesFailedSettlementForReview(t *testing.T) {
 					require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 75).Update("used_quota", 0).Error)
 				}
 			case "funding":
-				// Until a subscription overflow policy is selected, the current
-				// strict limit leaves the entire positive delta unconfirmed.
+				// Subscription overrun now caps AmountUsed to AmountTotal (covered by
+				// TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan); inject a DB
+				// failure on UserSubscription to keep funding_error review covered.
 				seedSubscription(t, 12, 1, 1000, 985)
 				seedToken(t, 13, 1, "test-subscription", 500)
 				task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = BillingSourceSubscription, 12
 				task.PrivateData.TokenId = 13
+				const callback = "test:fail-subscription-funding"
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "UserSubscription" {
+						tx.AddError(errors.New("injected subscription funding error"))
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(callback)) })
 			case "token":
 				task.PrivateData.TokenId = 9999
 			case "log":

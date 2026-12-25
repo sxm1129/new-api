@@ -157,11 +157,12 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 			if !ok {
 				return false
 			}
-			if plugin.Meta.ServesResponsesWebSocket(modelName) {
+			routes := ch.GetOtherSettings().PluginRoutes
+			if plugin.Meta.ChannelServesResponsesWebSocket(routes, modelName) {
 				return true
 			}
 			if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
-				return plugin.Meta.ServesResponsesWebSocket(mapped)
+				return plugin.Meta.ChannelServesResponsesWebSocket(routes, mapped)
 			}
 			return false
 		default:
@@ -186,11 +187,12 @@ func providerChannelServes(ch *Channel, requestPath, modelName string) bool {
 	if !ok || !plugin.Meta.HasProviderPart() {
 		return false
 	}
-	if _, ok := plugin.Meta.RelayRoute(requestPath, modelName); ok {
+	routes := ch.GetOtherSettings().PluginRoutes
+	if _, ok := plugin.Meta.ChannelRelayRoute(routes, requestPath, modelName); ok {
 		return true
 	}
 	if mapped := FollowChannelModelMapping(ch.GetModelMapping(), modelName); mapped != "" && mapped != modelName {
-		_, ok = plugin.Meta.RelayRoute(requestPath, mapped)
+		_, ok = plugin.Meta.ChannelRelayRoute(routes, requestPath, mapped)
 		return ok
 	}
 	return false

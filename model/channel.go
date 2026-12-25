@@ -1583,19 +1583,27 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 		if deadline, ok := ctx.Deadline(); ok {
 			wait = max(int(time.Until(deadline)/time.Second), 0)
 		}
-		return DB.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		db := DB.WithContext(ctx)
+		var refreshErr error
+		err := db.Connection(func(conn *gorm.DB) error {
 			var acquired sql.NullInt64
 			if err := conn.Raw("SELECT GET_LOCK(?, ?)", name, wait).Row().Scan(&acquired); err != nil {
 				return err
 			}
 			if acquired.Int64 != 1 {
-				return ErrPluginRefreshLockTimeout
+				refreshErr = ErrPluginRefreshLockTimeout
+				return nil
 			}
 			// The lock belongs to this connection until released, whatever
 			// happened to ctx meanwhile.
 			defer conn.WithContext(context.Background()).Exec("DO RELEASE_LOCK(?)", name)
-			return refresh()
+			refreshErr = refresh()
+			return nil
 		})
+		if err != nil {
+			return reportDirectDatabaseError(db, err)
+		}
+		return refreshErr
 	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
 		// The commit releases the lock; it must not fail because ctx ended
 		// while refresh ran.
@@ -2090,10 +2098,6 @@ func (mode QuotaWriteMode) UpdateChannelUsedQuota(id int, quota int) error {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return nil
 	}
-	return updateChannelUsedQuota(id, quota)
-}
-
-func updateChannelUsedQuota(id int, quota int) error {
 	result := DB.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota))
 	err := result.Error
 	if err == nil && quota != 0 && result.RowsAffected != 1 {
@@ -2103,6 +2107,10 @@ func updateChannelUsedQuota(id int, quota int) error {
 		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
 	return err
+}
+
+func updateChannelUsedQuota(db *gorm.DB, id, quota int) error {
+	return db.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 }
 
 func DeleteChannelByStatus(status int64) (int64, error) {

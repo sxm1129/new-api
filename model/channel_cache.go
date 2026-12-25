@@ -352,11 +352,19 @@ func selectWeightedRandomChannel(targetChannels []*Channel) (*Channel, error) {
 		return targetChannels[0], nil
 	}
 
+	return PickWeightedChannel(targetChannels)
+}
+
+// PickWeightedChannel selects among channels at the same priority. A set
+// with only zero weights is distributed uniformly.
+func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
+	if len(targetChannels) == 0 {
+		return nil, errors.New("no channel found")
+	}
 	sumWeight := 0
 	for _, channel := range targetChannels {
 		sumWeight += channel.GetWeight()
 	}
-
 	// smoothing factor and adjustment
 	smoothingFactor := 1
 	smoothingAdjustment := 0

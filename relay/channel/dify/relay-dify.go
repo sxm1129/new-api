@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -238,7 +239,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	info.StreamStatus.RequireTerminal()
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
-		if err := common.Unmarshal([]byte(data), &difyResponse); err != nil {
+		if err := common.UnmarshalJsonStr(data, &difyResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			if info.StreamStatus != nil {
 				info.StreamStatus.MarkResponseFailed()
@@ -249,7 +250,10 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			sr.Stop(types.NewError(err, types.ErrorCodeBadResponseBody))
 			return
 		}
-		if difyResponse.Event == "message_end" {
+		info.Generation.HasOutput = info.Generation.HasOutput || difyResponse.Answer != "" ||
+			service.UsageHasOutputTokens(&difyResponse.MetaData.Usage)
+		switch difyResponse.Event {
+		case "message_end":
 			if info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed()) {
 				sr.Stop(types.NewError(fmt.Errorf("dify stream failed before message_end"), types.ErrorCodeBadResponseBody))
 				return
@@ -261,15 +265,26 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			}
 			sr.Done()
 			return
-		} else if difyResponse.Event == "error" {
+		case "error":
 			if info.StreamStatus != nil {
-				info.StreamStatus.MarkResponseFailed()
+				info.StreamStatus.MarkFailed("error", "", 0)
 				if c != nil {
 					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 				}
 			}
 			sr.Stop(types.NewError(fmt.Errorf("dify error event"), types.ErrorCodeBadResponseBody))
 			return
+		case "workflow_finished":
+			if difyResponse.Data.Status == "failed" {
+				if info.StreamStatus != nil {
+					info.StreamStatus.MarkFailed("failed", "", 0)
+					if c != nil {
+						common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+					}
+				}
+			} else if info.StreamStatus != nil {
+				info.StreamStatus.MarkCompleted()
+			}
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
 		var chunkText string
@@ -283,6 +298,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
+			info.Generation.DownstreamStopped = true
 			if info.StreamStatus != nil {
 				info.StreamStatus.MarkResponseFailed()
 				if c != nil {
@@ -297,6 +313,9 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			nodeToken += 1
 		}
 	})
+	if info.StreamStatus != nil {
+		info.StreamStatus.RequireTerminal()
+	}
 	if c != nil && info.StreamStatus != nil {
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
@@ -354,6 +373,11 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	// Workflow data can have other shapes. Observing status must not make
+	// an otherwise valid message fail to decode.
+	info.Generation.JSONUnfinished = ojson.GetBytes(responseBody, "event").Str == "error" ||
+		ojson.GetBytes(responseBody, "data.status").Str == "failed"
+	info.Generation.HasOutput = difyResponse.Answer != ""
 	fullTextResponse := dto.OpenAITextResponse{
 		Id:      difyResponse.ConversationId,
 		Object:  "chat.completion",

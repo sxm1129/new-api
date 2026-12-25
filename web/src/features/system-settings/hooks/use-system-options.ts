@@ -40,8 +40,8 @@ export function useSystemOptions(enabled = true) {
       }
       return response
     },
-    enabled,
     staleTime: 5 * 60 * 1000,
+    enabled,
   })
 }
 
