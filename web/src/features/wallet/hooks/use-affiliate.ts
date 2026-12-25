@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import i18next from 'i18next'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { toast } from 'sonner'
 
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
@@ -39,6 +39,7 @@ export function useAffiliate() {
   const [affiliateLink, setAffiliateLink] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [transferring, setTransferring] = useState(false)
+  const transferringRef = useRef(false)
   const { copyToClipboard } = useCopyToClipboard()
 
   // Fetch affiliate code
@@ -66,6 +67,8 @@ export function useAffiliate() {
 
   // Transfer affiliate quota to balance
   const transferQuota = useCallback(async (quota: number): Promise<boolean> => {
+    if (transferringRef.current) return false
+    transferringRef.current = true
     try {
       setTransferring(true)
       const response = await transferAffiliateQuota({ quota })
@@ -83,6 +86,7 @@ export function useAffiliate() {
       handleServerError(_error, i18next.t('Transfer failed'))
       return false
     } finally {
+      transferringRef.current = false
       setTransferring(false)
     }
   }, [])

@@ -345,7 +345,7 @@ async function startServer() {
   activePort = await resolveServerPort();
 
   await new Promise((resolve, reject) => {
-    const env = { ...process.env, PORT: String(activePort) };
+    const env = { ...process.env, HOST: '127.0.0.1', PORT: String(activePort) };
 
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -389,6 +389,7 @@ async function startServer() {
     });
 
     serverProcess.on('close', (code) => {
+      serverProcess = null;
       console.log(`Server process exited with code ${code}`);
       
       // 如果退出代码不是0，说明服务器异常退出

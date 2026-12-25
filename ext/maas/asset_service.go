@@ -905,15 +905,19 @@ func (s *AssetService) DeleteAsset(ctx context.Context, orgID, projectID int64, 
 
 		// Transition to intermediate "deleting" state first so if physical deletion fails or the
 		// process crashes, RunExpiredAssetGCTick automatically retries storage.Delete and never leaks.
-		if err := tx.Model(&Asset{}).
+		res := tx.Model(&Asset{}).
 			Where("id = ? AND version = ?", asset.ID, asset.Version).
 			Updates(map[string]any{
 				"delivery_state": assetDeliveryStateDeleting,
 				"deleted_at":     now,
 				"version":        asset.Version + 1,
 				"updated_at":     now,
-			}).Error; err != nil {
-			return err
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrVersionConflict
 		}
 		assetID = asset.ID
 		claimedVersion = asset.Version + 1

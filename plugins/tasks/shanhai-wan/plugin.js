@@ -702,7 +702,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
   if (output === undefined) output = measuredDuration(sources, ["duration", "duration_seconds"]);
   // Reference video billing requires both durations. Missing or inconsistent
   // metering retains the full reservation, including its resolution.
-  if (input !== null && output != null && output !== undefined && (input !== undefined || !hasRefVideo)) {
+  if (input !== null && output != null && output !== undefined && (input !== undefined || !hasRefVideo) && (!hasRefVideo || output > 0)) {
     const total = input === undefined ? output : (input || 0) + output;
     if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = total;
   }

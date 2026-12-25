@@ -2504,14 +2504,16 @@ func runExpiredAssetGCTickWithStorage(ctx context.Context, db *gorm.DB, storage 
 			errs = append(errs, err)
 			break
 		}
+		assetTable := Asset{}.TableName()
 		var expiredAssets []Asset
 		if err := db.WithContext(ctx).
 			Where(
-				"id > ? AND (delivery_state IN ? OR (expires_at > 0 AND expires_at <= ? AND delivery_state NOT IN ? AND deleted_at = 0))",
+				"id > ? AND (delivery_state IN ? OR (expires_at > 0 AND expires_at <= ? AND delivery_state NOT IN ? AND deleted_at = 0)) AND NOT EXISTS (SELECT 1 FROM "+opAssetTable+" oa JOIN "+opTable+" o ON o.id = oa.operation_id WHERE oa.asset_id = "+assetTable+".id AND o.execution_state NOT IN ?)",
 				lastID,
 				[]string{assetDeliveryStateExpiring, assetDeliveryStateDeleting},
 				now,
 				[]string{DeliveryStateExpired, DeliveryStateDeleted},
+				deletableTerminalExecStates,
 			).
 			Order("id ASC").
 			Limit(limit).

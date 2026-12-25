@@ -707,3 +707,51 @@ func TestPullOllamaModelUsesChannelProxy(t *testing.T) {
 	assert.Equal(t, 1, proxyHits)
 	assert.Zero(t, upstreamHits)
 }
+
+func TestOllamaStreamBareEOFAfterStartHonorsNoChargeEmptyFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 10
+	t.Cleanup(func() { constant.StreamingTimeout = origStreamingTimeout })
+
+	streamBody := "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":false}\n"
+	t.Run("disabled emits error and returns prompt usage", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
+		info.SetEstimatePromptTokens(15)
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(streamBody)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 15, usage.PromptTokens)
+		assert.Contains(t, rec.Body.String(), `"error":`)
+		assert.NotContains(t, rec.Body.String(), "[DONE]")
+	})
+
+	t.Run("enabled returns cutoff error for refund", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "qwen"}
+		info.ChannelSetting.NoChargeEmptyFailure = true
+		info.SetEstimatePromptTokens(15)
+
+		usage, apiErr := ollamaStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(streamBody)),
+		})
+		require.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, helper.UpstreamStreamCutOffError().GetErrorCode(), apiErr.GetErrorCode())
+		assert.NotContains(t, rec.Body.String(), "[DONE]")
+	})
+}

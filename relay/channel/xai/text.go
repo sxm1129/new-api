@@ -109,7 +109,11 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		reqCtxErr = c.Request.Context().Err()
 	}
 	clientGone := reqCtxErr != nil || (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone)
-	failed := info.StreamStatus != nil && (info.StreamStatus.CutOff() || info.StreamStatus.HasErrors() || info.StreamStatus.EndReason == relaycommon.StreamEndReasonHandlerStop)
+	wasCutOff := info.StreamStatus != nil && info.StreamStatus.CutOff()
+	responseFailed := info.StreamStatus != nil && info.StreamStatus.ResponseFailed()
+	hasErrors := info.StreamStatus != nil && info.StreamStatus.HasErrors()
+	handlerStopped := info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonHandlerStop
+	failed := wasCutOff || responseFailed || hasErrors || handlerStopped
 	if clientGone || failed {
 		if info.StreamStatus != nil {
 			info.StreamStatus.MarkResponseFailed()
@@ -124,7 +128,20 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			if writeErr != nil {
 				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
-			return nil, helper.UpstreamStreamCutOffError()
+			cutOffErr := helper.UpstreamStreamCutOffError()
+			// When NoChargeEmptyFailure is off and headers/events were already sent on a
+			// bare upstream cut-off, emit a protocol error and return usage so settlement
+			// charges upstream prompt tokens instead of unconditionally refunding.
+			if info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure &&
+				helper.ResponseBodyStarted(c) && wasCutOff && !responseFailed && !hasErrors && !handlerStopped {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, cutOffErr)
+				if !containStreamUsage {
+					usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+					usage.CompletionTokens += toolCount * 7
+				}
+				return usage, nil
+			}
+			return nil, cutOffErr
 		}
 	}
 	if !containStreamUsage {

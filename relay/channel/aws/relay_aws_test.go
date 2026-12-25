@@ -1316,7 +1316,7 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
 
-	t.Run("bare EOF without message_stop before real output returns cutoff error without DONE", func(t *testing.T) {
+	t.Run("bare EOF without message_stop before real output returns cutoff error without DONE when NoChargeEmptyFailure enabled", func(t *testing.T) {
 		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
 			var body bytes.Buffer
 			for _, ev := range []string{msgStart, blkStart} {
@@ -1328,6 +1328,7 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		c := newAwsTestContext(recorder, context.Background())
 		info := newTrackedInfo(c)
+		info.ChannelSetting.NoChargeEmptyFailure = true
 
 		handlerErr, usage := awsStreamHandler(c, info, adaptor)
 		require.NotNil(t, handlerErr)
@@ -1336,6 +1337,29 @@ func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
 		require.NotNil(t, info.StreamStatus)
 		assert.True(t, info.StreamStatus.ResponseFailed())
 		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("bare EOF without message_stop before real output emits error and returns usage when NoChargeEmptyFailure disabled", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+		info.SetEstimatePromptTokens(40)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
 		assert.NotContains(t, recorder.Body.String(), "[DONE]")
 	})
 

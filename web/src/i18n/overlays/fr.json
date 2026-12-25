@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "Créez votre première organisation pour gérer des projets isolés, des politiques et des clés.",
     "Credit quota to an organization billing account using an idempotent business key.": "Créditez un compte de facturation d'organisation via une clé métier idempotente.",
     "Credit quota to the organization billing account using an idempotent business key.": "Créditez le compte de facturation de l'organisation via une clé métier idempotente.",
+    "CSV file contains an unclosed quoted field.": "Le fichier CSV contient un champ entre guillemets non fermé.",
     "CSV file contains no data rows.": "Le fichier CSV ne contient aucune ligne de données.",
     "CSV file is empty.": "Le fichier CSV est vide.",
     "CSV must include external_item_id and billed_cost_quota columns.": "Le CSV doit inclure les colonnes external_item_id et billed_cost_quota.",

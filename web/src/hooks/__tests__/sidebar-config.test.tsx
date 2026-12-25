@@ -148,6 +148,12 @@ describe('audit log sidebar entry', () => {
     const config = parseSidebarModulesAdmin(
       '{"console":{"enabled":true,"log":true}}'
     )
+    expect(parseSidebarModulesAdmin('[{"enabled":false}]')).toEqual(
+      parseSidebarModulesAdmin('')
+    )
+    expect(parseSidebarModulesAdmin('{"console":["bad"]}')).toEqual(
+      parseSidebarModulesAdmin('')
+    )
     expect(config.console.audit).toBe(true)
     config.console.audit = false
     const saved = parseSidebarModulesAdmin(serializeSidebarModulesAdmin(config))

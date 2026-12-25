@@ -351,10 +351,23 @@ function resolveSizeAndQuality(req, modelName) {
   return { size: mappedSize, quality: effectiveQuality, billingQuality: effectiveQuality };
 }
 
+function isZeroCode(value) {
+  return (typeof value === "number" && value === 0) || (typeof value === "string" && /^\s*0\s*$/.test(value));
+}
+
 function resolveRequestedImageCount(req) {
   const raw = req.n !== undefined && req.n !== null ? req.n : req.max_images;
   if (raw === undefined || raw === null || raw === "") return 1;
-  const count = typeof raw === "string" ? Number(raw.trim()) : Number(raw);
+  let count;
+  if (typeof raw === "number") {
+    count = raw;
+  } else if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!/^\d+$/.test(s)) throw new Error("n must be an integer between 1 and " + MAX_IMAGE_N);
+    count = Number(s);
+  } else {
+    throw new Error("n must be an integer between 1 and " + MAX_IMAGE_N);
+  }
   if (!Number.isInteger(count) || count < 1 || count > MAX_IMAGE_N) {
     throw new Error("n must be an integer between 1 and " + MAX_IMAGE_N);
   }
@@ -483,7 +496,7 @@ export function buildSubmitRequest(ctx) {
 export function parseSubmitResponse(_ctx, resp) {
   const body = plainObject(resp && resp.body);
   if (!body) throw new Error("invalid submit response body");
-  if (Number(body.code) !== 0) {
+  if (!isZeroCode(body.code)) {
     const msg = trimmed(body.msg || body.message || (plainObject(body.error) && body.error.message)) || "image submission failed";
     throw new Error(msg);
   }
@@ -556,7 +569,7 @@ export function parseTaskResult(_ctx, body) {
   const data = plainObject(root.data);
   const rawStatus = trimmed(data && data.status).toLowerCase();
   if (!rawStatus) {
-    if (root.code !== undefined && Number(root.code) !== 0) {
+    if (root.code !== undefined && !isZeroCode(root.code)) {
       return { status: "FAILURE", reason: trimmed(root.msg || root.message) || "upstream returned error" };
     }
     return { status: "UNKNOWN", reason: "missing task status" };

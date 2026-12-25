@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "Создайте первую организацию для управления изолированными проектами, политиками и ключами.",
     "Credit quota to an organization billing account using an idempotent business key.": "Зачислите квоту на платёжный счёт организации по идемпотентному ключу.",
     "Credit quota to the organization billing account using an idempotent business key.": "Зачислите квоту на платёжный счёт организации по идемпотентному ключу.",
+    "CSV file contains an unclosed quoted field.": "Файл CSV содержит незакрытое поле в кавычках.",
     "CSV file contains no data rows.": "CSV-файл не содержит строк данных.",
     "CSV file is empty.": "CSV-файл пуст.",
     "CSV must include external_item_id and billed_cost_quota columns.": "CSV должен содержать столбцы external_item_id и billed_cost_quota.",

@@ -1608,6 +1608,13 @@ func (w *replyWriter) sync() {
 // endStream ends the outputs of a stream: the instances read the rest of the
 // text, and every event waiting goes out.
 func (w *replyWriter) endStream() {
+	if len(bytes.TrimSpace(w.buffer)) > 0 {
+		w.buffer = append(w.buffer, "\n\n"...)
+		w.events()
+		if w.stopped {
+			return
+		}
+	}
 	var batch []*replyOutput
 	for _, index := range w.check.order {
 		output := w.check.outputs[index]

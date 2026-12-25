@@ -699,9 +699,10 @@ function convertImage(ctx) {
   }
   const layerOptions = objectValue(body.layer_decomposition_options, "layer_decomposition_options");
   let layerImages = profile.layerImages ? DEFAULT_LAYER_IMAGES : MAX_IMAGE_OUTPUTS;
-  if (profile.layerImages && layerOptions.max_images !== undefined) {
-    if (!Number.isInteger(layerOptions.max_images) || layerOptions.max_images < 2 || layerOptions.max_images > profile.layerImages)
-      throw new Error("layer_decomposition_options.max_images must be an integer between 2 and " + profile.layerImages);
+  if (profile.layers && layerOptions.max_images !== undefined) {
+    const layerCap = profile.layerImages || MAX_IMAGE_OUTPUTS;
+    if (!Number.isInteger(layerOptions.max_images) || layerOptions.max_images < 2 || layerOptions.max_images > layerCap)
+      throw new Error("layer_decomposition_options.max_images must be an integer between 2 and " + layerCap);
     layerImages = layerOptions.max_images;
   }
   const size = imageSize(body.size, profile, layered);
@@ -1357,7 +1358,11 @@ const legacyRenderers = {
       object: "video",
       model: task.properties ? task.properties.origin_model_name || "" : "",
       status: statusMap[task.status] || "unknown",
-      progress: Number(String(task.progress || "0").replace("%", "")),
+      progress: (function () {
+        if (typeof task.progress === "boolean") return 0;
+        const pct = Number(String(task.progress || "0").replace("%", ""));
+        return Number.isFinite(pct) && pct >= 0 && pct <= 100 ? pct : 0;
+      })(),
       created_at: task.created_at,
       completed_at: task.updated_at,
     };

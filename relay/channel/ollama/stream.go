@@ -369,7 +369,15 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if clientGone {
 				return nil, types.NewOpenAIError(c.Request.Context().Err(), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 			}
-			return nil, helper.UpstreamStreamCutOffError()
+			cutOffErr := helper.UpstreamStreamCutOffError()
+			if info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure && startSent {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, cutOffErr)
+				if usage.TotalTokens == 0 {
+					usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
+				}
+				return usage, nil
+			}
+			return nil, cutOffErr
 		}
 		if !clientGone {
 			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())

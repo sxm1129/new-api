@@ -346,7 +346,7 @@ events AS (
     NULLIF(meta #>> '{reason}', '') AS reason,
     CASE WHEN jsonb_typeof(meta #> '{usage_facts}') = 'object' THEN meta #> '{usage_facts}' END AS log_facts,
     meta #>> '{matched_tier}' AS log_tier
-  FROM task_log_rows WHERE meta #> '{is_task}' = 'true'::jsonb
+  FROM task_log_rows WHERE meta ->> 'is_task' = 'true'
 ),
 task_logs_dedup AS (
   SELECT tl.user_id, tl.channel_id, tl.task_id, tl.orphan_id,
@@ -1059,7 +1059,7 @@ events AS (
     NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(meta, '$.reason')), 'null'), '') AS reason,
     CASE WHEN JSON_TYPE(JSON_EXTRACT(meta, '$.usage_facts')) = 'OBJECT' THEN JSON_EXTRACT(meta, '$.usage_facts') END AS log_facts,
     NULLIF(JSON_UNQUOTE(JSON_EXTRACT(meta, '$.matched_tier')), 'null') AS log_tier
-  FROM task_log_rows WHERE JSON_TYPE(JSON_EXTRACT(meta, '$.is_task')) = 'BOOLEAN' AND JSON_EXTRACT(meta, '$.is_task') = TRUE
+  FROM task_log_rows WHERE JSON_UNQUOTE(JSON_EXTRACT(meta, '$.is_task')) = 'true'
 ),
 task_logs_dedup AS (
   SELECT tl.user_id, tl.channel_id, tl.task_id, tl.orphan_id,

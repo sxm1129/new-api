@@ -2346,10 +2346,13 @@ func TestRunExpiredAssetGCTick_RetryableDeleteAndScanCap(t *testing.T) {
 
 	reclaimedCap, errCap := runExpiredAssetGCTickWithStorage(ctx, db, baseStore, 2)
 	require.NoError(t, errCap)
-	assert.Equal(t, 0, reclaimedCap, "GC tick must stop at maxScanned=100 rather than scanning all pinned rows")
+	assert.Equal(t, 1, reclaimedCap, "pinned assets must be excluded in SQL so expired tailAsset is not starved")
 	var reloadedTail Asset
 	require.NoError(t, db.First(&reloadedTail, tailAsset.ID).Error)
-	assert.Equal(t, DeliveryStateReady, reloadedTail.DeliveryState)
+	assert.Equal(t, DeliveryStateExpired, reloadedTail.DeliveryState)
+	var pinnedStillReady int64
+	require.NoError(t, db.Model(&Asset{}).Where("public_id LIKE ? AND delivery_state = ?", "ast_gc_pinned_%", DeliveryStateReady).Count(&pinnedStillReady).Error)
+	assert.Equal(t, int64(105), pinnedStillReady)
 }
 
 func TestMaaSWorkersRegressions(t *testing.T) {

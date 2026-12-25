@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "最初の組織を作成し、分離されたプロジェクト・モデルポリシー・サービスキーを管理しましょう。",
     "Credit quota to an organization billing account using an idempotent business key.": "冪等なビジネスキーを使用して組織の請求アカウントに Quota をチャージします。",
     "Credit quota to the organization billing account using an idempotent business key.": "冪等なビジネスキーで組織の請求アカウントに Quota をチャージします。",
+    "CSV file contains an unclosed quoted field.": "CSV ファイルに閉じられていない引用符フィールドが含まれています。",
     "CSV file contains no data rows.": "CSV ファイルにデータ行が含まれていません。",
     "CSV file is empty.": "CSV ファイルが空です。",
     "CSV must include external_item_id and billed_cost_quota columns.": "CSV には external_item_id 列と billed_cost_quota 列が必要です。",

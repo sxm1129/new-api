@@ -408,11 +408,23 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 // reaches the client, retrying would splice a second message into the first.
 func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
 	if streamErr != nil {
+		// Capture CutOff before markStreamFailed sets ResponseFailed (which makes CutOff return false).
+		wasCutOff := info.StreamStatus != nil && info.StreamStatus.CutOff()
+		clientGone := info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone
 		markStreamFailed(c, info, streamErr)
 		if !s.started {
 			return nil, streamErr
 		}
 		if !s.sentOutput {
+			if info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure &&
+				wasCutOff && !clientGone &&
+				streamErr.GetErrorCode() == helper.UpstreamStreamCutOffError().GetErrorCode() {
+				if !info.Generation.DownstreamStopped {
+					helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+				}
+				completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
+				return s.Usage, nil
+			}
 			types.ErrOptionWithSkipRetry()(streamErr)
 			return nil, streamErr
 		}

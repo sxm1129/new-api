@@ -1,9 +1,11 @@
 package batchsql
 
 import (
+	"context"
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -70,4 +72,19 @@ func TestUpdaterFlushRequeuesFailedChunksForRetry(t *testing.T) {
 	next, overflow := saturatingAddInt(math.MinInt, -10)
 	assert.True(t, overflow)
 	assert.Equal(t, math.MinInt, next)
+
+	// Shutdown must return an error when the final drain fails to flush rows.
+	prevDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = prevDB })
+	u2 := NewUpdater(time.Hour)
+	u2.Record(model.BatchUpdateTypeChannelUsedQuota, 7, 11)
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(cbName+"_shutdown", func(tx *gorm.DB) {
+		tx.AddError(errors.New("shutdown write failure"))
+	}))
+	t.Cleanup(func() { _ = db.Callback().Update().Remove(cbName + "_shutdown") })
+	u2.Start()
+	shutdownErr := u2.Shutdown(context.Background())
+	require.Error(t, shutdownErr)
+	assert.Contains(t, shutdownErr.Error(), "shutdown flush incomplete")
 }

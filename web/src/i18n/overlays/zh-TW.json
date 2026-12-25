@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "建立您的首個組織，以管理隔離的專案、模型策略與服務金鑰。",
     "Credit quota to an organization billing account using an idempotent business key.": "透過冪等業務鍵為指定組織的資金帳戶入帳額度。",
     "Credit quota to the organization billing account using an idempotent business key.": "透過冪等業務鍵為目前組織資金帳戶入帳額度。",
+    "CSV file contains an unclosed quoted field.": "CSV 檔案包含未閉合的引號欄位。",
     "CSV file contains no data rows.": "CSV 檔案不包含資料列。",
     "CSV file is empty.": "CSV 檔案為空。",
     "CSV must include external_item_id and billed_cost_quota columns.": "CSV 必須包含 external_item_id 與 billed_cost_quota 欄位。",

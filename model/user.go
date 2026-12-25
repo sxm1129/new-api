@@ -1127,8 +1127,10 @@ func (user *User) HardDelete() (int64, error) {
 		return 0, common.NewMessage("ID is empty!")
 	}
 	var tokens []Token
+	var activeSessions []UserSession
 	var deletedAuthVersion int64
 	var revokedAccessTokens int64
+	now := common.GetTimestamp()
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
@@ -1143,6 +1145,9 @@ func (user *User) HardDelete() (int64, error) {
 			if err := tx.Unscoped().Select("id", commonKeyCol).Where("user_id = ?", user.Id).Find(&tokens).Error; err != nil {
 				return err
 			}
+			if err := tx.Where("user_id = ? AND status = ? AND expires_at > ?", user.Id, UserSessionStatusActive, now).Find(&activeSessions).Error; err != nil {
+				return err
+			}
 		}
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
 			return err
@@ -1154,6 +1159,11 @@ func (user *User) HardDelete() (int64, error) {
 	}
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
+	}
+	for i := range activeSessions {
+		if err := writeUserSessionDenyFence(&activeSessions[i], UserSessionStatusRevoked, now, "user_deleted"); err != nil {
+			common.SysError(common.LogText("failed to write session deny fence after hard deleting user %d: %v", user.Id, err))
+		}
 	}
 	if err := invalidateTokensCache(tokens); err != nil {
 		common.SysError(common.LogText("failed to invalidate token cache after hard deleting user %d: %v", user.Id, err))

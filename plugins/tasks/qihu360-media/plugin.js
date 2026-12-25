@@ -568,7 +568,16 @@ function highestSizeTier(values) {
 
 function resolveImageCount(req) {
   if (req.n === undefined || req.n === null || req.n === "") return 1;
-  const parsed = Number(req.n);
+  let parsed;
+  if (typeof req.n === "number") {
+    parsed = req.n;
+  } else if (typeof req.n === "string") {
+    const s = req.n.trim();
+    if (!/^\d+$/.test(s)) throw new Error("n must be an integer between 1 and " + MAX_IMAGES);
+    parsed = Number(s);
+  } else {
+    throw new Error("n must be an integer between 1 and " + MAX_IMAGES);
+  }
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_IMAGES) {
     throw new Error("n must be an integer between 1 and " + MAX_IMAGES);
   }
@@ -910,8 +919,8 @@ function normalizeVideoBillingAxes(req, wan3) {
         parsed.push(-1);
         continue;
       }
-      if (n <= 0 || n > MAX_VIDEO_SECONDS) {
-        throw new Error("360 video duration must be between 1 and " + MAX_VIDEO_SECONDS);
+      if (!Number.isInteger(n) || n <= 0 || n > MAX_VIDEO_SECONDS) {
+        throw new Error("360 video duration must be an integer between 1 and " + MAX_VIDEO_SECONDS);
       }
       parsed.push(n);
     }
@@ -2010,7 +2019,7 @@ export function extractUsageOnComplete(task, _taskResult, body) {
     if (!inputMissing && outputRaw != null && outputRaw !== "") {
       const inputSec = parseNonNegativeNumber(rawInput);
       const outputSec = parseNonNegativeNumber(outputRaw);
-      if (inputSec !== null && outputSec !== null) {
+      if (inputSec !== null && outputSec !== null && (!hasRefVideo || outputSec > 0)) {
         const total = inputSec + outputSec;
         if (total > 0 && total <= MAX_SETTLE_VIDEO_SECONDS) facts.seconds = total;
       }

@@ -2884,3 +2884,73 @@ func TestQwenAudio31ASRAndChemCloudVideoPlugins(t *testing.T) {
 		require.ErrorContains(t, err, "audio must be a boolean")
 	})
 }
+
+func TestWave2PluginsStrictCodesBooleansDurationsAndRefVideo(t *testing.T) {
+	load := func(key string) *jsplugin.LoadedPlugin {
+		t.Helper()
+		src, err := Source(key)
+		require.NoError(t, err)
+		p, err := jsplugin.NewRegistry().RegisterFactory(src, jsplugin.Options{Key: key})
+		require.NoError(t, err)
+		return p
+	}
+
+	for _, key := range []string{"linkmodel", "visionular"} {
+		t.Run(key+"_strict_code_and_n", func(t *testing.T) {
+			p := load(key)
+			for _, badCode := range []any{nil, "", false, []any{0}} {
+				_, err := p.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{}, map[string]any{
+					"body": map[string]any{"code": badCode, "data": map[string]any{"task_id": "t_1"}},
+				})
+				require.Error(t, err, "code=%#v must be rejected", badCode)
+			}
+			_, err := p.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model": "m", "apiKey": "k", "baseUrl": "https://api.example",
+				"requestBody": map[string]any{"model": "m", "prompt": "cat", "n": true},
+			})
+			require.ErrorContains(t, err, "n must be an integer")
+		})
+	}
+
+	t.Run("shanhai_wan_ref_video_zero_output_keeps_reservation", func(t *testing.T) {
+		p := load("shanhai-wan")
+		facts, err := p.Engine.Call(t.Context(), "extractUsageOnComplete",
+			map[string]any{"state": map[string]any{"hasReferenceVideo": true}},
+			map[string]any{},
+			map[string]any{"usage": map[string]any{"input_video_duration": 5, "output_video_duration": 0}},
+		)
+		require.NoError(t, err)
+		m, _ := facts.(map[string]any)
+		assert.Empty(t, m)
+	})
+
+	t.Run("qihu360_media_rejects_fractional_duration_and_bool_n", func(t *testing.T) {
+		p := load("qihu360-media")
+		_, err := p.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"model": "wan3.0-video", "apiKey": "k", "baseUrl": "https://api.example",
+			"requestBody": map[string]any{"model": "wan3.0-video", "prompt": "cat", "duration": 2.5},
+		})
+		require.ErrorContains(t, err, "must be an integer")
+		_, err = p.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"model": "gpt-image-2", "apiKey": "k", "baseUrl": "https://api.example",
+			"requestBody": map[string]any{"model": "gpt-image-2", "prompt": "cat", "n": true},
+		})
+		require.ErrorContains(t, err, "n must be an integer")
+	})
+
+	t.Run("doubao_5_0_validates_layer_decomposition_max_images", func(t *testing.T) {
+		p := load("doubao")
+		_, err := p.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"model": "doubao-seedream-5-0-pro-260628", "upstreamModel": "doubao-seedream-5-0-pro-260628",
+			"action": "image_generation", "apiKey": "k", "baseUrl": "https://ark.example",
+			"requestBody": map[string]any{
+				"model":                       "doubao-seedream-5-0-pro-260628",
+				"prompt":                      "split layers",
+				"image":                       "https://example.com/in.png",
+				"layer_decomposition":         true,
+				"layer_decomposition_options": map[string]any{"max_images": 999},
+			},
+		})
+		require.ErrorContains(t, err, "layer_decomposition_options.max_images")
+	})
+}

@@ -2,6 +2,7 @@ package batchsql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -34,9 +35,10 @@ type Updater struct {
 	workers   int
 	interval  time.Duration
 
-	stopCh chan struct{}
-	doneCh chan struct{}
-	once   sync.Once
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	once        sync.Once
+	shutdownErr error
 }
 
 func NewUpdater(interval time.Duration) *Updater {
@@ -69,7 +71,9 @@ func (u *Updater) Start() {
 			case <-ticker.C:
 				u.Flush(model.DB)
 			case <-u.stopCh:
-				u.Flush(model.DB)
+				if !u.flushAndTrack(model.DB) {
+					u.shutdownErr = errors.New("scale batchsql shutdown flush incomplete; failed deltas requeued")
+				}
 				return
 			}
 		}
@@ -83,7 +87,7 @@ func (u *Updater) Shutdown(ctx context.Context) error {
 	})
 	select {
 	case <-u.doneCh:
-		return nil
+		return u.shutdownErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -122,8 +126,12 @@ func saturatingAddInt(old, delta int) (int, bool) {
 // Flush swaps all 64 shards in O(1) per shard and applies batched SQL updates.
 // Any failed row is merged back into the shards with saturation so the next flush retries it.
 func (u *Updater) Flush(db *gorm.DB) {
+	u.flushAndTrack(db)
+}
+
+func (u *Updater) flushAndTrack(db *gorm.DB) bool {
 	if db == nil {
-		return
+		return true
 	}
 	u.flushMu.Lock()
 	defer u.flushMu.Unlock()
@@ -149,12 +157,12 @@ func (u *Updater) Flush(db *gorm.DB) {
 		b.mu.Unlock()
 	}
 	if !hasData {
-		return
+		return true
 	}
-	u.flushAndRequeueLocked(db, merged)
+	return u.flushAndRequeueLocked(db, merged)
 }
 
-func (u *Updater) flushAndRequeueLocked(db *gorm.DB, stores []map[int]int) {
+func (u *Updater) flushAndRequeueLocked(db *gorm.DB, stores []map[int]int) bool {
 	failed := u.flushStoresCollectingFailures(db, stores)
 	for _, entry := range failed {
 		for id, delta := range entry.deltas {
@@ -175,6 +183,7 @@ func (u *Updater) flushAndRequeueLocked(db *gorm.DB, stores []map[int]int) {
 			b.mu.Unlock()
 		}
 	}
+	return len(failed) == 0
 }
 
 type failedBatchChunk struct {

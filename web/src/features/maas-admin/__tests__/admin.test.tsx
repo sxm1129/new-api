@@ -4075,6 +4075,24 @@ describe('MaaSAdminWorkspace', () => {
           vendor_cost_quota: 750000,
         })
       })
+
+      const beforeBadUpload = jsonTextarea.value
+      const badCsvContent = [
+        'external_item_id,provider_request_id,provider_task_id,billed_cost_quota,vendor_amount,currency,usage_summary',
+        'ext_bad_01,,task_bad_01,500000,,USD,"unclosed note',
+        'ext_bad_02,,task_bad_02,500000,,USD,ok',
+      ].join('\n')
+      const badCsvFile = new File([badCsvContent], 'vendor-bad.csv', {
+        type: 'text/csv',
+      })
+      Object.defineProperty(badCsvFile, 'text', {
+        value: () => Promise.resolve(badCsvContent),
+      })
+      fireEvent.change(csvInput, { target: { files: [badCsvFile] } })
+      expect(
+        await screen.findByText('CSV file contains an unclosed quoted field.')
+      ).toBeTruthy()
+      expect(jsonTextarea.value).toBe(beforeBadUpload)
     } finally {
       useSystemConfigStore.setState({ config: prevConfig })
     }

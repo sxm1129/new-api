@@ -150,7 +150,7 @@ func NewProducer(brokers []string, topic string) (*Producer, error) {
 // without blocking the caller. Partitioning by user_id aligns with Doris
 // DISTRIBUTED BY HASH(user_id).
 func (p *Producer) Publish(log *model.Log) error {
-	if p == nil || p.closed.Load() {
+	if p == nil {
 		return errors.New("kafka log producer is closed")
 	}
 	if log == nil {
@@ -160,12 +160,15 @@ func (p *Producer) Publish(log *model.Log) error {
 	if err != nil {
 		return fmt.Errorf("marshal kafka log event: %w", err)
 	}
+	if p.closed.Load() || p.client == nil {
+		return errors.New("kafka log producer is closed")
+	}
 	rec := &kgo.Record{
 		Topic: p.topic,
 		Key:   []byte(strconv.Itoa(log.UserId)),
 		Value: payload,
 	}
-	produceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	produceCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	p.client.Produce(produceCtx, rec, func(_ *kgo.Record, err error) {
 		cancel()
 		if err != nil {
@@ -186,7 +189,10 @@ func (p *Producer) FailedCount() int64 {
 
 // Shutdown flushes buffered records within ctx and closes the Kafka client.
 func (p *Producer) Shutdown(ctx context.Context) error {
-	if p == nil || !p.closed.CompareAndSwap(false, true) {
+	if p == nil || p.client == nil {
+		return nil
+	}
+	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 	err := p.client.Flush(ctx)

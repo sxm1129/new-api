@@ -218,14 +218,44 @@ function parseVendorReconciliationCsv(text: string):
   | { ok: true; items: AdminVendorBillLineInput[] }
   | {
       ok: false
-      error: 'empty' | 'missing_headers' | 'no_rows' | 'invalid_quota'
+      error:
+        | 'empty'
+        | 'missing_headers'
+        | 'no_rows'
+        | 'invalid_quota'
+        | 'unclosed_quote'
       row?: number
     } {
   const cleaned = text.replace(/^\uFEFF/, '')
-  const lines = cleaned
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
+  const lines: string[] = []
+  let row = ''
+  let inQuotes = false
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i]
+    if (ch === '"') {
+      if (inQuotes && cleaned[i + 1] === '"') {
+        row += '""'
+        i++
+      } else {
+        inQuotes = !inQuotes
+        row += ch
+      }
+      continue
+    }
+    if (!inQuotes && (ch === '\n' || ch === '\r')) {
+      if (ch === '\r' && cleaned[i + 1] === '\n') i++
+      const trimmedRow = row.trim()
+      if (trimmedRow.length > 0) lines.push(trimmedRow)
+      row = ''
+      continue
+    }
+    row += ch
+  }
+  if (inQuotes) {
+    return { ok: false, error: 'unclosed_quote' }
+  }
+  const trailingRow = row.trim()
+  if (trailingRow.length > 0) lines.push(trailingRow)
 
   if (lines.length === 0) {
     return { ok: false, error: 'empty' }
@@ -279,7 +309,7 @@ function parseVendorReconciliationCsv(text: string):
     const vendorAmountStr =
       vendorAmountRaw !== ''
         ? vendorAmountRaw
-        : (parsedQuota / quotaPerUnit).toFixed(4)
+        : (parsedQuota / quotaPerUnit).toFixed(6).replace(/(\.\d{4,}?)0+$/, '$1')
 
     const lineKey = externalId || `line_${String(i).padStart(3, '0')}`
 
@@ -2417,6 +2447,8 @@ export function MaaSAdminPricingWatchdogPanel(
           )
         } else if (parsed.error === 'no_rows') {
           errMessage = t('CSV file contains no data rows.')
+        } else if (parsed.error === 'unclosed_quote') {
+          errMessage = t('CSV file contains an unclosed quoted field.')
         } else {
           errMessage = t(
             'Invalid billed_cost_quota value at CSV row {{row}}.',

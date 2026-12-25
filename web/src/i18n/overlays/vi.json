@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "Tạo tổ chức đầu tiên để quản lý dự án tách biệt, chính sách mô hình và khóa dịch vụ.",
     "Credit quota to an organization billing account using an idempotent business key.": "Cộng hạn mức vào tài khoản thanh toán của tổ chức bằng khóa nghiệp vụ lũy đẳng.",
     "Credit quota to the organization billing account using an idempotent business key.": "Cộng hạn mức vào tài khoản thanh toán tổ chức bằng khóa nghiệp vụ lũy đẳng.",
+    "CSV file contains an unclosed quoted field.": "Tệp CSV chứa trường được đặt trong dấu ngoặc kép chưa đóng.",
     "CSV file contains no data rows.": "Tệp CSV không có dòng dữ liệu nào.",
     "CSV file is empty.": "Tệp CSV trống.",
     "CSV must include external_item_id and billed_cost_quota columns.": "CSV phải bao gồm cột external_item_id và billed_cost_quota.",

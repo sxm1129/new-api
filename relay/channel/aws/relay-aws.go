@@ -394,12 +394,23 @@ streamLoop:
 		return nil, output.Usage
 	}
 
-	if streamErr == nil && info.StreamStatus.CutOff() {
+	wasCutOff := info.StreamStatus.CutOff()
+	if streamErr == nil && wasCutOff {
 		streamErr = helper.UpstreamStreamCutOffError()
 	}
 	if streamErr != nil {
 		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
 		if !output.SentOutput() {
+			if output.Started() && info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure &&
+				wasCutOff &&
+				streamErr.GetErrorCode() == helper.UpstreamStreamCutOffError().GetErrorCode() {
+				ensureSSEHeaders()
+				if !info.Generation.DownstreamStopped {
+					helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+				}
+				output.FinalizeUsage(c, info)
+				return nil, output.Usage
+			}
 			if output.Started() {
 				types.ErrOptionWithSkipRetry()(streamErr)
 			}

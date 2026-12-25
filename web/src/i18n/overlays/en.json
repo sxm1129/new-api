@@ -172,6 +172,7 @@
     "Create your first organization to manage isolated projects, model policies, and service keys.": "Create your first organization to manage isolated projects, model policies, and service keys.",
     "Credit quota to an organization billing account using an idempotent business key.": "Credit quota to an organization billing account using an idempotent business key.",
     "Credit quota to the organization billing account using an idempotent business key.": "Credit quota to the organization billing account using an idempotent business key.",
+    "CSV file contains an unclosed quoted field.": "CSV file contains an unclosed quoted field.",
     "CSV file contains no data rows.": "CSV file contains no data rows.",
     "CSV file is empty.": "CSV file is empty.",
     "CSV must include external_item_id and billed_cost_quota columns.": "CSV must include external_item_id and billed_cost_quota columns.",

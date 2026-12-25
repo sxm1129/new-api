@@ -184,32 +184,50 @@ export function parseSidebarModulesAdmin(
   if (!value || value.trim() === '') return defaults
 
   try {
-    const parsed = JSON.parse(value) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return defaults
+    }
     const result: SidebarModulesAdminConfig = {}
 
-    Object.entries(parsed).forEach(([sectionKey, raw]) => {
-      if (!raw || typeof raw !== 'object') return
+    const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
+    Object.entries(parsed as Record<string, unknown>).forEach(
+      ([sectionKey, raw]) => {
+        if (
+          forbiddenKeys.has(sectionKey) ||
+          !raw ||
+          typeof raw !== 'object' ||
+          Array.isArray(raw)
+        )
+          return
 
-      const defaultSection = defaults[sectionKey] ?? { enabled: true }
-      const sectionConfig: SidebarSectionConfig = {
-        enabled: toSidebarBoolean(
-          (raw as Record<string, unknown>).enabled,
-          defaultSection.enabled ?? true
-        ),
-      }
-
-      Object.entries(raw as Record<string, unknown>).forEach(
-        ([moduleKey, moduleValue]) => {
-          if (moduleKey === 'enabled') return
-          sectionConfig[moduleKey] = toSidebarBoolean(
-            moduleValue,
-            defaultSection[moduleKey] ?? true
-          )
+        const defaultSection = Object.prototype.hasOwnProperty.call(
+          defaults,
+          sectionKey
+        )
+          ? defaults[sectionKey]
+          : { enabled: true }
+        const sectionConfig: SidebarSectionConfig = {
+          enabled: toSidebarBoolean(
+            (raw as Record<string, unknown>).enabled,
+            defaultSection.enabled ?? true
+          ),
         }
-      )
 
-      result[sectionKey] = sectionConfig
-    })
+        Object.entries(raw as Record<string, unknown>).forEach(
+          ([moduleKey, moduleValue]) => {
+            if (moduleKey === 'enabled' || forbiddenKeys.has(moduleKey)) return
+            sectionConfig[moduleKey] = toSidebarBoolean(
+              moduleValue,
+              Object.prototype.hasOwnProperty.call(defaultSection, moduleKey)
+                ? defaultSection[moduleKey]
+                : true
+            )
+          }
+        )
+
+        result[sectionKey] = sectionConfig
+      })
 
     // Merge defaults to ensure expected sections exist
     Object.entries(defaults).forEach(([sectionKey, config]) => {
