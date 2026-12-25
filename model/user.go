@@ -1497,8 +1497,21 @@ func IncreaseUserQuota(id int, quota int, _ bool) error {
 	if quota == 0 {
 		return nil
 	}
-	err := increaseUserQuota(DB, id, quota)
-	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+	var userGen *string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := increaseUserQuota(tx, id, quota); err != nil {
+			return err
+		}
+		userGen, _ = settlementCacheGenerations(id, nil)
+		return nil
+	})
+	if err == nil {
+		gen := ""
+		if userGen != nil {
+			gen = *userGen
+		}
+		syncCommittedUserQuotaDelta(id, quota, gen)
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
 		invalidateQuotaSnapshot(getUserCacheKey(id))
 	}
 	return err
@@ -1531,8 +1544,25 @@ func DecreaseUserQuota(id int, quota int, _ bool) error {
 	if quota == 0 {
 		return nil
 	}
-	err := decreaseUserQuota(id, quota)
-	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+	var userGen *string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", quota))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		userGen, _ = settlementCacheGenerations(id, nil)
+		return nil
+	})
+	if err == nil {
+		gen := ""
+		if userGen != nil {
+			gen = *userGen
+		}
+		syncCommittedUserQuotaDelta(id, -quota, gen)
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
 		invalidateQuotaSnapshot(getUserCacheKey(id))
 	}
 	return err

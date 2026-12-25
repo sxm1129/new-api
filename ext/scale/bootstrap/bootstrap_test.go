@@ -698,6 +698,7 @@ func TestInitPartialFailureRollsBackStateAndGoroutines(t *testing.T) {
 	assert.Nil(t, model.LogQueryAllHook)
 	assert.Nil(t, model.LogQueryUserHook)
 	assert.Nil(t, model.LogStatHook)
+	assert.Nil(t, model.LogUserStatHook)
 	assert.Nil(t, model.QuotaDataByUserHook)
 	assert.Nil(t, model.QuotaDataAllHook)
 	assert.Nil(t, bootstrap.DorisClient())
@@ -715,6 +716,12 @@ func TestInitReentrancyGuardAndConcurrentDorisShutdown(t *testing.T) {
 	require.NoError(t, bootstrap.Init())
 	firstDoris := bootstrap.DorisClient()
 	require.NotNil(t, firstDoris)
+	require.NotNil(t, model.LogUserStatHook)
+	_, hookErr := model.SumUserUsedQuota(42, 100, 200, "gpt-4o", "tok", 1, "default")
+	require.Error(t, hookErr, "SumUserUsedQuota must dispatch through Doris LogUserStatHook when DORIS_READ_ENABLED=true")
+	assert.NotContains(t, hookErr.Error(), "boom")
+	_, invalidErr := model.SumUserUsedQuota(0, 100, 200, "", "", 0, "")
+	require.Error(t, invalidErr)
 	firstBatchHook := reflect.ValueOf(model.BatchRecordHook).Pointer()
 
 	// Re-calling Init while initialized is a no-op (even if SCALE_MODE flips to false).
@@ -759,6 +766,7 @@ func TestInitReentrancyGuardAndConcurrentDorisShutdown(t *testing.T) {
 	assert.Nil(t, model.LogQueryAllHook)
 	assert.Nil(t, model.LogQueryUserHook)
 	assert.Nil(t, model.LogStatHook)
+	assert.Nil(t, model.LogUserStatHook)
 	assert.Nil(t, model.QuotaDataByUserHook)
 	assert.Nil(t, model.QuotaDataAllHook)
 }

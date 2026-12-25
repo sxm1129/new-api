@@ -19,6 +19,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/waffo-com/waffo-go/config"
 	"github.com/waffo-com/waffo-go/core"
 	"gorm.io/gorm"
 )
@@ -262,6 +263,61 @@ func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusInternalServerError, errRecorder.Code)
 	assert.NotContains(t, errRecorder.Body.String(), "paid amount does not cover the order")
+}
+
+func TestWaffoIntermediateStatusKeepsOrderPending(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	order := model.TopUp{
+		UserId:          901,
+		Amount:          10,
+		Money:           10,
+		TradeNo:         "waffo-intermediate",
+		PaymentProvider: model.PaymentProviderWaffo,
+		Status:          common.TopUpStatusPending,
+	}
+	require.NoError(t, db.Create(&order).Error)
+	wh := core.NewWebhookHandler(&config.WaffoConfig{PrivateKey: ""})
+
+	for _, status := range []string{
+		core.OrderStatusPayInProgress,
+		core.OrderStatusAuthorizationRequired,
+		core.OrderStatusAuthedWaitingCapture,
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+		handleWaffoPayment(c, wh, &core.PaymentNotificationResult{
+			OrderStatus:     status,
+			MerchantOrderID: order.TradeNo,
+		})
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var reloaded model.TopUp
+		require.NoError(t, db.First(&reloaded, order.Id).Error)
+		assert.Equal(t, common.TopUpStatusPending, reloaded.Status, "status %s must not close order", status)
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+	handleWaffoPayment(c, wh, &core.PaymentNotificationResult{
+		OrderStatus:     core.OrderStatusOrderClose,
+		MerchantOrderID: order.TradeNo,
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var reloaded model.TopUp
+	require.NoError(t, db.First(&reloaded, order.Id).Error)
+	assert.Equal(t, common.TopUpStatusFailed, reloaded.Status)
 }
 
 func TestWaffoPancakeWebhookRejectsNonUSDCurrency(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -274,40 +273,28 @@ func FetchUpstreamRatios(c *gin.Context) {
 
 	sem := make(chan struct{}, maxConcurrentFetches)
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: 1 * time.Second, ResponseHeaderTimeout: 10 * time.Second}
-	if common.TLSInsecureSkipVerify {
-		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
+	baseClient := service.GetSSRFProtectedHTTPClient()
+	if baseClient == nil {
+		baseClient = service.GetHttpClient()
 	}
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			host = addr
-		}
-		// 对 github.io 优先尝试 IPv4，失败则回退 IPv6
-		if strings.HasSuffix(host, "github.io") {
-			if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
-				return conn, nil
-			}
-			return dialer.DialContext(ctx, "tcp6", addr)
-		}
-		return dialer.DialContext(ctx, network, addr)
+	if baseClient == nil {
+		baseClient = http.DefaultClient
 	}
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			// Never follow redirects when carrying a stored channel credential.
-			if req.Header.Get("Authorization") != "" {
-				return http.ErrUseLastResponse
-			}
-			if system_setting.GetFetchSetting().EnableSSRFProtection {
-				return service.ValidateSSRFProtectedFetchURL(req.URL.String())
-			}
-			return nil
-		},
+	client := *baseClient
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		// Never follow redirects when carrying a stored channel credential.
+		// Go strips Authorization before CheckRedirect on cross-origin hops,
+		// so inspect via[0] as well as req.
+		if req.Header.Get("Authorization") != "" || (len(via) > 0 && via[0].Header.Get("Authorization") != "") {
+			return http.ErrUseLastResponse
+		}
+		if system_setting.GetFetchSetting().EnableSSRFProtection {
+			return service.ValidateSSRFProtectedFetchURL(req.URL.String())
+		}
+		return nil
 	}
 
 	for _, chn := range upstreams {

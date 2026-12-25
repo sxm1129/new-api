@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -261,6 +262,7 @@ func Register(c *gin.Context) {
 		return
 	}
 	verifiedEmail := ""
+	var registerCodeTTL time.Duration
 	if requireEmail {
 		if user.Email == "" || user.VerificationCode == "" {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
@@ -268,27 +270,31 @@ func Register(c *gin.Context) {
 		}
 		// Consume before any existence check. Taken emails, taken usernames,
 		// a bad code, and a down store must share one sentence.
-		if err := common.ConsumeVerificationCode(user.Email, user.VerificationCode, common.EmailVerificationPurpose); err != nil {
+		var codeTTL time.Duration
+		var consumeErr error
+		codeTTL, consumeErr = common.ConsumeVerificationCodeWithTTL(user.Email, user.VerificationCode, common.EmailVerificationPurpose)
+		if consumeErr != nil {
 			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
 		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
-			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
-				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
-			}
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
 				common.ApiErrorT(c, "Please try again later.")
 				return
+			}
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, codeTTL); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
 			}
 			common.ApiErrorT(c, "Database error, please contact the administrator")
 			return
 		}
 		verifiedEmail = user.Email
+		registerCodeTTL = codeTTL
 	}
 	exist, err := model.CheckUserExistOrDeleted(user.Username, verifiedEmail)
 	if err != nil {
 		if requireEmail {
-			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, registerCodeTTL); restoreErr != nil {
 				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
 			}
 		}
@@ -298,9 +304,6 @@ func Register(c *gin.Context) {
 	}
 	if exist {
 		if requireEmail {
-			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
-				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
-			}
 			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
@@ -318,8 +321,8 @@ func Register(c *gin.Context) {
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
-		if requireEmail {
-			if restoreErr := common.RegisterVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose); restoreErr != nil {
+		if requireEmail && !errors.Is(err, model.ErrEmailAlreadyTaken) {
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, registerCodeTTL); restoreErr != nil {
 				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
 			}
 		}

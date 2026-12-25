@@ -192,6 +192,7 @@ func Init() error {
 			prevLogAll := model.LogQueryAllHook
 			prevLogUser := model.LogQueryUserHook
 			prevLogStat := model.LogStatHook
+			prevLogUserStat := model.LogUserStatHook
 			prevQuotaByUser := model.QuotaDataByUserHook
 			prevQuotaAll := model.QuotaDataAllHook
 
@@ -231,6 +232,12 @@ func Init() error {
 				stat, err := dorisClient.SumUsedQuota(ctx, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
 				return stat, sanitizeDorisError(err, "Failed to query statistics")
 			}
+			model.LogUserStatHook = func(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (model.Stat, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				stat, err := dorisClient.SumUserUsedQuota(ctx, userId, startTimestamp, endTimestamp, modelName, tokenName, channel, group)
+				return stat, sanitizeDorisError(err, "Failed to query statistics")
+			}
 			model.QuotaDataByUserHook = func(userId int, username string, startTime int64, endTime int64) ([]*model.QuotaData, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
@@ -248,6 +255,7 @@ func Init() error {
 				model.LogQueryAllHook = prevLogAll
 				model.LogQueryUserHook = prevLogUser
 				model.LogStatHook = prevLogStat
+				model.LogUserStatHook = prevLogUserStat
 				model.QuotaDataByUserHook = prevQuotaByUser
 				model.QuotaDataAllHook = prevQuotaAll
 				return nil

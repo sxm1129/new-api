@@ -85,7 +85,7 @@ if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   return -1
 end
 local value = redis.call('HGET', KEYS[1], 'RemainQuota')
-if value == redis.call('HGET', KEYS[1], 'QuotaSnapshot') then
+if value == redis.call('HGET', KEYS[1], 'QuotaSnapshot') and redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
   return -1
 end
 local remain = tonumber(value)
@@ -95,6 +95,7 @@ end
 redis.call('HINCRBY', KEYS[1], 'RemainQuota', -tonumber(ARGV[1]))
 redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[4])
 return 1`
 
 const tokenQuotaDeltaScript = `
@@ -122,13 +123,73 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 	}
 }
 
+// Apply a post-commit delta only to the exact live generation captured inside
+// the SQL transaction. Untouched snapshots (no QuotaGeneration and no BatchQuota)
+// are discarded; newer generations hydrated after commit are left intact so the
+// delta is never double-applied or allowed to drop a live BatchQuota veto.
+const userQuotaDeltaIfBatchScript = `
+if redis.call('HEXISTS', KEYS[1], 'QuotaGeneration') == 0 and redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  if redis.call('HEXISTS', KEYS[1], 'Quota') == 1 then
+    redis.call('DEL', KEYS[1])
+  end
+  return -1
+end
+if ARGV[4] == '' or redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
+  return -1
+end
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
+  or redis.call('HEXISTS', KEYS[1], 'Quota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  return redis.call('DEL', KEYS[1])
+end
+redis.call('HINCRBY', KEYS[1], 'Quota', ARGV[1])
+return 1`
+
+const tokenQuotaBatchDeltaScript = `
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
+  return -1
+end
+redis.call('HINCRBY', KEYS[1], 'RemainQuota', tonumber(ARGV[1]))
+redis.call('HINCRBY', KEYS[1], 'UsedQuota', -tonumber(ARGV[1]))
+redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+redis.call('HSETNX', KEYS[1], 'QuotaGeneration', ARGV[4])
+redis.call('HSETNX', KEYS[1], 'BatchQuota', '1')
+return 1`
+
+const tokenQuotaDeltaIfBatchScript = `
+if redis.call('HEXISTS', KEYS[1], 'QuotaGeneration') == 0 and redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  if redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 1 then
+    redis.call('DEL', KEYS[1])
+  end
+  return -1
+end
+if ARGV[4] == '' or redis.call('HGET', KEYS[1], 'QuotaGeneration') ~= ARGV[4] then
+  return -1
+end
+if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
+  or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0
+  or redis.call('HEXISTS', KEYS[1], 'BatchQuota') == 0 then
+  return redis.call('DEL', KEYS[1])
+end
+redis.call('HINCRBY', KEYS[1], 'RemainQuota', tonumber(ARGV[1]))
+redis.call('HINCRBY', KEYS[1], 'UsedQuota', -tonumber(ARGV[1]))
+redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
+return 1`
+
 var (
 	userQuotaReserveLua            = redis.NewScript(userQuotaReserveScript)
 	userQuotaDeltaLua              = redis.NewScript(userQuotaDeltaScript)
+	userQuotaDeltaIfBatchLua       = redis.NewScript(userQuotaDeltaIfBatchScript)
 	rejectedWalletReservationLua   = redis.NewScript(rejectedWalletReservationScript)
 	compensateWalletReservationLua = redis.NewScript(matchQuotaGeneration + userQuotaDeltaScript)
 	tokenQuotaReserveLua           = redis.NewScript(tokenQuotaReserveScript)
 	tokenQuotaDeltaLua             = redis.NewScript(tokenQuotaDeltaScript)
+	tokenQuotaBatchDeltaLua        = redis.NewScript(tokenQuotaBatchDeltaScript)
+	tokenQuotaDeltaIfBatchLua      = redis.NewScript(tokenQuotaDeltaIfBatchScript)
 )
 
 func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, string, error) {
@@ -151,7 +212,7 @@ func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error)
 
 func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResult, error) {
 	result, err := tokenQuotaReserveLua.Run(context.Background(), common.RDB,
-		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp()).Int()
+		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp(), common.GetUUID()).Int()
 	return quotaResultFromLua(result, err)
 }
 
@@ -159,6 +220,37 @@ func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResul
 	result, err := tokenQuotaDeltaLua.Run(context.Background(), common.RDB,
 		[]string{getTokenCacheKey(key)}, delta, id, common.GetTimestamp()).Int()
 	return quotaResultFromLua(result, err)
+}
+
+func cacheApplyTokenBatchQuotaDelta(id int, key string, delta int64) (cacheQuotaResult, error) {
+	result, err := tokenQuotaBatchDeltaLua.Run(context.Background(), common.RDB,
+		[]string{getTokenCacheKey(key)}, delta, id, common.GetTimestamp(), common.GetUUID()).Int()
+	return quotaResultFromLua(result, err)
+}
+
+// Preserve live Redis counters carrying BatchQuota for the captured generation
+// so queued batch charges remain vetoed and post-commit hydrations are never
+// double-applied; direct-only or invalid hashes are deleted to reload SQL.
+func syncCommittedUserQuotaDelta(id int, delta int, generation string) {
+	if !common.RedisEnabled || delta == 0 {
+		return
+	}
+	key := getUserCacheKey(id)
+	if err := userQuotaDeltaIfBatchLua.Run(context.Background(), common.RDB,
+		[]string{key}, delta, id, userCacheSchemaVersion, generation).Err(); err != nil {
+		common.SysLog(common.LogText("failed to sync committed user quota delta: %s", err.Error()))
+	}
+}
+
+func syncCommittedTokenQuotaDelta(id int, key string, delta int, generation string) {
+	if !common.RedisEnabled || delta == 0 {
+		return
+	}
+	cacheKey := getTokenCacheKey(key)
+	if err := tokenQuotaDeltaIfBatchLua.Run(context.Background(), common.RDB,
+		[]string{cacheKey}, delta, id, common.GetTimestamp(), generation).Err(); err != nil {
+		common.SysLog(common.LogText("failed to sync committed token quota delta: %s", err.Error()))
+	}
 }
 
 // Spendable balances are shared across gateway replicas. Reservations commit

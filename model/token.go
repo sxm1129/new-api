@@ -427,16 +427,27 @@ func DecreaseTokenQuota(id int, key string, quota int) error {
 }
 
 func (QuotaWriteMode) ApplyTokenQuotaDelta(id int, key string, delta int) error {
-	result := DB.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{
-		"remain_quota":  gorm.Expr("remain_quota + ?", delta),
-		"used_quota":    gorm.Expr("used_quota - ?", delta),
-		"accessed_time": common.GetTimestamp(),
+	var tokenGen string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+			"used_quota":    gorm.Expr("used_quota - ?", delta),
+			"accessed_time": common.GetTimestamp(),
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if delta != 0 && result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if delta != 0 {
+			_, tokenGen = settlementCacheGenerations(0, &SettlementToken{ID: id, Key: key})
+		}
+		return nil
 	})
-	err := result.Error
-	if err == nil && delta != 0 && result.RowsAffected != 1 {
-		err = gorm.ErrRecordNotFound
-	}
-	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+	if err == nil && delta != 0 {
+		syncCommittedTokenQuotaDelta(id, key, delta, tokenGen)
+	} else if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
 		invalidateQuotaSnapshot(getTokenCacheKey(key))
 	}
 	return err

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -268,12 +269,29 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 // SumUsedQuota computes total consume quota for the requested window plus
 // trailing 60-second RPM/TPM directly from Doris newapi.logs.
 func (c *Client) SumUsedQuota(ctx context.Context, _ int, startUnix, endUnix int64, modelName, username, tokenName string, channelID int, group string) (model.Stat, error) {
+	return c.sumUsedQuota(ctx, 0, startUnix, endUnix, modelName, username, tokenName, channelID, group)
+}
+
+// SumUserUsedQuota computes total consume quota and trailing 60-second RPM/TPM
+// scoped to a single user directly from Doris newapi.logs.
+func (c *Client) SumUserUsedQuota(ctx context.Context, userID int, startUnix, endUnix int64, modelName, tokenName string, channelID int, group string) (model.Stat, error) {
+	if userID <= 0 {
+		return model.Stat{}, common.NewMessage("Invalid user ID")
+	}
+	return c.sumUsedQuota(ctx, userID, startUnix, endUnix, modelName, "", tokenName, channelID, group)
+}
+
+func (c *Client) sumUsedQuota(ctx context.Context, userID int, startUnix, endUnix int64, modelName, username, tokenName string, channelID int, group string) (model.Stat, error) {
 	if c == nil || c.db == nil {
 		return model.Stat{}, errors.New("doris client is not initialized")
 	}
 	// Match model.SumUsedQuota: always aggregate consume logs regardless of logType.
 	baseWhere := []string{"type = ?"}
 	baseArgs := []any{model.LogTypeConsume}
+	if userID > 0 {
+		baseWhere = append(baseWhere, "user_id = ?")
+		baseArgs = append(baseArgs, userID)
+	}
 	if err := appendDorisTextFilter(&baseWhere, &baseArgs, "username", username); err != nil {
 		return model.Stat{}, err
 	}

@@ -107,6 +107,7 @@ var (
 	LogQueryAllHook  func(filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
 	LogQueryUserHook func(userId int, filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
 	LogStatHook      func(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error)
+	LogUserStatHook  func(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error)
 )
 
 func createLog(log *Log) error {
@@ -761,6 +762,9 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 func SumUserUsedQuota(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
 	if userId <= 0 {
 		return Stat{}, common.NewMessage("Invalid user ID")
+	}
+	if LogUserStatHook != nil {
+		return LogUserStatHook(userId, startTimestamp, endTimestamp, modelName, tokenName, channel, group)
 	}
 	return sumUsedQuota(LOG_DB.Where("logs.user_id = ?", userId), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
 }

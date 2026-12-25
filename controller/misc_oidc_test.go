@@ -509,6 +509,50 @@ func TestVerificationCodeRoundTripsWithoutRedis(t *testing.T) {
 	require.Error(t, common.ConsumeVerificationCode("local-user@example.com", "wrong", common.EmailVerificationPurpose))
 	require.NoError(t, common.ConsumeVerificationCode("local-user@example.com", "abc123", common.EmailVerificationPurpose))
 	require.Error(t, common.ConsumeVerificationCode("local-user@example.com", "abc123", common.EmailVerificationPurpose))
+
+	// Local store: 5 wrong guesses lock out and delete the code.
+	require.NoError(t, common.RegisterVerificationCodeWithKey("local-user@example.com", "lock12", common.EmailVerificationPurpose))
+	for range 5 {
+		require.ErrorIs(t, common.ConsumeVerificationCode("local-user@example.com", "bad000", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
+	}
+	require.ErrorIs(t, common.ConsumeVerificationCode("local-user@example.com", "lock12", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
+
+	// Redis store: attempt cap deletes OTP, re-issue resets counter, and
+	// RestoreVerificationCodeWithKey uses SET NX without overwriting a newer code or extending TTL.
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	common.RedisEnabled = true
+	common.RDB = rdb
+
+	require.NoError(t, common.RegisterVerificationCodeWithKey("redis-user@example.com", "654321", common.EmailVerificationPurpose))
+	for range 5 {
+		require.ErrorIs(t, common.ConsumeVerificationCode("redis-user@example.com", "000000", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
+	}
+	require.ErrorIs(t, common.ConsumeVerificationCode("redis-user@example.com", "654321", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
+
+	// Re-issuing clears the failed-attempt counter and allows restore with remaining TTL only.
+	require.NoError(t, common.RegisterVerificationCodeWithKey("redis-user@example.com", "old111", common.EmailVerificationPurpose))
+	mr.FastForward(3 * time.Minute)
+	remTTL, err := common.ConsumeVerificationCodeWithTTL("redis-user@example.com", "old111", common.EmailVerificationPurpose)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, remTTL, 7*time.Minute+time.Second)
+
+	// Restoring does not overwrite a newer code issued concurrently.
+	require.NoError(t, common.RegisterVerificationCodeWithKey("redis-user@example.com", "new222", common.EmailVerificationPurpose))
+	require.NoError(t, common.RestoreVerificationCodeWithKey("redis-user@example.com", "old111", common.EmailVerificationPurpose, remTTL))
+	require.NoError(t, common.ConsumeVerificationCode("redis-user@example.com", "new222", common.EmailVerificationPurpose))
+
+	// When no newer code exists, restore keeps the shorter remaining TTL (does not reset to full 10m).
+	require.NoError(t, common.RestoreVerificationCodeWithKey("redis-user@example.com", "old111", common.EmailVerificationPurpose, remTTL))
+	storedTTL := mr.TTL("verification:v:redis-user@example.com")
+	assert.Greater(t, storedTTL, time.Duration(0))
+	assert.LessOrEqual(t, storedTTL, 7*time.Minute+time.Second)
+
+	// Zero/negative remaining TTL never resurrects an expired code.
+	require.NoError(t, common.ConsumeVerificationCode("redis-user@example.com", "old111", common.EmailVerificationPurpose))
+	require.NoError(t, common.RestoreVerificationCodeWithKey("redis-user@example.com", "old111", common.EmailVerificationPurpose, 0))
+	require.ErrorIs(t, common.ConsumeVerificationCode("redis-user@example.com", "old111", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
 }
 
 func TestSendEmailVerificationFailsClosedWhenRedisUnavailable(t *testing.T) {

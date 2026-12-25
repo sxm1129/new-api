@@ -141,7 +141,7 @@ func settleQuota(mode QuotaWriteMode, delta int64, token *SettlementToken, walle
 		if token != nil {
 			addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -int(delta))
 			if common.RedisEnabled {
-				if _, err := cacheApplyTokenQuotaDelta(token.ID, token.Key, -delta); err != nil {
+				if _, err := cacheApplyTokenBatchQuotaDelta(token.ID, token.Key, -delta); err != nil {
 					common.SysError(common.LogText("failed to sync settlement for token %d: %s", token.ID, err))
 				}
 			}

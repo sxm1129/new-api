@@ -389,7 +389,7 @@ func ResetPassword(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = common.ConsumeVerificationCode(req.Email, req.Token, common.PasswordResetPurpose)
+	codeTTL, err := common.ConsumeVerificationCodeWithTTL(req.Email, req.Token, common.PasswordResetPurpose)
 	if errors.Is(err, common.ErrVerificationStoreUnavailable) {
 		common.ApiErrorT(c, "Please try again later.")
 		return
@@ -402,7 +402,7 @@ func ResetPassword(c *gin.Context) {
 	err = model.ResetUserPasswordByEmail(req.Email, password)
 	if err != nil {
 		if !errors.Is(err, model.ErrEmailNotFound) && !errors.Is(err, model.ErrEmailAmbiguous) {
-			if restoreErr := common.RegisterVerificationCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose); restoreErr != nil {
+			if restoreErr := common.RestoreVerificationCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose, codeTTL); restoreErr != nil {
 				common.SysError(common.LogText("failed to restore password reset token (request %s)", c.GetString(common.RequestIdKey)))
 			}
 		}

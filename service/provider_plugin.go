@@ -120,6 +120,9 @@ func RequestPluginFetcher(plugin *jsplugin.LoadedPlugin, config json.RawMessage)
 		if err := jsplugin.ValidateServiceURL(request.URL, hosts); err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
+		if common.TLSInsecureSkipVerify {
+			return jsplugin.FetchResponse{}, errors.New("request plugin request blocked: verified TLS required")
+		}
 		client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
 		if err != nil {
 			return jsplugin.FetchResponse{}, err
@@ -179,6 +182,11 @@ func sendPluginFetch(ctx context.Context, plugin *jsplugin.LoadedPlugin, client 
 // call on a channel: utils.fetch may POST, through the channel proxy, and
 // always verifies TLS whatever the channel's TLS setting is.
 func PluginCredentialHookContext(ctx context.Context, plugin *jsplugin.LoadedPlugin, baseURL, proxy string) context.Context {
+	if common.TLSInsecureSkipVerify {
+		return jsplugin.WithFetcher(ctx, func(context.Context, jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			return jsplugin.FetchResponse{}, errors.New("credential plugin request blocked: verified TLS required")
+		})
+	}
 	return jsplugin.WithFetcher(ctx, PluginFetcher(plugin, baseURL, proxy, dto.ChannelSettings{}))
 }
 

@@ -1649,4 +1649,31 @@ export const meta = {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, resp.Status)
 	assert.EqualValues(t, 1, allowedHits.Load())
+
+	// Global TLSInsecureSkipVerify must fail closed on verified-TLS plugin fetchers.
+	prevSkipVerify := common.TLSInsecureSkipVerify
+	common.TLSInsecureSkipVerify = true
+	t.Cleanup(func() { common.TLSInsecureSkipVerify = prevSkipVerify })
+
+	_, err = reqFetcher(context.Background(), jsplugin.FetchRequest{
+		Method: http.MethodGet,
+		URL:    allowedServer.URL + "/blocked",
+		Hook:   "ingress",
+	})
+	require.ErrorContains(t, err, "verified TLS required")
+	credPlugin, err := jsplugin.NewRegistry().Register(fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: "cred-tls-test", name: "Cred TLS Test", version: "1.0.0", author: {name: "Test"},
+  allowedHosts: [%q],
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions"}],
+};
+export function revoke(ctx) {
+  utils.fetch({ url: ctx.baseUrl + "/blocked", method: "POST" });
+}
+`, allowedHost), jsplugin.Options{})
+	require.NoError(t, err)
+	credCtx := PluginCredentialHookContext(context.Background(), credPlugin, allowedServer.URL, "")
+	err = credPlugin.CallRevoke(credCtx, jsplugin.CredentialContext{BaseURL: allowedServer.URL})
+	require.ErrorContains(t, err, "verified TLS required")
+	assert.EqualValues(t, 1, allowedHits.Load())
 }

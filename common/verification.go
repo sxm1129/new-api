@@ -16,6 +16,7 @@ const (
 	EmailVerificationPurpose = "v"
 	PasswordResetPurpose     = "r"
 	verificationCodeMaxLen   = 128
+	maxVerificationAttempts  = 5
 )
 
 // VerificationValidMinutes is the lifetime of a registration code or reset token.
@@ -30,8 +31,9 @@ var ErrVerificationMismatch = errors.New("verification code is invalid or expire
 var ErrVerificationStoreUnavailable = errors.New("verification store unavailable")
 
 type localVerification struct {
-	code    string
-	expires time.Time
+	code     string
+	expires  time.Time
+	attempts int
 }
 
 var (
@@ -39,12 +41,14 @@ var (
 	localVerifications  = map[string]localVerification{}
 )
 
-// Compare every byte, then delete only on a match. Redis runs the script atomically,
-// so concurrent checks of the same code cannot both succeed. A mismatch leaves the key in place.
+// Compare every byte, then delete only on a match and return remaining TTL in ms.
+// Returns -1 when the key is missing or empty, 0 on mismatch (key kept until
+// attempt limit deletes it), or remaining TTL (>0) on match. Single-key for
+// Redis Cluster compatibility.
 var consumeVerificationScript = redis.NewScript(`
 local stored = redis.call('GET', KEYS[1])
 if not stored or stored == '' then
-  return 0
+  return -1
 end
 local given = ARGV[1]
 if given == nil or #stored ~= #given then
@@ -73,7 +77,20 @@ end
 if mismatch ~= 0 then
   return 0
 end
-return redis.call('DEL', KEYS[1])
+local pttl = redis.call('PTTL', KEYS[1])
+redis.call('DEL', KEYS[1])
+if pttl < 0 then
+  return 0
+end
+return pttl
+`)
+
+var incrementVerificationAttemptScript = redis.NewScript(`
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return n
 `)
 
 func GenerateVerificationCode(length int) string {
@@ -109,6 +126,48 @@ func RegisterVerificationCodeWithKey(key string, code string, purpose string) er
 		logVerificationStoreFailure(err, code, redisKey)
 		return ErrVerificationStoreUnavailable
 	}
+	attemptsKey := verificationAttemptsRedisKey(purpose, key)
+	if err := RDB.Del(ctx, attemptsKey).Err(); err != nil {
+		logVerificationStoreFailure(err, "", attemptsKey)
+		return ErrVerificationStoreUnavailable
+	}
+	return nil
+}
+
+// RestoreVerificationCodeWithKey restores a consumed code only when no newer
+// code exists (SET NX) and only for its remaining TTL, never resetting expiry.
+func RestoreVerificationCodeWithKey(key string, code string, purpose string, remainingTTL time.Duration) error {
+	if key == "" || code == "" || purpose == "" || len(code) > verificationCodeMaxLen {
+		return ErrVerificationMismatch
+	}
+	if remainingTTL <= 0 {
+		return nil
+	}
+	if VerificationValidMinutes > 0 {
+		maxTTL := time.Duration(VerificationValidMinutes) * time.Minute
+		remainingTTL = min(remainingTTL, maxTTL)
+	}
+	redisKey := verificationRedisKey(purpose, key)
+	if !RedisEnabled {
+		localVerificationMu.Lock()
+		defer localVerificationMu.Unlock()
+		now := time.Now()
+		if existing, ok := localVerifications[redisKey]; ok && now.Before(existing.expires) {
+			return nil
+		}
+		localVerifications[redisKey] = localVerification{code: code, expires: now.Add(remainingTTL)}
+		return nil
+	}
+	if !verificationStoreReady() {
+		logVerificationStoreFailure(nil, code, redisKey)
+		return ErrVerificationStoreUnavailable
+	}
+	ctx, cancel := verificationContext()
+	defer cancel()
+	if err := RDB.SetNX(ctx, redisKey, code, remainingTTL).Err(); err != nil {
+		logVerificationStoreFailure(err, code, redisKey)
+		return ErrVerificationStoreUnavailable
+	}
 	return nil
 }
 
@@ -119,31 +178,60 @@ func VerifyCodeWithKey(key string, code string, purpose string) bool {
 // ConsumeVerificationCode checks and deletes a code in one Redis operation.
 // A nil error means this caller consumed the code. Password changes must happen only after that.
 func ConsumeVerificationCode(key string, code string, purpose string) error {
+	_, err := ConsumeVerificationCodeWithTTL(key, code, purpose)
+	return err
+}
+
+// ConsumeVerificationCodeWithTTL verifies and deletes a single-use code,
+// returning its remaining TTL so transient DB failures can restore it without
+// extending expiry or overwriting a newer code.
+func ConsumeVerificationCodeWithTTL(key string, code string, purpose string) (time.Duration, error) {
 	if key == "" || code == "" || purpose == "" || len(code) > verificationCodeMaxLen {
-		return ErrVerificationMismatch
+		return 0, ErrVerificationMismatch
 	}
 	redisKey := verificationRedisKey(purpose, key)
 	if !RedisEnabled {
-		if consumeLocalVerification(redisKey, code) {
-			return nil
-		}
-		return ErrVerificationMismatch
+		return consumeLocalVerificationWithTTL(redisKey, code)
 	}
 	if !verificationStoreReady() {
 		logVerificationStoreFailure(nil, code, redisKey)
-		return ErrVerificationStoreUnavailable
+		return 0, ErrVerificationStoreUnavailable
 	}
 	ctx, cancel := verificationContext()
 	defer cancel()
-	deleted, err := consumeVerificationScript.Run(ctx, RDB, []string{redisKey}, code).Int()
+	attemptsKey := verificationAttemptsRedisKey(purpose, key)
+	attemptTTL := max(VerificationValidMinutes, 1) * int(time.Minute/time.Millisecond)
+	attempts, err := incrementVerificationAttemptScript.Run(ctx, RDB, []string{attemptsKey}, attemptTTL).Int64()
+	if err != nil {
+		logVerificationStoreFailure(err, "", attemptsKey)
+		return 0, ErrVerificationStoreUnavailable
+	}
+	if attempts > maxVerificationAttempts {
+		// Leave KEYS[1] intact so in-flight tickets 1..maxVerificationAttempts
+		// (e.g. concurrent valid submissions) can still complete; ticket
+		// maxVerificationAttempts deletes KEYS[1] on mismatch.
+		return 0, ErrVerificationMismatch
+	}
+	pttlMs, err := consumeVerificationScript.Run(ctx, RDB, []string{redisKey}, code).Int64()
 	if err != nil {
 		logVerificationStoreFailure(err, code, redisKey)
-		return ErrVerificationStoreUnavailable
+		return 0, ErrVerificationStoreUnavailable
 	}
-	if deleted != 1 {
-		return ErrVerificationMismatch
+	if pttlMs < 0 {
+		return 0, ErrVerificationMismatch
 	}
-	return nil
+	if pttlMs == 0 {
+		if attempts >= maxVerificationAttempts {
+			if err := RDB.Del(ctx, redisKey).Err(); err != nil {
+				logVerificationStoreFailure(err, "", redisKey)
+			}
+		}
+		return 0, ErrVerificationMismatch
+	}
+	if err := RDB.Del(ctx, attemptsKey).Err(); err != nil {
+		logVerificationStoreFailure(err, "", attemptsKey)
+	}
+	return time.Duration(pttlMs) * time.Millisecond, nil
 }
 
 // ConsumeCodeWithKey atomically verifies and removes a single-use code so
@@ -171,10 +259,18 @@ func DeleteKey(key string, purpose string) {
 	if err := RDB.Del(ctx, redisKey).Err(); err != nil {
 		logVerificationStoreFailure(err, "", redisKey)
 	}
+	attemptsKey := verificationAttemptsRedisKey(purpose, key)
+	if err := RDB.Del(ctx, attemptsKey).Err(); err != nil {
+		logVerificationStoreFailure(err, "", attemptsKey)
+	}
 }
 
 func verificationRedisKey(purpose, key string) string {
 	return "verification:" + purpose + ":" + key
+}
+
+func verificationAttemptsRedisKey(purpose, key string) string {
+	return "verification:attempts:" + purpose + ":" + key
 }
 
 func verificationStoreReady() bool {
@@ -205,19 +301,29 @@ func rememberLocalVerification(key, code string, ttl time.Duration) {
 	localVerifications[key] = localVerification{code: code, expires: now.Add(ttl)}
 }
 
-func consumeLocalVerification(key, code string) bool {
+func consumeLocalVerificationWithTTL(key, code string) (time.Duration, error) {
 	localVerificationMu.Lock()
 	defer localVerificationMu.Unlock()
 	entry, ok := localVerifications[key]
-	if !ok || !time.Now().Before(entry.expires) {
+	if !ok {
+		return 0, ErrVerificationMismatch
+	}
+	remaining := time.Until(entry.expires)
+	if remaining <= 0 {
 		delete(localVerifications, key)
-		return false
+		return 0, ErrVerificationMismatch
 	}
 	if subtle.ConstantTimeCompare([]byte(entry.code), []byte(code)) != 1 {
-		return false
+		entry.attempts++
+		if entry.attempts >= maxVerificationAttempts {
+			delete(localVerifications, key)
+		} else {
+			localVerifications[key] = entry
+		}
+		return 0, ErrVerificationMismatch
 	}
 	delete(localVerifications, key)
-	return true
+	return remaining, nil
 }
 
 func verificationContext() (context.Context, context.CancelFunc) {

@@ -777,6 +777,9 @@ func TestRegisterVerificationFailuresShareOneSentence(t *testing.T) {
 	assert.Equal(t, badCode, takenUser)
 	assert.NotContains(t, takenEmail, "Verification code")
 	assert.NotContains(t, takenUser, "Username already exists")
+	// User-triggered conflicts must not restore consumed OTP codes (prevents overwrite/TTL reset).
+	assert.ErrorIs(t, common.ConsumeVerificationCode("taken@example.com", "taken-code", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
+	assert.ErrorIs(t, common.ConsumeVerificationCode("fresh@example.com", "fresh-code", common.EmailVerificationPurpose), common.ErrVerificationMismatch)
 
 	common.RedisEnabled = true
 	common.RDB = nil

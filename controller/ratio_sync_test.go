@@ -213,4 +213,38 @@ func TestFetchUpstreamRatiosBlocksChannelKeyExfiltration(t *testing.T) {
 	}
 	assert.Contains(t, byName["ssrf-metadata"].Error, "blocked upstream URL")
 	assert.Zero(t, hits.Load(), "stored channel credentials must never be sent to an arbitrary base_url")
+
+	// Cross-origin redirect from a stored-credential channel must not be followed
+	// even though Go strips Authorization before calling CheckRedirect.
+	prevSSRF := system_setting.GetFetchSetting().EnableSSRFProtection
+	system_setting.GetFetchSetting().EnableSSRFProtection = false
+	t.Cleanup(func() { system_setting.GetFetchSetting().EnableSSRFProtection = prevSSRF })
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/stolen", http.StatusFound)
+	}))
+	defer redirector.Close()
+	redirBase := redirector.URL
+	redirCh := &model.Channel{
+		Name:    "redir-channel",
+		Type:    constant.ChannelTypeOpenRouter,
+		Key:     "sk-redir-secret",
+		BaseURL: &redirBase,
+		Models:  "openai/gpt-4o",
+		Group:   "default",
+		Status:  common.ChannelStatusEnabled,
+	}
+	require.NoError(t, redirCh.Insert())
+	var redirResp struct {
+		Success bool
+		Data    struct {
+			TestResults []dto.TestResult `json:"test_results"`
+		}
+	}
+	redirBody := map[string]any{"upstreams": []map[string]any{
+		{"id": redirCh.Id, "name": "redir-openrouter", "base_url": redirBase, "endpoint": "openrouter"},
+	}}
+	_ = modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", redirBody, &redirResp)
+	require.True(t, redirResp.Success)
+	assert.Zero(t, hits.Load(), "redirect from credentialed channel must stop at CheckRedirect")
 }

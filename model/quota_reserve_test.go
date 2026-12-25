@@ -585,6 +585,89 @@ func TestBatchRetriesOnlyConfirmedFailures(t *testing.T) {
 	assert.Equal(t, 740, getUserQuotaFromDB(t, user.Id))
 }
 
+func TestBatchModeApplyQuotaPreservesBatchMarker(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	mr := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+
+	user := createReserveTestUser(t, 1000)
+	require.NoError(t, populateUserCache(user))
+	require.NoError(t, common.RDB.HDel(t.Context(), getUserCacheKey(user.Id), "QuotaSnapshot").Err())
+	// Request A reserves 100 (SQL=900, Redis=900, BatchQuota=1) and settles 900 (delta=+800 -> queue -800, Redis=100, BatchQuota=1).
+	ok, err := TryReserveUserQuota(user.Id, 100)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, SettleWalletQuota(user.Id, 800, nil))
+
+	// Request B reserves 100 (SQL=800, Redis=0) then refunds synchronously via ApplyUserQuotaDelta.
+	ok, err = TryReserveUserQuota(user.Id, 100)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, DefaultQuotaWrites.ApplyUserQuotaDelta(user.Id, 100))
+	assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	assert.Equal(t, "100", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+
+	// Request C must still be vetoed by Redis (100 < 900) rather than rehydrating SQL=900 and overdrawing after flush.
+	ok, err = TryReserveUserQuota(user.Id, 900)
+	require.NoError(t, err)
+	assert.False(t, ok, "refund must preserve BatchQuota veto until batch queue drains")
+	ok, err = TryReserveUserQuota(user.Id, 100)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// Token hash: keep QuotaSnapshot equal to post-refund RemainQuota to prove
+	// tokenQuotaReserveScript still honors BatchQuota and vetoes overspend.
+	tokenUser := createReserveTestUser(t, 1000)
+	token := createReserveTestToken(t, 900)
+	_, err = cacheInitToken(token)
+	require.NoError(t, err)
+	require.NoError(t, SettleWalletQuota(tokenUser.Id, 100, &SettlementToken{ID: token.Id, Key: token.Key}))
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+	assert.Equal(t, "800", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+	assert.Equal(t, "900", mr.HGet(getTokenCacheKey(token.Key), "QuotaSnapshot"))
+	require.NoError(t, DefaultQuotaWrites.ApplyTokenQuotaDelta(token.Id, token.Key, 100))
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+	assert.Equal(t, "900", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 1000, false)
+	require.NoError(t, err)
+	assert.False(t, ok, "token BatchQuota must veto spend even when RemainQuota equals QuotaSnapshot")
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 100, false)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// Generation fence: cold commit (empty captured generation) must never double-apply
+	// onto a newer BatchQuota hash hydrated after SQL commit.
+	fenceUser := createReserveTestUser(t, 1500)
+	require.NoError(t, populateUserCache(fenceUser))
+	require.NoError(t, common.RDB.HDel(t.Context(), getUserCacheKey(fenceUser.Id), "QuotaSnapshot").Err())
+	ok, err = TryReserveUserQuota(fenceUser.Id, 100)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, SettleWalletQuota(fenceUser.Id, 600, nil))
+	syncCommittedUserQuotaDelta(fenceUser.Id, 500, "")
+	assert.Equal(t, "800", mr.HGet(getUserCacheKey(fenceUser.Id), "Quota"))
+	assert.Equal(t, "1", mr.HGet(getUserCacheKey(fenceUser.Id), "BatchQuota"))
+	syncCommittedTokenQuotaDelta(token.Id, token.Key, 500, "")
+	assert.Equal(t, "800", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+
+	// Direct-only user hash (no BatchQuota) is still invalidated on ApplyUserQuotaDelta.
+	directUser := createReserveTestUser(t, 500)
+	_, err = GetUserCache(directUser.Id)
+	require.NoError(t, err)
+	assert.Empty(t, mr.HGet(getUserCacheKey(directUser.Id), "BatchQuota"))
+	require.NoError(t, DefaultQuotaWrites.ApplyUserQuotaDelta(directUser.Id, 50))
+	assert.False(t, mr.Exists(getUserCacheKey(directUser.Id)))
+
+	// Drain queued batch charges and confirm final SQL balances match Redis vetoes without overdraft.
+	require.NoError(t, batchUpdate())
+	assert.Equal(t, 0, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 900, getUserQuotaFromDB(t, tokenUser.Id))
+	assert.Equal(t, 800, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, 800, getUserQuotaFromDB(t, fenceUser.Id))
+}
+
 type batchCommitPool struct {
 	gorm.ConnPool
 	nextCommit func(*sql.Tx) error
