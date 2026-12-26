@@ -974,4 +974,58 @@ func TestMaaSVideoServiceRegressions(t *testing.T) {
 		require.NoError(t, fx.db.First(&reloadedEvt, reconEvt.ID).Error)
 		assert.Equal(t, OutboxStateCompleted, reloadedEvt.State)
 	})
+
+	t.Run("multiplier_passthrough_validation_rejects_conflicting_or_out_of_range_parameters", func(t *testing.T) {
+		// Video duration passthrough bypass cases
+		_, err := resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"parameters":{"seconds":60}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		_, err = resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"parameters":{"duration_seconds":60}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		_, err = resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"seconds":10}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		_, err = resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"parameters":{"seconds":9999}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		dur, err := resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"parameters":{"seconds":5}}`), true)
+		require.NoError(t, err)
+		assert.Equal(t, 5, dur)
+
+		// Valid /v1/videos multipart & OpenAI-style quoted/blank string durations (Async=true)
+		dur, err = resolveAdmittedVideoDuration(8, []byte(`{"model":"sora-2","seconds":" 8 ","parameters":"{\"resolution\":\"720p\"}"}`), true)
+		require.NoError(t, err)
+		assert.Equal(t, 8, dur)
+
+		dur, err = resolveAdmittedVideoDuration(8, []byte(`{"model":"sora-2","duration_seconds":8,"seconds":"","parameters":""}`), true)
+		require.NoError(t, err)
+		assert.Equal(t, 8, dur)
+
+		// Case-variant top-level passthrough keys must still be rejected on conflict
+		_, err = resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"Parameters":{"seconds":60}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		_, err = resolveAdmittedVideoDuration(5, []byte(`{"duration_seconds":5,"Seconds":60}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Image count passthrough bypass cases (including case-variant top-level Parameters)
+		_, err = resolveAdmittedImageCount(1, []byte(`{"image_count":1,"parameters":{"image_count":10}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		_, err = resolveAdmittedImageCount(1, []byte(`{"n":1,"Parameters":{"image_count":10}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Sync mode reserves max across top-level n and case-variant Parameters.image_count
+		syncCnt, err := resolveAdmittedImageCount(1, []byte(`{"n":1,"Parameters":{"image_count":10}}`), false)
+		require.NoError(t, err)
+		assert.Equal(t, 10, syncCnt)
+
+		_, err = resolveAdmittedImageCount(1, []byte(`{"parameters":{"n":2,"image_count":4}}`), true)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		cnt, err := resolveAdmittedImageCount(2, []byte(`{"image_count":2,"parameters":{"image_count":2}}`), true)
+		require.NoError(t, err)
+		assert.Equal(t, 2, cnt)
+	})
 }

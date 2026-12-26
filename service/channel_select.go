@@ -497,27 +497,39 @@ func selectChannelWithCircuitBreakerDescent(
 	}
 
 	fallbackChannel, fallbackDecision := selected, decision
-	tierExclude := make(map[int]struct{}, len(baseExcludeIDs)+len(candidates))
-	maps.Copy(tierExclude, baseExcludeIDs)
+	visited := make(map[int]struct{}, len(baseExcludeIDs)+len(candidates))
+	maps.Copy(visited, baseExcludeIDs)
 	for _, cand := range candidates {
 		if cand != nil {
-			tierExclude[cand.Id] = struct{}{}
+			visited[cand.Id] = struct{}{}
 		}
 	}
 
-	for range maxCircuitBreakerTierDescent {
-		nextCandidates, nextErr := model.GetCandidateChannels(group, modelName, 0, filters, tierExclude)
+	// When baseExcludeIDs is empty, passing a non-empty exclude map to GetCandidateChannels
+	// resets retry to 0 and jumps UP to Tier 0 instead of descending below priorityRetry.
+	// Advance retry explicitly in that case so descent strictly moves to lower priority tiers.
+	descendByRetry := len(baseExcludeIDs) == 0
+	for step := range maxCircuitBreakerTierDescent {
+		var (
+			nextCandidates []*model.Channel
+			nextErr        error
+		)
+		if descendByRetry {
+			nextCandidates, nextErr = model.GetCandidateChannels(group, modelName, priorityRetry+step+1, filters, nil)
+		} else {
+			nextCandidates, nextErr = model.GetCandidateChannels(group, modelName, 0, filters, visited)
+		}
 		if nextErr != nil || len(nextCandidates) == 0 {
 			break
 		}
 		// GetCandidateChannels falls back to the full candidate set once every channel
-		// is excluded; stop as soon as no unvisited channel remains.
+		// is excluded (or clamps retry to the lowest tier); stop once no unvisited channel remains.
 		hasFresh := false
 		for _, cand := range nextCandidates {
 			if cand == nil {
 				continue
 			}
-			if _, excluded := tierExclude[cand.Id]; !excluded {
+			if _, seen := visited[cand.Id]; !seen {
 				hasFresh = true
 				break
 			}
@@ -539,8 +551,8 @@ func selectChannelWithCircuitBreakerDescent(
 			if cand == nil {
 				continue
 			}
-			if _, exists := tierExclude[cand.Id]; !exists {
-				tierExclude[cand.Id] = struct{}{}
+			if _, exists := visited[cand.Id]; !exists {
+				visited[cand.Id] = struct{}{}
 				added = true
 			}
 		}

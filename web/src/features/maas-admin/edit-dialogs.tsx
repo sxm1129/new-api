@@ -613,6 +613,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
     canWriteBilling
 
   React.useEffect(() => {
+    setIsResolvingSalePrice(false)
     if (props.revision) {
       setSchemaText(formatJsonString(props.revision.capability_schema))
       setSalePriceRevisionIdText(
@@ -634,6 +635,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
     return () => {
       salePriceResolveControllerRef.current?.abort()
       salePriceResolveControllerRef.current = null
+      setIsResolvingSalePrice(false)
     }
   }, [props.revision])
 
@@ -906,6 +908,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
   const [subsidyTouched, setSubsidyTouched] = React.useState(false)
 
   React.useEffect(() => {
+    setIsResolvingCostPrice(false)
     if (props.binding) {
       setUpstreamModel(props.binding.upstream_model)
       setProtocol(props.binding.protocol)
@@ -939,6 +942,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
     return () => {
       costPriceResolveControllerRef.current?.abort()
       costPriceResolveControllerRef.current = null
+      setIsResolvingCostPrice(false)
     }
   }, [props.binding])
 

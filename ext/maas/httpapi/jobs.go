@@ -33,7 +33,10 @@ func newJobHandler(db *gorm.DB) *jobHandler {
 }
 
 type jobParametersRequest struct {
-	N *int `json:"n,omitempty"`
+	N               *int `json:"n,omitempty"`
+	ImageCount      *int `json:"image_count,omitempty"`
+	DurationSeconds *int `json:"duration_seconds,omitempty"`
+	Seconds         *int `json:"seconds,omitempty"`
 }
 
 type createJobRequest struct {
@@ -227,14 +230,22 @@ func (h *jobHandler) createJob(c *gin.Context) {
 		return
 	}
 
-	var paramsN *int
+	var (
+		paramsN               *int
+		paramsImageCount      *int
+		paramsDurationSeconds *int
+		paramsSeconds         *int
+	)
 	if req.Parameters != nil {
 		paramsN = req.Parameters.N
+		paramsImageCount = req.Parameters.ImageCount
+		paramsDurationSeconds = req.Parameters.DurationSeconds
+		paramsSeconds = req.Parameters.Seconds
 	}
 	imageCount := 0
 	if operation == maas.OperationImageGenerate || operation == maas.OperationImageEdit {
 		resolvedCount := 0
-		for _, candidate := range []*int{req.ImageCount, req.N, paramsN} {
+		for _, candidate := range []*int{req.ImageCount, req.N, paramsN, paramsImageCount} {
 			if candidate == nil {
 				continue
 			}
@@ -252,7 +263,8 @@ func (h *jobHandler) createJob(c *gin.Context) {
 	} else {
 		if (req.ImageCount != nil && *req.ImageCount < 0) ||
 			(req.N != nil && *req.N < 0) ||
-			(paramsN != nil && *paramsN < 0) {
+			(paramsN != nil && *paramsN < 0) ||
+			(paramsImageCount != nil && *paramsImageCount < 0) {
 			writeError(c, maas.ErrInvalidInput)
 			return
 		}
@@ -262,19 +274,22 @@ func (h *jobHandler) createJob(c *gin.Context) {
 			imageCount = *req.N
 		}
 	}
-	if req.DurationSeconds != nil && (*req.DurationSeconds < -1 || *req.DurationSeconds > maas.MaxVideoDurationSeconds) {
-		writeError(c, maas.ErrInvalidInput)
-		return
-	}
-	if req.Seconds != nil && (*req.Seconds < -1 || *req.Seconds > maas.MaxVideoDurationSeconds) {
-		writeError(c, maas.ErrInvalidInput)
-		return
-	}
 	durationSeconds := 0
-	if req.DurationSeconds != nil {
-		durationSeconds = *req.DurationSeconds
-	} else if req.Seconds != nil {
-		durationSeconds = *req.Seconds
+	hasDuration := false
+	for _, candidate := range []*int{req.DurationSeconds, req.Seconds, paramsDurationSeconds, paramsSeconds} {
+		if candidate == nil {
+			continue
+		}
+		if *candidate < -1 || *candidate > maas.MaxVideoDurationSeconds {
+			writeError(c, maas.ErrInvalidInput)
+			return
+		}
+		if hasDuration && durationSeconds != *candidate {
+			writeError(c, maas.ErrInvalidInput)
+			return
+		}
+		durationSeconds = *candidate
+		hasDuration = true
 	}
 
 	job, err := h.jobSvc.CreateJob(c.Request.Context(), maas.CreateJobInput{

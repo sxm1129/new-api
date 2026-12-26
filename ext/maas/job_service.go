@@ -1519,28 +1519,42 @@ func resolveAdmittedImageCount(inputCount int, body []byte, async bool) (int, er
 		hasTopN bool
 		topN    int
 	)
-	if rawN, ok := bodyFields["n"]; ok && !isJSONNullOrEmpty(rawN) {
-		parsedN, err := parseBoundedImageCountRaw("n", rawN, !async)
-		if err != nil {
-			return 0, err
+	for topKey, rawVal := range bodyFields {
+		switch {
+		case strings.EqualFold(topKey, "n"):
+			if isJSONNullOrEmpty(rawVal) {
+				continue
+			}
+			parsedN, err := parseBoundedImageCountRaw("n", rawVal, !async)
+			if err != nil {
+				return 0, err
+			}
+			if hasTopN && parsedN != topN {
+				return 0, fmt.Errorf("%w: conflicting image_count (%d) and n (%d)", ErrInvalidInput, topN, parsedN)
+			}
+			hasTopN = true
+			topN = parsedN
+			resolved = max(resolved, topN)
+		case strings.EqualFold(topKey, "image_count"):
+			if isJSONNullOrEmpty(rawVal) {
+				continue
+			}
+			parsedCount, err := parseBoundedImageCountRaw("image_count", rawVal, !async)
+			if err != nil {
+				return 0, err
+			}
+			if hasTopN && parsedCount != topN {
+				return 0, fmt.Errorf("%w: conflicting image_count (%d) and n (%d)", ErrInvalidInput, parsedCount, topN)
+			}
+			hasTopN = true
+			topN = parsedCount
+			resolved = max(resolved, parsedCount)
 		}
-		hasTopN = true
-		topN = parsedN
-		resolved = max(resolved, topN)
 	}
-	if rawImgCount, ok := bodyFields["image_count"]; ok && !isJSONNullOrEmpty(rawImgCount) {
-		parsedCount, err := parseBoundedImageCountRaw("image_count", rawImgCount, !async)
-		if err != nil {
-			return 0, err
+	for topKey, rawParams := range bodyFields {
+		if !strings.EqualFold(topKey, "parameters") || isJSONNullOrEmpty(rawParams) {
+			continue
 		}
-		if hasTopN && parsedCount != topN {
-			return 0, fmt.Errorf("%w: conflicting image_count (%d) and n (%d)", ErrInvalidInput, parsedCount, topN)
-		}
-		hasTopN = true
-		topN = parsedCount
-		resolved = max(resolved, parsedCount)
-	}
-	if rawParams, ok := bodyFields["parameters"]; ok && !isJSONNullOrEmpty(rawParams) {
 		trimmedParams := bytes.TrimSpace(rawParams)
 		// Sync multipart form maps may carry parameters as a JSON-encoded string; unwrap if object.
 		if !async && len(trimmedParams) > 0 && trimmedParams[0] == '"' {
@@ -1557,18 +1571,31 @@ func resolveAdmittedImageCount(inputCount int, body []byte, async bool) (int, er
 			if err := common.Unmarshal(trimmedParams, &paramsMap); err != nil {
 				return 0, fmt.Errorf("%w: invalid parameters object", ErrInvalidInput)
 			}
+			var (
+				hasParamCount bool
+				paramCount    int
+			)
 			for key, rawVal := range paramsMap {
-				if !strings.EqualFold(key, "n") || isJSONNullOrEmpty(rawVal) {
+				if (!strings.EqualFold(key, "n") && !strings.EqualFold(key, "image_count")) || isJSONNullOrEmpty(rawVal) {
 					continue
 				}
-				paramsN, err := parseBoundedImageCountRaw("parameters.n", rawVal, false)
+				fieldName := "parameters.n"
+				if strings.EqualFold(key, "image_count") {
+					fieldName = "parameters.image_count"
+				}
+				parsedParam, err := parseBoundedImageCountRaw(fieldName, rawVal, false)
 				if err != nil {
 					return 0, err
 				}
-				if async && hasTopN && paramsN != topN {
-					return 0, fmt.Errorf("%w: conflicting n (%d) and parameters.n (%d)", ErrInvalidInput, topN, paramsN)
+				if hasParamCount && parsedParam != paramCount {
+					return 0, fmt.Errorf("%w: conflicting parameters.n and parameters.image_count (%d vs %d)", ErrInvalidInput, paramCount, parsedParam)
 				}
-				resolved = max(resolved, paramsN)
+				if async && hasTopN && parsedParam != topN {
+					return 0, fmt.Errorf("%w: conflicting image count (%d) and %s (%d)", ErrInvalidInput, topN, fieldName, parsedParam)
+				}
+				hasParamCount = true
+				paramCount = parsedParam
+				resolved = max(resolved, parsedParam)
 			}
 		}
 	}

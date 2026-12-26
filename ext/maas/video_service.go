@@ -1,10 +1,13 @@
 package maas
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -177,15 +180,14 @@ func (s *JobService) AdmitVideoOperation(ctx context.Context, input AdmitVideoIn
 		return nil, fmt.Errorf("%w: async video job request body exceeds %d bytes", ErrInvalidInput, maxAsyncVideoJobBodyBytes)
 	}
 
-	var reservedSec int
-	switch {
-	case input.DurationSeconds == -1:
+	effectiveDuration, err := resolveAdmittedVideoDuration(input.DurationSeconds, input.Body, input.Async)
+	if err != nil {
+		return nil, err
+	}
+	reservedSec := effectiveDuration
+	if effectiveDuration == -1 {
 		// Vendor-chosen duration must reserve the model's maximum allowed duration per billing rules.
 		reservedSec = MaxVideoDurationSeconds
-	case input.DurationSeconds >= 1 && input.DurationSeconds <= MaxVideoDurationSeconds:
-		reservedSec = input.DurationSeconds
-	default:
-		return nil, fmt.Errorf("%w: duration_seconds %d must be between 1 and %d (or -1 for vendor-chosen)", ErrInvalidInput, input.DurationSeconds, MaxVideoDurationSeconds)
 	}
 
 	nowUnix := s.currentTime().UTC().Unix()
@@ -1805,4 +1807,122 @@ func truncateText(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func resolveAdmittedVideoDuration(inputDuration int, body []byte, async bool) (int, error) {
+	if inputDuration != -1 && (inputDuration < 1 || inputDuration > MaxVideoDurationSeconds) {
+		return 0, fmt.Errorf("%w: duration_seconds %d must be between 1 and %d (or -1 for vendor-chosen)", ErrInvalidInput, inputDuration, MaxVideoDurationSeconds)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return inputDuration, nil
+	}
+
+	var bodyFields map[string]json.RawMessage
+	if err := common.Unmarshal(trimmed, &bodyFields); err != nil {
+		return 0, fmt.Errorf("%w: invalid JSON request body for video operation", ErrInvalidInput)
+	}
+
+	checkCandidate := func(fieldName string, raw json.RawMessage, allowQuotedInt bool) error {
+		if isJSONNullOrBlankString(raw) {
+			return nil
+		}
+		parsed, err := parseBoundedVideoDurationRaw(fieldName, raw, allowQuotedInt)
+		if err != nil {
+			return err
+		}
+		if parsed != inputDuration {
+			return fmt.Errorf("%w: conflicting video duration (%d) and %s (%d)", ErrInvalidInput, inputDuration, fieldName, parsed)
+		}
+		return nil
+	}
+
+	for topKey, rawVal := range bodyFields {
+		switch {
+		case strings.EqualFold(topKey, "duration_seconds"):
+			// /v1/videos delegates to CreateJob (Async=true) while accepting OpenAI-style quoted durations & multipart forms.
+			if err := checkCandidate("duration_seconds", rawVal, true); err != nil {
+				return 0, err
+			}
+		case strings.EqualFold(topKey, "seconds"):
+			if err := checkCandidate("seconds", rawVal, true); err != nil {
+				return 0, err
+			}
+		case strings.EqualFold(topKey, "parameters"):
+			if isJSONNullOrBlankString(rawVal) {
+				continue
+			}
+			trimmedParams := bytes.TrimSpace(rawVal)
+			if len(trimmedParams) > 0 && trimmedParams[0] == '"' {
+				var paramsStr string
+				if err := common.Unmarshal(trimmedParams, &paramsStr); err != nil {
+					return 0, fmt.Errorf("%w: parameters must be a JSON object", ErrInvalidInput)
+				}
+				trimmedParams = bytes.TrimSpace([]byte(paramsStr))
+				if len(trimmedParams) == 0 {
+					continue
+				}
+			}
+			if len(trimmedParams) > 0 {
+				if trimmedParams[0] != '{' {
+					return 0, fmt.Errorf("%w: parameters must be a JSON object", ErrInvalidInput)
+				}
+				var paramsMap map[string]json.RawMessage
+				if err := common.Unmarshal(trimmedParams, &paramsMap); err != nil {
+					return 0, fmt.Errorf("%w: invalid parameters object", ErrInvalidInput)
+				}
+				for key, paramVal := range paramsMap {
+					switch {
+					case strings.EqualFold(key, "duration_seconds"):
+						if err := checkCandidate("parameters.duration_seconds", paramVal, true); err != nil {
+							return 0, err
+						}
+					case strings.EqualFold(key, "seconds"):
+						if err := checkCandidate("parameters.seconds", paramVal, true); err != nil {
+							return 0, err
+						}
+					}
+				}
+			}
+		}
+	}
+	return inputDuration, nil
+}
+
+func isJSONNullOrBlankString(raw json.RawMessage) bool {
+	if isJSONNullOrEmpty(raw) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' {
+		var s string
+		if err := common.Unmarshal(trimmed, &s); err == nil && strings.TrimSpace(s) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseBoundedVideoDurationRaw(fieldName string, raw json.RawMessage, allowQuotedInt bool) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if allowQuotedInt && len(trimmed) >= 2 && trimmed[0] == '"' {
+		var s string
+		if err := common.Unmarshal(trimmed, &s); err != nil {
+			return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d (or -1)", ErrInvalidInput, fieldName, MaxVideoDurationSeconds)
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || (v != -1 && (v < 1 || v > MaxVideoDurationSeconds)) {
+			return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d (or -1)", ErrInvalidInput, fieldName, MaxVideoDurationSeconds)
+		}
+		return v, nil
+	}
+	var num json.Number
+	if err := common.Unmarshal(trimmed, &num); err != nil {
+		return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d (or -1)", ErrInvalidInput, fieldName, MaxVideoDurationSeconds)
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(num.String()))
+	if err != nil || (v != -1 && (v < 1 || v > MaxVideoDurationSeconds)) {
+		return 0, fmt.Errorf("%w: %s must be an integer between 1 and %d (or -1)", ErrInvalidInput, fieldName, MaxVideoDurationSeconds)
+	}
+	return v, nil
 }

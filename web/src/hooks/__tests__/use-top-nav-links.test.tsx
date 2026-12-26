@@ -29,12 +29,13 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-function renderNavLinks(headerNavModules?: object) {
+function renderNavLinks(headerNavModules?: object, docsLink?: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
     HeaderNavModules: headerNavModules ? JSON.stringify(headerNavModules) : '',
+    ...(docsLink !== undefined ? { docs_link: docsLink } : {}),
   })
   function Wrapper(props: { children: ReactNode }) {
     return (
@@ -64,5 +65,26 @@ describe('useTopNavLinks about visibility', () => {
       (link) => link.href === '/about'
     )
     expect(aboutLink).toMatchObject({ href: '/about' })
+  })
+})
+
+describe('useTopNavLinks docs visibility', () => {
+  test('omits Docs link when docs_link is unset or blank to avoid dead /docs 404', () => {
+    expect(renderNavLinks({ docs: true }).some((l) => l.href === '/docs')).toBe(
+      false
+    )
+    expect(
+      renderNavLinks({ docs: true }, '   ').some((l) => l.title === 'Docs')
+    ).toBe(false)
+  })
+
+  test('emits external Docs link when docs_link is configured', () => {
+    const docs = renderNavLinks({ docs: true }, 'https://docs.example.com').find(
+      (l) => l.href === 'https://docs.example.com'
+    )
+    expect(docs).toMatchObject({
+      href: 'https://docs.example.com',
+      external: true,
+    })
   })
 })

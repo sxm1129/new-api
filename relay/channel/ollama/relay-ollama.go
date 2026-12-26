@@ -572,17 +572,21 @@ func FetchOllamaVersion(baseURL, apiKey string, setting dto.ChannelSettings) (st
 
 	response, err := client.Do(request)
 	if err != nil {
-		return "", fmt.Errorf("request failed: %v", err)
+		return "", fmt.Errorf("request failed: %w", err)
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read response: %v", err)
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("failed to query version, status %d", response.StatusCode)
 	}
 
-	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("failed to query version, status %d: %s", response.StatusCode, string(body))
+	const maxOllamaVersionResponseBytes = 64 * 1024
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxOllamaVersionResponseBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("failed to read response: %w", err)
+	}
+	if len(body) > maxOllamaVersionResponseBytes {
+		return "", fmt.Errorf("version response exceeded %d bytes", maxOllamaVersionResponseBytes)
 	}
 
 	var versionResp struct {

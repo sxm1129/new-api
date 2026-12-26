@@ -20,6 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Construction } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
 import { PublicLayout } from '@/components/layout'
 import { RichContent } from '@/components/rich-content'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -28,9 +29,11 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getAboutContent } from './api'
 
+const CURRENT_YEAR = new Date().getFullYear()
+
 function EmptyAboutState() {
   const { t } = useTranslation()
-  const currentYear = new Date().getFullYear()
+  const currentYear = CURRENT_YEAR
 
   return (
     <div className='flex min-h-[60vh] items-center justify-center p-8'>
@@ -115,7 +118,7 @@ function EmptyAboutState() {
 
 export function About() {
   const { t } = useTranslation()
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['about-content'],
     queryFn: async () => requireServerSuccess(await getAboutContent()),
   })
@@ -134,6 +137,19 @@ export function About() {
           <Skeleton className='h-4 w-[90%]' />
           <Skeleton className='h-4 w-[80%]' />
         </div>
+      </PublicLayout>
+    )
+  }
+
+  if (isError && !data) {
+    return (
+      <PublicLayout>
+        <ErrorState
+          className='min-h-[60vh]'
+          onRetry={() => {
+            void refetch()
+          }}
+        />
       </PublicLayout>
     )
   }

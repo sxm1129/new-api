@@ -108,13 +108,25 @@ export function ChannelsPrimaryButtons() {
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
+  const [showApplyAllDialog, setShowApplyAllDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const canBatchMutate = canOperate || canWrite || canEditSensitive
 
   const handleBatchModeToggle = (checked: boolean) => {
     setBatchMode(checked)
@@ -193,6 +205,7 @@ export function ChannelsPrimaryButtons() {
                   id='channel-batch-mode'
                   size='sm'
                   checked={batchMode}
+                  disabled={!canBatchMutate}
                   onCheckedChange={handleBatchModeToggle}
                 />
               </div>
@@ -249,6 +262,7 @@ export function ChannelsPrimaryButtons() {
                 <DropdownMenuCheckboxItem
                   className='sm:hidden'
                   checked={batchMode}
+                  disabled={!canBatchMutate}
                   onCheckedChange={handleBatchModeToggle}
                 >
                   <ListChecks className='mr-2 h-4 w-4' />
@@ -260,8 +274,10 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuItem
               onClick={() => {
+                if (!canOperate) return
                 handleTestAllChannels(queryClient)
               }}
+              disabled={!canOperate}
             >
               {t('Test All Channels')}
               <DropdownMenuShortcut>
@@ -271,8 +287,10 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuItem
               onClick={() => {
+                if (!canOperate) return
                 handleUpdateAllBalances(queryClient)
               }}
+              disabled={!canOperate}
             >
               {t('Update All Balances')}
               <DropdownMenuShortcut>
@@ -283,8 +301,11 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuSeparator />
 
             <DropdownMenuItem
-              onClick={() => upstream.detectAllUpdates()}
-              disabled={upstream.detectAllLoading}
+              onClick={() => {
+                if (!canOperate) return
+                void upstream.detectAllUpdates()
+              }}
+              disabled={!canOperate || upstream.detectAllLoading}
             >
               {t('Detect All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -293,8 +314,12 @@ export function ChannelsPrimaryButtons() {
             </DropdownMenuItem>
 
             <DropdownMenuItem
-              onClick={() => upstream.applyAllUpdates()}
-              disabled={upstream.applyAllLoading}
+              onSelect={(e) => {
+                e.preventDefault()
+                if (!canWrite) return
+                setShowApplyAllDialog(true)
+              }}
+              disabled={!canWrite || upstream.applyAllLoading}
             >
               {t('Apply All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -307,8 +332,10 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuItem
               onSelect={(e) => {
                 e.preventDefault()
+                if (!canOperate) return
                 setShowConsistencyDialog(true)
               }}
+              disabled={!canOperate}
             >
               {t('Repair Channel Consistency')}
               <DropdownMenuShortcut>
@@ -348,6 +375,22 @@ export function ChannelsPrimaryButtons() {
           if (!canEditSensitive) return
           handleDeleteAllDisabled(queryClient, () => {})
           setShowDeleteDialog(false)
+        }}
+      />
+
+      <ConfirmDialog
+        open={showApplyAllDialog}
+        onOpenChange={setShowApplyAllDialog}
+        title={t('Apply All Upstream Updates')}
+        desc={t(
+          'This will apply detected upstream model additions and removals across all channels. Continue?'
+        )}
+        confirmText={t('Apply')}
+        isLoading={upstream.applyAllLoading}
+        handleConfirm={async () => {
+          if (!canWrite) return
+          await upstream.applyAllUpdates()
+          setShowApplyAllDialog(false)
         }}
       />
 

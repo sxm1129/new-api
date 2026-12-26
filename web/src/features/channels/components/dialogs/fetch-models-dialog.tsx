@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import { useState, useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -80,6 +80,7 @@ export function FetchModelsDialog({
   const [fetchedModels, setFetchedModels] = useState<string[]>([])
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const fetchRequestIdRef = useRef(0)
 
   // Parse existing models
   const existingModels = useMemo(
@@ -100,8 +101,22 @@ export function FetchModelsDialog({
   )
 
   useEffect(() => {
-    if (open && (activeChannel || customFetcher)) {
-      handleFetchModels()
+    if (!open) {
+      fetchRequestIdRef.current += 1
+      setIsFetching(false)
+      setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
+      return
+    }
+    if (activeChannel || customFetcher) {
+      setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
+      void handleFetchModels()
+    }
+    return () => {
+      fetchRequestIdRef.current += 1
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeChannel?.id, customFetcher])
@@ -109,32 +124,43 @@ export function FetchModelsDialog({
   const handleFetchModels = async () => {
     if (!activeChannel && !customFetcher) return
 
+    const requestId = ++fetchRequestIdRef.current
+    const existingSnapshot = existingModels
     setIsFetching(true)
     try {
       if (customFetcher) {
         const list = await customFetcher()
+        if (fetchRequestIdRef.current !== requestId) return
         setFetchedModels(list)
-        setCandidateModels(existingModels)
-        setSelectedModels(existingModels)
+        setCandidateModels(existingSnapshot)
+        setSelectedModels(existingSnapshot)
         toast.success(t('Fetched {{count}} models', { count: list.length }))
       } else if (activeChannel) {
         const response = await fetchUpstreamModels(activeChannel.id)
+        if (fetchRequestIdRef.current !== requestId) return
         if (response.success) {
           const list = Array.isArray(response.data) ? response.data : []
           setFetchedModels(list)
-          setCandidateModels(existingModels)
-          setSelectedModels(existingModels)
+          setCandidateModels(existingSnapshot)
+          setSelectedModels(existingSnapshot)
           toast.success(t('Fetched {{count}} models', { count: list.length }))
         } else {
           handleServerError(response, t('Failed to fetch models'))
           setFetchedModels([])
+          setCandidateModels([])
+          setSelectedModels([])
         }
       }
     } catch (error: unknown) {
+      if (fetchRequestIdRef.current !== requestId) return
       handleServerError(error, t('Failed to fetch models'))
       setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
     } finally {
-      setIsFetching(false)
+      if (fetchRequestIdRef.current === requestId) {
+        setIsFetching(false)
+      }
     }
   }
 
@@ -143,7 +169,7 @@ export function FetchModelsDialog({
     if (onModelsSelected) {
       onModelsSelected(selectedModels)
       toast.success(t('Models filled to form'))
-      onOpenChange(false)
+      handleClose()
       return
     }
 
@@ -159,7 +185,7 @@ export function FetchModelsDialog({
         toast.success(t('Models updated successfully'))
         warnUnpricedChannelModels(response, t)
         void invalidateChannelQueries(queryClient)
-        onOpenChange(false)
+        handleClose()
       } else {
         handleServerError(response, t('Failed to update models'))
       }
@@ -171,6 +197,8 @@ export function FetchModelsDialog({
   }
 
   const handleClose = () => {
+    fetchRequestIdRef.current += 1
+    setIsFetching(false)
     setFetchedModels([])
     setCandidateModels([])
     setSelectedModels([])

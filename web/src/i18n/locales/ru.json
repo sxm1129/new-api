@@ -8092,6 +8092,8 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 Ваша Компания. Все права защищены.",
     "、": ", ",
     "，": ", ",
-    "，and ": " и "
+    "，and ": " и ",
+    "This will apply detected upstream model additions and removals across all channels. Continue?": "Будут применены обнаруженные добавления и удаления вышестоящих моделей для всех каналов. Продолжить?",
+    "Are you sure you want to disable {{count}} selected channel(s)?": "Вы уверены, что хотите отключить выбранные каналы ({{count}})?"
   }
 }

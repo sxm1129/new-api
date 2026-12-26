@@ -874,3 +874,44 @@ func TestSmartRouterProbeReleaseOnSuccessReselectionAndFilterRejection(t *testin
 		})
 	}
 }
+
+func TestCircuitBreakerTierDescentFromLowerTierDoesNotJumpUpToTier0(t *testing.T) {
+	db := setupVolcAssetTestDB(t)
+	_ = setupSmartRouterTest(t, operation_setting.SmartRoutingSetting{
+		Strategy:              operation_setting.SmartRoutingStrategyWeightedRandom,
+		CircuitBreakerEnabled: true,
+		ExcludeFailedChannels: false,
+		FailureThreshold:      1,
+		BaseCooldownSeconds:   60,
+		MaxCooldownSeconds:    300,
+		EwmaAlpha:             0.2,
+		MinExploreFloor:       0.05,
+		DegradedSuccessRate:   0.5,
+	})
+
+	const modelName = "cb-tier-descent-model"
+	// Tier 0 (priority=100, healthy), Tier 1 (priority=50, circuit open), Tier 2 (priority=10, healthy)
+	seedVolcAssetChannel(t, db, 701, "default", modelName, 100, nil)
+	seedVolcAssetChannel(t, db, 702, "default", modelName, 50, nil)
+	seedVolcAssetChannel(t, db, 703, "default", modelName, 10, nil)
+
+	// Open Tier 1 channel 702.
+	RecordRouteFailure(702, modelName, &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+
+	// Retry attempt 1 (priorityRetry=1, baseExcludeIDs=nil because ExcludeFailedChannels=false):
+	// Tier 1 is open (fail_open) -> must descend strictly DOWN to Tier 2 (703), NOT jump UP to Tier 0 (701).
+	ch, decision, _, err := selectChannelWithCircuitBreakerDescent("default", modelName, 1, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, ch)
+	assert.Equal(t, 703, ch.Id)
+	assert.NotEqual(t, smartRouteTagFailOpen, decision)
+
+	// If Tier 2 is also open, descent exhausts lower tiers and falls back to Tier 1 fail_open (702),
+	// still never jumping UP to Tier 0 (701).
+	RecordRouteFailure(703, modelName, &types.NewAPIError{StatusCode: http.StatusServiceUnavailable})
+	chFallback, decisionFallback, _, err := selectChannelWithCircuitBreakerDescent("default", modelName, 1, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, chFallback)
+	assert.Equal(t, 702, chFallback.Id)
+	assert.Equal(t, smartRouteTagFailOpen, decisionFallback)
+}

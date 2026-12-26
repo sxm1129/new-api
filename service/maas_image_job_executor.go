@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -81,34 +82,42 @@ func ExecuteMaaSImageJob(ctx context.Context, req maas.ImageJobExecutionRequest)
 			return nil, fmt.Errorf("%w: invalid image job request body JSON: %v", maas.ErrInvalidInput, err)
 		}
 	}
-	for _, envelopeKey := range []string{
-		"model_id",
-		"operation",
-		"scenario",
-		"image_count",
-		"input_asset_ids",
-		"idempotency_key",
-		"parent_request_id",
-	} {
-		delete(payload, envelopeKey)
-	}
-	if rawParams, hasParams := payload["parameters"]; hasParams {
-		if rawParams == nil {
-			delete(payload, "parameters")
-		} else if paramsMap, ok := rawParams.(map[string]any); ok {
+	var cleanedParams map[string]any
+	for topKey, rawVal := range payload {
+		switch {
+		case strings.EqualFold(topKey, "model_id"),
+			strings.EqualFold(topKey, "operation"),
+			strings.EqualFold(topKey, "scenario"),
+			strings.EqualFold(topKey, "image_count"),
+			strings.EqualFold(topKey, "n"),
+			strings.EqualFold(topKey, "input_asset_ids"),
+			strings.EqualFold(topKey, "idempotency_key"),
+			strings.EqualFold(topKey, "parent_request_id"):
+			delete(payload, topKey)
+		case strings.EqualFold(topKey, "parameters"):
+			delete(payload, topKey)
+			if rawVal == nil {
+				continue
+			}
+			paramsMap, ok := rawVal.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: parameters must be a JSON object", maas.ErrInvalidInput)
+			}
 			for k := range paramsMap {
-				if strings.EqualFold(k, "n") {
+				if strings.EqualFold(k, "n") || strings.EqualFold(k, "image_count") {
 					delete(paramsMap, k)
 				}
 			}
-			if len(paramsMap) == 0 {
-				delete(payload, "parameters")
-			} else {
-				payload["parameters"] = paramsMap
+			if len(paramsMap) > 0 {
+				if cleanedParams == nil {
+					cleanedParams = make(map[string]any, len(paramsMap))
+				}
+				maps.Copy(cleanedParams, paramsMap)
 			}
-		} else {
-			return nil, fmt.Errorf("%w: parameters must be a JSON object", maas.ErrInvalidInput)
 		}
+	}
+	if len(cleanedParams) > 0 {
+		payload["parameters"] = cleanedParams
 	}
 	if upstreamModel := strings.TrimSpace(req.UpstreamModel); upstreamModel != "" {
 		payload["model"] = upstreamModel

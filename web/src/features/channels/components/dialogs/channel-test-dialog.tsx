@@ -344,7 +344,9 @@ function ChannelTestDialogContent({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const currentChannelId = currentRow.id
+  const dialogSessionIdRef = useRef(0)
   const batchStopRequestedRef = useRef(false)
+  const batchRunIdRef = useRef(0)
   const batchProgressToastIdRef = useRef<ReturnType<
     typeof toast.loading
   > | null>(null)
@@ -397,7 +399,7 @@ function ChannelTestDialogContent({
   }, [])
 
   useEffect(() => {
-    if (!batchProgress) {
+    if (!open || !batchProgress) {
       dismissBatchProgressToast()
       return
     }
@@ -418,12 +420,22 @@ function ChannelTestDialogContent({
       id: batchProgressToastIdRef.current ?? undefined,
       description: `${completedText} · ${resultText}`,
     })
-  }, [batchProgress, dismissBatchProgressToast, isBatchStopRequested, t])
+  }, [batchProgress, dismissBatchProgressToast, isBatchStopRequested, open, t])
 
-  useEffect(() => dismissBatchProgressToast, [dismissBatchProgressToast])
+  useEffect(() => {
+    return () => {
+      dialogSessionIdRef.current += 1
+      batchRunIdRef.current += 1
+      batchStopRequestedRef.current = true
+      dismissBatchProgressToast()
+    }
+  }, [dismissBatchProgressToast])
 
   const resetState = useCallback(() => {
+    dialogSessionIdRef.current += 1
+    batchRunIdRef.current += 1
     batchStopRequestedRef.current = true
+    dismissBatchProgressToast()
     setEndpointType('auto')
     setIsStreamTest(false)
     setSearchTerm('')
@@ -438,7 +450,7 @@ function ChannelTestDialogContent({
     setIsDeletingFailed(false)
     setFailureDetails(null)
     setPagination({ pageIndex: 0, pageSize: 30 })
-  }, [])
+  }, [dismissBatchProgressToast])
 
   const streamDisabled = STREAM_INCOMPATIBLE_ENDPOINTS.has(endpointType)
   const effectiveStreamTest = !streamDisabled && isStreamTest
@@ -563,6 +575,7 @@ function ChannelTestDialogContent({
     ): Promise<TestResult | undefined> => {
       if (!currentRow) return
 
+      const sessionId = dialogSessionIdRef.current
       markModelTesting(model, true)
       updateTestResult(model, { status: 'testing' })
       let finalResult: TestResult | undefined
@@ -578,6 +591,7 @@ function ChannelTestDialogContent({
             silent,
           },
           (success, responseTime, error, errorCode) => {
+            if (dialogSessionIdRef.current !== sessionId) return
             const completedAt = Date.now()
             let status: TestStatus = 'error'
             if (success) {
@@ -596,6 +610,7 @@ function ChannelTestDialogContent({
           }
         )
       } catch {
+        if (dialogSessionIdRef.current !== sessionId) return undefined
         finalResult = {
           status: 'error',
           completedAt: Date.now(),
@@ -603,14 +618,16 @@ function ChannelTestDialogContent({
         }
         updateTestResult(model, finalResult)
       } finally {
-        markModelTesting(model, false)
-        if (refreshList) {
-          refreshChannelLists(
-            createChannelTestCachePatch(
-              finalResult?.responseTime,
-              finalResult?.completedAt
+        if (dialogSessionIdRef.current === sessionId) {
+          markModelTesting(model, false)
+          if (refreshList) {
+            refreshChannelLists(
+              createChannelTestCachePatch(
+                finalResult?.responseTime,
+                finalResult?.completedAt
+              )
             )
-          )
+          }
         }
       }
       return finalResult
@@ -644,6 +661,7 @@ function ChannelTestDialogContent({
       ]
       if (!uniqueModels.length) return
 
+      const runId = ++batchRunIdRef.current
       batchStopRequestedRef.current = false
       setIsBatchTesting(true)
       setIsBatchStopRequested(false)
@@ -669,6 +687,7 @@ function ChannelTestDialogContent({
         })
 
         const recordBatchResult = (result: TestResult) => {
+          if (batchRunIdRef.current !== runId) return
           results.push(result)
           completedCount += 1
           if (result.status === 'success') {
@@ -692,7 +711,7 @@ function ChannelTestDialogContent({
           startIndex < uniqueModels.length;
           startIndex += BATCH_TEST_CONCURRENCY
         ) {
-          if (batchStopRequestedRef.current) {
+          if (batchStopRequestedRef.current || batchRunIdRef.current !== runId) {
             break
           }
 
@@ -703,6 +722,7 @@ function ChannelTestDialogContent({
           const batchPromises = batch.map(async (modelName) => {
             try {
               const result = await testSingleModel(modelName, true, false)
+              if (batchRunIdRef.current !== runId) return undefined
               const finalResult = result ?? createFallbackResult()
               if (!result) {
                 updateTestResult(modelName, finalResult)
@@ -710,6 +730,7 @@ function ChannelTestDialogContent({
               recordBatchResult(finalResult)
               return finalResult
             } catch {
+              if (batchRunIdRef.current !== runId) return undefined
               const fallbackResult = createFallbackResult()
               updateTestResult(modelName, fallbackResult)
               recordBatchResult(fallbackResult)
@@ -721,12 +742,17 @@ function ChannelTestDialogContent({
 
           if (
             batchStopRequestedRef.current ||
+            batchRunIdRef.current !== runId ||
             startIndex + BATCH_TEST_CONCURRENCY >= uniqueModels.length
           ) {
             break
           }
 
           await sleep(BATCH_TEST_DELAY_MS)
+        }
+
+        if (batchRunIdRef.current !== runId) {
+          return
         }
 
         resultPatch = getLatestChannelTestCachePatch(results)
@@ -766,12 +792,14 @@ function ChannelTestDialogContent({
           )
         }
       } finally {
-        batchStopRequestedRef.current = false
-        setIsBatchTesting(false)
-        setIsBatchStopRequested(false)
-        setBatchProgress(null)
-        setRowSelection({})
-        refreshChannelLists(resultPatch)
+        if (batchRunIdRef.current === runId) {
+          batchStopRequestedRef.current = false
+          setIsBatchTesting(false)
+          setIsBatchStopRequested(false)
+          setBatchProgress(null)
+          setRowSelection({})
+          refreshChannelLists(resultPatch)
+        }
       }
     },
     [

@@ -8092,6 +8092,8 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 您的公司。保留所有權利。",
     "、": "、",
     "，": "，",
-    "，and ": "，並"
+    "，and ": "，並",
+    "This will apply detected upstream model additions and removals across all channels. Continue?": "此操作將為所有管道套用偵測到的上游模型新增與移除變更，是否繼續？",
+    "Are you sure you want to disable {{count}} selected channel(s)?": "確定要停用已選取的 {{count}} 個管道嗎？"
   }
 }

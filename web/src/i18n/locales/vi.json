@@ -8092,6 +8092,8 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 Công ty của bạn. Mọi quyền được bảo lưu.",
     "、": ", ",
     "，": ", ",
-    "，and ": " và "
+    "，and ": " và ",
+    "This will apply detected upstream model additions and removals across all channels. Continue?": "Thao tác này sẽ áp dụng các thay đổi thêm và xóa mô hình nguồn đã phát hiện cho tất cả kênh. Tiếp tục?",
+    "Are you sure you want to disable {{count}} selected channel(s)?": "Bạn có chắc chắn muốn vô hiệu hóa {{count}} kênh đã chọn không?"
   }
 }

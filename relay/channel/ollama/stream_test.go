@@ -755,3 +755,30 @@ func TestOllamaStreamBareEOFAfterStartHonorsNoChargeEmptyFailure(t *testing.T) {
 		assert.NotContains(t, rec.Body.String(), "[DONE]")
 	})
 }
+
+func TestFetchOllamaVersionBoundsBodyAndHidesUpstreamErrorPayload(t *testing.T) {
+	t.Run("non-200 error omits raw upstream body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("internal-secret-backend-stack-trace"))
+		}))
+		defer srv.Close()
+
+		_, err := FetchOllamaVersion(srv.URL, "", dto.ChannelSettings{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "status 502")
+		assert.NotContains(t, err.Error(), "internal-secret-backend-stack-trace")
+	})
+
+	t.Run("oversized response body is rejected", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"version":"` + strings.Repeat("a", 70*1024) + `"}`))
+		}))
+		defer srv.Close()
+
+		_, err := FetchOllamaVersion(srv.URL, "", dto.ChannelSettings{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeded")
+	})
+}

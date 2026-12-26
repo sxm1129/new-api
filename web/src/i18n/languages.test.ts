@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import { resources } from './config'
-import { convertDetectedLanguage } from './languages'
+import {
+  convertDetectedLanguage,
+  normalizeInterfaceLanguage,
+} from './languages'
 import enOverlay from './overlays/en.json'
 import frOverlay from './overlays/fr.json'
 import jaOverlay from './overlays/ja.json'
@@ -53,6 +56,28 @@ describe('convertDetectedLanguage', () => {
     expect(convertDetectedLanguage('en')).toBe('en')
     expect(convertDetectedLanguage('fr-FR')).toBe('fr-FR')
     expect(convertDetectedLanguage('ja')).toBe('ja')
+  })
+})
+
+describe('normalizeInterfaceLanguage', () => {
+  test('normalizes Chinese variants case-insensitively and preserves all 7 locales', () => {
+    expect(normalizeInterfaceLanguage('zh')).toBe('zhCN')
+    expect(normalizeInterfaceLanguage('zh-cn')).toBe('zhCN')
+    expect(normalizeInterfaceLanguage('zh_CN')).toBe('zhCN')
+    expect(normalizeInterfaceLanguage('zh-Hans')).toBe('zhCN')
+    expect(normalizeInterfaceLanguage('zhCN')).toBe('zhCN')
+    expect(normalizeInterfaceLanguage('zh-tw')).toBe('zhTW')
+    expect(normalizeInterfaceLanguage('zh_TW')).toBe('zhTW')
+    expect(normalizeInterfaceLanguage('zh-HK')).toBe('zhTW')
+    expect(normalizeInterfaceLanguage('zh-Hant-TW')).toBe('zhTW')
+    expect(normalizeInterfaceLanguage('zhTW')).toBe('zhTW')
+    expect(normalizeInterfaceLanguage('en')).toBe('en')
+    expect(normalizeInterfaceLanguage('fr')).toBe('fr')
+    expect(normalizeInterfaceLanguage('ja')).toBe('ja')
+    expect(normalizeInterfaceLanguage('ru')).toBe('ru')
+    expect(normalizeInterfaceLanguage('vi')).toBe('vi')
+    expect(normalizeInterfaceLanguage('unknown-locale')).toBe('en')
+    expect(normalizeInterfaceLanguage(null)).toBe('en')
   })
 })
 

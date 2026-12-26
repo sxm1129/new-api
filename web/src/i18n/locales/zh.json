@@ -8092,6 +8092,8 @@
     "© 2025 Your Company. All rights reserved.": "© 2025 您的公司。保留所有权利。",
     "、": "、",
     "，": "，",
-    "，and ": "，并"
+    "，and ": "，并",
+    "This will apply detected upstream model additions and removals across all channels. Continue?": "此操作将为所有渠道应用检测到的上游模型新增与移除变更，是否继续？",
+    "Are you sure you want to disable {{count}} selected channel(s)?": "确定要禁用已选中的 {{count}} 个渠道吗？"
   }
 }
