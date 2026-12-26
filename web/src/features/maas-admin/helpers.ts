@@ -58,6 +58,16 @@ export function isVersionConflictError(error: unknown): boolean {
   )
 }
 
+const STRICT_POSITIVE_INT_RE = /^\d+$/
+
+export function parseStrictPositiveSafeInt(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!STRICT_POSITIVE_INT_RE.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null
+  return parsed
+}
+
 export function formatJsonString(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''

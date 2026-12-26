@@ -16,27 +16,52 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import i18n from 'i18next'
+import i18n, { type BackendModule } from 'i18next'
 import LanguageDetector from 'i18next-browser-languagedetector'
 import { initReactI18next } from 'react-i18next'
 
-import { convertDetectedLanguage } from './languages'
-import en from './locales/en.json'
-import fr from './locales/fr.json'
-import ja from './locales/ja.json'
-import ru from './locales/ru.json'
-import vi from './locales/vi.json'
-import zhTW from './locales/zh-TW.json'
-import zhCN from './locales/zh.json'
-import enOverlay from './overlays/en.json'
-import frOverlay from './overlays/fr.json'
-import jaOverlay from './overlays/ja.json'
-import ruOverlay from './overlays/ru.json'
-import viOverlay from './overlays/vi.json'
-import zhTWOverlay from './overlays/zh-TW.json'
-import zhCNOverlay from './overlays/zh.json'
+import {
+  convertDetectedLanguage,
+  normalizeInterfaceLanguage,
+} from './languages'
 
-type LocaleResource = { translation: Record<string, string> }
+export type LocaleResource = { translation: Record<string, string> }
+type LocaleModule = { default: LocaleResource }
+
+export const SUPPORTED_LANGUAGES = [
+  'en',
+  'zhCN',
+  'fr',
+  'ru',
+  'ja',
+  'vi',
+  'zhTW',
+] as const
+
+export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number]
+
+const LOCALE_LOADERS: Record<
+  SupportedLanguage,
+  () => Promise<[LocaleModule, LocaleModule]>
+> = {
+  en: () =>
+    Promise.all([import('./locales/en.json'), import('./overlays/en.json')]),
+  zhCN: () =>
+    Promise.all([import('./locales/zh.json'), import('./overlays/zh.json')]),
+  fr: () =>
+    Promise.all([import('./locales/fr.json'), import('./overlays/fr.json')]),
+  ru: () =>
+    Promise.all([import('./locales/ru.json'), import('./overlays/ru.json')]),
+  ja: () =>
+    Promise.all([import('./locales/ja.json'), import('./overlays/ja.json')]),
+  vi: () =>
+    Promise.all([import('./locales/vi.json'), import('./overlays/vi.json')]),
+  zhTW: () =>
+    Promise.all([
+      import('./locales/zh-TW.json'),
+      import('./overlays/zh-TW.json'),
+    ]),
+}
 
 function mergeLocale(
   base: LocaleResource,
@@ -50,36 +75,68 @@ function mergeLocale(
   }
 }
 
-export const resources = {
-  en: mergeLocale(en, enOverlay),
-  zhCN: mergeLocale(zhCN, zhCNOverlay),
-  fr: mergeLocale(fr, frOverlay),
-  ru: mergeLocale(ru, ruOverlay),
-  ja: mergeLocale(ja, jaOverlay),
-  vi: mergeLocale(vi, viOverlay),
-  zhTW: mergeLocale(zhTW, zhTWOverlay),
-} as const
+export async function loadLocaleResource(
+  language: string
+): Promise<LocaleResource> {
+  const normalized = normalizeInterfaceLanguage(language) as SupportedLanguage
+  const [base, overlay] = await LOCALE_LOADERS[normalized]()
+  return mergeLocale(base.default, overlay.default)
+}
 
-i18n
-  .use(LanguageDetector)
-  .use(initReactI18next)
-  .init({
-    resources,
-    fallbackLng: 'en',
-    supportedLngs: ['en', 'zhCN', 'fr', 'ru', 'ja', 'vi', 'zhTW'],
-    load: 'currentOnly',
-    nsSeparator: false, // Allow literal colons in keys (e.g., URLs, labels)
-    debug: import.meta.env.DEV,
-    interpolation: {
-      escapeValue: false, // not needed for react as it escapes by default
+export function createLazyLocaleBackend(
+  loader: (language: string) => Promise<LocaleResource> = loadLocaleResource
+): BackendModule {
+  return {
+    type: 'backend',
+    init() {},
+    read(language, _namespace, callback) {
+      void (async () => {
+        try {
+          const resource = await loader(language)
+          callback(null, resource.translation)
+        } catch (error: unknown) {
+          // Pass `true` as retryable data so i18next resets state to 0 instead
+          // of permanently poisoning this language with state = -1 on transient
+          // network blips (`maxRetries: 0` avoids startup retry backoff hangs).
+          callback(error as Error, true)
+        }
+      })()
     },
-    detection: {
-      order: ['localStorage', 'navigator'],
-      caches: ['localStorage'],
-      // Browsers report `zh-CN`/`zh-TW`/`zh`; map them onto our `zhCN`/`zhTW`
-      // codes (non-Chinese codes pass through for normal supportedLngs matching).
-      convertDetectedLanguage,
-    },
-  })
+  }
+}
+
+let initPromise: Promise<unknown> | null = null
+
+export function initI18n(): Promise<unknown> {
+  if (!initPromise) {
+    initPromise = i18n
+      .use(createLazyLocaleBackend())
+      .use(LanguageDetector)
+      .use(initReactI18next)
+      .init({
+        fallbackLng: 'en',
+        supportedLngs: [...SUPPORTED_LANGUAGES],
+        load: 'currentOnly',
+        maxRetries: 0,
+        nsSeparator: false, // Allow literal colons in keys (e.g., URLs, labels)
+        debug: import.meta.env.DEV,
+        interpolation: {
+          escapeValue: false, // not needed for react as it escapes by default
+        },
+        react: {
+          // Keep current UI mounted while switching locale chunks asynchronously.
+          useSuspense: false,
+        },
+        detection: {
+          order: ['localStorage', 'navigator'],
+          caches: ['localStorage'],
+          // Browsers report `zh-CN`/`zh-TW`/`zh`; map them onto our `zhCN`/`zhTW`
+          // codes (non-Chinese codes pass through for normal supportedLngs matching).
+          convertDetectedLanguage,
+        },
+      })
+  }
+  return initPromise
+}
 
 export default i18n

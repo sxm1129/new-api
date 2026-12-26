@@ -68,7 +68,11 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { TablePagination } from './edit-dialogs'
-import { isVersionConflictError, MAAS_ADMIN_PAGE_SIZE } from './helpers'
+import {
+  isVersionConflictError,
+  MAAS_ADMIN_PAGE_SIZE,
+  parseStrictPositiveSafeInt,
+} from './helpers'
 import {
   approveAdminVendorItem,
   checkAdminAntiInversion,
@@ -3384,10 +3388,15 @@ export function MaaSAdminPricingWatchdogPanel(
               !trimmedProvider &&
               !trimmedProviderOrderId) ||
             Boolean(effectiveDepositProvider && trimmedProviderEventId)
+          const parsedDepositAmount =
+            parseStrictPositiveSafeInt(depositAmountQuota)
+          const depositAmountInvalid =
+            depositAmountQuota.trim() !== '' && parsedDepositAmount === null
           return (
             <Dialog
               open={orgDepositDialogOpen}
               onOpenChange={(open) => {
+                if (createOrgDepositMutation.isPending && !open) return
                 setOrgDepositDialogOpen(open)
                 if (!open) {
                   setDepositOrgPublicId('')
@@ -3411,15 +3420,10 @@ export function MaaSAdminPricingWatchdogPanel(
                   if (!canWrite) return
                   const trimmedOrg = depositOrgPublicId.trim()
                   const trimmedKey = depositBusinessKey.trim()
-                  const parsedAmount = Number.parseInt(
-                    depositAmountQuota.trim(),
-                    10
-                  )
                   if (
                     !trimmedOrg ||
                     !trimmedKey ||
-                    !Number.isFinite(parsedAmount) ||
-                    parsedAmount <= 0 ||
+                    parsedDepositAmount === null ||
                     !providerRecoveryValid
                   ) {
                     return
@@ -3428,7 +3432,7 @@ export function MaaSAdminPricingWatchdogPanel(
                   createOrgDepositMutation.mutate({
                     orgPublicId: trimmedOrg,
                     business_key: trimmedKey,
-                    amount_quota: parsedAmount,
+                    amount_quota: parsedDepositAmount,
                     ...(selectedDepositCurrency
                       ? { currency: selectedDepositCurrency }
                       : {}),
@@ -3530,16 +3534,21 @@ export function MaaSAdminPricingWatchdogPanel(
                   </Label>
                   <Input
                     id='maas-admin-deposit-amount'
-                    type='number'
-                    min={1}
-                    step={1}
+                    type='text'
+                    inputMode='numeric'
                     value={depositAmountQuota}
+                    aria-invalid={depositAmountInvalid}
                     onChange={(event) =>
                       setDepositAmountQuota(event.target.value)
                     }
                     placeholder='500000'
                     required
                   />
+                  {depositAmountInvalid && (
+                    <p className='text-destructive text-xs'>
+                      {t('Enter a positive integer')}
+                    </p>
+                  )}
                 </div>
                 <div className='flex flex-col gap-1.5'>
                   <Label htmlFor='maas-admin-deposit-charge-ref'>
@@ -3606,6 +3615,7 @@ export function MaaSAdminPricingWatchdogPanel(
                   <Button
                     type='button'
                     variant='outline'
+                    disabled={createOrgDepositMutation.isPending}
                     onClick={() => setOrgDepositDialogOpen(false)}
                   >
                     {t('Cancel')}
@@ -3617,11 +3627,7 @@ export function MaaSAdminPricingWatchdogPanel(
                       !depositOrgPublicId.trim() ||
                       !depositBusinessKey.trim() ||
                       !providerRecoveryValid ||
-                      !(
-                        Number.isFinite(
-                          Number.parseInt(depositAmountQuota.trim(), 10)
-                        ) && Number.parseInt(depositAmountQuota.trim(), 10) > 0
-                      )
+                      parsedDepositAmount === null
                     }
                   >
                     {t('Confirm Deposit')}
@@ -4432,10 +4438,20 @@ export function MaaSAdminPricingWatchdogPanel(
             (org) => org.public_id === migrateOrgPublicId.trim()
           )
           const selectedMigrateCurrency = selectedMigrateOrg?.currency?.trim()
+          const parsedMigrateLegacyUserId =
+            parseStrictPositiveSafeInt(migrateLegacyUserId)
+          const parsedMigrateAmount =
+            parseStrictPositiveSafeInt(migrateAmountQuota)
+          const migrateLegacyUserIdInvalid =
+            migrateLegacyUserId.trim() !== '' &&
+            parsedMigrateLegacyUserId === null
+          const migrateAmountInvalid =
+            migrateAmountQuota.trim() !== '' && parsedMigrateAmount === null
           return (
             <Dialog
               open={migrateBalanceDialogOpen}
               onOpenChange={(open) => {
+                if (migrateLegacyBalanceMutation.isPending && !open) return
                 setMigrateBalanceDialogOpen(open)
                 if (!open) {
                   setMigrateOrgPublicId('')
@@ -4457,30 +4473,20 @@ export function MaaSAdminPricingWatchdogPanel(
                   event.preventDefault()
                   if (!canWrite) return
                   const trimmedOrg = migrateOrgPublicId.trim()
-                  const parsedLegacyUserId = Number.parseInt(
-                    migrateLegacyUserId.trim(),
-                    10
-                  )
-                  const parsedAmount = Number.parseInt(
-                    migrateAmountQuota.trim(),
-                    10
-                  )
                   const trimmedParty = migrateResponsibleParty.trim()
                   const trimmedNote = migrateReferenceNote.trim()
                   if (
                     !trimmedOrg ||
-                    !Number.isInteger(parsedLegacyUserId) ||
-                    parsedLegacyUserId <= 0 ||
-                    !Number.isInteger(parsedAmount) ||
-                    parsedAmount <= 0 ||
+                    parsedMigrateLegacyUserId === null ||
+                    parsedMigrateAmount === null ||
                     !trimmedParty
                   ) {
                     return
                   }
                   migrateLegacyBalanceMutation.mutate({
                     orgPublicId: trimmedOrg,
-                    legacy_user_id: parsedLegacyUserId,
-                    amount_quota: parsedAmount,
+                    legacy_user_id: parsedMigrateLegacyUserId,
+                    amount_quota: parsedMigrateAmount,
                     ...(selectedMigrateCurrency
                       ? { currency: selectedMigrateCurrency }
                       : {}),
@@ -4563,16 +4569,21 @@ export function MaaSAdminPricingWatchdogPanel(
                     </Label>
                     <Input
                       id='maas-admin-migrate-legacy-user-id'
-                      type='number'
-                      min={1}
-                      step={1}
+                      type='text'
+                      inputMode='numeric'
                       value={migrateLegacyUserId}
+                      aria-invalid={migrateLegacyUserIdInvalid}
                       onChange={(event) =>
                         setMigrateLegacyUserId(event.target.value)
                       }
                       placeholder='1001'
                       required
                     />
+                    {migrateLegacyUserIdInvalid && (
+                      <p className='text-destructive text-xs'>
+                        {t('Enter a positive integer')}
+                      </p>
+                    )}
                   </div>
                   <div className='flex flex-col gap-1.5'>
                     <Label htmlFor='maas-admin-migrate-amount'>
@@ -4580,16 +4591,21 @@ export function MaaSAdminPricingWatchdogPanel(
                     </Label>
                     <Input
                       id='maas-admin-migrate-amount'
-                      type='number'
-                      min={1}
-                      step={1}
+                      type='text'
+                      inputMode='numeric'
                       value={migrateAmountQuota}
+                      aria-invalid={migrateAmountInvalid}
                       onChange={(event) =>
                         setMigrateAmountQuota(event.target.value)
                       }
                       placeholder='500000'
                       required
                     />
+                    {migrateAmountInvalid && (
+                      <p className='text-destructive text-xs'>
+                        {t('Enter a positive integer')}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <div className='grid gap-3 sm:grid-cols-2'>
@@ -4648,6 +4664,7 @@ export function MaaSAdminPricingWatchdogPanel(
                   <Button
                     type='button'
                     variant='outline'
+                    disabled={migrateLegacyBalanceMutation.isPending}
                     onClick={() => setMigrateBalanceDialogOpen(false)}
                   >
                     {t('Cancel')}
@@ -4658,14 +4675,8 @@ export function MaaSAdminPricingWatchdogPanel(
                       !canWrite ||
                       migrateLegacyBalanceMutation.isPending ||
                       !migrateOrgPublicId.trim() ||
-                      !(
-                        Number.isInteger(Number(migrateLegacyUserId.trim())) &&
-                        Number(migrateLegacyUserId.trim()) > 0
-                      ) ||
-                      !(
-                        Number.isInteger(Number(migrateAmountQuota.trim())) &&
-                        Number(migrateAmountQuota.trim()) > 0
-                      ) ||
+                      parsedMigrateLegacyUserId === null ||
+                      parsedMigrateAmount === null ||
                       !migrateResponsibleParty.trim()
                     }
                   >

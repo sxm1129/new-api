@@ -16,9 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { createInstance } from 'i18next'
 import { describe, expect, test } from 'vitest'
 
-import { resources } from './config'
+import {
+  createLazyLocaleBackend,
+  loadLocaleResource,
+  SUPPORTED_LANGUAGES,
+} from './config'
 import {
   convertDetectedLanguage,
   normalizeInterfaceLanguage,
@@ -82,16 +87,19 @@ describe('normalizeInterfaceLanguage', () => {
 })
 
 describe('i18n locale overlays', () => {
-  test('merges refact_main overlay additions and overrides on top of upstream locales', () => {
-    expect(resources.en.translation['Adaptive EWMA']).toBe('Adaptive EWMA')
-    expect(resources.en.translation['e.g. New API Console']).toBe(
-      'e.g. LFMaas Console'
-    )
-    expect(resources.zhCN.translation['Adaptive EWMA']).toBeTruthy()
+  test('merges refact_main overlay additions and overrides on top of upstream locales', async () => {
+    const [en, zhCN] = await Promise.all([
+      loadLocaleResource('en'),
+      loadLocaleResource('zhCN'),
+    ])
+    expect(en.translation['Adaptive EWMA']).toBe('Adaptive EWMA')
+    expect(en.translation['e.g. New API Console']).toBe('e.g. LFMaas Console')
+    expect(zhCN.translation['Adaptive EWMA']).toBeTruthy()
   })
 
-  test('preserves upstream New API attribution keys across all 7 locales', () => {
-    for (const [lang, bundle] of Object.entries(resources)) {
+  test('preserves upstream New API attribution keys across all 7 locales', async () => {
+    for (const lang of SUPPORTED_LANGUAGES) {
+      const bundle = await loadLocaleResource(lang)
       expect(bundle.translation['NewAPI'], `${lang} NewAPI`).toBe('NewAPI')
       expect(bundle.translation['New API'], `${lang} New API`).not.toMatch(
         /hmaas|lfmaas/i
@@ -101,6 +109,58 @@ describe('i18n locale overlays', () => {
         `${lang} repo label`
       ).not.toMatch(/hmaas|lfmaas/i)
     }
+  })
+
+  test('lazy backend loads initial locale and switches languages on demand', async () => {
+    const instance = createInstance()
+    await instance.use(createLazyLocaleBackend()).init({
+      lng: 'en',
+      fallbackLng: 'en',
+      supportedLngs: [...SUPPORTED_LANGUAGES],
+      load: 'currentOnly',
+      nsSeparator: false,
+      interpolation: { escapeValue: false },
+    })
+
+    expect(instance.t('e.g. New API Console')).toBe('e.g. LFMaas Console')
+
+    await instance.changeLanguage('zhCN')
+    expect(instance.t('Adaptive EWMA')).toBeTruthy()
+    expect(instance.t('Adaptive EWMA')).not.toBe('Adaptive EWMA')
+  })
+
+  test('lazy backend recovers cleanly on retry after a transient chunk load failure', async () => {
+    let failOnce = true
+    const flakyLoader = async (language: string) => {
+      if (language === 'ja' && failOnce) {
+        failOnce = false
+        throw new Error('simulated transient chunk failure')
+      }
+      return loadLocaleResource(language)
+    }
+
+    const instance = createInstance()
+    await instance.use(createLazyLocaleBackend(flakyLoader)).init({
+      lng: 'en',
+      fallbackLng: 'en',
+      supportedLngs: [...SUPPORTED_LANGUAGES],
+      load: 'currentOnly',
+      maxRetries: 0,
+      nsSeparator: false,
+      interpolation: { escapeValue: false },
+    })
+
+    // First attempt to switch to Japanese fails transiently and falls back to English.
+    await instance.changeLanguage('ja')
+    expect(instance.hasResourceBundle('ja', 'translation')).toBe(false)
+    expect(instance.t('Cancel')).toBe('Cancel')
+
+    // Subsequent attempt retries cleanly instead of being stuck in state = -1.
+    await instance.changeLanguage('en')
+    await instance.changeLanguage('ja')
+    expect(instance.hasResourceBundle('ja', 'translation')).toBe(true)
+    expect(instance.t('Cancel')).toBeTruthy()
+    expect(instance.t('Cancel')).not.toBe('Cancel')
   })
 
   test('keeps identical key sets across all 7 overlay files with no upstream attribution overrides', () => {
