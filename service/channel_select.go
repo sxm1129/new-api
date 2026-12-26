@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,7 +26,23 @@ const (
 	ginKeySmartRouteDecision       = "smart_route_decision"
 	ginKeySmartRouteAffinityBroken = "smart_route_affinity_broken"
 	maxCircuitBreakerTierDescent   = 64
+	DefaultMaxCrossGroupAttempts   = 8
 )
+
+// MaxCrossGroupAttempts returns the total upstream attempt cap for an "auto"
+// token with cross-group retry enabled, preventing multi-group fallback from
+// multiplying RetryTimes unboundedly across many groups while keeping room for
+// at least two groups to exhaust RetryTimes+1 attempts.
+func MaxCrossGroupAttempts(retryTimes int) int {
+	if retryTimes < 0 {
+		retryTimes = 0
+	}
+	const maxSafeRetryTimes = math.MaxInt/2 - 1
+	if retryTimes > maxSafeRetryTimes {
+		return math.MaxInt
+	}
+	return max(DefaultMaxCrossGroupAttempts, (retryTimes+1)*2)
+}
 
 func GetChannelConstraints(c *gin.Context) *dto.ChannelConstraints {
 	if c == nil {
@@ -58,12 +75,34 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 }
 
 type RetryParam struct {
-	Ctx          *gin.Context
-	TokenGroup   string
-	ModelName    string
-	RequestPath  string
-	Retry        *int
-	resetNextTry bool
+	Ctx              *gin.Context
+	TokenGroup       string
+	ModelName        string
+	RequestPath      string
+	Retry            *int
+	TotalAttempts    int
+	MaxTotalAttempts int
+	resetNextTry     bool
+}
+
+func (p *RetryParam) effectiveMaxCrossGroupAttempts() int {
+	if p != nil && p.MaxTotalAttempts > 0 {
+		return p.MaxTotalAttempts
+	}
+	return MaxCrossGroupAttempts(common.RetryTimes)
+}
+
+func (p *RetryParam) currentCrossGroupAttempts() int {
+	if p == nil {
+		return 0
+	}
+	attempts := p.TotalAttempts
+	if p.Ctx != nil {
+		if recorded := RequestPolicy(p.Ctx).Attempts; recorded > attempts {
+			attempts = recorded
+		}
+	}
+	return attempts
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -179,6 +218,19 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		// startGroupIndex: 开始搜索的分组索引
 		startGroupIndex := 0
 		crossGroupRetry := common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry)
+		maxCrossGroupAttempts := param.effectiveMaxCrossGroupAttempts()
+		currentAttempts := param.currentCrossGroupAttempts()
+		if crossGroupRetry && currentAttempts >= maxCrossGroupAttempts {
+			logger.LogDebug(param.Ctx, "Cross-group retry attempt cap reached (%d/%d) before selecting next group", currentAttempts, maxCrossGroupAttempts)
+			param.SetRetry(common.RetryTimes)
+			if param.Ctx != nil {
+				RequestPolicy(param.Ctx).AddEvent(PolicyEvent{
+					Group:    common.GetContextKeyString(param.Ctx, constant.ContextKeyAutoGroup),
+					Decision: PolicyDecision{Action: "stop", Reason: "cross_group_attempt_cap_reached", Source: "system"},
+				})
+			}
+			return nil, param.TokenGroup, nil
+		}
 
 		if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
 			if idx, ok := lastGroupIndex.(int); ok {
@@ -285,10 +337,18 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
 			selectGroup = autoGroup
 			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
+			param.TotalAttempts = currentAttempts + 1
 
 			// Prepare state for next retry
 			// 为下一次重试准备状态
-			if crossGroupRetry && groupRetry >= common.RetryTimes {
+			if crossGroupRetry && param.TotalAttempts >= maxCrossGroupAttempts {
+				logger.LogDebug(param.Ctx, "Cross-group retry attempt cap reached (%d/%d) in group %s", param.TotalAttempts, maxCrossGroupAttempts, autoGroup)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+				param.SetRetry(common.RetryTimes)
+				if param.Ctx != nil {
+					RequestPolicy(param.Ctx).CrossGroupCapReached = true
+				}
+			} else if crossGroupRetry && groupRetry >= common.RetryTimes {
 				// Current group has exhausted all retries, prepare to switch to next group
 				// This request still uses current group, but next retry will use next group
 				// 当前分组已用完所有重试次数，准备切换到下一个分组
@@ -327,7 +387,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			if fallbackCh != nil {
 				channel = fallbackCh
 				selectGroup = fallbackGroup
-				param.SetRetry(initialRetry)
+				param.TotalAttempts = currentAttempts + 1
+				if crossGroupRetry && param.TotalAttempts >= maxCrossGroupAttempts {
+					param.SetRetry(common.RetryTimes)
+					if param.Ctx != nil {
+						RequestPolicy(param.Ctx).CrossGroupCapReached = true
+					}
+				} else {
+					param.SetRetry(initialRetry)
+				}
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, fallbackGroup)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, fallbackFailedGroupIdx)
 				if param.Ctx != nil {

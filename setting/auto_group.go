@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -11,11 +12,13 @@ import (
 
 const DefaultMaxTokenAutoGroups = 5
 
-var autoGroups = []string{
-	"default",
-}
-
-var DefaultUseAutoGroup = false
+var (
+	autoGroups = []string{
+		"default",
+	}
+	autoGroupsMutex     sync.RWMutex
+	defaultUseAutoGroup atomic.Bool
+)
 
 var maxTokenAutoGroups atomic.Int64
 
@@ -23,17 +26,40 @@ func init() {
 	maxTokenAutoGroups.Store(DefaultMaxTokenAutoGroups)
 }
 
+func GetDefaultUseAutoGroup() bool {
+	return defaultUseAutoGroup.Load()
+}
+
+func SetDefaultUseAutoGroup(enabled bool) {
+	defaultUseAutoGroup.Store(enabled)
+}
+
 func ContainsAutoGroup(group string) bool {
+	autoGroupsMutex.RLock()
+	defer autoGroupsMutex.RUnlock()
 	return slices.Contains(autoGroups, group)
 }
 
 func UpdateAutoGroupsByJsonString(jsonString string) error {
-	autoGroups = make([]string, 0)
-	return common.Unmarshal([]byte(jsonString), &autoGroups)
+	var parsed []string
+	if err := common.Unmarshal([]byte(jsonString), &parsed); err != nil {
+		return err
+	}
+	if parsed == nil {
+		parsed = make([]string, 0)
+	}
+	autoGroupsMutex.Lock()
+	defer autoGroupsMutex.Unlock()
+	autoGroups = parsed
+	return nil
 }
 
 func AutoGroups2JsonString() string {
-	jsonBytes, err := common.Marshal(autoGroups)
+	autoGroupsMutex.RLock()
+	snapshot := slices.Clone(autoGroups)
+	autoGroupsMutex.RUnlock()
+
+	jsonBytes, err := common.Marshal(snapshot)
 	if err != nil {
 		return "[]"
 	}
@@ -41,7 +67,9 @@ func AutoGroups2JsonString() string {
 }
 
 func GetAutoGroups() []string {
-	return autoGroups
+	autoGroupsMutex.RLock()
+	defer autoGroupsMutex.RUnlock()
+	return slices.Clone(autoGroups)
 }
 
 func GetMaxTokenAutoGroups() int {

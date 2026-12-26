@@ -1252,7 +1252,11 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 			stop.Source = source
 		}
 	case retryTimes <= 0:
-		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
+		if service.RequestPolicy(c).CrossGroupCapReached {
+			stop.Reason, stop.Source = "cross_group_attempt_cap_reached", "system"
+		} else {
+			stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
+		}
 	case service.GetChannelConstraints(c).SuppressesRetry():
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:

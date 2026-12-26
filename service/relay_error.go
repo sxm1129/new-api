@@ -39,6 +39,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
 	}
 	if retryTimes <= 0 {
+		if RequestPolicy(c).CrossGroupCapReached {
+			return PolicyDecision{Action: "stop", Reason: "cross_group_attempt_cap_reached", Source: "system"}
+		}
 		return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
 	}
 	code := err.StatusCode

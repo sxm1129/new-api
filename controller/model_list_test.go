@@ -1168,3 +1168,95 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestRetrieveModelEnforcesVisibilityAndReturns404(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1010,
+		Username: "retrieve-visibility-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-4o-mini", ChannelId: 1, Enabled: true},
+		{Group: "internal", Model: "gpt-4o", ChannelId: 2, Enabled: true},
+	}).Error)
+
+	// Static known model ("gpt-4o") is only enabled in "internal", not "default":
+	// must NOT bypass group visibility via openAIModelsMap and must return HTTP 404.
+	for _, tc := range []struct {
+		name      string
+		modelType int
+		modelID   string
+		limitOn   bool
+		limits    map[string]bool
+		wantCode  int
+	}{
+		{name: "openai static model outside group returns 404", modelType: constant.ChannelTypeOpenAI, modelID: "gpt-4o", wantCode: http.StatusNotFound},
+		{name: "anthropic static model outside group returns 404", modelType: constant.ChannelTypeAnthropic, modelID: "gpt-4o", wantCode: http.StatusNotFound},
+		{name: "token model limit blocks visible model with 404", modelType: constant.ChannelTypeOpenAI, modelID: "gpt-4o-mini", limitOn: true, limits: map[string]bool{"other": true}, wantCode: http.StatusNotFound},
+		{name: "visible authorized model returns 200", modelType: constant.ChannelTypeOpenAI, modelID: "gpt-4o-mini", limitOn: true, limits: map[string]bool{"gpt-4o-mini": true}, wantCode: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+tc.modelID, nil)
+			ctx.Params = gin.Params{{Key: "model", Value: tc.modelID}}
+			ctx.Set("id", 1010)
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(ctx, constant.ContextKeyTokenModelLimitEnabled, tc.limitOn)
+			if tc.limitOn {
+				common.SetContextKey(ctx, constant.ContextKeyTokenModelLimit, tc.limits)
+			}
+
+			RetrieveModel(ctx, tc.modelType)
+			require.Equal(t, tc.wantCode, recorder.Code, recorder.Body.String())
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+			if tc.wantCode == http.StatusNotFound {
+				assert.Contains(t, body, "error")
+				if tc.modelType == constant.ChannelTypeAnthropic {
+					assert.Equal(t, "error", body["type"])
+				}
+			} else {
+				assert.Equal(t, tc.modelID, body["id"])
+			}
+		})
+	}
+}
+
+func TestGetGroupEnabledModelsUsesMemoryCacheAndSortsDeterministically(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	origMemCache := common.MemoryCacheEnabled
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = origMemCache
+	})
+
+	ch := &model.Channel{
+		Id:     801,
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "cache-key",
+		Status: common.ChannelStatusEnabled,
+		Name:   "cache-channel",
+		Group:  "default",
+		Models: "zeta-model,alpha-model",
+	}
+	require.NoError(t, db.Create(ch).Error)
+	require.NoError(t, ch.AddAbilities(db))
+
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	assert.Equal(t, []string{"alpha-model", "zeta-model"}, model.GetGroupEnabledModels("default"))
+
+	// Mutating DB without refreshing cache proves memory cache is serving the read path.
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "mid-db-only-model", ChannelId: 801, Enabled: true,
+	}).Error)
+	assert.Equal(t, []string{"alpha-model", "zeta-model"}, model.GetGroupEnabledModels("default"))
+
+	// Disabling memory cache falls back directly to DB and still returns sorted models.
+	common.MemoryCacheEnabled = false
+	assert.Equal(t, []string{"alpha-model", "mid-db-only-model", "zeta-model"}, model.GetGroupEnabledModels("default"))
+}

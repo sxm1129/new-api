@@ -362,8 +362,14 @@ func Register(c *gin.Context) {
 			ModelLimitsEnabled: false,
 		}
 		token.AllowUserQuotaQuery = true
-		if setting.DefaultUseAutoGroup {
-			token.Group = "auto"
+		if setting.GetDefaultUseAutoGroup() {
+			userGroup := insertedUser.Group
+			if userGroup == "" {
+				userGroup = "default"
+			}
+			if service.GroupInUserUsableGroups(userGroup, "auto") && len(service.GetUserAutoGroup(userGroup)) > 0 {
+				token.Group = "auto"
+			}
 		}
 		if err := token.Insert(); err != nil {
 			common.ApiErrorT(c, "Failed to create default token")

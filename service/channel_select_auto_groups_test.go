@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -427,4 +428,111 @@ func TestSelectChannelMixedGroupExcludesVideoOnlyChannelAndAffinity(t *testing.T
 	for _, tc := range chatPaths {
 		assert.Equal(t, tc.want, IsChatCapabilityPath(tc.path), tc.path)
 	}
+}
+
+func TestCacheGetRandomSatisfiedChannelCapsCrossGroupRetryAttempts(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 3
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"g1":"G1","g2":"G2","g3":"G3","g4":"G4","g5":"G5","auto":"Auto"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"g1":1,"g2":1,"g3":1,"g4":1,"g5":1}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("5"))
+
+	const modelName = "cross-group-cap-model"
+	groups := []string{"g1", "g2", "g3", "g4", "g5"}
+	for idx, grp := range groups {
+		createChannelSelectAutoGroupsChannel(t, db, 3101+idx, grp, modelName)
+	}
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "g1")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, groups)
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+	retry := 0
+	param := &RetryParam{
+		Ctx:         ctx,
+		TokenGroup:  "auto",
+		ModelName:   modelName,
+		RequestPath: "/v1/chat/completions",
+		Retry:       &retry,
+	}
+
+	// Simulate Relay/RelayTask outer loop: 5 groups x (RetryTimes+1=4) would be 20 attempts
+	// without the cross-group cap; with the cap it must terminate cleanly at MaxCrossGroupAttempts(3)=8.
+	attempts := 0
+	for ; param.GetRetry() <= common.RetryTimes; param.IncreaseRetry() {
+		ch, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+		RequestPolicy(ctx).BeginAttempt(ch, selectedGroup)
+		attempts++
+		if attempts > 25 {
+			t.Fatal("cross-group retry loop did not terminate")
+		}
+	}
+
+	assert.Equal(t, MaxCrossGroupAttempts(common.RetryTimes), attempts)
+	assert.Equal(t, DefaultMaxCrossGroupAttempts, attempts)
+	assert.True(t, RequestPolicy(ctx).CrossGroupCapReached)
+
+	// No premature stop event should have been recorded before the final attempt failed.
+	for _, ev := range RequestPolicy(ctx).Events() {
+		assert.NotEqual(t, "stop", ev.Decision.Action, "must not record stop before final attempt fails")
+	}
+
+	// If the final attempt fails with a retryable 503, DecideRelayRetry stops with cross_group_attempt_cap_reached.
+	decision := DecideRelayRetry(ctx, types.NewErrorWithStatusCode(fmt.Errorf("upstream 503"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable), 0)
+	assert.Equal(t, "stop", decision.Action)
+	assert.Equal(t, "cross_group_attempt_cap_reached", decision.Reason)
+
+	// One extra call after reaching the cap must also stop immediately with nil channel.
+	extraCh, _, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	assert.Nil(t, extraCh)
+
+	events := RequestPolicy(ctx).Events()
+	sawCapEvent := false
+	for _, ev := range events {
+		if ev.Decision.Reason == "cross_group_attempt_cap_reached" {
+			sawCapEvent = true
+			break
+		}
+	}
+	assert.True(t, sawCapEvent, "expected cross_group_attempt_cap_reached policy event on post-cap guard")
+
+	// High RetryTimes (>= 7) must still allow failover into the next group instead of starving group 2.
+	common.RetryTimes = 7
+	highCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(highCtx, constant.ContextKeyUserGroup, "g1")
+	common.SetContextKey(highCtx, constant.ContextKeyTokenAutoGroups, groups)
+	common.SetContextKey(highCtx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+	highRetry := 0
+	highParam := &RetryParam{
+		Ctx:         highCtx,
+		TokenGroup:  "auto",
+		ModelName:   modelName,
+		RequestPath: "/v1/chat/completions",
+		Retry:       &highRetry,
+	}
+	visitedGroups := make(map[string]int)
+	highAttempts := 0
+	for ; highParam.GetRetry() <= common.RetryTimes; highParam.IncreaseRetry() {
+		ch, selectedGroup, err := CacheGetRandomSatisfiedChannel(highParam)
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+		RequestPolicy(highCtx).BeginAttempt(ch, selectedGroup)
+		visitedGroups[selectedGroup]++
+		highAttempts++
+		if highAttempts > 30 {
+			t.Fatal("high RetryTimes cross-group retry loop did not terminate")
+		}
+	}
+	assert.Equal(t, MaxCrossGroupAttempts(7), highAttempts)
+	assert.Equal(t, 16, highAttempts)
+	assert.Equal(t, 8, visitedGroups["g1"])
+	assert.Equal(t, 8, visitedGroups["g2"])
+	assert.Zero(t, visitedGroups["g3"])
 }

@@ -4,6 +4,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -131,7 +132,7 @@ func InitOptionMap() {
 	common.OptionMap["TopupGroupRatio"] = common.TopupGroupRatio2JSONString()
 	common.OptionMap["Chats"] = setting.Chats2JsonString()
 	common.OptionMap["AutoGroups"] = setting.AutoGroups2JsonString()
-	common.OptionMap["DefaultUseAutoGroup"] = strconv.FormatBool(setting.DefaultUseAutoGroup)
+	common.OptionMap["DefaultUseAutoGroup"] = strconv.FormatBool(setting.GetDefaultUseAutoGroup())
 	common.OptionMap["MaxTokenAutoGroups"] = strconv.Itoa(setting.GetMaxTokenAutoGroups())
 	common.OptionMap["PayMethods"] = operation_setting.PayMethods2JsonString()
 	common.OptionMap["GitHubClientId"] = ""
@@ -202,6 +203,8 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	autoGroupOptionMutex.Lock()
+	defer autoGroupOptionMutex.Unlock()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -291,6 +294,161 @@ func validateOptionValue(key string, value string) error {
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
+	if isAutoGroupConsistencyOption(key) {
+		return validateAutoGroupOptions(map[string]string{key: value})
+	}
+	return nil
+}
+
+var autoGroupOptionMutex sync.Mutex
+
+func isAutoGroupConsistencyOption(key string) bool {
+	switch key {
+	case "DefaultUseAutoGroup", "UserUsableGroups", "AutoGroups", "GroupRatio", "group_ratio_setting.group_special_usable_group":
+		return true
+	default:
+		return false
+	}
+}
+
+func effectiveDefaultUsableGroups(
+	usableGroups map[string]string,
+	specialUsable map[string]map[string]string,
+) map[string]string {
+	effective := make(map[string]string, len(usableGroups)+1)
+	maps.Copy(effective, usableGroups)
+	if special, ok := specialUsable["default"]; ok {
+		for specialGroup, desc := range special {
+			if after, cut := strings.CutPrefix(specialGroup, "-:"); cut {
+				delete(effective, after)
+			} else if after, cut := strings.CutPrefix(specialGroup, "+:"); cut {
+				effective[after] = desc
+			} else {
+				effective[specialGroup] = desc
+			}
+		}
+	}
+	if _, ok := effective["default"]; !ok {
+		effective["default"] = "User group"
+	}
+	return effective
+}
+
+func evalDefaultAutoGroupState(
+	usableGroups map[string]string,
+	specialUsable map[string]map[string]string,
+	autoGroups []string,
+	groupRatios map[string]float64,
+) (hasAuto bool, hasSelectable bool) {
+	effective := effectiveDefaultUsableGroups(usableGroups, specialUsable)
+	_, hasAuto = effective["auto"]
+	for _, group := range autoGroups {
+		if group == "" || group == "auto" {
+			continue
+		}
+		if _, inUsable := effective[group]; !inUsable {
+			continue
+		}
+		if _, hasRatio := groupRatios[group]; hasRatio {
+			hasSelectable = true
+			break
+		}
+	}
+	return hasAuto, hasSelectable
+}
+
+func validateAutoGroupOptions(overrides map[string]string) error {
+	hasRelevant := false
+	for key := range overrides {
+		if isAutoGroupConsistencyOption(key) {
+			hasRelevant = true
+			break
+		}
+	}
+	if !hasRelevant {
+		return nil
+	}
+
+	preDefaultUseAutoGroup := setting.GetDefaultUseAutoGroup()
+	defaultUseAutoGroup := preDefaultUseAutoGroup
+	enablingNow := false
+	if raw, ok := overrides["DefaultUseAutoGroup"]; ok {
+		switch raw {
+		case "true":
+			defaultUseAutoGroup = true
+			enablingNow = true
+		case "false":
+			defaultUseAutoGroup = false
+		default:
+			return common.NewMessage("DefaultUseAutoGroup must be a boolean")
+		}
+	}
+
+	preUsableGroups := setting.GetUserUsableGroupsCopy()
+	usableGroups := preUsableGroups
+	if raw, ok := overrides["UserUsableGroups"]; ok {
+		if err := setting.CheckUserUsableGroups(raw); err != nil {
+			return err
+		}
+		usableGroups = make(map[string]string)
+		if err := common.Unmarshal([]byte(raw), &usableGroups); err != nil {
+			return err
+		}
+	}
+
+	preSpecialUsable := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.ReadAll()
+	specialUsable := preSpecialUsable
+	if raw, ok := overrides["group_ratio_setting.group_special_usable_group"]; ok {
+		parsed := make(map[string]map[string]string)
+		if err := common.Unmarshal([]byte(raw), &parsed); err != nil {
+			return err
+		}
+		specialUsable = parsed
+	}
+
+	preAutoGroups := setting.GetAutoGroups()
+	autoGroups := preAutoGroups
+	if raw, ok := overrides["AutoGroups"]; ok {
+		var parsed []string
+		if err := common.Unmarshal([]byte(raw), &parsed); err != nil {
+			return err
+		}
+		if parsed == nil {
+			return common.NewMessage("AutoGroups must be a JSON array of group names")
+		}
+		autoGroups = parsed
+	}
+
+	preGroupRatios := ratio_setting.GetGroupRatioCopy()
+	groupRatios := preGroupRatios
+	if raw, ok := overrides["GroupRatio"]; ok {
+		if err := ratio_setting.CheckGroupRatio(raw); err != nil {
+			return err
+		}
+		groupRatios = make(map[string]float64)
+		if err := common.Unmarshal([]byte(raw), &groupRatios); err != nil {
+			return err
+		}
+	}
+
+	if !defaultUseAutoGroup {
+		return nil
+	}
+
+	preHasAuto, preHasSelectable := evalDefaultAutoGroupState(preUsableGroups, preSpecialUsable, preAutoGroups, preGroupRatios)
+	postHasAuto, postHasSelectable := evalDefaultAutoGroupState(usableGroups, specialUsable, autoGroups, groupRatios)
+
+	// Always enforce the full invariant when enabling DefaultUseAutoGroup or when
+	// the existing state already satisfied it. When reconciling a pre-existing
+	// broken state via single-key PUT /api/option/, block regressions while
+	// allowing incremental single-key repair writes.
+	enforceFull := enablingNow || !preDefaultUseAutoGroup || (preHasAuto && preHasSelectable)
+	if !postHasAuto && (enforceFull || preHasAuto) {
+		return common.NewMessage("Cannot enable DefaultUseAutoGroup until 'auto' is included in UserUsableGroups")
+	}
+	if !postHasSelectable && (enforceFull || preHasSelectable) {
+		return common.NewMessage("Cannot enable DefaultUseAutoGroup without at least one selectable group in AutoGroups")
+	}
 	return nil
 }
 
@@ -304,6 +462,10 @@ func UpdateOption(key string, value string) error {
 	}
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
+	}
+	if isAutoGroupConsistencyOption(key) {
+		autoGroupOptionMutex.Lock()
+		defer autoGroupOptionMutex.Unlock()
 	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
@@ -339,8 +501,35 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	hasRequestPolicyOption := false
+	hasAutoGroupOption := false
+	for key := range values {
+		if IsRequestPolicyOption(key) {
+			hasRequestPolicyOption = true
+		}
+		if isAutoGroupConsistencyOption(key) {
+			hasAutoGroupOption = true
+		}
+	}
+	// Global lock order: requestPolicyOptionMutex -> passkeyOptionMutex -> autoGroupOptionMutex.
+	if hasRequestPolicyOption {
+		requestPolicyOptionMutex.Lock()
+		defer requestPolicyOptionMutex.Unlock()
+	}
+	if hasAutoGroupOption {
+		autoGroupOptionMutex.Lock()
+		defer autoGroupOptionMutex.Unlock()
+	}
 	for key, value := range values {
+		if isAutoGroupConsistencyOption(key) {
+			continue
+		}
 		if err := validateOptionValue(key, value); err != nil {
+			return err
+		}
+	}
+	if hasAutoGroupOption {
+		if err := validateAutoGroupOptions(values); err != nil {
 			return err
 		}
 	}
@@ -359,22 +548,17 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 	var policySnapshot *RequestPolicySnapshot
-	for key := range values {
-		if IsRequestPolicyOption(key) {
-			requestPolicyOptionMutex.Lock()
-			defer requestPolicyOptionMutex.Unlock()
-			options := maps.Clone(CurrentRequestPolicy().Options)
-			for key, value := range values {
-				if IsRequestPolicyOption(key) {
-					options[key] = value
-				}
+	if hasRequestPolicyOption {
+		options := maps.Clone(CurrentRequestPolicy().Options)
+		for key, value := range values {
+			if IsRequestPolicyOption(key) {
+				options[key] = value
 			}
-			var err error
-			policySnapshot, err = BuildRequestPolicy(options)
-			if err != nil {
-				return err
-			}
-			break
+		}
+		var err error
+		policySnapshot, err = BuildRequestPolicy(options)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -519,7 +703,7 @@ func updateOptionMap(key string, value string) (err error) {
 		case "WorkerAllowHttpImageRequestEnabled":
 			system_setting.WorkerAllowHttpImageRequestEnabled = boolValue
 		case "DefaultUseAutoGroup":
-			setting.DefaultUseAutoGroup = boolValue
+			setting.SetDefaultUseAutoGroup(boolValue)
 		case "ExposeRatioEnabled":
 			ratio_setting.SetExposeRatioEnabled(boolValue)
 		}

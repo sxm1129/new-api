@@ -434,43 +434,40 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := strings.TrimPrefix(c.Param("model"), "/")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
-		switch modelType {
-		case constant.ChannelTypeAnthropic:
-			c.JSON(200, dto.AnthropicModel{
-				ID:          aiModel.Id,
-				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: aiModel.Id,
-				Type:        "model",
-			})
-		default:
-			c.JSON(200, aiModel)
-		}
-		return
-	}
 	if visible, ok := lookupVisibleUserModel(c, modelId); ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
-			c.JSON(200, dto.AnthropicModel{
+			c.JSON(http.StatusOK, dto.AnthropicModel{
 				ID:          visible.Id,
 				CreatedAt:   time.Unix(int64(visible.Created), 0).UTC().Format(time.RFC3339),
 				DisplayName: visible.Id,
 				Type:        "model",
 			})
 		default:
-			c.JSON(200, visible)
+			c.JSON(http.StatusOK, visible)
 		}
 		return
 	}
-	openAIError := types.OpenAIError{
-		Message: fmt.Sprintf("The model '%s' does not exist", modelId),
-		Type:    "invalid_request_error",
-		Param:   "model",
-		Code:    "model_not_found",
+	switch modelType {
+	case constant.ChannelTypeAnthropic:
+		c.JSON(http.StatusNotFound, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    "not_found_error",
+				"message": fmt.Sprintf("model: %s", modelId),
+			},
+		})
+	default:
+		openAIError := types.OpenAIError{
+			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+			Type:    "invalid_request_error",
+			Param:   "model",
+			Code:    "model_not_found",
+		}
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": openAIError,
+		})
 	}
-	c.JSON(200, gin.H{
-		"error": openAIError,
-	})
 }
 
 func lookupVisibleUserModel(c *gin.Context, modelId string) (dto.OpenAIModels, bool) {

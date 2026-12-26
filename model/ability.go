@@ -46,10 +46,42 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 }
 
 func GetGroupEnabledModels(group string) []string {
+	if group == "" {
+		return []string{}
+	}
+	if common.MemoryCacheEnabled && channelCacheFailures.Load() == 0 {
+		if models, ok := getGroupEnabledModelsFromCache(group); ok {
+			return models
+		}
+	}
 	var models []string
 	// Find distinct models
 	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
+	slices.Sort(models)
 	return models
+}
+
+func getGroupEnabledModelsFromCache(group string) ([]string, bool) {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2model2channels == nil {
+		return nil, false
+	}
+	modelMap := group2model2channels[group]
+	if len(modelMap) == 0 {
+		return []string{}, true
+	}
+	models := make([]string, 0, len(modelMap))
+	for modelName, channelIDs := range modelMap {
+		for _, id := range channelIDs {
+			if ch := channelsIDM[id]; ch != nil && ch.Status == common.ChannelStatusEnabled {
+				models = append(models, modelName)
+				break
+			}
+		}
+	}
+	slices.Sort(models)
+	return models, true
 }
 
 // GroupModelRoute is one enabled channel route behind a group model. Channel
