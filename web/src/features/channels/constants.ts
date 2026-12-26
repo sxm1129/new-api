@@ -402,6 +402,7 @@ export const ERROR_MESSAGES = {
   UPDATE_FAILED: 'Failed to update channel',
   DELETE_FAILED: 'Failed to delete channel',
   TEST_FAILED: 'Failed to test channel',
+  TEST_NOT_SUPPORTED: 'Channel test is not supported',
   BALANCE_QUERY_FAILED: 'Failed to query balance',
   FETCH_MODELS_FAILED: 'Failed to fetch models',
 } as const
@@ -569,6 +570,40 @@ export const MODEL_FETCHABLE_TYPES = new Set([
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_OPENCODE,
+])
+
+// Built-in asynchronous/task channel types that do not support sync channel tests.
+export const UNSUPPORTED_TEST_CHANNEL_TYPES = new Set([
+  2, // Midjourney
+  5, // MidjourneyPlus
+  36, // SunoAPI
+  50, // Kling
+  51, // Jimeng
+  52, // Vidu
+  54, // DoubaoVideo
+  55, // Sora
+])
+
+// Built-in channel types that can serve both sync models and bound task-plugin models.
+export const BUILTIN_HYBRID_TASK_CHANNEL_TYPES = new Set([
+  17, // Ali (DashScope / Wan)
+  24, // Gemini (Veo)
+  35, // MiniMax (Hailuo)
+  41, // Vertex AI (Veo)
+  45, // VolcEngine (Doubao Seedance)
+  48, // xAI (Grok Imagine Video)
+])
+
+// Relay paths that backend channel testing can execute against a Type 61 plugin channel.
+export const TESTABLE_PLUGIN_RELAY_PATHS = new Set([
+  '/v1/chat/completions',
+  '/v1/responses',
+  '/v1/responses/compact',
+  '/v1/messages',
+  '/v1beta/models/{model}:generateContent',
+  '/v1/embeddings',
+  '/v1/rerank',
+  '/v1/images/generations',
 ])
 
 // A plugin channel relays the formats its plugin's routes serve, so it takes

@@ -371,6 +371,7 @@ export interface ModelRoutingChannel {
   tag: string
   type: number
   task_plugin_key?: string
+  plugin_routes?: Record<string, boolean>
   status: number
   status_reason?: string
   priority: number

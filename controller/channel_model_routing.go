@@ -8,32 +8,34 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
 
 type ModelRoutingChannel struct {
-	ID              int     `json:"id"`
-	Name            string  `json:"name"`
-	Tag             string  `json:"tag"`
-	Type            int     `json:"type"`
-	TaskPluginKey   string  `json:"task_plugin_key,omitempty"`
-	Status          int     `json:"status"`
-	StatusReason    string  `json:"status_reason,omitempty"`
-	Priority        int64   `json:"priority"`
-	Weight          int     `json:"weight"`
-	WeightDefaulted bool    `json:"weight_defaulted,omitempty"`
-	CostMultiplier  float64 `json:"cost_multiplier"`
-	Group           string  `json:"group"`
-	ResponseTime    int     `json:"response_time"`
-	TestTime        int64   `json:"test_time"`
-	UpstreamModel   string  `json:"upstream_model,omitempty"`
-	TierRank        int     `json:"tier_rank"`
-	TierRole        string  `json:"tier_role"`
-	EstimatedShare  float64 `json:"estimated_share"`
-	PoolId          int     `json:"pool_id"`
-	PoolGroup       string  `json:"pool_group,omitempty"`
+	ID              int             `json:"id"`
+	Name            string          `json:"name"`
+	Tag             string          `json:"tag"`
+	Type            int             `json:"type"`
+	TaskPluginKey   string          `json:"task_plugin_key,omitempty"`
+	PluginRoutes    map[string]bool `json:"plugin_routes,omitempty"`
+	Status          int             `json:"status"`
+	StatusReason    string          `json:"status_reason,omitempty"`
+	Priority        int64           `json:"priority"`
+	Weight          int             `json:"weight"`
+	WeightDefaulted bool            `json:"weight_defaulted,omitempty"`
+	CostMultiplier  float64         `json:"cost_multiplier"`
+	Group           string          `json:"group"`
+	ResponseTime    int             `json:"response_time"`
+	TestTime        int64           `json:"test_time"`
+	UpstreamModel   string          `json:"upstream_model,omitempty"`
+	TierRank        int             `json:"tier_rank"`
+	TierRole        string          `json:"tier_role"`
+	EstimatedShare  float64         `json:"estimated_share"`
+	PoolId          int             `json:"pool_id"`
+	PoolGroup       string          `json:"pool_group,omitempty"`
 }
 
 type ModelRoutingItem struct {
@@ -416,6 +418,10 @@ func GetChannelModelRouting(c *gin.Context) {
 			continue
 		}
 		setting := ch.GetSetting()
+		var pluginRoutes map[string]bool
+		if ch.Type == constant.ChannelTypeTaskPlugin {
+			pluginRoutes = ch.GetOtherSettings().PluginRoutes
+		}
 		mapping := parseChannelModelMapping(ch.GetModelMapping())
 		tag := strings.TrimSpace(ch.GetTag())
 		statusReason := extractChannelStatusReason(ch)
@@ -469,6 +475,7 @@ func GetChannelModelRouting(c *gin.Context) {
 				Tag:             tag,
 				Type:            ch.Type,
 				TaskPluginKey:   setting.TaskPluginKey,
+				PluginRoutes:    pluginRoutes,
 				Status:          ch.Status,
 				StatusReason:    statusReason,
 				Priority:        ch.GetPriority(),

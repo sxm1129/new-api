@@ -95,11 +95,296 @@ func TestChannelTestFailureKeepsUpstreamDetailsPrivate(t *testing.T) {
 }
 
 func TestChannelTestCountsLocalFailure(t *testing.T) {
-	ch := &model.Channel{Type: constant.ChannelTypeSunoAPI, Status: common.ChannelStatusEnabled}
+	origRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = origRedis })
+	ch := &model.Channel{Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "gpt-4o-mini"}
 	db := setupChannelRoutingTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
 	require.NoError(t, db.Create(ch).Error)
-	summary := testChannelForHealthCheck(t.Context(), ch, 1, false, 60000)
+	// A missing test user triggers a real local error (GetUserCache failure) on a testable channel.
+	summary := testChannelForHealthCheck(t.Context(), ch, 999999, false, 60000)
 	assert.Equal(t, channelTestSummary{Tested: 1, Failed: 1}, summary)
+}
+
+func TestChannelTestUnsupportedChannelsAreSkippedAndReportNotSupported(t *testing.T) {
+	origRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = origRedis })
+	db := setupChannelRoutingTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	rootUser := &model.User{Username: "root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default"}
+	require.NoError(t, db.Create(rootUser).Error)
+
+	// Register minimal synthetic plugins mirroring qihu360-media (task-only),
+	// dashscope-extra (audio-only relay), and h100-cluster (hybrid task + image relay).
+	taskOnlySrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-task-only",
+  name: "Task Only",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  models: ["wan3.0-video"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return { method: "POST", url: "https://example.invalid/v1/videos" }; }
+export function parseSubmitResponse() { return { taskId: "t1" }; }
+export function buildQueryRequest() { return { method: "GET", url: "https://example.invalid/v1/videos/t1" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractError() { return null; }
+`
+	audioRelaySrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-audio-relay",
+  name: "Audio Relay",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  models: ["qwen3-tts-flash"],
+  relay: [
+    { incoming_path: "/v1/audio/speech", upstream_path: "/speech", converter: "none", models: ["qwen3-tts-flash"] },
+    { incoming_path: "/v1/audio/transcriptions", upstream_path: "/asr", converter: "none", models: ["qwen3-asr-flash"] },
+  ],
+};
+`
+	hybridSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-hybrid-media",
+  name: "Hybrid Media",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  models: ["ltx-2.3"],
+  fetchMode: "per_task",
+  relay: [
+    { incoming_path: "/v1/images/generations", upstream_path: "/images", converter: "none", models: ["flux3"] },
+  ],
+};
+export function buildSubmitRequest() { return { method: "POST", url: "https://example.invalid/v1/videos" }; }
+export function parseSubmitResponse() { return { taskId: "t1" }; }
+export function buildQueryRequest() { return { method: "GET", url: "https://example.invalid/v1/videos/t1" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractError() { return null; }
+`
+	aliTaskSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-ali-task",
+  name: "Ali Task",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  channelTypes: [17],
+  models: ["wan3.0-video", "wan2.7-videoedit"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return { method: "POST", url: "https://example.invalid/v1/videos" }; }
+export function parseSubmitResponse() { return { taskId: "t1" }; }
+export function buildQueryRequest() { return { method: "GET", url: "https://example.invalid/v1/videos/t1" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractError() { return null; }
+`
+	hailuoTaskSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-hailuo-task",
+  name: "Hailuo Task",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  channelTypes: [35],
+  models: ["MiniMax-H3", "MiniMax-H3-Max"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return { method: "POST", url: "https://example.invalid/v2/video_generation" }; }
+export function parseSubmitResponse() { return { taskId: "t1" }; }
+export function buildQueryRequest() { return { method: "GET", url: "https://example.invalid/v2/video_generation/t1" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractError() { return null; }
+`
+	doubaoTaskSrc := `
+export const meta = {
+  apiVersion: 1,
+  key: "test-doubao-task",
+  name: "Doubao Task",
+  version: "1.0.0",
+  author: { name: "Test" },
+  baseUrl: "https://example.invalid",
+  channelTypes: [54, 45],
+  models: ["doubao-seedance-2.0-mini", "doubao-seedream-4.0"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return { method: "POST", url: "https://example.invalid/api/v3/contents/generations/tasks" }; }
+export function parseSubmitResponse() { return { taskId: "t1" }; }
+export function buildQueryRequest() { return { method: "GET", url: "https://example.invalid/api/v3/contents/generations/tasks/t1" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractError() { return null; }
+`
+	origReg := pluginruntime.DefaultRegistry
+	reg := pluginruntime.NewRegistry()
+	for _, src := range []string{taskOnlySrc, audioRelaySrc, hybridSrc, aliTaskSrc, hailuoTaskSrc, doubaoTaskSrc} {
+		_, err := reg.Register(src, pluginruntime.Options{})
+		require.NoError(t, err)
+	}
+	pluginruntime.DefaultRegistry = reg
+	t.Cleanup(func() { pluginruntime.DefaultRegistry = origReg })
+
+	origAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = origAutoDisable })
+
+	settingFor := func(key string) *string {
+		raw := fmt.Sprintf(`{"task_plugin_key":%q}`, key)
+		return &raw
+	}
+
+	unsupportedCases := []struct {
+		name    string
+		channel model.Channel
+	}{
+		{name: "SunoAPI", channel: model.Channel{Name: "suno", Type: constant.ChannelTypeSunoAPI, Status: common.ChannelStatusEnabled, Models: "chirp-v3"}},
+		{name: "DoubaoVideo", channel: model.Channel{Name: "seedance", Type: constant.ChannelTypeDoubaoVideo, Status: common.ChannelStatusEnabled, Models: "doubao-seedance-2.0"}},
+		{name: "Sora", channel: model.Channel{Name: "sora", Type: constant.ChannelTypeSora, Status: common.ChannelStatusEnabled, Models: "sora-2"}},
+		{name: "AliTaskOnlyChannel", channel: model.Channel{Name: "ali-wan3", Type: constant.ChannelTypeAli, Status: common.ChannelStatusEnabled, Models: "wan3.0-video"}},
+		{name: "MiniMaxTaskOnlyChannel", channel: model.Channel{Name: "minimax-video", Type: constant.ChannelTypeMiniMax, Status: common.ChannelStatusEnabled, Models: "MiniMax-H3,MiniMax-H3-Max"}},
+		{name: "UnboundTaskPlugin", channel: model.Channel{Name: "unbound", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "wan3.0-video"}},
+		{name: "TaskOnlyPlugin", channel: model.Channel{Name: "360-media", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "wan3.0-video", Setting: settingFor("test-task-only")}},
+		{name: "AudioOnlyRelayPlugin", channel: model.Channel{Name: "dashscope-asr", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "qwen3-tts-flash", Setting: settingFor("test-audio-relay")}},
+		{name: "RelayRouteToggledOff", channel: model.Channel{Name: "hybrid-off", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "flux3", Setting: settingFor("test-hybrid-media"), OtherSettings: `{"plugin_routes":{"/v1/images/generations|flux3":false}}`}},
+		{name: "HybridOnlyTaskModelsConfigured", channel: model.Channel{Name: "hybrid-task-only", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "ltx-2.3", Setting: settingFor("test-hybrid-media")}},
+	}
+
+	for _, tc := range unsupportedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := tc.channel
+			require.NoError(t, db.Create(&ch).Error)
+
+			assert.False(t, channelSupportsTest(&ch))
+
+			res := testChannel(t.Context(), &ch, rootUser.Id, "", "", false)
+			require.Error(t, res.localErr)
+			require.NotNil(t, res.newAPIError)
+			assert.Equal(t, relaytypes.ErrorCodeChannelTestNotSupported, res.newAPIError.GetErrorCode())
+			assert.False(t, service.ShouldDisableChannel(res.newAPIError))
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/test/%d", ch.Id), nil)
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", ch.Id)}}
+			c.Set("id", rootUser.Id)
+			c.Set(common.RequestIdKey, "req-unsupported")
+			TestChannel(c)
+			assert.JSONEq(t, `{"success":false,"message":"Channel test is not supported","message_key":"Channel test is not supported","time":0,"error_code":"channel_test_not_supported","request_id":"req-unsupported"}`, recorder.Body.String())
+
+			summary := testChannelForHealthCheck(t.Context(), &ch, rootUser.Id, true, 60000)
+			assert.Equal(t, channelTestSummary{Skipped: 1}, summary)
+			var persisted model.Channel
+			require.NoError(t, db.First(&persisted, ch.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, persisted.Status)
+			assert.Equal(t, 0, persisted.ResponseTime)
+			assert.Equal(t, int64(0), persisted.TestTime)
+		})
+	}
+
+	t.Run("HybridPluginSupportsRelayModelAndRejectsTaskOnlyModel", func(t *testing.T) {
+		hybridCh := model.Channel{
+			Name:    "h100-hybrid",
+			Type:    constant.ChannelTypeTaskPlugin,
+			Status:  common.ChannelStatusEnabled,
+			Models:  "ltx-2.3,flux3",
+			Setting: settingFor("test-hybrid-media"),
+		}
+		assert.True(t, channelSupportsTest(&hybridCh))
+
+		// Explicit test of the task-only model on a hybrid channel reports not supported.
+		res := testChannel(t.Context(), &hybridCh, rootUser.Id, "ltx-2.3", "", false)
+		require.Error(t, res.localErr)
+		require.NotNil(t, res.newAPIError)
+		assert.Equal(t, relaytypes.ErrorCodeChannelTestNotSupported, res.newAPIError.GetErrorCode())
+
+		// Empty Models on a model-restricted plugin route falls back to gpt-4o-mini -> unsupported.
+		emptyModelsCh := model.Channel{
+			Name:    "h100-empty",
+			Type:    constant.ChannelTypeTaskPlugin,
+			Status:  common.ChannelStatusEnabled,
+			Models:  "",
+			Setting: settingFor("test-hybrid-media"),
+		}
+		assert.False(t, channelSupportsTest(&emptyModelsCh))
+	})
+
+	t.Run("UpstreamSpoofedNotSupportedCodeIsNotTreatedAsLocalSkip", func(t *testing.T) {
+		spoofed := service.RelayErrorHandler(t.Context(), &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"invalid key","code":"channel_test_not_supported"}}`)),
+		}, true)
+		require.Equal(t, relaytypes.ErrorTypeOpenAIError, spoofed.GetErrorType())
+		failure := service.ChannelTestFailure(spoofed)
+		assert.Equal(t, relaytypes.ErrorCodeBadResponse, failure.GetErrorCode())
+		assert.Equal(t, "Failed to test channel", failure.Error())
+		assert.True(t, service.ShouldDisableChannel(spoofed))
+	})
+
+	t.Run("CompactOnlyRelayPluginIsAutoDetected", func(t *testing.T) {
+		compactMeta := pluginruntime.Meta{
+			Relay: []dto.AdvancedCustomRoute{
+				{IncomingPath: "/v1/responses/compact", UpstreamPath: "/compact", Models: []string{"gpt-5"}},
+			},
+		}
+		ep, ok := providerTestEndpoint(compactMeta, nil, "/v1/chat/completions", "gpt-5")
+		require.True(t, ok)
+		assert.Equal(t, constant.EndpointTypeOpenAIResponseCompact, ep)
+	})
+
+	t.Run("BuiltInHybridChannelsRejectTaskOnlyModelsAndKeepSyncModelsTestable", func(t *testing.T) {
+		aliHybrid := model.Channel{
+			Name:   "ali-hybrid",
+			Type:   constant.ChannelTypeAli,
+			Status: common.ChannelStatusEnabled,
+			Models: "wan3.0-video,qwen-max",
+		}
+		assert.True(t, channelSupportsTest(&aliHybrid))
+		res := testChannel(t.Context(), &aliHybrid, rootUser.Id, "wan3.0-video", "", false)
+		require.NotNil(t, res.newAPIError)
+		assert.Equal(t, relaytypes.ErrorCodeChannelTestNotSupported, res.newAPIError.GetErrorCode())
+
+		minimaxHybrid := model.Channel{
+			Name:   "minimax-media",
+			Type:   constant.ChannelTypeMiniMax,
+			Status: common.ChannelStatusEnabled,
+			Models: "MiniMax-H3,minimax-h3-image",
+		}
+		assert.True(t, channelSupportsTest(&minimaxHybrid))
+		assert.True(t, isBuiltInSyncImageTestModel(constant.ChannelTypeMiniMax, "minimax-h3-image"))
+		res = testChannel(t.Context(), &minimaxHybrid, rootUser.Id, "MiniMax-H3", "", false)
+		require.NotNil(t, res.newAPIError)
+		assert.Equal(t, relaytypes.ErrorCodeChannelTestNotSupported, res.newAPIError.GetErrorCode())
+
+		volcHybrid := model.Channel{
+			Name:   "volc-low",
+			Type:   constant.ChannelTypeVolcEngine,
+			Status: common.ChannelStatusEnabled,
+			Models: "doubao-seedream-4.0,doubao-seedance-2.0-mini",
+		}
+		assert.True(t, channelSupportsTest(&volcHybrid))
+		assert.False(t, builtinModelIsTaskPluginOnly(&volcHybrid, "doubao-seedream-4.0"))
+		assert.True(t, builtinModelIsTaskPluginOnly(&volcHybrid, "doubao-seedance-2.0-mini"))
+		res = testChannel(t.Context(), &volcHybrid, rootUser.Id, "doubao-seedance-2.0-mini", "", false)
+		require.NotNil(t, res.newAPIError)
+		assert.Equal(t, relaytypes.ErrorCodeChannelTestNotSupported, res.newAPIError.GetErrorCode())
+	})
+
+	t.Run("RunChannelTestTaskSkipsUnsupportedChannels", func(t *testing.T) {
+		summary, err := runChannelTestTask(t.Context(), operation_setting.ChannelTestModeScheduledAll, false, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0, summary.Tested)
+		assert.Equal(t, 0, summary.Failed)
+		assert.Equal(t, len(unsupportedCases), summary.Skipped)
+	})
 }
 
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {

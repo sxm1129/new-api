@@ -62,6 +62,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   useChannelBalanceQueryable,
   useChannelModelFetchable,
+  useChannelTestable,
 } from '../hooks/use-task-plugin-option'
 import {
   handleDeleteChannel,
@@ -87,6 +88,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const channel = row.original
   const modelFetchable = useChannelModelFetchable(channel)
   const balanceQueryable = useChannelBalanceQueryable(channel)
+  const testable = useChannelTestable(channel)
   const { setOpen, setCurrentRow, upstream, sensitiveVisible } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -108,12 +110,14 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   }
 
   const handleTest = () => {
+    if (!testable) return
     setCurrentRow(channel)
     setOpen('test-channel')
   }
 
   const handleDirectTest = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation()
+    if (!testable) return
     setIsTesting(true)
     try {
       await handleTestChannel(
@@ -196,44 +200,49 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
       )}
 
       <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleDirectTest}
-              disabled={isTesting}
-              aria-label={t('Test Connection')}
-            />
-          }
-        >
-          {isTesting ? (
-            <Loader2 className='size-4 animate-spin' />
-          ) : (
-            <Gauge className='size-4' />
-          )}
+        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            onClick={handleDirectTest}
+            disabled={isTesting || !testable}
+            aria-label={t('Test Connection')}
+          >
+            {isTesting ? (
+              <Loader2 className='size-4 animate-spin' />
+            ) : (
+              <Gauge className='size-4' />
+            )}
+          </Button>
         </TooltipTrigger>
-        <TooltipContent>{t('Test Connection')}</TooltipContent>
+        <TooltipContent>
+          {testable
+            ? t('Test Connection')
+            : t('This channel does not support connection testing')}
+        </TooltipContent>
       </Tooltip>
 
       {layout === 'card' && (
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleTest()
-                }}
-                aria-label={t('Test Channel Connection')}
-              />
-            }
-          >
-            <PlugZap className='size-4' />
+          <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              disabled={!testable}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleTest()
+              }}
+              aria-label={t('Test Channel Connection')}
+            >
+              <PlugZap className='size-4' />
+            </Button>
           </TooltipTrigger>
-          <TooltipContent>{t('Test Channel Connection')}</TooltipContent>
+          <TooltipContent>
+            {testable
+              ? t('Test Channel Connection')
+              : t('This channel does not support connection testing')}
+          </TooltipContent>
         </Tooltip>
       )}
 
@@ -284,12 +293,20 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Test Connection */}
-          <DropdownMenuItem onClick={handleTest}>
+          <DropdownMenuItem
+            disabled={!testable}
+            onClick={testable ? handleTest : undefined}
+          >
             {t('Test Connection')}
             <DropdownMenuShortcut>
               <PlugZap size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
+          {!testable && (
+            <DropdownMenuItem disabled className='text-xs normal-case'>
+              {t('This channel does not support connection testing')}
+            </DropdownMenuItem>
+          )}
 
           {/* Query Balance */}
           {balanceQueryable && (

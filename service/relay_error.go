@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -67,6 +68,13 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 // ChannelTestFailure returns only locally defined text and codes. Upstreams
 // can put arbitrary response content into both the message and the code.
 func ChannelTestFailure(err *types.NewAPIError) *types.NewAPIError {
+	if err != nil && err.GetErrorType() == types.ErrorTypeNewAPIError && err.GetErrorCode() == types.ErrorCodeChannelTestNotSupported {
+		status := http.StatusBadRequest
+		if err.StatusCode != 0 {
+			status = err.StatusCode
+		}
+		return types.NewErrorWithStatusCode(common.NewMessage("Channel test is not supported"), types.ErrorCodeChannelTestNotSupported, status, types.ErrOptionWithSkipRetry())
+	}
 	code := err.GetErrorCode()
 	switch code {
 	case types.ErrorCodeModelPriceError, types.ErrorCodeDoRequestFailed, types.ErrorCodeBadResponseBody,

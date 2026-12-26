@@ -87,6 +87,7 @@ import {
   ROUTING_LIMITS,
   isManualRoutingValue,
 } from '../constants'
+import { useChannelTestable } from '../hooks/use-task-plugin-option'
 import {
   channelsQueryKeys,
   channelGroupOptions,
@@ -325,7 +326,20 @@ function RoutingChannelNode(props: {
     })
   }
 
+  const testable = useChannelTestable(
+    {
+      type: node.type,
+      task_plugin_key: node.task_plugin_key,
+      plugin_routes: node.plugin_routes,
+    },
+    {
+      model: props.modelName,
+      upstreamModel: node.upstream_model,
+    }
+  )
+
   const handleTest = async () => {
+    if (!testable) return
     await props.onRunAction(node.id, 'test', async () => {
       await handleTestChannel(
         node.id,
@@ -415,32 +429,34 @@ function RoutingChannelNode(props: {
           {props.canOperate && (
             <Tooltip>
               <TooltipTrigger
-                render={
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='icon'
-                    className='size-6'
-                    disabled={busy}
-                    aria-busy={busyAction === 'test'}
-                    onClick={() => void handleTest()}
-                    aria-label={t('Test Model')}
-                  />
-                }
+                render={<span className='inline-flex shrink-0' />}
               >
-                {busyAction === 'test' ? (
-                  <Loader2
-                    className='h-3.5 w-3.5 animate-spin'
-                    aria-hidden='true'
-                  />
-                ) : (
-                  <TestTube className='size-3.5' aria-hidden='true' />
-                )}
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon'
+                  className='size-6'
+                  disabled={busy || !testable}
+                  aria-busy={busyAction === 'test'}
+                  onClick={() => void handleTest()}
+                  aria-label={t('Test Model')}
+                >
+                  {busyAction === 'test' ? (
+                    <Loader2
+                      className='h-3.5 w-3.5 animate-spin'
+                      aria-hidden='true'
+                    />
+                  ) : (
+                    <TestTube className='size-3.5' aria-hidden='true' />
+                  )}
+                </Button>
               </TooltipTrigger>
               <TooltipContent side='top'>
-                {t('Test {{model}} on this channel', {
-                  model: props.modelName,
-                })}
+                {testable
+                  ? t('Test {{model}} on this channel', {
+                      model: props.modelName,
+                    })
+                  : t('This channel does not support connection testing')}
               </TooltipContent>
             </Tooltip>
           )}

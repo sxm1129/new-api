@@ -546,10 +546,10 @@ export async function handleTestChannel(
       onTestComplete?.(true, responseTime)
     } else {
       // Older servers may include the upstream payload in either field.
-      const errorMsg = i18next.t(ERROR_MESSAGES.TEST_FAILED)
       const code =
         response.error_code &&
         [
+          'channel_test_not_supported',
           'model_price_error',
           'do_request_failed',
           'bad_response',
@@ -559,14 +559,22 @@ export async function handleTestChannel(
         ].includes(response.error_code)
           ? response.error_code
           : undefined
+      const isNotSupported = code === 'channel_test_not_supported'
+      const errorMsg = i18next.t(
+        isNotSupported
+          ? ERROR_MESSAGES.TEST_NOT_SUPPORTED
+          : ERROR_MESSAGES.TEST_FAILED
+      )
+      const description =
+        code && !isNotSupported ? `${errorMsg} (${code})` : errorMsg
       if (!options?.silent) {
         handleServerError(response, undefined, {
           title: i18next.t('{{target}} test failed', { target }),
-          description: code ? `${errorMsg} (${code})` : errorMsg,
+          description,
         })
       }
       const details = [errorMsg]
-      if (code) details.push(code)
+      if (code && !isNotSupported) details.push(code)
       // Only gateway-generated IDs (UTC timestamp, prefix, random suffix).
       if (
         typeof response.request_id === 'string' &&

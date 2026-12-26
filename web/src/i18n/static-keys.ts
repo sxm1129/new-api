@@ -960,4 +960,5 @@ export const STATIC_I18N_KEYS = [
   'Failed to delete VolcAsset configuration',
   'Failed to test VolcAsset connection',
   'VolcAsset connectivity verified',
+  'Channel test is not supported',
 ] as const

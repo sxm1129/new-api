@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,16 +56,173 @@ func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) s
 	return normalized
 }
 
+// unsupportedTestChannelTypes lists built-in channel types whose upstream
+// protocol is asynchronous or task-based and does not support sync channel tests.
+var unsupportedTestChannelTypes = []int{
+	constant.ChannelTypeMidjourney,
+	constant.ChannelTypeMidjourneyPlus,
+	constant.ChannelTypeSunoAPI,
+	constant.ChannelTypeKling,
+	constant.ChannelTypeJimeng,
+	constant.ChannelTypeDoubaoVideo,
+	constant.ChannelTypeVidu,
+	constant.ChannelTypeSora,
+}
+
 // providerTestEndpoints are the endpoints a task plugin channel test tries when
 // its plugin's relay routes do not serve the default one, in this order.
 var providerTestEndpoints = []constant.EndpointType{
 	constant.EndpointTypeOpenAI,
 	constant.EndpointTypeOpenAIResponse,
+	constant.EndpointTypeOpenAIResponseCompact,
 	constant.EndpointTypeAnthropic,
 	constant.EndpointTypeGemini,
 	constant.EndpointTypeEmbeddings,
 	constant.EndpointTypeJinaRerank,
 	constant.EndpointTypeImageGeneration,
+}
+
+func isTestablePluginRoutePath(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return false
+	}
+	for _, endpoint := range providerTestEndpoints {
+		if info, ok := common.GetDefaultEndpointInfo(endpoint); ok && info.Path == trimmed {
+			return true
+		}
+	}
+	return false
+}
+
+func providerRouteServesPath(meta jsplugin.Meta, toggles map[string]bool, mapping, requestPath, modelName string) bool {
+	check := func(candidate string) bool {
+		path := strings.ReplaceAll(requestPath, "{model}", candidate)
+		_, served := meta.ChannelRelayRoute(toggles, path, candidate)
+		return served
+	}
+	if check(modelName) {
+		return true
+	}
+	if mapped := model.FollowChannelModelMapping(mapping, modelName); mapped != "" && mapped != modelName {
+		return check(mapped)
+	}
+	return false
+}
+
+func providerRouteServesAnyTestableEndpoint(meta jsplugin.Meta, toggles map[string]bool, mapping, modelName string) bool {
+	for _, endpoint := range providerTestEndpoints {
+		if info, ok := common.GetDefaultEndpointInfo(endpoint); ok && providerRouteServesPath(meta, toggles, mapping, info.Path, modelName) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBuiltInSyncImageTestModel(channelType int, modelName string) bool {
+	folded := strings.ToLower(strings.TrimSpace(modelName))
+	if folded == "" {
+		return false
+	}
+	switch channelType {
+	case constant.ChannelTypeVolcEngine:
+		return strings.Contains(folded, "seedream")
+	case constant.ChannelTypeMiniMax:
+		return strings.HasPrefix(folded, "minimax-h3-image") || strings.HasPrefix(folded, "image-01")
+	default:
+		return false
+	}
+}
+
+func builtinModelIsTaskPluginOnly(channel *model.Channel, modelName string) bool {
+	if channel == nil || channel.Type == constant.ChannelTypeTaskPlugin {
+		return false
+	}
+	trimmed := strings.TrimSpace(modelName)
+	if trimmed == "" {
+		return false
+	}
+	plugins := jsplugin.DefaultRegistry.Generation().PluginsByChannelType(channel.Type)
+	if len(plugins) == 0 {
+		return false
+	}
+	candidates := []string{trimmed}
+	if mapped := model.FollowChannelModelMapping(channel.GetModelMapping(), trimmed); mapped != "" && mapped != trimmed {
+		candidates = append(candidates, mapped)
+	}
+	for _, candidate := range candidates {
+		if isBuiltInSyncImageTestModel(channel.Type, candidate) {
+			return false
+		}
+	}
+	for _, plugin := range plugins {
+		if !plugin.Meta.HasTaskPart() {
+			continue
+		}
+		for _, candidate := range candidates {
+			foldedCandidate := jsplugin.ASCIIFold(candidate)
+			for _, declared := range plugin.Meta.Models {
+				if jsplugin.ASCIIFold(declared) == foldedCandidate {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func channelSupportsTest(channel *model.Channel) bool {
+	if channel == nil {
+		return false
+	}
+	if slices.Contains(unsupportedTestChannelTypes, channel.Type) {
+		return false
+	}
+	if channel.Type != constant.ChannelTypeTaskPlugin {
+		if channel.TestModel != nil {
+			if tm := strings.TrimSpace(*channel.TestModel); tm != "" && !builtinModelIsTaskPluginOnly(channel, tm) {
+				return true
+			}
+		}
+		models := channel.GetModels()
+		if len(models) > 0 {
+			for _, m := range models {
+				if candidate := strings.TrimSpace(m); candidate != "" && !builtinModelIsTaskPluginOnly(channel, candidate) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	plugin, bound := service.PluginOfChannel(channel)
+	if !bound || !plugin.Meta.HasProviderPart() {
+		return false
+	}
+	toggles := channel.GetOtherSettings().PluginRoutes
+	mapping := channel.GetModelMapping()
+	if channel.TestModel != nil {
+		if tm := strings.TrimSpace(*channel.TestModel); tm != "" && providerRouteServesAnyTestableEndpoint(plugin.Meta, toggles, mapping, tm) {
+			return true
+		}
+	}
+	models := channel.GetModels()
+	if len(models) > 0 {
+		for _, m := range models {
+			if candidate := strings.TrimSpace(m); candidate != "" && providerRouteServesAnyTestableEndpoint(plugin.Meta, toggles, mapping, candidate) {
+				return true
+			}
+		}
+		return false
+	}
+	return providerRouteServesAnyTestableEndpoint(plugin.Meta, toggles, mapping, "gpt-4o-mini")
+}
+
+func channelTestNotSupportedResult(reason string) testResult {
+	return testResult{
+		localErr:    errors.New(reason),
+		newAPIError: types.NewErrorWithStatusCode(common.NewMessage("Channel test is not supported"), types.ErrorCodeChannelTestNotSupported, http.StatusBadRequest, types.ErrOptionWithSkipRetry()),
+	}
 }
 
 // providerTestEndpoint returns the endpoint a task plugin channel test uses
@@ -112,42 +270,58 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}()
 	tik := time.Now()
-	var unsupportedTestChannelTypes = []int{
-		constant.ChannelTypeMidjourney,
-		constant.ChannelTypeMidjourneyPlus,
-		constant.ChannelTypeSunoAPI,
-		constant.ChannelTypeKling,
-		constant.ChannelTypeJimeng,
-		constant.ChannelTypeDoubaoVideo,
-		constant.ChannelTypeVidu,
-		constant.ChannelTypeTaskPlugin,
+	if slices.Contains(unsupportedTestChannelTypes, channel.Type) {
+		channelTypeName := constant.GetChannelTypeName(channel.Type)
+		return channelTestNotSupportedResult(fmt.Sprintf("%s channel test is not supported", channelTypeName))
 	}
 	// A task plugin channel whose plugin has relay routes tests like an
 	// Advanced Custom channel.
 	plugin, bound := service.PluginOfChannel(channel)
 	providerChannel := bound && plugin.Meta.HasProviderPart()
-	if lo.Contains(unsupportedTestChannelTypes, channel.Type) && !providerChannel {
+	if channel.Type == constant.ChannelTypeTaskPlugin && !providerChannel {
 		channelTypeName := constant.GetChannelTypeName(channel.Type)
-		return testResult{
-			localErr: fmt.Errorf("%s channel test is not supported", channelTypeName),
-		}
+		return channelTestNotSupportedResult(fmt.Sprintf("%s channel test is not supported", channelTypeName))
 	}
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 
 	testModel = strings.TrimSpace(testModel)
 	if testModel == "" {
-		if channel.TestModel != nil && *channel.TestModel != "" {
-			testModel = strings.TrimSpace(*channel.TestModel)
+		configuredTestModel := ""
+		if channel.TestModel != nil {
+			configuredTestModel = strings.TrimSpace(*channel.TestModel)
+		}
+		modelTestable := func(candidate string) bool {
+			if providerChannel {
+				return providerRouteServesAnyTestableEndpoint(plugin.Meta, channel.GetOtherSettings().PluginRoutes, channel.GetModelMapping(), candidate)
+			}
+			return !builtinModelIsTaskPluginOnly(channel, candidate)
+		}
+		if configuredTestModel != "" && modelTestable(configuredTestModel) {
+			testModel = configuredTestModel
 		} else {
 			models := channel.GetModels()
-			if len(models) > 0 {
+			for _, m := range models {
+				if candidate := strings.TrimSpace(m); candidate != "" && modelTestable(candidate) {
+					testModel = candidate
+					break
+				}
+			}
+			if testModel == "" && configuredTestModel != "" {
+				testModel = configuredTestModel
+			}
+			if testModel == "" && len(models) > 0 {
 				testModel = strings.TrimSpace(models[0])
 			}
 			if testModel == "" {
 				testModel = "gpt-4o-mini"
 			}
 		}
+	}
+
+	if !providerChannel && builtinModelIsTaskPluginOnly(channel, testModel) {
+		channelTypeName := constant.GetChannelTypeName(channel.Type)
+		return channelTestNotSupportedResult(fmt.Sprintf("%s model %s channel test is not supported", channelTypeName, testModel))
 	}
 
 	endpointType = normalizeChannelTestEndpoint(channel, endpointType)
@@ -177,8 +351,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			requestPath = "/v1/embeddings" // 修改请求路径
 		}
 
-		// VolcEngine 图像生成模型
-		if channel.Type == constant.ChannelTypeVolcEngine && strings.Contains(testModel, "seedream") {
+		// Built-in sync image generation models (VolcEngine seedream, MiniMax image)
+		mappedTestModel := model.FollowChannelModelMapping(channel.GetModelMapping(), testModel)
+		if isBuiltInSyncImageTestModel(channel.Type, testModel) || isBuiltInSyncImageTestModel(channel.Type, mappedTestModel) {
 			requestPath = "/v1/images/generations"
 		}
 
@@ -190,20 +365,32 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 	// A task plugin channel tests on an endpoint its relay routes serve for the
 	// model: the default one when they serve it, else the first they serve.
-	if providerChannel && endpointType == "" {
+	if providerChannel {
 		pluginRoutes := channel.GetOtherSettings().PluginRoutes
-		endpoint, ok := providerTestEndpoint(plugin.Meta, pluginRoutes, requestPath, testModel)
-		if !ok {
-			if _, served := plugin.Meta.ChannelRelayRoute(pluginRoutes, requestPath, testModel); !served {
-				if mapped := model.FollowChannelModelMapping(channel.GetModelMapping(), testModel); mapped != "" && mapped != testModel {
-					endpoint, ok = providerTestEndpoint(plugin.Meta, pluginRoutes, requestPath, mapped)
+		if endpointType == "" {
+			endpoint, ok := providerTestEndpoint(plugin.Meta, pluginRoutes, requestPath, testModel)
+			if !ok {
+				if _, served := plugin.Meta.ChannelRelayRoute(pluginRoutes, requestPath, testModel); !served {
+					if mapped := model.FollowChannelModelMapping(channel.GetModelMapping(), testModel); mapped != "" && mapped != testModel {
+						endpoint, ok = providerTestEndpoint(plugin.Meta, pluginRoutes, requestPath, mapped)
+					}
 				}
 			}
+			if ok {
+				endpointType = string(endpoint)
+				endpointInfo, _ := common.GetDefaultEndpointInfo(endpoint)
+				requestPath = strings.ReplaceAll(endpointInfo.Path, "{model}", testModel)
+			}
 		}
-		if ok {
-			endpointType = string(endpoint)
-			endpointInfo, _ := common.GetDefaultEndpointInfo(endpoint)
-			requestPath = strings.ReplaceAll(endpointInfo.Path, "{model}", testModel)
+		if endpointType != "" {
+			if endpointInfo, ok := common.GetDefaultEndpointInfo(constant.EndpointType(endpointType)); !ok || !isTestablePluginRoutePath(endpointInfo.Path) {
+				channelTypeName := constant.GetChannelTypeName(channel.Type)
+				return channelTestNotSupportedResult(fmt.Sprintf("%s channel test is not supported", channelTypeName))
+			}
+		}
+		if !providerRouteServesPath(plugin.Meta, pluginRoutes, channel.GetModelMapping(), requestPath, testModel) {
+			channelTypeName := constant.GetChannelTypeName(channel.Type)
+			return channelTestNotSupportedResult(fmt.Sprintf("%s channel test is not supported", channelTypeName))
 		}
 	}
 	// Gemini 原生流式通过 URL action（:streamGenerateContent）表达而非请求体字段，
@@ -975,11 +1162,15 @@ type channelTestSummary struct {
 	Tested    int `json:"tested"`
 	Succeeded int `json:"succeeded"`
 	Failed    int `json:"failed"`
+	Skipped   int `json:"skipped"`
 	Disabled  int `json:"disabled"`
 	Enabled   int `json:"enabled"`
 }
 
 func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
+	if !channelSupportsTest(channel) {
+		return channelTestSummary{Skipped: 1}
+	}
 	summary := channelTestSummary{}
 	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
 	tik := time.Now()
@@ -987,6 +1178,9 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 	milliseconds := time.Since(tik).Milliseconds()
 	if ctx.Err() != nil {
 		return summary
+	}
+	if result.newAPIError != nil && result.newAPIError.GetErrorType() == types.ErrorTypeNewAPIError && result.newAPIError.GetErrorCode() == types.ErrorCodeChannelTestNotSupported {
+		return channelTestSummary{Skipped: 1}
 	}
 
 	summary.Tested++
@@ -1113,6 +1307,7 @@ func runChannelTestWorkers(
 		summary.Tested += result.Tested
 		summary.Succeeded += result.Succeeded
 		summary.Failed += result.Failed
+		summary.Skipped += result.Skipped
 		summary.Disabled += result.Disabled
 		summary.Enabled += result.Enabled
 		processed++
@@ -1167,9 +1362,19 @@ func runChannelTestTask(ctx context.Context, mode string, notify bool, report fu
 		mode = operation_setting.GetMonitorSetting().ChannelTestMode
 	}
 	selected := selectChannelsForAutomaticTest(channels, mode)
+	testable := make([]*model.Channel, 0, len(selected))
+	skipped := 0
+	for _, channel := range selected {
+		if !channelSupportsTest(channel) {
+			skipped++
+			continue
+		}
+		testable = append(testable, channel)
+	}
 	allowDisable := mode != operation_setting.ChannelTestModePassiveRecovery
 	concurrency := operation_setting.GetMonitorSetting().ChannelTestConcurrency
-	summary := performChannelTests(ctx, selected, testUserID, allowDisable, concurrency, report)
+	summary := performChannelTests(ctx, testable, testUserID, allowDisable, concurrency, report)
+	summary.Skipped += skipped
 	if notify && (ctx == nil || ctx.Err() == nil) {
 		service.NotifyChannelWatchers(dto.NotifyTypeChannelTest, func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelTestCompletedSubject), i18n.Translate(lang, i18n.MsgChannelTestCompletedContent)
