@@ -16,16 +16,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { toast } from 'sonner'
 import { z } from 'zod'
 
 import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
+  CHANNEL_TYPE_SUB2API,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_STATUS,
+  ROUTING_LIMITS,
+  isManualRoutingValue,
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
@@ -82,6 +86,33 @@ function isOptionalProxyURL(value: string | undefined): boolean {
 export const HTTP_PROTOCOL_AUTO = 'auto'
 export const HTTP_PROTOCOL_HTTP1 = 'http1'
 export const MAX_HTTP2_CONNECTION_SHARDS = 8
+export const COST_MULTIPLIER_MIN = 0.001
+export const COST_MULTIPLIER_MAX = 10000
+export const COST_MULTIPLIER_RANGE_ERROR =
+  'Cost multiplier must be a decimal number between 0.001 and 10000'
+
+const PLAIN_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/
+
+export function isValidCostMultiplier(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= COST_MULTIPLIER_MIN &&
+    value <= COST_MULTIPLIER_MAX
+  )
+}
+
+export function parseCostMultiplierInput(raw: string): number | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    return undefined
+  }
+  if (!PLAIN_DECIMAL_REGEX.test(trimmed)) {
+    return Number.NaN
+  }
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : Number.NaN
+}
 
 export function normalizeHttpProtocol(
   value: string | undefined | null
@@ -202,7 +233,7 @@ function addRequiredIssue(
   })
 }
 
-export const channelFormSchema = z
+const channelFormBase = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
@@ -271,6 +302,10 @@ export const channelFormSchema = z
     http_protocol: z.enum(['auto', 'http1']).optional(),
     http2_connection_shards: z.number().int().optional(),
     tls_insecure_skip_verify: z.boolean().optional(),
+    cost_multiplier: z
+      .number({ message: COST_MULTIPLIER_RANGE_ERROR })
+      .refine(isValidCostMultiplier, COST_MULTIPLIER_RANGE_ERROR)
+      .optional(),
     no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
@@ -294,6 +329,7 @@ export const channelFormSchema = z
     claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
     ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
     disable_task_polling_sleep: z.boolean().optional(),
+    skip_balance_sync: z.boolean().optional(),
     // Upstream model update settings (stored in settings JSON)
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
@@ -312,10 +348,14 @@ export const channelFormSchema = z
   .superRefine((data, ctx) => {
     if (
       [
+        2,
         3,
+        5,
         8,
         36,
         45,
+        47,
+        CHANNEL_TYPE_SUB2API,
         CHANNEL_TYPE_NEW_API,
         CHANNEL_TYPE_TASK_PLUGIN,
         CHANNEL_TYPE_VLLM,
@@ -436,11 +476,42 @@ export const channelFormSchema = z
     }
   })
 
+export type ChannelFormValues = z.infer<typeof channelFormBase>
+type RoutingDefaults = Pick<ChannelFormValues, 'weight' | 'priority'>
+
+function withRoutingLimits<T extends z.ZodType<ChannelFormValues>>(
+  schema: T,
+  original?: RoutingDefaults
+) {
+  return schema.superRefine((data, ctx) => {
+    for (const field of ['priority', 'weight'] as const) {
+      const value = data[field]
+      if (
+        value !== undefined &&
+        value !== original?.[field] &&
+        !isManualRoutingValue(field, value)
+      ) {
+        addRequiredIssue(ctx, field, ROUTING_LIMITS[field].message)
+      }
+    }
+  })
+}
+
+export function channelFormForEdit(original?: RoutingDefaults) {
+  return withRoutingLimits(channelFormBase, original)
+}
+
+export const channelFormSchema = channelFormForEdit()
+
 // Routing-only edits omit provider configuration. Keep the individual field
 // constraints without validating a set of routes the operator cannot read.
-export const routingFormSchema = z.object(channelFormSchema.shape)
+const routingFormBase = z.object(channelFormBase.shape)
 
-export type ChannelFormValues = z.infer<typeof channelFormSchema>
+export function routingFormForEdit(original?: RoutingDefaults) {
+  return withRoutingLimits(routingFormBase, original)
+}
+
+export const routingFormSchema = routingFormForEdit()
 
 // ============================================================================
 // Default Form Values
@@ -482,6 +553,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
   tls_insecure_skip_verify: false,
+  cost_multiplier: undefined,
   no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
@@ -505,6 +577,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_beta_query: false,
   ollama_openai_chat: false,
   disable_task_polling_sleep: false,
+  skip_balance_sync: false,
   upstream_model_update_check_enabled: false,
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
@@ -535,6 +608,7 @@ export function transformChannelToFormDefaults(
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
+    cost_multiplier: undefined as number | undefined,
     no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
@@ -549,6 +623,13 @@ export function transformChannelToFormDefaults(
       const shards = normalizeHttp2ConnectionShards(
         parsed.http2_connection_shards
       )
+      const rawCostMultiplier = parsed.cost_multiplier
+      const costMultiplier =
+        typeof rawCostMultiplier === 'number' &&
+        Number.isFinite(rawCostMultiplier) &&
+        rawCostMultiplier > 0
+          ? rawCostMultiplier
+          : undefined
       extraSettings = {
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
@@ -563,6 +644,7 @@ export function transformChannelToFormDefaults(
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
+        cost_multiplier: costMultiplier,
         no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
@@ -593,6 +675,7 @@ export function transformChannelToFormDefaults(
   let claudeBetaQuery = false
   let ollamaOpenAIChat = false
   let disableTaskPollingSleep = false
+  let skipBalanceSync = false
   let upstreamModelUpdateCheckEnabled = false
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
@@ -620,6 +703,7 @@ export function transformChannelToFormDefaults(
       claudeBetaQuery = parsed.claude_beta_query === true
       ollamaOpenAIChat = parsed.ollama_openai_chat === true
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
+      skipBalanceSync = parsed.skip_balance_sync === true
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
       upstreamModelUpdateAutoSyncEnabled =
@@ -655,10 +739,10 @@ export function transformChannelToFormDefaults(
     key: '', // Never populate key from backend for security
     openai_organization: channel.openai_organization || '',
     models: channel.models || '',
-    group: parseGroups(channel.group || 'default'),
+    group: parseGroups(channel.group),
     model_mapping: channel.model_mapping || '',
-    priority: channel.priority || 0,
-    weight: channel.weight || 0,
+    priority: channel.priority ?? undefined,
+    weight: channel.weight ?? undefined,
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
     status: channel.status,
@@ -692,6 +776,7 @@ export function transformChannelToFormDefaults(
     claude_beta_query: claudeBetaQuery,
     ollama_openai_chat: ollamaOpenAIChat,
     disable_task_polling_sleep: disableTaskPollingSleep,
+    skip_balance_sync: skipBalanceSync,
     allow_safety_identifier: allowSafetyIdentifier,
     upstream_model_update_check_enabled: upstreamModelUpdateCheckEnabled,
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
@@ -707,31 +792,54 @@ export function transformChannelToFormDefaults(
  * Build the setting JSON string from form extra settings
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
-  const settingObj: Record<string, unknown> = {
-    task_plugin_key:
-      formData.type === CHANNEL_TYPE_TASK_PLUGIN
-        ? formData.task_plugin_key?.trim() || ''
-        : undefined,
-    task_extend_plugin_keys:
-      formData.type === CHANNEL_TYPE_NEW_API &&
-      formData.task_extend_plugin_keys?.length
-        ? formData.task_extend_plugin_keys
-        : undefined,
-    request_plugins: formData.request_plugins?.length
-      ? formData.request_plugins
-      : undefined,
-    force_format: formData.force_format || false,
-    thinking_to_content: formData.thinking_to_content || false,
-    proxy: formData.proxy?.trim() || '',
-    pass_through_body_enabled: formData.pass_through_body_enabled === true,
-    // A plugin channel shows the switch only when its plugin can serve it.
-    responses_websocket_enabled:
-      (supportsResponsesWebSocket(formData.type) ||
-        formData.type === CHANNEL_TYPE_TASK_PLUGIN) &&
-      formData.responses_websocket_enabled === true,
-    system_prompt: formData.system_prompt || '',
-    system_prompt_override: formData.system_prompt_override || false,
+  let settingObj: Record<string, unknown> = {}
+
+  // Preserve unknown keys from existing setting JSON before applying managed form fields.
+  if (formData.setting?.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(formData.setting)
+      if (isJsonObjectValue(parsed)) {
+        settingObj = { ...parsed }
+      }
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error('Failed to parse existing setting:', error)
+    }
   }
+
+  if (formData.type === CHANNEL_TYPE_TASK_PLUGIN) {
+    settingObj.task_plugin_key = formData.task_plugin_key?.trim() || ''
+  } else {
+    delete settingObj.task_plugin_key
+  }
+
+  if (
+    formData.type === CHANNEL_TYPE_NEW_API &&
+    formData.task_extend_plugin_keys?.length
+  ) {
+    settingObj.task_extend_plugin_keys = formData.task_extend_plugin_keys
+  } else {
+    delete settingObj.task_extend_plugin_keys
+  }
+
+  if (formData.request_plugins?.length) {
+    settingObj.request_plugins = formData.request_plugins
+  } else {
+    delete settingObj.request_plugins
+  }
+
+  settingObj.force_format = formData.force_format || false
+  settingObj.thinking_to_content = formData.thinking_to_content || false
+  settingObj.proxy = formData.proxy?.trim() || ''
+  settingObj.pass_through_body_enabled =
+    formData.pass_through_body_enabled === true
+  // A plugin channel shows the switch only when its plugin can serve it.
+  settingObj.responses_websocket_enabled =
+    (supportsResponsesWebSocket(formData.type) ||
+      formData.type === CHANNEL_TYPE_TASK_PLUGIN) &&
+    formData.responses_websocket_enabled === true
+  settingObj.system_prompt = formData.system_prompt || ''
+  settingObj.system_prompt_override = formData.system_prompt_override || false
 
   const protocol = normalizeHttpProtocol(formData.http_protocol)
   const shards =
@@ -740,16 +848,29 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
 
   // Omit defaults so unchanged channels keep equivalent JSON.
+  delete settingObj.http_protocol
+  delete settingObj.http2_connection_shards
   if (protocol === HTTP_PROTOCOL_HTTP1) {
     settingObj.http_protocol = HTTP_PROTOCOL_HTTP1
   } else if (shards > 1) {
     settingObj.http2_connection_shards = shards
   }
+
   if (formData.tls_insecure_skip_verify === true) {
     settingObj.tls_insecure_skip_verify = true
+  } else {
+    delete settingObj.tls_insecure_skip_verify
+  }
+
+  if (isValidCostMultiplier(formData.cost_multiplier)) {
+    settingObj.cost_multiplier = formData.cost_multiplier
+  } else {
+    delete settingObj.cost_multiplier
   }
   if (formData.no_charge_empty_failure === true) {
     settingObj.no_charge_empty_failure = true
+  } else {
+    delete settingObj.no_charge_empty_failure
   }
 
   return JSON.stringify(settingObj)
@@ -764,7 +885,10 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   // Try to parse existing settings first
   if (formData.settings && formData.settings !== '{}') {
     try {
-      settingsObj = JSON.parse(formData.settings)
+      const parsed: unknown = JSON.parse(formData.settings)
+      if (isJsonObjectValue(parsed)) {
+        settingsObj = { ...parsed }
+      }
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to parse existing settings:', error)
@@ -870,6 +994,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
 
+  if (formData.skip_balance_sync === true) {
+    settingsObj.skip_balance_sync = true
+  } else {
+    delete settingsObj.skip_balance_sync
+  }
+
   // Upstream model update settings (for model-fetchable channel types; a
   // plugin channel shows them when its plugin can list models)
   if (
@@ -958,8 +1088,8 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     models: formData.models,
     group: formatGroups(formData.group),
     model_mapping: formData.model_mapping || null,
-    priority: formData.priority || null,
-    weight: formData.weight || null,
+    ...(formData.priority === undefined ? {} : { priority: formData.priority }),
+    ...(formData.weight === undefined ? {} : { weight: formData.weight }),
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status: formData.status,
@@ -1006,8 +1136,8 @@ export function transformFormDataToUpdatePayload(
     models: formData.models,
     group: formatGroups(formData.group),
     model_mapping: formData.model_mapping || null,
-    priority: formData.priority ?? 0,
-    weight: formData.weight ?? 0,
+    ...(formData.priority === undefined ? {} : { priority: formData.priority }),
+    ...(formData.weight === undefined ? {} : { weight: formData.weight }),
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status_code_mapping: formData.status_code_mapping || null,
@@ -1042,8 +1172,92 @@ export function transformFormDataToUpdatePayload(
   payload.status_code_mapping = formData.status_code_mapping || ''
   payload.param_override = formData.param_override || ''
   payload.header_override = formData.header_override || ''
+  payload.other = formData.other || ''
 
   return payload
+}
+
+export const CHANNEL_SNAPSHOT_FIELDS = [
+  'models',
+  'group',
+  'model_mapping',
+  'base_url',
+  'param_override',
+  'settings',
+  'setting',
+  'name',
+  'type',
+  'auto_ban',
+  'header_override',
+  'status_code_mapping',
+  'tag',
+  'remark',
+  'test_model',
+  'openai_organization',
+  'other',
+] as const
+
+export type ChannelSnapshotField = (typeof CHANNEL_SNAPSHOT_FIELDS)[number]
+
+export type ChannelFieldBaseline = Record<
+  ChannelSnapshotField | 'other',
+  string
+>
+
+function channelFieldText(
+  payload: Partial<Channel>,
+  field: ChannelSnapshotField | 'other'
+): string {
+  const value = payload[field]
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return ''
+}
+
+// tagModelsForUpdate returns the models list only when the administrator
+// changed it from the value shown when the editor opened. An empty box keeps
+// each channel's current models.
+export function tagModelsForUpdate(
+  opened: string,
+  current: string
+): string | undefined {
+  const next = current.trim()
+  if (!next || next === opened.trim()) return undefined
+  return next
+}
+
+// selectChannelUpdateFields drops snapshot fields the administrator did not
+// change relative to the latest channel, and records the opened value for
+// fields that still differ so the server can report a version conflict.
+export function selectChannelUpdateFields(
+  payload: Partial<Channel>,
+  opened: ChannelFormValues,
+  latest: ChannelFormValues,
+  baseline: ChannelFieldBaseline,
+  channelId: number
+): Partial<Channel> & {
+  expected?: Partial<Record<ChannelSnapshotField, string>>
+} {
+  const openedPayload = transformFormDataToUpdatePayload(opened, channelId)
+  const latestPayload = transformFormDataToUpdatePayload(latest, channelId)
+  const next: Partial<Channel> & {
+    expected?: Partial<Record<ChannelSnapshotField, string>>
+  } = { ...payload }
+  const expected: Partial<Record<ChannelSnapshotField, string>> = {}
+  for (const field of CHANNEL_SNAPSHOT_FIELDS) {
+    const currentText = channelFieldText(payload, field)
+    const openedText = channelFieldText(openedPayload, field)
+    const latestText = channelFieldText(latestPayload, field)
+    if (currentText === openedText || currentText === latestText) {
+      delete next[field]
+      continue
+    }
+    expected[field] = baseline[field] ?? ''
+  }
+  if (Object.keys(expected).length > 0) {
+    next.expected = expected
+  }
+  return next
 }
 
 // ============================================================================
@@ -1074,6 +1288,31 @@ export function validateModelMapping(value: string): boolean {
 /**
  * Parse models string to array
  */
+export function channelSaveUnpricedModels(response: {
+  unpriced_models?: string[]
+}): string[] {
+  if (!Array.isArray(response.unpriced_models)) {
+    return []
+  }
+  return response.unpriced_models.filter((name) => name.trim() !== '')
+}
+
+export function warnUnpricedChannelModels(
+  response: { unpriced_models?: string[] },
+  translate: (key: string, options: { count: number }) => string
+) {
+  const unpricedModels = channelSaveUnpricedModels(response)
+  if (unpricedModels.length === 0) {
+    return
+  }
+  toast.warning(
+    translate(
+      '{{count}} model(s) have no price and stay hidden from users until priced',
+      { count: unpricedModels.length }
+    )
+  )
+}
+
 export function parseModels(models: string): string[] {
   if (!models) return []
   return models

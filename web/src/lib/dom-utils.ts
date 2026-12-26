@@ -16,6 +16,47 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+export function getSafeExternalHttpUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null
+    }
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export function openSafeExternalUrl(rawUrl: string): boolean {
+  const safeUrl = getSafeExternalHttpUrl(rawUrl)
+  if (!safeUrl || typeof window === 'undefined') return false
+  window.open(safeUrl, '_blank', 'noopener,noreferrer')
+  return true
+}
+
+/**
+ * Opens a trusted http(s) URL in a new tab while detecting popup blockers.
+ * We intentionally omit the `noopener` window feature (which forces browsers
+ * to return `null` even on success) and clear `popup.opener = null` immediately.
+ */
+export function openExternalUrlWithStatus(
+  rawUrl: string
+): 'opened' | 'blocked' | 'invalid' {
+  const safeUrl = getSafeExternalHttpUrl(rawUrl)
+  if (!safeUrl || typeof window === 'undefined') return 'invalid'
+  const popup = window.open(safeUrl, '_blank')
+  if (!popup) return 'blocked'
+  try {
+    popup.opener = null
+  } catch {
+    // Ignore cross-origin opener assignment errors.
+  }
+  return 'opened'
+}
+
 export function applyFaviconToDom(url: string) {
   if (typeof document === 'undefined' || !url) return
   try {

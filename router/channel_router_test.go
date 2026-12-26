@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestChannelDefaultBaseURLsRequireReadPermission(t *testing.T) {
+func TestChannelReadRoutesRequireAdmin(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/default_base_urls", authz.ChannelRead, controller.GetChannelDefaultBaseURLs)
 
 	gin.SetMode(gin.TestMode)
@@ -22,9 +22,24 @@ func TestChannelDefaultBaseURLsRequireReadPermission(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/channel/default_base_urls", nil))
 	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+	for _, path := range []string{"/api/channel/search", "/api/channel/model-routing"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			recorder = httptest.NewRecorder()
+			engine.ServeHTTP(recorder, httptest.NewRequest(method, path, nil))
+			assert.Equal(t, http.StatusUnauthorized, recorder.Code, "%s %s", method, path)
+		}
+	}
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing/simulate", nil))
+	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 }
 
 func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		assertChannelRoutePermission(t, method, "/search", authz.ChannelRead, controller.SearchChannels)
+		assertChannelRoutePermission(t, method, "/model-routing", authz.ChannelRead, controller.GetChannelModelRouting)
+	}
+	assertChannelRoutePermission(t, http.MethodGet, "/model-routing/simulate", authz.ChannelRead, controller.SimulateChannelModelRouting)
 	assertChannelRoutePermission(t, http.MethodGet, "/priority/order", authz.ChannelRead, controller.GetChannelPriorityOrder)
 	assertChannelRoutePermission(t, http.MethodPost, "/priority/reorder", authz.ChannelWrite, controller.ReorderChannelPriority)
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/vllm/status", authz.ChannelRead, controller.GetVLLMChannelStatus)

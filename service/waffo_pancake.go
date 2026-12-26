@@ -11,6 +11,10 @@ import (
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
 )
 
+// ErrWaffoPancakeOrderLookupFailed means the local order row could not be read.
+// Missing orders are not this error; callers should retry only this one.
+var ErrWaffoPancakeOrderLookupFailed = errors.New("waffo pancake order lookup failed")
+
 // WaffoPancakePriceSnapshot is the per-session price override sent with checkout.
 type WaffoPancakePriceSnapshot struct {
 	Amount      string
@@ -201,7 +205,8 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 	}, nil
 }
 
-var ErrWaffoPancakeOrderLookup = errors.New("waffo pancake order lookup failed")
+// ErrWaffoPancakeOrderLookup aliases ErrWaffoPancakeOrderLookupFailed for callers using the upstream name.
+var ErrWaffoPancakeOrderLookup = ErrWaffoPancakeOrderLookupFailed
 
 // ResolveWaffoPancakeTradeNo maps a verified webhook event to a local TopUp
 // trade_no via OrderMerchantExternalID, and rejects buyer-identity mismatches.
@@ -215,7 +220,7 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	}
 	topUp, err := model.FindTopUpByTradeNo(tradeNo)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrWaffoPancakeOrderLookup, err)
+		return "", fmt.Errorf("%w: waffo pancake order lookup failed for tradeNo=%s: %w", ErrWaffoPancakeOrderLookupFailed, tradeNo, err)
 	}
 	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
@@ -245,7 +250,7 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	}
 	order, err := model.FindSubscriptionOrderByTradeNo(tradeNo)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrWaffoPancakeOrderLookup, err)
+		return "", fmt.Errorf("%w: waffo pancake subscription order lookup failed for tradeNo=%s: %w", ErrWaffoPancakeOrderLookupFailed, tradeNo, err)
 	}
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)

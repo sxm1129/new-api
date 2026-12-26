@@ -157,7 +157,12 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return fmt.Errorf("expected Claude stream responses, got %T", result.Value)
 	}
 	for _, resp := range claudeResponses {
-		helper.ClaudeData(c, *resp)
+		if resp == nil {
+			continue
+		}
+		if err := helper.ClaudeData(c, *resp); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -204,10 +209,16 @@ func chatToGeminiStreamState(info *relaycommon.RelayInfo, streamResponse *dto.Ch
 }
 
 func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResult) error {
+	_, err := sendGeminiStreamResultsTracked(c, results)
+	return err
+}
+
+func sendGeminiStreamResultsTracked(c *gin.Context, results []relayconvert.ResponseResult) (bool, error) {
+	anyWritten := false
 	for _, result := range results {
 		geminiResponse, ok := result.Value.(*dto.GeminiChatResponse)
 		if !ok {
-			return fmt.Errorf("expected Gemini stream response, got %T", result.Value)
+			return anyWritten, fmt.Errorf("expected Gemini stream response, got %T", result.Value)
 		}
 		if geminiResponse == nil {
 			continue
@@ -215,12 +226,18 @@ func sendGeminiStreamResults(c *gin.Context, results []relayconvert.ResponseResu
 		data, err := common.Marshal(geminiResponse)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to marshal gemini response: %s", err.Error()))
-			return err
+			return anyWritten, err
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(data)})
-		_ = helper.FlushWriter(c)
+		event := common.CustomEvent{Data: "data: " + string(data)}
+		if err := event.Render(c.Writer); err != nil {
+			return anyWritten, err
+		}
+		if err := helper.FlushWriter(c); err != nil {
+			return anyWritten, err
+		}
+		anyWritten = true
 	}
-	return nil
+	return anyWritten, nil
 }
 
 func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, responseTextBuilder *strings.Builder, toolCount *int) error {
@@ -268,7 +285,7 @@ func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamRespon
 func handleLastResponse(lastStreamData string, responseId *string, createAt *int64,
 	systemFingerprint *string, model *string, usage **dto.Usage,
 	containStreamUsage *bool, info *relaycommon.RelayInfo,
-	shouldSendLastResp *bool) error {
+	shouldSendLastResp *bool, hasFinishReason *bool) error {
 
 	var lastStreamResponse dto.ChatCompletionsStreamResponse
 	if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &lastStreamResponse); err != nil {
@@ -279,13 +296,26 @@ func handleLastResponse(lastStreamData string, responseId *string, createAt *int
 	*createAt = lastStreamResponse.Created
 	*systemFingerprint = lastStreamResponse.GetSystemFingerprint()
 	*model = lastStreamResponse.Model
+	if hasFinishReason != nil {
+		for _, choice := range lastStreamResponse.Choices {
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				*hasFinishReason = true
+				break
+			}
+		}
+	}
 
 	if service.ValidUsage(lastStreamResponse.Usage) {
 		*containStreamUsage = true
 		*usage = dto.MergeUsageNonZero(*usage, lastStreamResponse.Usage)
 		if !info.ShouldIncludeUsage {
-			*shouldSendLastResp = lo.SomeBy(lastStreamResponse.Choices, func(choice dto.ChatCompletionsStreamResponseChoice) bool {
-				return choice.Delta.GetContentString() != "" || choice.Delta.GetReasoningContent() != ""
+			delivered, _ := inspectOpenAIStreamFrame(info, lastStreamData)
+			*shouldSendLastResp = delivered || lo.SomeBy(lastStreamResponse.Choices, func(choice dto.ChatCompletionsStreamResponseChoice) bool {
+				return choice.Delta.GetContentString() != "" ||
+					choice.Delta.GetReasoningContent() != "" ||
+					len(choice.Delta.ToolCalls) > 0 ||
+					len(choice.Delta.Annotations) > 0 ||
+					(choice.FinishReason != nil && *choice.FinishReason != "")
 			})
 		}
 	}
@@ -296,6 +326,12 @@ func handleLastResponse(lastStreamData string, responseId *string, createAt *int
 func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStreamData string,
 	responseId string, createAt int64, model string, systemFingerprint string,
 	usage *dto.Usage, containStreamUsage bool) {
+	_, _ = handleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
+}
+
+func handleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStreamData string,
+	responseId string, createAt int64, model string, systemFingerprint string,
+	usage *dto.Usage, containStreamUsage bool) (bool, error) {
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
@@ -305,62 +341,82 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			helper.ObjectData(c, response)
 		}
 		helper.Done(c)
+		return true, nil
 
 	case types.RelayFormatClaude:
 		var streamResponse dto.ChatCompletionsStreamResponse
 		if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			return
+			return false, err
 		}
 
-		info.ClaudeConvertInfo.Usage = usage
+		convertInfo := info.EnsureClaudeConvertInfo()
+		prevDone := convertInfo.Done
+		convertInfo.Usage = usage
 
 		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 		if err != nil {
+			convertInfo.Done = prevDone
 			common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
-			return
+			return false, err
 		}
 		claudeResponses, ok := result.Value.([]*dto.ClaudeResponse)
 		if !ok {
-			common.SysLog(common.LogText("expected Claude stream responses, got %T", result.Value))
-			return
+			convertInfo.Done = prevDone
+			err := fmt.Errorf("expected Claude stream responses, got %T", result.Value)
+			common.SysLog(common.LogText("%s", err.Error()))
+			return false, err
 		}
+		anyWritten := false
 		for _, resp := range claudeResponses {
-			_ = helper.ClaudeData(c, *resp)
+			if resp == nil {
+				continue
+			}
+			if err := helper.ClaudeData(c, *resp); err != nil {
+				convertInfo.Done = prevDone
+				return anyWritten, err
+			}
+			anyWritten = true
 		}
-		info.ClaudeConvertInfo.Done = true
+		convertInfo.Done = true
+		return anyWritten, nil
 
 	case types.RelayFormatGemini:
 		var streamResponse dto.ChatCompletionsStreamResponse
 		if err := common.Unmarshal(common.StringToByteSlice(lastStreamData), &streamResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			return
+			return false, err
 		}
 
 		state, err := chatToGeminiStreamState(info, &streamResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error creating Gemini stream state: %s", err.Error()))
-			return
+			return false, err
 		}
 		state.SetUsage(usage)
 
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &streamResponse)
 		if err != nil {
 			common.SysLog(common.LogText("error converting final Gemini stream response: %s", err.Error()))
-			return
+			return false, err
 		}
-		if err := sendGeminiStreamResults(c, results); err != nil {
+		anyWritten, err := sendGeminiStreamResultsTracked(c, results)
+		if err != nil {
 			common.SysLog(common.LogText("error sending final Gemini stream response: %s", err.Error()))
-			return
+			return anyWritten, err
 		}
 
 		results, err = service.FinalizeStreamResponse(c, info, state)
 		if err != nil {
 			common.SysLog(common.LogText("error finalizing Gemini stream response: %s", err.Error()))
-			return
+			return anyWritten, err
 		}
-		if err := sendGeminiStreamResults(c, results); err != nil {
+		finalWritten, err := sendGeminiStreamResultsTracked(c, results)
+		if err != nil {
 			common.SysLog(common.LogText("error sending finalized Gemini stream response: %s", err.Error()))
+			return anyWritten || finalWritten, err
 		}
+		return anyWritten || finalWritten, nil
 	}
+	return false, nil
 }

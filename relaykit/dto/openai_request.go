@@ -316,7 +316,15 @@ func (r *GeneralOpenAIRequest) ToMap() map[string]any {
 	return result
 }
 
+func stripModelNamespace(modelName string) string {
+	if slash := strings.LastIndex(modelName, "/"); slash >= 0 {
+		return modelName[slash+1:]
+	}
+	return modelName
+}
+
 func IsOpenAIReasoningOModel(modelName string) bool {
+	modelName = stripModelNamespace(modelName)
 	return strings.HasPrefix(modelName, "o1") ||
 		strings.HasPrefix(modelName, "o3") ||
 		strings.HasPrefix(modelName, "o4")
@@ -324,6 +332,7 @@ func IsOpenAIReasoningOModel(modelName string) bool {
 
 // IsOpenAIGPT5Model identifies the GPT-5 family, independently of request capabilities.
 func IsOpenAIGPT5Model(modelName string) bool {
+	modelName = stripModelNamespace(modelName)
 	return modelName == "gpt-5" || strings.HasPrefix(modelName, "gpt-5-") || strings.HasPrefix(modelName, "gpt-5.")
 }
 
@@ -340,6 +349,7 @@ type OpenAIChatCapabilities struct {
 // Unrecognized models retain their parameters; future GPT generations do not
 // automatically inherit the restrictions of existing models.
 func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapabilities {
+	modelName = stripModelNamespace(modelName)
 	capabilities := OpenAIChatCapabilities{
 		SupportsTemperature: true,
 		SupportsTopP:        true,
@@ -508,10 +518,10 @@ func (f *FunctionRequest) UnmarshalJSON(data []byte) error {
 }
 
 type StreamOptions struct {
-	IncludeUsage bool `json:"include_usage,omitempty"`
+	IncludeUsage *bool `json:"include_usage,omitempty"`
 	// IncludeObfuscation is only for /v1/responses stream payload.
 	// This field is filtered by default and can be enabled via channel setting allow_include_obfuscation.
-	IncludeObfuscation bool `json:"include_obfuscation,omitempty"`
+	IncludeObfuscation *bool `json:"include_obfuscation,omitempty"`
 	// ContinuousUsageStats is a vLLM stream_options extension that emits
 	// usage on intermediate chunks. Optional so an explicit false is kept.
 	// ContinuousUsageStats *bool `json:"continuous_usage_stats,omitempty"`

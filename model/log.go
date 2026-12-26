@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -46,12 +47,11 @@ func buildLogLikeCondition(column string, value string) (string, string, error) 
 }
 
 func sanitizeClickHouseLikePattern(input string) (string, error) {
-	input = strings.ReplaceAll(input, `\`, `\\`)
-	input = strings.ReplaceAll(input, `_`, `\_`)
-
-	if err := validateLikePattern(input); err != nil {
+	if err := ValidateLikePattern(input); err != nil {
 		return "", err
 	}
+	input = strings.ReplaceAll(input, `\`, `\\`)
+	input = strings.ReplaceAll(input, `_`, `\_`)
 	return input, nil
 }
 
@@ -97,8 +97,24 @@ func ensureLogRequestId(log *Log) {
 	}
 }
 
+// LogSink is an optional extension seam (ext/scale) to route log persistence
+// asynchronously (e.g., Kafka -> Apache Doris) without blocking relay traffic.
+var LogSink func(*Log) error
+
+// Optional read extension seams (ext/scale) to serve log queries and stats from
+// Apache Doris when DORIS_READ_ENABLED=true.
+var (
+	LogQueryAllHook  func(filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
+	LogQueryUserHook func(userId int, filter LogFilter, startIdx int, num int) ([]*Log, int64, error)
+	LogStatHook      func(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error)
+	LogUserStatHook  func(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error)
+)
+
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
+	if LogSink != nil {
+		return LogSink(log)
+	}
 	return LOG_DB.Create(log).Error
 }
 
@@ -344,12 +360,21 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 }
 
-func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
+// DeleteConsumeLogsByRequestID removes the consume log written for a settlement
+// that was rolled back because the client never received the terminal frame.
+func DeleteConsumeLogsByRequestID(userID int, requestID string) error {
+	if LOG_DB == nil || userID <= 0 || requestID == "" {
+		return nil
+	}
+	return LOG_DB.Where("user_id = ? AND request_id = ? AND type = ?", userID, requestID, LogTypeConsume).Delete(&Log{}).Error
+}
+
+func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) error {
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
 	if !common.LogConsumeEnabled {
-		return
+		return nil
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
 	username := c.GetString("username")
@@ -419,6 +444,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			NodeName:            common.NodeName,
 		})
 	}
+	return err
 }
 
 type RecordTaskBillingLogParams struct {
@@ -434,9 +460,9 @@ type RecordTaskBillingLogParams struct {
 	NodeName  string // 任务发起节点；为空时回退当前节点
 }
 
-func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
+func RecordTaskBillingLog(params RecordTaskBillingLogParams) error {
 	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
-		return
+		return nil
 	}
 	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
@@ -482,6 +508,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 			NodeName:  nodeName,
 		})
 	}
+	return err
 }
 
 // LogFilter holds usage-log search criteria. Personal queries scope the logs
@@ -535,24 +562,32 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB)
-	if err != nil {
-		return nil, 0, err
-	}
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	order := "logs.created_at desc, logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
-	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if LogQueryAllHook != nil {
+		logs, total, err = LogQueryAllHook(filter, startIdx, num)
+		if err != nil {
+			return nil, 0, err
+		}
 		assignDisplayLogIds(logs, startIdx)
+	} else {
+		tx, err := filter.apply(LOG_DB)
+		if err != nil {
+			return nil, 0, err
+		}
+		err = tx.Model(&Log{}).Count(&total).Error
+		if err != nil {
+			return nil, 0, err
+		}
+		order := "logs.created_at desc, logs.id desc"
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			order = clickHouseLogOrder("logs.")
+		}
+		err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+		if err != nil {
+			return nil, 0, err
+		}
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			assignDisplayLogIds(logs, startIdx)
+		}
 	}
 
 	channelIds := types.NewSet[int]()
@@ -601,6 +636,19 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	if LogQueryUserHook != nil {
+		logs, total, err = LogQueryUserHook(userId, filter, startIdx, num)
+		if err != nil {
+			var msg *common.Message
+			if errors.As(err, &msg) {
+				return nil, 0, msg
+			}
+			common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
+			return nil, 0, common.NewMessage("Failed to query logs")
+		}
+		formatUserLogs(logs, startIdx)
+		return logs, total, nil
+	}
 	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
 	if err != nil {
 		return nil, 0, err
@@ -701,6 +749,9 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+	if LogStatHook != nil {
+		return LogStatHook(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	}
 	logs, err := applyExplicitLogTextFilter(LOG_DB, "logs.username", username)
 	if err != nil {
 		return stat, err
@@ -711,6 +762,9 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 func SumUserUsedQuota(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
 	if userId <= 0 {
 		return Stat{}, common.NewMessage("Invalid user ID")
+	}
+	if LogUserStatHook != nil {
+		return LogUserStatHook(userId, startTimestamp, endTimestamp, modelName, tokenName, channel, group)
 	}
 	return sumUsedQuota(LOG_DB.Where("logs.user_id = ?", userId), startTimestamp, endTimestamp, modelName, tokenName, channel, group)
 }

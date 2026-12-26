@@ -66,7 +66,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	}
 	validateQuantity := false
 
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	passThroughEnabled := (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) &&
+		!service.HasMaaSAdmittedOperation(c)
+	if passThroughEnabled {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -189,6 +191,10 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		requestBody = body
 	}
 
+	if requestBody, newAPIError = validateRelayOutboundVolcAssets(c, info, requestBody); newAPIError != nil {
+		return newAPIError
+	}
+
 	if billingErr := service.PrepareImageBillingForRequest(c, info, imageCount); billingErr != nil {
 		return billingErr
 	}
@@ -232,11 +238,26 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		imageN = common.QuotaRound(count)
 	}
 
-	if usage.(*dto.Usage).TotalTokens == 0 {
-		usage.(*dto.Usage).TotalTokens = 1
+	if service.HasMaaSAdmittedOperation(c) {
+		var imgUsage *dto.Usage
+		if u, ok := usage.(*dto.Usage); ok {
+			imgUsage = u
+		}
+		service.SettleMaaSAdmittedImageOperation(c, info, imageN, imgUsage)
+		return nil
 	}
-	if usage.(*dto.Usage).PromptTokens == 0 {
-		usage.(*dto.Usage).PromptTokens = 1
+
+	imgUsage, _ := usage.(*dto.Usage)
+	if imgUsage == nil {
+		imgUsage = &dto.Usage{}
+	}
+	if info.StreamStatus == nil || !info.StreamStatus.ResponseFailed() {
+		if imgUsage.TotalTokens == 0 {
+			imgUsage.TotalTokens = 1
+		}
+		if imgUsage.PromptTokens == 0 {
+			imgUsage.PromptTokens = 1
+		}
 	}
 
 	quality := request.Quality
@@ -256,6 +277,6 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		logContent = append(logContent, common.NewMessage("Image count {{count}}", map[string]any{"count": imageN}))
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
+	service.PostTextConsumeQuota(c, info, imgUsage, logContent)
 	return nil
 }

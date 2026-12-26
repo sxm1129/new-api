@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Plus, MoreHorizontal, List, AlertCircle } from 'lucide-react'
+import { Plus, MoreHorizontal, List, AlertCircle, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -50,6 +50,10 @@ export function ModelsPrimaryButtons() {
 
   const handleMissingModels = () => {
     setOpen('missing-models')
+  }
+
+  const handleUnusedModels = () => {
+    setOpen('unused-models')
   }
 
   const handleSync = () => {
@@ -103,6 +107,13 @@ export function ModelsPrimaryButtons() {
             {t('Missing Models')}
             <DropdownMenuShortcut>
               <AlertCircle className='h-4 w-4' />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+
+          <DropdownMenuItem onClick={handleUnusedModels}>
+            {t('Clean Unused Metadata')}
+            <DropdownMenuShortcut>
+              <Trash2 className='h-4 w-4' />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
 

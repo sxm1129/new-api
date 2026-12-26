@@ -5,12 +5,20 @@ on:
     tags:
       - '*'
       - '!nightly*'
+      - '!*-alpha*'
+      - '!*-beta*'
+      - '!*-rc*'
   workflow_dispatch:
     inputs:
       tag:
         description: 'Tag name to build (e.g., v0.10.8-alpha.3)'
         required: true
         type: string
+      push_latest:
+        description: 'Also update the :latest tag (default false for manual dispatch)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   plugin-sync:
@@ -36,6 +44,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      update_latest: ${{ steps.version.outputs.update_latest }}
 
     permissions:
       packages: write
@@ -52,11 +61,34 @@ jobs:
         id: version
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_LATEST_INPUT: ${{ inputs.push_latest }}
         run: |
-          echo "TAG=${TAG}" >> $GITHUB_ENV
-          echo "tag=${TAG}" >> $GITHUB_OUTPUT
-          echo "${TAG}" > VERSION
-          echo "Building tag: ${TAG} for ${{ matrix.arch }}"
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid image tag format" >&2
+            exit 1
+          fi
+          UPDATE_LATEST="false"
+          if [[ "${EVENT_NAME}" == "push" || "${PUSH_LATEST_INPUT}" == "true" ]]; then
+            UPDATE_LATEST="true"
+          fi
+          {
+            printf 'TAG<<__TAG_EOF__\n%s\n__TAG_EOF__\n' "${TAG}"
+            printf 'UPDATE_LATEST=%s\n' "${UPDATE_LATEST}"
+          } >> "$GITHUB_ENV"
+          {
+            printf 'tag<<__TAG_EOF__\n%s\n__TAG_EOF__\n' "${TAG}"
+            printf 'update_latest=%s\n' "${UPDATE_LATEST}"
+            printf 'tags<<__TAGS_EOF__\n'
+            printf 'calciumion/new-api:%s-%s\n' "${TAG}" "${MATRIX_ARCH}"
+            if [[ "${UPDATE_LATEST}" == "true" ]]; then
+              printf 'calciumion/new-api:latest-%s\n' "${MATRIX_ARCH}"
+            fi
+            printf '__TAGS_EOF__\n'
+          } >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${TAG}" > VERSION
+          echo "Building tag: ${TAG} for ${MATRIX_ARCH} (update_latest=${UPDATE_LATEST})"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
@@ -80,9 +112,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           push: true
-          tags: |
-            calciumion/new-api:${{ env.TAG }}-${{ matrix.arch }}
-            calciumion/new-api:latest-${{ matrix.arch }}
+          tags: ${{ steps.version.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -93,15 +123,20 @@ jobs:
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Sign image with cosign
-        run: cosign sign --yes calciumion/new-api@${{ steps.build.outputs.digest }}
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "calciumion/new-api@${IMAGE_DIGEST}"
 
       - name: Image summary
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          echo "### Docker Image Digest (${{ matrix.arch }})" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo "calciumion/new-api:${TAG}-${{ matrix.arch }}" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.build.outputs.digest }}" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "### Docker Image Digest (${MATRIX_ARCH})" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "calciumion/new-api:${TAG}-${MATRIX_ARCH}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${IMAGE_DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   create_manifests:
     name: Create multi-arch manifests
@@ -114,7 +149,14 @@ jobs:
 
     steps:
       - name: Set version
-        run: echo "TAG=${{ needs.build_single_arch.outputs.tag }}" >> $GITHUB_ENV
+        env:
+          BUILD_TAG: ${{ needs.build_single_arch.outputs.tag }}
+        run: |
+          if [[ ! "${BUILD_TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid build tag format" >&2
+            exit 1
+          fi
+          printf 'TAG<<__TAG_EOF__\n%s\n__TAG_EOF__\n' "${BUILD_TAG}" >> "$GITHUB_ENV"
 
       - name: Log in to Docker Hub
         uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
@@ -125,11 +167,12 @@ jobs:
       - name: Create & push manifest (version)
         run: |
           docker buildx imagetools create \
-            -t calciumion/new-api:${TAG} \
-            calciumion/new-api:${TAG}-amd64 \
-            calciumion/new-api:${TAG}-arm64
+            -t "calciumion/new-api:${TAG}" \
+            "calciumion/new-api:${TAG}-amd64" \
+            "calciumion/new-api:${TAG}-arm64"
 
       - name: Create & push manifest (latest)
+        if: needs.build_single_arch.outputs.update_latest == 'true'
         run: |
           docker buildx imagetools create \
             -t calciumion/new-api:latest \
@@ -137,16 +180,20 @@ jobs:
             calciumion/new-api:latest-arm64
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       - name: Sign manifests with cosign
+        env:
+          UPDATE_LATEST: ${{ needs.build_single_arch.outputs.update_latest }}
         run: |
-          cosign sign --yes calciumion/new-api:${TAG}
-          cosign sign --yes calciumion/new-api:latest
+          cosign sign --yes "calciumion/new-api:${TAG}"
+          if [[ "${UPDATE_LATEST}" == "true" ]]; then
+            cosign sign --yes calciumion/new-api:latest
+          fi
 
       - name: Manifest summary
         run: |
-          echo "### Multi-arch Manifest" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          docker buildx imagetools inspect calciumion/new-api:${TAG} >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "### Multi-arch Manifest" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "calciumion/new-api:${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

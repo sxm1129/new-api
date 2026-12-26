@@ -114,6 +114,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				previousPath := common.SQLitePath
 				t.Cleanup(func() { common.SQLitePath = previousPath })
 				common.SQLitePath, isolatedDSN = isolatedDSN, "local"
+				t.Setenv("SQL_DSN", t.TempDir()+"/main.db")
 			}
 			t.Setenv("LOG_SQL_DSN", isolatedDSN)
 			require.NoError(t, model.InitLogDB())

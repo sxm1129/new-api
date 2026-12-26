@@ -8,12 +8,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -177,7 +179,8 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 	}
 	currentUser, err := model.GetSelfUserById(user.Id)
 	if err != nil {
-		common.ApiError(c, err)
+		common.SysLog(common.LogText("failed to load user %d after password login: %s", user.Id, err.Error()))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
 		return
 	}
 	var bundle *service.AuthBundle
@@ -259,38 +262,52 @@ func Register(c *gin.Context) {
 		return
 	}
 	verifiedEmail := ""
+	var registerCodeTTL time.Duration
 	if requireEmail {
 		if user.Email == "" || user.VerificationCode == "" {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
 			return
 		}
-		if !common.VerifyCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
-			common.ApiErrorT(c, "Verification code is incorrect or has expired")
+		// Consume before any existence check. Taken emails, taken usernames,
+		// a bad code, and a down store must share one sentence.
+		var codeTTL time.Duration
+		var consumeErr error
+		codeTTL, consumeErr = common.ConsumeVerificationCodeWithTTL(user.Email, user.VerificationCode, common.EmailVerificationPurpose)
+		if consumeErr != nil {
+			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
 		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
-				common.ApiErrorT(c, "Email address is already in use")
+				common.ApiErrorT(c, "Please try again later.")
 				return
+			}
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, codeTTL); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
 			}
 			common.ApiErrorT(c, "Database error, please contact the administrator")
 			return
 		}
 		verifiedEmail = user.Email
+		registerCodeTTL = codeTTL
 	}
 	exist, err := model.CheckUserExistOrDeleted(user.Username, verifiedEmail)
 	if err != nil {
+		if requireEmail {
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, registerCodeTTL); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
+		}
 		common.ApiErrorT(c, "Database error, please contact the administrator")
 		common.SysLog(common.LogText("CheckUserExistOrDeleted error: %v", err))
 		return
 	}
 	if exist {
+		if requireEmail {
+			common.ApiErrorT(c, "Please try again later.")
+			return
+		}
 		common.ApiErrorT(c, "Username already exists or has been deleted")
-		return
-	}
-	// Allow correcting a taken username, then claim the code atomically before insertion.
-	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, user.VerificationCode, common.EmailVerificationPurpose) {
-		common.ApiErrorT(c, "Verification code is incorrect or has expired")
 		return
 	}
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
@@ -304,11 +321,17 @@ func Register(c *gin.Context) {
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
+		if requireEmail && !errors.Is(err, model.ErrEmailAlreadyTaken) {
+			if restoreErr := common.RestoreVerificationCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose, registerCodeTTL); restoreErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to restore registration verification code"))
+			}
+		}
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
-			common.ApiErrorT(c, "Email address is already in use")
+			common.ApiErrorT(c, "Please try again later.")
 			return
 		}
-		common.ApiError(c, err)
+		logger.LogError(c.Request.Context(), common.LogText("user registration insert failed: %s", err.Error()))
+		common.ApiErrorT(c, "Please try again later.")
 		return
 	}
 
@@ -339,8 +362,14 @@ func Register(c *gin.Context) {
 			ModelLimitsEnabled: false,
 		}
 		token.AllowUserQuotaQuery = true
-		if setting.DefaultUseAutoGroup {
-			token.Group = "auto"
+		if setting.GetDefaultUseAutoGroup() {
+			userGroup := insertedUser.Group
+			if userGroup == "" {
+				userGroup = "default"
+			}
+			if service.GroupInUserUsableGroups(userGroup, "auto") && len(service.GetUserAutoGroup(userGroup)) > 0 {
+				token.Group = "auto"
+			}
 		}
 		if err := token.Insert(); err != nil {
 			common.ApiErrorT(c, "Failed to create default token")
@@ -662,10 +691,24 @@ func GetUserModels(c *gin.Context) {
 			groupsToQuery = []string{group}
 		}
 	}
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel && user.GetSetting().AcceptUnsetRatioModel {
+		acceptUnsetRatioModel = true
+	}
+	models := service.GetGroupsEnabledModels(groupsToQuery)
+	if !acceptUnsetRatioModel {
+		priced := make([]string, 0, len(models))
+		for _, modelName := range models {
+			if helper.HasModelBillingConfig(modelName) {
+				priced = append(priced, modelName)
+			}
+		}
+		models = priced
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 
@@ -1387,10 +1430,13 @@ func UpdateUserSetting(c *gin.Context) {
 		}
 	}
 
-	// 如果是邮件类型，验证邮箱地址
+	// 禁止通知邮箱携带头控制字符，邮件通知模式严格校验地址列表
+	if strings.ContainsAny(req.NotificationEmail, "\r\n\x00") {
+		common.ApiErrorT(c, "Invalid email address")
+		return
+	}
 	if req.QuotaWarningType == dto.NotifyTypeEmail && req.NotificationEmail != "" {
-		// 验证邮箱格式
-		if !strings.Contains(req.NotificationEmail, "@") {
+		if _, err := common.ParseEmailAddressList(req.NotificationEmail); err != nil {
 			common.ApiErrorT(c, "Invalid email address")
 			return
 		}

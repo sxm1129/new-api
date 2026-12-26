@@ -138,3 +138,18 @@ func TestPreConsumeBillingRejectsNegativeQuotaBeforeDeduction(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 	require.Nil(t, info.Billing)
 }
+
+func TestCalculateAudioQuotaUsesModelPriceWhenUsePriceEnabled(t *testing.T) {
+	oldQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500_000
+	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+
+	quota, clamp := calculateAudioQuota(QuotaInfo{
+		ModelName:  "gpt-4o-audio-preview",
+		UsePrice:   true,
+		ModelPrice: 0.05,
+		GroupRatio: 1.5,
+	})
+	require.Nil(t, clamp)
+	require.Equal(t, 37500, quota)
+}

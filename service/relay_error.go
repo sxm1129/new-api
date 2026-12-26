@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -38,6 +39,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
 	}
 	if retryTimes <= 0 {
+		if RequestPolicy(c).CrossGroupCapReached {
+			return PolicyDecision{Action: "stop", Reason: "cross_group_attempt_cap_reached", Source: "system"}
+		}
 		return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
 	}
 	code := err.StatusCode
@@ -61,19 +65,58 @@ func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTi
 }
 
 func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
+	processChannelError(c, channelError, err, err, relayInfo)
+}
+
+// ChannelTestFailure returns only locally defined text and codes. Upstreams
+// can put arbitrary response content into both the message and the code.
+func ChannelTestFailure(err *types.NewAPIError) *types.NewAPIError {
+	if err != nil && err.GetErrorType() == types.ErrorTypeNewAPIError && err.GetErrorCode() == types.ErrorCodeChannelTestNotSupported {
+		status := http.StatusBadRequest
+		if err.StatusCode != 0 {
+			status = err.StatusCode
+		}
+		return types.NewErrorWithStatusCode(common.NewMessage("Channel test is not supported"), types.ErrorCodeChannelTestNotSupported, status, types.ErrOptionWithSkipRetry())
+	}
+	code := err.GetErrorCode()
+	switch code {
+	case types.ErrorCodeModelPriceError, types.ErrorCodeDoRequestFailed, types.ErrorCodeBadResponseBody,
+		types.ErrorCodeBadResponseStatusCode, types.ErrorCodeChannelResponseTimeExceeded:
+	default:
+		code = types.ErrorCodeBadResponse
+	}
+	status := 0
+	if err != nil {
+		status = err.StatusCode
+	}
+	return types.NewErrorWithStatusCode(common.NewMessage("Failed to test channel"), code, status)
+}
+
+func ProcessChannelTestError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
+	// The remote service controls its request-ID header too.
+	c.Set(common.UpstreamRequestIdKey, "")
+	processChannelError(c, channelError, err, ChannelTestFailure(err), nil)
+}
+
+// Disable rules, including linked account checks, need the original error.
+// Only the public error may reach logs, stored reasons and notifications.
+func processChannelError(c *gin.Context, channelError types.ChannelError, err, public *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	if err == nil {
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
-	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
+	reason := public.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(reason)))
 	if ShouldDisableChannel(err) && channelError.AutoBan {
-		reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
+		accountLevel := isAccountLevelDisableReason(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))
 		gopool.Go(func() {
-			DisableChannel(channelError, reason)
+			disableChannel(channelError, reason, accountLevel)
 		})
 	}
 
-	RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
+	if types.IsRecordErrorLog(err) {
+		RecordRelayErrorLog(c, channelError.ChannelId, public, relayInfo)
+	}
 }
 
 // RecordRelayErrorLog writes the error log of a failed relay request when
@@ -85,6 +128,14 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 	emptyFailure := relayInfo != nil && relayInfo.StreamStatus.EndedWithoutEvent()
 	if (!constant.ErrorLogEnabled && !emptyFailure) || !types.IsRecordErrorLog(err) {
 		return
+	}
+	if HasMaaSAdmittedOperation(c) {
+		return
+	}
+	if c != nil {
+		if val, ok := c.Get("maas_principal"); ok && val != nil {
+			return
+		}
 	}
 	userId := c.GetInt("id")
 	tokenName := c.GetString("token_name")

@@ -188,7 +188,10 @@ function listedProfile(action, model) {
 // model the plugin does not list those of every Vidu model.
 function dearestSettings(action, model) {
   let profiles = [listedProfile(action, model)];
-  if (!profiles[0]) profiles = Object.keys(ENDPOINT_MODELS).map((name) => listedProfile(name, model)).filter(Boolean);
+  if (!profiles[0])
+    profiles = Object.keys(ENDPOINT_MODELS)
+      .map((name) => listedProfile(name, model))
+      .filter(Boolean);
   if (!profiles.length) {
     for (const name of Object.keys(ENDPOINT_MODELS)) profiles = profiles.concat(Object.keys(ENDPOINT_MODELS[name]).map((key) => ENDPOINT_MODELS[name][key]));
   }
@@ -423,11 +426,19 @@ export function buildQueryRequest(ctx) {
   };
 }
 
+function creationVideoURL(creations) {
+  if (!Array.isArray(creations) || !creations.length || !creations[0] || typeof creations[0] !== "object") return "";
+  const watermarked = typeof creations[0].watermarked_url === "string" ? creations[0].watermarked_url.trim() : "";
+  if (watermarked) return watermarked;
+  return typeof creations[0].url === "string" ? creations[0].url.trim() : "";
+}
+
 export function parseTaskResult(ctx, body) {
   const statuses = { created: "SUBMITTED", queueing: "SUBMITTED", processing: "IN_PROGRESS", success: "SUCCESS", failed: "FAILURE" };
   const status = statuses[body.state];
   if (!status) return { status: "UNKNOWN", reason: "unknown task state: " + String(body.state || "") };
-  const url = body.creations && body.creations.length ? body.creations[0].watermarked_url || body.creations[0].url || "" : "";
+  const url = creationVideoURL(body.creations);
+  if (status === "SUCCESS" && !url) return { status: "FAILURE", reason: "video task succeeded without a video url" };
   const result = { status: status, reason: body.state === "failed" ? body.err_code || "" : "" };
   if (url) result.url = url;
   return result;
@@ -440,8 +451,7 @@ function artifactData(ctx) {
 }
 
 function artifactVideoURL(ctx) {
-  const creations = artifactData(ctx).creations;
-  return Array.isArray(creations) && creations.length ? String(creations[0].watermarked_url || creations[0].url || "").trim() : "";
+  return creationVideoURL(artifactData(ctx).creations);
 }
 
 export function listArtifacts(task) {
@@ -569,8 +579,8 @@ protocols.openai_video = {
         let parsed;
         try {
           parsed = JSON.parse(req.metadata);
-        } catch (e) {
-          throw new Error("metadata must be a JSON object string");
+        } catch (cause) {
+          throw new Error("metadata must be a JSON object string", { cause });
         }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
         req.metadata = parsed;

@@ -242,4 +242,28 @@ func TestGetAndValidOpenAIImageRequestNBounds(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), boundErr)
 	})
+
+	t.Run("duplicate scalar multipart fields are rejected while image[] array is allowed", func(t *testing.T) {
+		for _, dupKey := range []string{"model", "n", "parameters", "quality", "size", "response_format", "stream", "background", "output_format", "moderation", "input_fidelity"} {
+			var body bytes.Buffer
+			writer := multipart.NewWriter(&body)
+			require.NoError(t, writer.WriteField("model", "gpt-image-1"))
+			require.NoError(t, writer.WriteField("prompt", "edit"))
+			if dupKey == "model" {
+				require.NoError(t, writer.WriteField("model", "gpt-image-2"))
+			} else {
+				require.NoError(t, writer.WriteField(dupKey, "1"))
+				require.NoError(t, writer.WriteField(dupKey, "8"))
+			}
+			require.NoError(t, writer.Close())
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", &body)
+			c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+
+			_, err := GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesEdits)
+			require.Error(t, err, dupKey)
+			assert.Contains(t, err.Error(), dupKey)
+		}
+	})
 }

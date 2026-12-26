@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -1818,6 +1819,67 @@ func TestSettle_TieredSnapshotWriteBackUsesSettledFactsAndMatchedTier(t *testing
 	assert.NotContains(t, other, "seconds")
 }
 
+func TestSettle_FrozenTokenRatios(t *testing.T) {
+	oldRatios, oldGroups := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(oldGroups))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":9}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"default":3}}`))
+	for _, tc := range []struct {
+		name, context, source string
+		want                  int
+	}{
+		{"new special group", `{"ratio_snapshot_version":1,"model_ratio":2,"group_ratio":0.25,"other_ratios":{"duration":1.5}}`, "snapshot", 60},
+		{"zero group", `{"ratio_snapshot_version":1,"model_ratio":2}`, "snapshot", 0},
+		{"zero model", `{"ratio_snapshot_version":1,"group_ratio":3}`, "snapshot", 0},
+		{"complete historical snapshot", `{"model_ratio":1.5,"group_ratio":0.5}`, "legacy_snapshot", 60},
+		{"ambiguous old record", `{"group_ratio":0.5}`, "legacy_live", 2160},
+		{"saturation", `{"ratio_snapshot_version":1,"model_ratio":9999999999,"group_ratio":2}`, "snapshot", math.MaxInt32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTaskPollingDatabase(t)
+			seedUser(t, 44, math.MaxInt32-100)
+			seedChannel(t, 44)
+			task := makeTask(44, 44, 100, 0, BillingSourceWallet, 0)
+			seedChargedAccounting(t, 44, 44, 0, 100, 1)
+			var bc model.TaskBillingContext
+			require.NoError(t, common.UnmarshalJsonStr(tc.context, &bc))
+			task.PrivateData.BillingContext = &bc
+			task.Status = model.TaskStatusSuccess
+			require.NoError(t, model.DB.Create(task).Error)
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			require.True(t, settleTaskBillingOnComplete(t.Context(), &mockAdaptor{}, &stored, &relaycommon.TaskInfo{TotalTokens: 80}))
+			var settled model.Task
+			require.NoError(t, model.DB.First(&settled, task.ID).Error)
+			assert.Equal(t, tc.want, settled.Quota)
+			var user model.User
+			require.NoError(t, model.DB.First(&user, 44).Error)
+			assert.Equal(t, math.MaxInt32-tc.want, user.Quota)
+			assert.Equal(t, tc.want, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			var other struct {
+				Admin      map[string]any `json:"admin_info"`
+				ModelRatio float64        `json:"model_ratio"`
+				GroupRatio float64        `json:"group_ratio"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			if tc.source == "legacy_live" {
+				assert.Equal(t, 9.0, other.ModelRatio)
+				assert.Equal(t, 3.0, other.GroupRatio)
+			}
+			assert.Equal(t, tc.source, other.Admin["ratio_source"])
+			if tc.want == math.MaxInt32 {
+				assert.NotNil(t, other.Admin["quota_saturation"])
+			}
+		})
+	}
+}
+
 func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 	previousRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
@@ -1877,5 +1939,186 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantSettled, settled)
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
+	}
+}
+
+func TestSettle_UnconfirmedSubmissionIsNotZeroDeltaEvidence(t *testing.T) {
+	useTaskPollingDatabase(t)
+	task := makeTask(41, 41, 100, 0, BillingSourceWallet, 0)
+	task.Status = model.TaskStatusSuccess
+	task.PrivateData.SubmitBilling = &model.TaskSubmitBilling{State: model.TaskSubmitQueued}
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{EstimatedTier: "submitted"}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	assert.False(t, applyTaskSettlement(t.Context(), task, taskQuotaAdjustment{
+		target: 100, completion: &billingexpr.BillingSnapshot{EstimatedTier: "completed"},
+	}))
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, task.ID).Error)
+	require.NotNil(t, stored.PrivateData.FinalBilling)
+	assert.Equal(t, "unconfirmed_submit_error", stored.PrivateData.FinalBilling.State)
+	assert.Equal(t, "submitted", stored.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+	assert.Nil(t, getLastLog(t))
+}
+
+func TestSettle_PersistsUpdatedPrivateDataOnTerminalSettlement(t *testing.T) {
+	expression := `u("resolution") == "1080P" ? tier("1080P", u("seconds") * 10) : tier("720P", u("seconds") * 5)`
+
+	tests := []struct {
+		name            string
+		preConsumed     int
+		submitFacts     map[string]any
+		completionFacts map[string]any
+		wantQuota       int
+		wantTier        string
+		wantFacts       map[string]any
+	}{
+		{
+			name:            "nonzero delta persists both quota and settled private_data",
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(14)},
+			wantQuota:       140,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(14)},
+		},
+		{
+			name:            "negative delta records the settled facts on the refund",
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(6)},
+			wantQuota:       60,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(6)},
+		},
+		{
+			name:            "zero delta with updated usage facts still persists private_data",
+			preConsumed:     100,
+			submitFacts:     map[string]any{"resolution": "720P", "seconds": float64(20)},
+			completionFacts: map[string]any{"resolution": "1080P", "seconds": float64(10)},
+			wantQuota:       100,
+			wantTier:        "1080P",
+			wantFacts:       map[string]any{"resolution": "1080P", "seconds": float64(10)},
+		},
+		{
+			name:        "zero delta with unchanged usage preserves the submit event",
+			preConsumed: 100,
+			submitFacts: map[string]any{"resolution": "720P", "seconds": float64(20)},
+			wantQuota:   100,
+			wantTier:    "720P",
+			wantFacts:   map[string]any{"resolution": "720P", "seconds": float64(20)},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			useTaskPollingDatabase(t)
+			userID := 40 + i
+			seedUser(t, userID, 10_000-tc.preConsumed)
+			seedChannel(t, userID)
+
+			task := makeTask(userID, userID, tc.preConsumed, 0, BillingSourceWallet, 0)
+			task.TaskID = fmt.Sprintf("task_persist_%d", i)
+			task.Status = model.TaskStatusSuccess
+			task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{
+				ExprString:       expression,
+				ExprHash:         billingexpr.ExprHashString(expression),
+				GroupRatio:       1,
+				QuotaPerUnit:     1,
+				ExprVersion:      1,
+				TaskUsageBilling: true,
+				UsageFacts:       tc.submitFacts,
+				EstimatedTier:    "720P",
+			}
+			require.NoError(t, model.DB.Create(task).Error)
+			callLogTaskConsumption(t, &relaycommon.RelayInfo{
+				UserId:                userID,
+				OriginModelName:       task.Properties.OriginModelName,
+				ChannelMeta:           &relaycommon.ChannelMeta{ChannelId: task.ChannelId},
+				TaskRelayInfo:         &relaycommon.TaskRelayInfo{Action: "GENERATE"},
+				PriceData:             types.PriceData{Quota: tc.preConsumed},
+				TieredBillingSnapshot: task.PrivateData.BillingContext.TieredSnapshot,
+			}, task)
+
+			settled := settleTaskBillingOnComplete(
+				context.Background(),
+				&mockAdaptor{},
+				task,
+				&relaycommon.TaskInfo{
+					Status:     model.TaskStatusSuccess,
+					UsageFacts: tc.completionFacts,
+				},
+			)
+			require.True(t, settled)
+
+			var reloaded model.Task
+			require.NoError(t, model.DB.First(&reloaded, task.ID).Error)
+			assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), reloaded.Status)
+			assert.Equal(t, tc.wantQuota, reloaded.Quota)
+			require.NotNil(t, reloaded.PrivateData.BillingContext)
+			require.NotNil(t, reloaded.PrivateData.BillingContext.TieredSnapshot)
+			assert.Equal(t, tc.wantTier, reloaded.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+			assert.Equal(t, tc.wantFacts, reloaded.PrivateData.BillingContext.TieredSnapshot.UsageFacts)
+			require.NotNil(t, reloaded.PrivateData.FinalBilling)
+			assert.Equal(t, "settled", reloaded.PrivateData.FinalBilling.State)
+			assert.Equal(t, tc.preConsumed, reloaded.PrivateData.FinalBilling.PreConsumedQuota)
+			require.NotNil(t, reloaded.PrivateData.FinalBilling.TargetQuota)
+			assert.Equal(t, tc.wantQuota, *reloaded.PrivateData.FinalBilling.TargetQuota)
+
+			var user model.User
+			require.NoError(t, model.DB.First(&user, userID).Error)
+			assert.Equal(t, 10_000-tc.wantQuota, user.Quota)
+			assert.Equal(t, tc.wantQuota, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+			assert.EqualValues(t, tc.wantQuota, getChannelUsedQuota(t, task.ChannelId))
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND channel_id = ?", userID, task.ChannelId).Order("id").Find(&logs).Error)
+			require.NotEmpty(t, logs)
+			assert.Equal(t, model.LogTypeConsume, logs[0].Type)
+			assert.Equal(t, tc.preConsumed, logs[0].Quota)
+			var submit map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &submit))
+			assert.Equal(t, true, submit["is_task"])
+			assert.Equal(t, "720P", submit["matched_tier"])
+			assert.Equal(t, task.TaskID, submit["task_id"])
+			assert.Equal(t, tc.submitFacts, submit["usage_facts"])
+			if tc.wantQuota == tc.preConsumed {
+				assert.Len(t, logs, 1)
+				return
+			}
+			require.Len(t, logs, 2)
+			if tc.wantQuota > tc.preConsumed {
+				assert.Equal(t, model.LogTypeConsume, logs[1].Type)
+				assert.Equal(t, tc.wantQuota-tc.preConsumed, logs[1].Quota)
+			} else {
+				assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+				assert.Equal(t, tc.preConsumed-tc.wantQuota, logs[1].Quota)
+			}
+			var adjustment map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[1].Other, &adjustment))
+			assert.Equal(t, true, adjustment["is_task"])
+			assert.Equal(t, task.TaskID, adjustment["task_id"])
+			assert.EqualValues(t, tc.preConsumed, adjustment["pre_consumed_quota"])
+			assert.EqualValues(t, tc.wantQuota, adjustment["actual_quota"])
+			assert.Equal(t, tc.wantTier, adjustment["matched_tier"])
+			assert.Equal(t, tc.wantFacts, adjustment["usage_facts"])
+		})
+	}
+}
+
+func TestEvaluateTaskCompletionUsage_RejectsInfAndNaN(t *testing.T) {
+	expression := `u("seconds") * 10`
+	snap := &billingexpr.BillingSnapshot{
+		ExprString:       expression,
+		ExprHash:         billingexpr.ExprHashString(expression),
+		GroupRatio:       1,
+		QuotaPerUnit:     1,
+		ExprVersion:      1,
+		TaskUsageBilling: true,
+		UsageFacts:       map[string]any{"seconds": float64(1)},
+	}
+	for _, val := range []float64{math.Inf(1), math.NaN()} {
+		_, _, err := EvaluateTaskCompletionUsage(snap, map[string]any{"seconds": val})
+		require.Error(t, err)
 	}
 }

@@ -17,6 +17,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
@@ -61,6 +63,9 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 	http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
 		return nil, cacheErr
 	})
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
 	oldTurnstile, oldSecret := common.TurnstileCheckEnabled, common.TurnstileSecretKey
 	oldRegister, oldPasswordRegister, oldVerification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
 	common.TurnstileCheckEnabled, common.TurnstileSecretKey = true, "test-secret"
@@ -87,6 +92,14 @@ func TestServiceOutagesHideConnectionDetails(t *testing.T) {
 		{"ratio sync", "/api/ratio_sync/fetch", fmt.Sprintf(`{"upstreams":[{"name":"local","base_url":%q}],"timeout":1}`, server.URL), public, FetchUpstreamRatios},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "OIDC" || tc.name == "ratio sync" {
+				// These subtests exercise outbound dial failures against the
+				// closed loopback httptest port, not the SSRF guard.
+				fetchSetting := system_setting.GetFetchSetting()
+				prevSSRF := fetchSetting.EnableSSRFProtection
+				fetchSetting.EnableSSRFProtection = false
+				t.Cleanup(func() { fetchSetting.EnableSSRFProtection = prevSSRF })
+			}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			method := http.MethodGet

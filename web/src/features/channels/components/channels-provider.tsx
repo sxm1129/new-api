@@ -29,12 +29,31 @@ import React, {
 } from 'react'
 
 import { useChannelUpstreamUpdates } from '../hooks/use-channel-upstream-updates'
-import { channelsQueryKeys } from '../lib'
+import { channelsQueryKeys, observeChannelAccess } from '../lib'
 import type { Channel } from '../types'
 
 // ============================================================================
 // Types
 // ============================================================================
+
+export type ProviderLayoutMode = 'tree' | 'table' | 'card'
+
+const PROVIDER_LAYOUT_STORAGE_KEY = 'channels:provider-layout:v2'
+
+function readStoredProviderLayout(): ProviderLayoutMode {
+  if (typeof window === 'undefined') {
+    return 'tree'
+  }
+  try {
+    const raw = window.localStorage.getItem(PROVIDER_LAYOUT_STORAGE_KEY)
+    if (raw === 'tree' || raw === 'table' || raw === 'card') {
+      return raw
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return 'tree'
+}
 
 type DialogType =
   | 'create-channel'
@@ -53,12 +72,15 @@ type DialogType =
 type UpstreamUpdateState = ReturnType<typeof useChannelUpstreamUpdates>
 
 type ChannelsContextType = {
+  providerSearch: ReturnType<typeof usePrivateChannelSearch>
   open: DialogType
   setOpen: (open: DialogType) => void
   currentRow: Channel | null
   setCurrentRow: (row: Channel | null) => void
   currentTag: string | null
   setCurrentTag: (tag: string | null) => void
+  providerLayout: ProviderLayoutMode
+  setProviderLayout: (layout: ProviderLayoutMode) => void
   enableTagMode: boolean
   setEnableTagMode: (enabled: boolean) => void
   sorting: SortingState
@@ -84,13 +106,44 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 // Provider
 // ============================================================================
 
+// A keyword may be a credential. An opaque ID keeps concurrent queries
+// distinct without putting the text in query keys or browser history.
+export function usePrivateChannelSearch() {
+  const [search, setSearch] = useState({ keyword: '', id: '' })
+  const setKeyword = useCallback((text: string) => {
+    const keyword = text.trim()
+    const id = keyword
+      ? crypto.getRandomValues(new Uint32Array(4)).join('-')
+      : ''
+    setSearch((prev) => (prev.keyword === keyword ? prev : { keyword, id }))
+  }, [])
+  return useMemo(() => ({ search, setKeyword }), [search, setKeyword])
+}
+
 export function ChannelsProvider({ children }: { children: React.ReactNode }) {
+  const providerSearch = usePrivateChannelSearch()
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
-  const [enableTagMode, setEnableTagMode] = useState(() => {
-    return localStorage.getItem('enable-tag-mode') === 'true'
-  })
+  const [providerLayout, setProviderLayoutState] = useState<ProviderLayoutMode>(
+    readStoredProviderLayout
+  )
+  const setProviderLayout = useCallback((layout: ProviderLayoutMode) => {
+    setProviderLayoutState(layout)
+    if (typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(PROVIDER_LAYOUT_STORAGE_KEY, layout)
+    } catch {
+      // Ignore storage write errors in private mode.
+    }
+  }, [])
+  const enableTagMode = providerLayout === 'tree'
+  const setEnableTagMode = useCallback(
+    (enabled: boolean) => {
+      setProviderLayout(enabled ? 'tree' : 'table')
+    },
+    [setProviderLayout]
+  )
   const [sorting, setSorting] = useState<SortingState>(() => [
     {
       id:
@@ -113,18 +166,31 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
     await queryClient.invalidateQueries({ queryKey: channelsQueryKeys.all })
   }, [queryClient])
   const upstream = useChannelUpstreamUpdates(refreshChannels)
+  const discardPreview = upstream.discardPreview
 
-  // useState setters are stable, so the context value only needs to change when
-  // an actual state value changes. Memoizing avoids handing every consumer
-  // (including all channel cards/cells) a brand-new object on each render.
+  useEffect(
+    () =>
+      observeChannelAccess(queryClient, () => {
+        setOpen(null)
+        setCurrentRow(null)
+        setCurrentTag(null)
+        setBatchMode(false)
+        discardPreview()
+      }),
+    [queryClient, discardPreview]
+  )
+
   const value = useMemo<ChannelsContextType>(
     () => ({
+      providerSearch,
       open,
       setOpen,
       currentRow,
       setCurrentRow,
       currentTag,
       setCurrentTag,
+      providerLayout,
+      setProviderLayout,
       enableTagMode,
       setEnableTagMode,
       sorting,
@@ -138,10 +204,14 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       upstream,
     }),
     [
+      providerSearch,
       open,
       currentRow,
       currentTag,
+      providerLayout,
+      setProviderLayout,
       enableTagMode,
+      setEnableTagMode,
       sorting,
       batchMode,
       sensitiveVisible,

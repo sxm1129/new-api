@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -22,7 +24,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -99,6 +100,32 @@ func init() {
 	for i := 1; i <= constant.ChannelTypeDummy; i++ {
 		apiType, success := common.ChannelType2APIType(i)
 		if !success || apiType == constant.APITypeAIProxyLibrary {
+			// Azure and 360 share the OpenAI adaptor, but ChannelType2APIType
+			// reports success=false. Load those catalogs so Fill Related Models works.
+			if i == constant.ChannelType360 || i == constant.ChannelTypeAzure {
+				meta := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType: i,
+				}}
+				adaptor := relay.GetAdaptor(constant.APITypeOpenAI)
+				adaptor.Init(meta)
+				channelId2Models[i] = appendChannelPluginModels(i, adaptor.GetModelList())
+				continue
+			}
+			// FastGPT apps ignore the request model; expose a placeholder so
+			// Fill Related Models can populate a routable channel model name.
+			if i == constant.ChannelTypeFastGPT {
+				channelId2Models[i] = []string{"fastgpt"}
+				continue
+			}
+			if i == constant.ChannelTypeMidjourney || i == constant.ChannelTypeMidjourneyPlus {
+				models := make([]string, 0, len(constant.MidjourneyModel2Action))
+				for name := range constant.MidjourneyModel2Action {
+					models = append(models, name)
+				}
+				slices.Sort(models)
+				channelId2Models[i] = models
+				continue
+			}
 			if models := channelTypePluginModels(i); len(models) > 0 {
 				channelId2Models[i] = models
 			}
@@ -109,12 +136,13 @@ func init() {
 		}}
 		adaptor := relay.GetAdaptor(apiType)
 		adaptor.Init(meta)
-		channelId2Models[i] = adaptor.GetModelList()
-		if len(channelId2Models[i]) == 0 {
-			if models := channelTypePluginModels(i); len(models) > 0 {
-				channelId2Models[i] = models
-			}
+		models := adaptor.GetModelList()
+		// Local OpenAI-compatible servers only serve the weights the operator
+		// loaded. Fill Related stays empty so administrators fetch the live list.
+		if i == constant.ChannelTypeVLLM || i == constant.ChannelTypeSGLang || i == constant.ChannelTypeAdvancedCustom {
+			models = nil
 		}
+		channelId2Models[i] = appendChannelPluginModels(i, models)
 	}
 	openAIModels = lo.UniqBy(openAIModels, func(m dto.OpenAIModels) string {
 		return m.Id
@@ -126,13 +154,27 @@ func init() {
 func channelTypePluginModels(channelType int) []string {
 	var models []string
 	for _, plugin := range jsplugin.DefaultRegistry.PluginsByChannelType(channelType) {
-		for _, name := range plugin.Meta.Models {
+		// OpenAI shut down the Videos API; keep Sora IDs off the OpenAI Fill Related catalog.
+		if channelType == constant.ChannelTypeOpenAI && plugin.Meta.Key == "sora" {
+			continue
+		}
+		for _, name := range plugin.Meta.CatalogModels() {
 			if !slices.Contains(models, name) {
 				models = append(models, name)
 			}
 		}
 	}
 	return models
+}
+
+func appendChannelPluginModels(channelType int, models []string) []string {
+	merged := append([]string(nil), models...)
+	for _, name := range channelTypePluginModels(channelType) {
+		if !slices.Contains(merged, name) {
+			merged = append(merged, name)
+		}
+	}
+	return merged
 }
 
 func channelOwnerName(channelType int) string {
@@ -259,7 +301,7 @@ func requestModelListPolicy(c *gin.Context) modelListPolicy {
 }
 
 func (p modelListPolicy) allows(name string) bool {
-	if p.limited && !p.models[name] && !p.models[ratio_setting.RoutingMatchModelName(name)] {
+	if p.limited && !middleware.TokenModelLimitAllows(p.models, name) {
 		return false
 	}
 	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
@@ -339,6 +381,30 @@ func ListModels(c *gin.Context, modelType int) {
 }
 
 func ChannelListModels(c *gin.Context) {
+	if typeStr := strings.TrimSpace(c.Query("type")); typeStr != "" {
+		channelType, err := strconv.Atoi(typeStr)
+		if err != nil || channelType <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": "Invalid channel type",
+			})
+			return
+		}
+		models := channelId2Models[channelType]
+		data := make([]dto.OpenAIModels, 0, len(models))
+		for _, modelName := range models {
+			data = append(data, dto.OpenAIModels{
+				Id:      modelName,
+				Object:  "model",
+				Created: 1626777600,
+			})
+		}
+		c.JSON(200, gin.H{
+			"success": true,
+			"data":    data,
+		})
+		return
+	}
 	c.JSON(200, gin.H{
 		"success": true,
 		"data":    openAIModels,
@@ -351,9 +417,7 @@ func DashboardListModels(c *gin.Context) {
 		modelsByChannel[channelType] = append([]string(nil), models...)
 	}
 	for channelType := 1; channelType <= constant.ChannelTypeDummy; channelType++ {
-		if models := channelTypePluginModels(channelType); len(models) > 0 {
-			modelsByChannel[channelType] = models
-		}
+		modelsByChannel[channelType] = appendChannelPluginModels(channelType, modelsByChannel[channelType])
 	}
 	c.JSON(200, gin.H{
 		"success": true,
@@ -369,28 +433,59 @@ func EnabledListModels(c *gin.Context) {
 }
 
 func RetrieveModel(c *gin.Context, modelType int) {
-	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	modelId := strings.TrimPrefix(c.Param("model"), "/")
+	if visible, ok := lookupVisibleUserModel(c, modelId); ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
-			c.JSON(200, dto.AnthropicModel{
-				ID:          aiModel.Id,
-				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: aiModel.Id,
+			c.JSON(http.StatusOK, dto.AnthropicModel{
+				ID:          visible.Id,
+				CreatedAt:   time.Unix(int64(visible.Created), 0).UTC().Format(time.RFC3339),
+				DisplayName: visible.Id,
 				Type:        "model",
 			})
 		default:
-			c.JSON(200, aiModel)
+			c.JSON(http.StatusOK, visible)
 		}
-	} else {
+		return
+	}
+	switch modelType {
+	case constant.ChannelTypeAnthropic:
+		c.JSON(http.StatusNotFound, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    "not_found_error",
+				"message": fmt.Sprintf("model: %s", modelId),
+			},
+		})
+	default:
 		openAIError := types.OpenAIError{
 			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
 			Type:    "invalid_request_error",
 			Param:   "model",
 			Code:    "model_not_found",
 		}
-		c.JSON(200, gin.H{
+		c.JSON(http.StatusNotFound, gin.H{
 			"error": openAIError,
 		})
 	}
+}
+
+func lookupVisibleUserModel(c *gin.Context, modelId string) (dto.OpenAIModels, bool) {
+	policy := requestModelListPolicy(c)
+	groups, err := getModelListGroups(c)
+	if err != nil {
+		return dto.OpenAIModels{}, false
+	}
+	folded := jsplugin.ASCIIFold(modelId)
+	for _, modelName := range service.GetGroupsEnabledModels(groups.ownerGroups) {
+		if jsplugin.ASCIIFold(modelName) != folded {
+			continue
+		}
+		if !policy.allows(modelName) {
+			continue
+		}
+		ownerByModel := getPreferredModelOwners([]string{modelName}, groups.ownerGroups)
+		return buildOpenAIModel(modelName, ownerByModel), true
+	}
+	return dto.OpenAIModels{}, false
 }

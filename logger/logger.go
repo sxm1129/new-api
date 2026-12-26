@@ -93,9 +93,22 @@ func LogDebug(ctx context.Context, msg string, args ...any) {
 	}
 }
 
+const channelTestLogKey = "suppress_channel_test_logs"
+
+// SuppressChannelTestLogs isolates adaptor output, including raw JSON and
+// stream frames. The test runner logs a summary on its outer context.
+func SuppressChannelTestLogs(c *gin.Context) {
+	c.Set(channelTestLogKey, true)
+	ctx := context.WithValue(c.Request.Context(), channelTestLogKey, true)
+	c.Request = c.Request.WithContext(ctx)
+}
+
 func logHelper(ctx context.Context, level string, msg string) {
 	var id any = "SYSTEM"
 	if ctx != nil {
+		if ctx.Value(channelTestLogKey) == true {
+			return
+		}
 		if requestID := ctx.Value(common.RequestIdKey); requestID != nil {
 			id = requestID
 		}

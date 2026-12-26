@@ -38,7 +38,7 @@ import { formatTimestampToDate } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { getPluginCredentials } from '../../api'
-import { channelsQueryKeys } from '../../lib'
+import { channelsQueryKeys, channelSnapshotMeta } from '../../lib'
 import type { PluginCredentialSummary } from '../../lib/plugin-login'
 import { MultiKeyManageDialog } from '../dialogs/multi-key-manage-dialog'
 
@@ -64,7 +64,7 @@ export function PluginCredentialPanel(props: PluginCredentialPanelProps) {
     queryKey: channelsQueryKeys.pluginCredentials(channelId ?? 0),
     queryFn: () => getPluginCredentials(channelId ?? 0),
     enabled: channelId !== null,
-    meta: { errorToast: false },
+    meta: channelSnapshotMeta,
   })
 
   if (channelId === null) {

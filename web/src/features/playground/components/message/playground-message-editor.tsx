@@ -29,6 +29,7 @@ import type { Message } from '../../types'
 
 type PlaygroundMessageEditorProps = {
   editText: string
+  isChatUnsupported?: boolean
   message: Message
   onCancelEdit?: (open: boolean) => void
   onEditTextChange: (text: string) => void
@@ -39,6 +40,7 @@ type PlaygroundMessageEditorProps = {
 
 export function PlaygroundMessageEditor({
   editText,
+  isChatUnsupported = false,
   message,
   onCancelEdit,
   onEditTextChange,
@@ -94,6 +96,7 @@ export function PlaygroundMessageEditor({
       if (!canSave) return
 
       if (showSaveAndSubmit) {
+        if (isChatUnsupported) return
         onSaveEditAndSubmit?.(editText)
       } else {
         onSaveEdit?.(editText)
@@ -106,7 +109,7 @@ export function PlaygroundMessageEditor({
       {showSaveAndSubmit && (
         <Button
           aria-label={t('Save & Submit')}
-          disabled={!canSave}
+          disabled={!canSave || isChatUnsupported}
           onClick={() => onSaveEditAndSubmit?.(editText)}
           size='icon-sm'
           type='button'

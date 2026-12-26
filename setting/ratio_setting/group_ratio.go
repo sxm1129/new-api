@@ -3,6 +3,8 @@ package ratio_setting
 import (
 	"encoding/json"
 	"errors"
+	"math"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -112,8 +114,11 @@ func CheckGroupRatio(jsonStr string) error {
 		return err
 	}
 	for name, ratio := range checkGroupRatio {
-		if ratio < 0 {
-			return errors.New("group ratio must be not less than 0: " + name)
+		if strings.Contains(name, ",") {
+			return errors.New("group name cannot contain a comma")
+		}
+		if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+			return errors.New("group ratio must be a finite number not less than 0: " + name)
 		}
 	}
 	return nil

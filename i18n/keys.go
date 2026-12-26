@@ -7,6 +7,8 @@ package i18n
 // Errors returned to AI clients
 const (
 	MsgDatabaseError          = "common.database_error"
+	MsgAssetCleanupFailed     = "asset.cleanup_failed"
+	MsgJSONObjectRequired     = "common.json_object_required"
 	MsgAuthUserBanned         = "auth.user_banned"
 	MsgTokenGetInfoFailed     = "token.get_info_failed"
 	MsgTokenInvalid           = "token.invalid"
@@ -50,6 +52,7 @@ const (
 	MsgRelayRetryGetChannelFailed        = "relay.retry_get_channel_failed"
 	MsgRelayRetryNoAvailableChannel      = "relay.retry_no_available_channel"
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"
+	MsgRelayVideoModelChatUnsupported    = "relay.video_model_chat_unsupported"
 	MsgRelayRequestRejected              = "relay.request_rejected"
 	MsgRelayRequestPluginFailed          = "relay.request_plugin_failed"
 	MsgRelayResponseRejected             = "relay.response_rejected"

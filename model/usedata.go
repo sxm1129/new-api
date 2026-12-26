@@ -55,6 +55,17 @@ func UpdateQuotaData() {
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
 
+// QuotaStatsSink is an optional extension seam (ext/scale) to intercept or
+// bypass primary-DB quota_data writes when Doris MTMVs serve analytics.
+var QuotaStatsSink func(QuotaDataLogParams)
+
+// Optional read extension seams (ext/scale) to serve quota dashboard queries
+// from Apache Doris mv_quota_hourly when DORIS_READ_ENABLED=true.
+var (
+	QuotaDataByUserHook func(userId int, username string, startTime int64, endTime int64) ([]*QuotaData, error)
+	QuotaDataAllHook    func(startTime int64, endTime int64) ([]*QuotaData, error)
+)
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -82,6 +93,10 @@ func logQuotaDataCache(quotaData *QuotaData) {
 }
 
 func LogQuotaData(params QuotaDataLogParams) {
+	if QuotaStatsSink != nil {
+		QuotaStatsSink(params)
+		return
+	}
 	// 只精确到小时
 	createdAt := params.CreatedAt - (params.CreatedAt % 3600)
 	quotaData := &QuotaData{
@@ -107,13 +122,19 @@ func LogQuotaData(params QuotaDataLogParams) {
 
 func SaveQuotaDataCache() {
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
+	snapshot := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	size := len(snapshot)
+	if size == 0 {
+		return
+	}
 	// 如果缓存中有数据，就保存到数据库中
 	// 1. 先查询数据库中是否有数据
 	// 2. 如果有数据，就更新数据
 	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
+	for _, quotaData := range snapshot {
 		quotaDataDB := &QuotaData{}
 		DB.Table("quota_data").
 			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
@@ -128,7 +149,6 @@ func SaveQuotaDataCache() {
 			DB.Table("quota_data").Create(quotaData)
 		}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
 	common.SysLog(common.LogText("saved dashboard data, %d records", size))
 }
 
@@ -149,6 +169,9 @@ func increaseQuotaData(quotaData *QuotaData) {
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(0, username, startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -160,6 +183,9 @@ func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (qu
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(userId, "", startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -183,6 +209,9 @@ func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*Quota
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
 		return GetQuotaDataByUsername(username, startTime, endTime)
+	}
+	if QuotaDataAllHook != nil {
+		return QuotaDataAllHook(startTime, endTime)
 	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据

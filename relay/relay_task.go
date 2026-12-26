@@ -122,6 +122,11 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		return nil
 	}
 
+	initialModel := info.OriginModelName
+	if initialModel == "" {
+		initialModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+
 	// 查找原始任务
 	originTask, exist, err := model.GetByTaskId(info.UserId, info.OriginTaskID)
 	if err != nil {
@@ -129,6 +134,42 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	}
 	if !exist {
 		return service.TaskErrorWrapperLocal(errors.New("task_origin_not_exist"), "task_not_exist", http.StatusBadRequest)
+	}
+
+	// 校验渠道约束（VolcAsset / Token Pin），防止 remix/continuation 覆盖绑定渠道造成跨渠道泄露或绕过令牌绑定
+	volcAssetPinned := false
+	if constraints := service.GetChannelConstraints(c); constraints != nil {
+		for _, pin := range constraints.Pins {
+			if pin.Source == dto.PinSourceVolcAsset {
+				volcAssetPinned = true
+				if pin.ChannelId != originTask.ChannelId {
+					return service.TaskErrorWrapperLocal(
+						fmt.Errorf("referenced asset channel (%d) conflicts with origin task channel (%d)", pin.ChannelId, originTask.ChannelId),
+						"volc_asset_channel_conflict",
+						http.StatusBadRequest,
+					)
+				}
+			}
+		}
+		for _, pin := range constraints.Pins {
+			if pin.ChannelId == originTask.ChannelId {
+				continue
+			}
+			if volcAssetPinned && pin.Source != dto.PinSourceVolcAsset {
+				return service.TaskErrorWrapperLocal(
+					fmt.Errorf("referenced asset channel (%d) conflicts with channel constraint (%d)", originTask.ChannelId, pin.ChannelId),
+					"volc_asset_channel_conflict",
+					http.StatusBadRequest,
+				)
+			}
+			if pin.Source == dto.PinSourceToken {
+				return service.TaskErrorWrapperLocal(
+					fmt.Errorf("token channel pin (%d) conflicts with origin task channel (%d)", pin.ChannelId, originTask.ChannelId),
+					"channel_pin_conflict",
+					http.StatusForbidden,
+				)
+			}
+		}
 	}
 
 	// 从原始任务推导模型名称
@@ -146,30 +187,163 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		}
 	}
 
+	// 当 Distribute 因请求体未携带 model（如 /v1/videos/:video_id/remix）延后了令牌模型限制校验时，
+	// 在解析出原始任务模型后补做校验。
+	if common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) {
+		rawLimits, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+		if !ok {
+			return service.TaskErrorWrapperLocal(
+				errors.New(i18n.T(c, i18n.MsgDistributorTokenNoModelAccess)),
+				"token_model_forbidden",
+				http.StatusForbidden,
+			)
+		}
+		tokenModelLimit, _ := rawLimits.(map[string]bool)
+		if !middleware.TokenModelLimitAllows(tokenModelLimit, info.OriginModelName) {
+			return service.TaskErrorWrapperLocal(
+				errors.New(i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": info.OriginModelName})),
+				"token_model_forbidden",
+				http.StatusForbidden,
+			)
+		}
+	}
+
 	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
 	ch, err := model.GetChannelById(originTask.ChannelId, true)
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "channel_not_found", http.StatusBadRequest)
 	}
 	if ch.Status != common.ChannelStatusEnabled {
+		if volcAssetPinned {
+			return service.TaskErrorWrapperLocal(
+				errors.New("referenced asset channel is not enabled for the requested group or model"),
+				"volc_asset_channel_forbidden",
+				http.StatusForbidden,
+			)
+		}
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
+	}
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" && info != nil {
+		usingGroup = info.UsingGroup
+	}
+	if usingGroup == "" {
+		usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	if usingGroup == "" {
+		usingGroup = "default"
+	}
+	selectedGroup, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, info.OriginModelName, ch.Id)
+	if !allowed {
+		if volcAssetPinned {
+			return service.TaskErrorWrapperLocal(
+				errors.New("referenced asset channel is not enabled for the requested group or model"),
+				"volc_asset_channel_forbidden",
+				http.StatusForbidden,
+			)
+		}
+		return service.TaskErrorWrapperLocal(
+			errors.New("origin task channel is not enabled for the requested group or model"),
+			"origin_task_channel_forbidden",
+			http.StatusForbidden,
+		)
+	}
+	if usingGroup == "auto" && selectedGroup != "" {
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, selectedGroup)
+		if info != nil && (info.UsingGroup == "" || info.UsingGroup == "auto") {
+			info.UsingGroup = selectedGroup
+		}
 	}
 	info.LockedChannel = ch
 
 	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
+		key, keyIdx, newAPIError := ch.GetNextEnabledKey()
 		if newAPIError != nil {
 			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode, common.UpstreamAddresses(c)...)
 		}
+		if info.HasChannelMeta() && info.ChannelId > 0 {
+			releaseModel := initialModel
+			if releaseModel == "" {
+				releaseModel = info.OriginModelName
+			}
+			service.ReleaseHalfOpenProbeForContext(c, info.ChannelId, releaseModel)
+		}
+		if c.Keys != nil {
+			delete(c.Keys, "platform")
+			delete(c.Keys, "task_plugin_key")
+			delete(c.Keys, "expected_task_plugin_key")
+			delete(c.Keys, jsplugin.ContextKeyPinnedPlugin)
+		}
+		channelSetting := ch.GetSetting()
+		channelOtherSetting := ch.GetOtherSettings()
+		paramOverride := ch.GetParamOverride()
+		headerOverride := ch.GetHeaderOverride()
 		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
 		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
 		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
+		common.SetContextKey(c, constant.ContextKeyChannelName, ch.Name)
+		common.SetContextKey(c, constant.ContextKeyChannelCreateTime, ch.CreatedTime)
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, channelSetting)
+		common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channelOtherSetting)
+		common.SetContextKey(c, constant.ContextKeyChannelParamOverride, paramOverride)
+		common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, headerOverride)
+		common.SetContextKey(c, constant.ContextKeyChannelAutoBan, ch.GetAutoBan())
+		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, ch.GetModelMapping())
+		common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, ch.GetStatusCodeMapping())
+		if ch.ChannelInfo.IsMultiKey {
+			common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, true)
+			common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, keyIdx)
+		} else {
+			common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, false)
+		}
+		if common.GetContextKeyString(c, constant.ContextKeyOriginalModel) == "" && info.OriginModelName != "" {
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, info.OriginModelName)
+		}
 
+		if info.ChannelMeta == nil {
+			info.ChannelMeta = &relaycommon.ChannelMeta{}
+		}
 		info.ChannelBaseUrl = ch.GetBaseURL()
 		info.ChannelId = originTask.ChannelId
 		info.ChannelType = ch.Type
 		info.ApiKey = key
+		info.ChannelCreateTime = ch.CreatedTime
+		info.ChannelSetting = channelSetting
+		info.ChannelOtherSettings = channelOtherSetting
+		info.ParamOverride = paramOverride
+		info.HeadersOverride = headerOverride
+		info.ChannelIsMultiKey = ch.ChannelInfo.IsMultiKey
+		if ch.ChannelInfo.IsMultiKey {
+			info.ChannelMultiKeyIndex = keyIdx
+		} else {
+			info.ChannelMultiKeyIndex = 0
+		}
+	}
+
+	if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
+		pluginKey := ""
+		if ch.Type == constant.ChannelTypeTaskPlugin {
+			pluginKey = strings.TrimSpace(ch.GetSetting().TaskPluginKey)
+		}
+		platform := originTask.Platform
+		if pluginKey != "" {
+			platform = constant.TaskPlatform(pluginKey)
+		}
+		if platform != "" {
+			c.Set("platform", string(platform))
+			generation := jsplugin.DefaultRegistry.Generation()
+			if plugin, ok := ResolveTaskPluginForPlatform(generation, platform); ok && plugin != nil {
+				c.Set("task_plugin_key", plugin.Meta.Key)
+				c.Set("platform", plugin.Meta.Key)
+				c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+					Generation: generation,
+					Plugin:     plugin,
+				})
+			} else if pluginKey != "" {
+				c.Set("task_plugin_key", pluginKey)
+			}
+		}
 	}
 
 	// 提取 remix 参数（时长、分辨率 → OtherRatios）
@@ -234,11 +408,17 @@ func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError
 	if !found || pin.RetryMode != dto.PinRetrySameChannel {
 		return nil
 	}
-	ch, err := model.CacheGetChannel(pin.ChannelId)
+	ch, err := model.ChannelForRelay(pin.ChannelId)
 	if err != nil {
+		if pin.Source == dto.PinSourceVolcAsset {
+			return service.TaskErrorWrapperLocal(err, "asset_channel_unavailable", http.StatusBadRequest)
+		}
 		return service.TaskErrorWrapperLocal(err, "origin_task_channel_disabled", http.StatusBadRequest)
 	}
 	if ch.Status != common.ChannelStatusEnabled {
+		if pin.Source == dto.PinSourceVolcAsset {
+			return service.TaskErrorWrapperLocal(errors.New("the channel of the referenced asset is disabled"), "asset_channel_unavailable", http.StatusBadRequest)
+		}
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "origin_task_channel_disabled", http.StatusBadRequest)
 	}
 	info.LockedChannel = ch
@@ -432,6 +612,45 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if apiErr != nil {
 		return nil, requestplugin.TaskError(apiErr)
 	}
+	if requestBody != nil {
+		shouldValidate, credErr := requiresOutboundVolcAssetValidation(c, info)
+		if credErr != nil {
+			return nil, service.TaskErrorWrapperLocal(credErr, "volc_asset_unverified", http.StatusForbidden)
+		}
+		if shouldValidate {
+			var validateErr error
+			switch rb := requestBody.(type) {
+			case *bytes.Buffer:
+				validateErr = middleware.ValidateOutboundVolcAssetsReader(c, bytes.NewReader(rb.Bytes()))
+			case common.ReplayableBody:
+				reader, readErr := rb.NewReader()
+				if readErr != nil {
+					return nil, service.TaskErrorWrapperLocal(readErr, "read_request_body_failed", http.StatusBadRequest)
+				}
+				validateErr = middleware.ValidateOutboundVolcAssetsReader(c, reader)
+				_ = reader.Close()
+			case io.ReadSeeker:
+				pos, seekErr := rb.Seek(0, io.SeekCurrent)
+				if seekErr != nil {
+					return nil, service.TaskErrorWrapperLocal(seekErr, "read_request_body_failed", http.StatusBadRequest)
+				}
+				validateErr = middleware.ValidateOutboundVolcAssetsReader(c, rb)
+				if _, resetErr := rb.Seek(pos, io.SeekStart); resetErr != nil {
+					return nil, service.TaskErrorWrapperLocal(resetErr, "read_request_body_failed", http.StatusBadRequest)
+				}
+			default:
+				outboundRaw, readErr := io.ReadAll(requestBody)
+				if readErr != nil {
+					return nil, service.TaskErrorWrapperLocal(readErr, "read_request_body_failed", http.StatusBadRequest)
+				}
+				requestBody = bytes.NewReader(outboundRaw)
+				validateErr = middleware.ValidateOutboundVolcAssets(c, outboundRaw)
+			}
+			if validateErr != nil {
+				return nil, service.TaskErrorWrapperLocal(validateErr, "volc_asset_unverified", http.StatusForbidden)
+			}
+		}
+	}
 
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
@@ -453,7 +672,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				Upstream: structuredTaskUpstreamError(resp),
 			}
 		}
-		responseBody, _ := io.ReadAll(resp.Body)
+		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, service.TaskErrorWrapper(errors.New(string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 	}
 
@@ -543,6 +762,7 @@ func RelayTaskFetch(c *gin.Context, relayMode int) (taskResp *dto.TaskError) {
 	respBuilder, ok := fetchRespBuilders[relayMode]
 	if !ok {
 		taskResp = service.TaskErrorWrapperLocal(errors.New("invalid_relay_mode"), "invalid_relay_mode", http.StatusBadRequest)
+		return
 	}
 
 	respBody, taskErr := respBuilder(c)
@@ -618,18 +838,66 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	return
 }
 
-// tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
-// 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
-// 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
+// tryRealtimeFetch keeps the Gemini/Vertex response format even when the
+// task is terminal, the channel is unavailable, or the refresh fails.
 func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
-	channelModel, err := model.GetChannelById(task.ChannelId, true)
-	if err != nil {
+	terminal := task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure
+	if isOpenAIVideoAPI && (terminal || task.SubmitBillingPending() || task.PrivateData.FinalBilling != nil) {
 		return nil
 	}
-	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
+	kind := task.PrivateData.SubmissionChannelType
+	if kind == 0 && task.PrivateData.RequestPlugins != nil {
+		kind = task.PrivateData.RequestPlugins.ChannelType
+	}
+	if kind == 0 {
+		kind, _ = strconv.Atoi(string(task.Platform))
+	}
+	if kind != 0 {
+		if kind != constant.ChannelTypeGemini && kind != constant.ChannelTypeVertexAi {
+			return nil
+		}
+		if terminal {
+			return realtimeVideoResponse(task, task.Data)
+		}
+	}
+	channelModel, err := model.ChannelForTaskPolling(task.ChannelId)
+	if kind == 0 {
+		// Legacy pinned endpoints stored only the plugin name. Prefer a live
+		// channel's type because a plugin can also run on a type-61 channel.
+		if err == nil {
+			kind = channelModel.Type
+		} else if errors.Is(err, model.ErrPollingChannelDisabled) {
+			// Read the format only. Never poll with a disabled credential.
+			if saved, readErr := model.GetChannelById(task.ChannelId, false); readErr == nil {
+				kind = saved.Type
+			}
+		}
+		if kind == 0 {
+			for _, candidate := range []int{constant.ChannelTypeGemini, constant.ChannelTypeVertexAi} {
+				if taskPluginKeys[constant.TaskPlatform(strconv.Itoa(candidate))] == string(task.Platform) {
+					kind = candidate
+					break
+				}
+			}
+		}
+	}
+	if kind != constant.ChannelTypeGemini && kind != constant.ChannelTypeVertexAi {
 		return nil
 	}
+	if err == nil && channelModel.Type == kind && service.CanPollTaskNow(context.Background(), task) {
+		refreshRealtimeVideoTask(task, channelModel)
+	}
+	if isOpenAIVideoAPI {
+		return nil
+	}
+	return realtimeVideoResponse(task, task.Data)
+}
 
+func refreshRealtimeVideoTask(task *model.Task, channelModel *model.Channel) {
+	key, err := channelModel.TaskPollingKey(task)
+	if err != nil {
+		return
+	}
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
 	if channelModel.GetBaseURL() != "" {
 		baseURL = channelModel.GetBaseURL()
@@ -637,77 +905,60 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	proxy := channelModel.GetSetting().Proxy
 	adaptor := GetTaskAdaptor(constant.TaskPlatform(strconv.Itoa(channelModel.Type)))
 	if adaptor == nil {
-		return nil
+		return
 	}
 	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
 		ChannelType:     channelModel.Type,
 		ChannelId:       channelModel.Id,
 		ChannelBaseUrl:  baseURL,
-		ApiKey:          channelModel.Key,
+		ApiKey:          key,
 		ChannelSetting:  channelModel.GetSetting(),
 		HeadersOverride: channelModel.GetHeaderOverride(),
 	}})
 
-	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
+	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil || resp == nil {
-		return nil
+		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil
+	// Client refreshes do not consume the scheduler's failure budget.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	const maxTaskRefreshResponseBytes = 16 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTaskRefreshResponseBytes+1))
+	if err != nil || int64(len(body)) > maxTaskRefreshResponseBytes {
+		return
 	}
 
 	ti, err := adaptor.ParseTaskResult(task, resp, body)
 	if err != nil || ti == nil {
-		return nil
+		return
 	}
 
-	snap := task.Snapshot()
-	status := model.TaskStatus(ti.Status)
-	finished := status == model.TaskStatusSuccess || status == model.TaskStatusFailure
-	if finished && snap.Status != model.TaskStatusSuccess && snap.Status != model.TaskStatusFailure {
-		// Finishing a task settles or refunds it. Let the poller record the
-		// final status, as it does for every other task, so that happens once.
-		upstreamID := task.GetUpstreamTaskID()
-		_ = service.UpdateVideoTasks(context.Background(), task.Platform,
-			map[int][]string{task.ChannelId: {upstreamID}}, map[string]*model.Task{upstreamID: task})
-	} else {
-		// 将上游最新状态更新到 task
-		if ti.Status != "" {
-			task.Status = status
-		}
-		if ti.Progress != "" {
-			task.Progress = ti.Progress
-		}
-		if strings.HasPrefix(ti.Url, "data:") {
-			// data: URI — kept in Data, not ResultURL
-		} else if ti.Url != "" {
-			task.PrivateData.ResultURL = ti.Url
-		} else if task.Status == model.TaskStatusSuccess {
-			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
-		}
-
-		if !snap.Equal(task.Snapshot()) {
-			_, _ = task.UpdateWithStatus(snap.Status)
-		}
+	if err := service.ApplyVideoTaskResult(context.Background(), adaptor, task, ti, body); err != nil {
+		logger.LogError(context.Background(), common.LogText("Failed to update video task %s: %s", task.TaskID, err.Error()))
 	}
+}
 
-	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
-	if isOpenAIVideoAPI {
-		return nil
-	}
-
-	// 非 OpenAI Video API: 构建自定义格式响应
+func realtimeVideoResponse(task *model.Task, body []byte) []byte {
 	format := detectVideoFormat(body)
+	url := task.PrivateData.ResultURL
+	if task.Status == model.TaskStatusSuccess {
+		url = task.GetResultURL()
+		if url == "" {
+			url = taskcommon.BuildProxyURL(task.TaskID)
+		}
+	} else if task.Status == model.TaskStatusFailure {
+		url = ""
+	}
 	out := map[string]any{
 		"error":    nil,
 		"format":   format,
 		"metadata": nil,
 		"status":   mapTaskStatusToSimple(task.Status),
 		"task_id":  task.TaskID,
-		"url":      task.GetResultURL(),
+		"url":      url,
 	}
 	respBody, _ := common.Marshal(dto.TaskResponse[any]{
 		Code: "success",

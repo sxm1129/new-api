@@ -73,8 +73,19 @@ afterEach(() => {
   window.localStorage.clear()
 })
 
-async function searchEntriesFor(role: number, sidebarModulesAdmin = '') {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'alice', role })
+async function searchEntriesFor(
+  role: number,
+  sidebarModulesAdmin = '',
+  adminPermissions?: Record<string, Record<string, boolean>>
+) {
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'alice',
+    role,
+    ...(adminPermissions
+      ? { permissions: { admin_permissions: adminPermissions } }
+      : {}),
+  })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -116,7 +127,9 @@ test('regular users only find their own console pages in search', async () => {
 })
 
 test('admins find admin pages in search but not super admin pages', async () => {
-  const entries = await searchEntriesFor(ROLE.ADMIN)
+  const entries = await searchEntriesFor(ROLE.ADMIN, '', {
+    channel: { read: true },
+  })
 
   expect(entries).toEqual(expect.arrayContaining(adminEntries))
   for (const entry of superAdminEntries) {
@@ -124,12 +137,33 @@ test('admins find admin pages in search but not super admin pages', async () => 
   }
 })
 
-test('super admins find Request processing right after Plugins', async () => {
+test('admins without channel:read do not see Channels in search', async () => {
+  const entries = await searchEntriesFor(ROLE.ADMIN)
+
+  expect(entries).not.toContain('Channels')
+  expect(entries).toEqual(
+    expect.arrayContaining(['Models', 'Users', 'Redemption Codes'])
+  )
+})
+
+test('super admins find Request processing right after Plugins and can jump to System Settings sections', async () => {
   const entries = await searchEntriesFor(ROLE.SUPER_ADMIN)
 
   expect(entries).toEqual(expect.arrayContaining(superAdminEntries))
   expect(entries.indexOf('Request processing')).toBe(
     entries.indexOf('Plugins') + 1
+  )
+  expect(entries.some((entry) => entry?.includes('Site & Branding'))).toBe(true)
+})
+
+test('hiding System Settings in sidebar settings omits System Settings sections from search', async () => {
+  const entries = await searchEntriesFor(
+    ROLE.SUPER_ADMIN,
+    JSON.stringify({ admin: { enabled: true, setting: false } })
+  )
+
+  expect(entries.some((entry) => entry?.includes('Site & Branding'))).toBe(
+    false
   )
 })
 

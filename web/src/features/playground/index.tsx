@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useMemo } from 'react'
+import { useTranslation } from 'react-i18next'
+
 import { PlaygroundChat } from './components/chat/playground-chat'
 import { PlaygroundInput } from './components/input/playground-input'
 import {
@@ -24,8 +27,10 @@ import {
   usePlaygroundOptions,
   usePlaygroundState,
 } from './hooks'
+import { isModelChatUnsupported } from './lib'
 
 export function Playground() {
+  const { t } = useTranslation()
   const {
     config,
     parameterEnabled,
@@ -40,6 +45,32 @@ export function Playground() {
     updateParameterEnabled,
     clearMessages,
   } = usePlaygroundState()
+
+  const { isLoadingModels, capabilities } = usePlaygroundOptions({
+    currentGroup: config.group,
+    currentModel: config.model,
+    setGroups,
+    setModels,
+    updateConfig,
+  })
+
+  const isCurrentModelChatUnsupported = useMemo(
+    () => isModelChatUnsupported(config.model, capabilities),
+    [config.model, capabilities]
+  )
+
+  const modelOptions = useMemo(
+    () =>
+      models.map((model) =>
+        isModelChatUnsupported(model.value, capabilities)
+          ? {
+              ...model,
+              label: t('{{model}} (No chat)', { model: model.label }),
+            }
+          : model
+      ),
+    [models, capabilities, t]
+  )
 
   const { sendChat, stopGeneration, isGenerating } = useChatHandler({
     config,
@@ -56,6 +87,7 @@ export function Playground() {
     applyEdit,
     handleDeleteMessage,
   } = usePlaygroundConversation({
+    canSend: !isCurrentModelChatUnsupported,
     messages,
     updateMessages,
     sendChat,
@@ -65,14 +97,6 @@ export function Playground() {
     handleEditOpenChange(false)
     clearMessages()
   }
-
-  const { isLoadingModels } = usePlaygroundOptions({
-    currentGroup: config.group,
-    currentModel: config.model,
-    setGroups,
-    setModels,
-    updateConfig,
-  })
 
   return (
     <div className='relative flex size-full min-h-0 flex-col overflow-hidden'>
@@ -85,6 +109,7 @@ export function Playground() {
           onEditMessage={handleEditMessage}
           onDeleteMessage={handleDeleteMessage}
           onSelectPrompt={handleSendMessage}
+          isChatUnsupported={isCurrentModelChatUnsupported}
           isGenerating={isGenerating}
           editingKey={editingMessageKey}
           onCancelEdit={handleEditOpenChange}
@@ -100,10 +125,11 @@ export function Playground() {
           disabled={isGenerating}
           groups={groups}
           groupValue={config.group}
+          isChatUnsupported={isCurrentModelChatUnsupported}
           isGenerating={isGenerating}
           isModelLoading={isLoadingModels}
           modelValue={config.model}
-          models={models}
+          models={modelOptions}
           onGroupChange={(value) => updateConfig('group', value)}
           onConfigChange={updateConfig}
           onClearMessages={handleClearMessages}

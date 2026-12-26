@@ -17,11 +17,14 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -36,6 +39,7 @@ type OpenAIModel struct {
 	Object     string         `json:"object"`
 	Created    int64          `json:"created"`
 	OwnedBy    string         `json:"owned_by"`
+	Type       string         `json:"type,omitempty"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
 	Permission []struct {
 		ID                 string `json:"id"`
@@ -202,23 +206,8 @@ func restoreMultiKeyChannelIfAvailable(channel *model.Channel) {
 // another writer, on any node, makes to other_info meanwhile, such as a
 // balance query, is kept.
 func saveManagedKeyStatus(channelID int, change func(stored *model.Channel) error) error {
-	statusChanged, enabled := false, false
-	written, err := model.UpdateChannelOtherInfo(channelID, func(stored *model.Channel) (map[string]any, error) {
-		status := stored.Status
-		if err := change(stored); err != nil {
-			return nil, err
-		}
-		statusChanged, enabled = stored.Status != status, stored.Status == common.ChannelStatusEnabled
-		return map[string]any{"status": stored.Status, "channel_info": stored.ChannelInfo}, nil
-	})
-	if err != nil || !written {
-		return err
-	}
-	model.BumpSyncTopic(model.SyncTopicChannels)
-	if statusChanged {
-		return model.UpdateAbilityStatus(channelID, enabled)
-	}
-	return nil
+	_, err := model.UpdateChannelLocked(channelID, change)
+	return err
 }
 
 func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
@@ -280,6 +269,7 @@ func GetAllChannels(c *gin.Context) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
+	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
 	statusParam := c.Query("status")
 	// statusFilter: -1 all, 1 enabled, 0 disabled (include auto & manual)
@@ -296,16 +286,30 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
+		taggedTotal, err := model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		if err != nil {
+			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
+			common.ApiErrorT(c, "Failed to count tags. Please try again later")
+			return
+		}
+		total = taggedTotal
+		hasUntagged := false
+		if includeUntagged {
+			hasUntagged, err = model.HasUntaggedChannels(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+			if err != nil {
+				common.SysError(common.LogText("failed to check untagged channels: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to count tags. Please try again later")
+				return
+			}
+			if hasUntagged {
+				total++
+			}
+		}
+
 		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
-			return
-		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
-		if err != nil {
-			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to count tags. Please try again later")
 			return
 		}
 		for _, tag := range tags {
@@ -322,6 +326,19 @@ func GetAllChannels(c *gin.Context) {
 				return
 			}
 			channelData = append(channelData, tagChannels...)
+		}
+		untaggedIdx := int(taggedTotal)
+		if hasUntagged && untaggedIdx >= pageInfo.GetStartIdx() && untaggedIdx < pageInfo.GetStartIdx()+pageInfo.GetPageSize() {
+			var untaggedChannels []*model.Channel
+			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag IS NULL OR tag = ''")).
+				Omit("key").
+				Find(&untaggedChannels).Error
+			if err != nil {
+				common.SysError(common.LogText("failed to get untagged channels: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
+				return
+			}
+			channelData = append(channelData, untaggedChannels...)
 		}
 	} else {
 		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
@@ -371,6 +388,9 @@ func buildFetchModelsHeaders(channel *model.Channel, key string) (http.Header, e
 	switch channel.Type {
 	case constant.ChannelTypeAnthropic:
 		headers = GetClaudeAuthHeader(key)
+	case constant.ChannelTypeAzure:
+		headers = http.Header{}
+		headers.Set("api-key", key)
 	default:
 		headers = GetAuthHeader(key)
 	}
@@ -442,8 +462,38 @@ func FixChannelsAbilities(c *gin.Context) {
 	})
 }
 
+// Both methods accept structured filters. Free text belongs in the POST
+// body only, never in a URL that can be retained by browsers and proxies.
+func channelSearchKeyword(c *gin.Context) (string, bool) {
+	c.Header("Cache-Control", "private, no-store")
+	if c.Request.Method == http.MethodPost && c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	if _, valid := middleware.ChannelSearchQuery(c.Request.URL.RawQuery); !valid {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	if c.Request.Method == http.MethodGet {
+		return "", true
+	}
+	var body struct {
+		Keyword string `json:"keyword"`
+	}
+	if c.ContentType() != gin.MIMEJSON ||
+		common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10), &body) != nil ||
+		strings.TrimSpace(body.Keyword) == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid request"))
+		return "", false
+	}
+	return body.Keyword, true
+}
+
 func SearchChannels(c *gin.Context) {
-	keyword := c.Query("keyword")
+	keyword, ok := channelSearchKeyword(c)
+	if !ok {
+		return
+	}
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
 	statusParam := c.Query("status")
@@ -451,33 +501,12 @@ func SearchChannels(c *gin.Context) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
-	channelData := make([]*model.Channel, 0)
-	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		for _, tag := range tags {
-			if tag != nil && *tag != "" {
-				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
-					Omit("key").
-					Find(&tagChannels).Error
-				if err != nil {
-					common.ApiError(c, err)
-					return
-				}
-				channelData = append(channelData, tagChannels...)
-			}
-		}
-	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		channelData = channels
+	includeUntagged, _ := strconv.ParseBool(c.Query("include_untagged"))
+	channelData, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+	if err != nil {
+		common.SysError(common.LogText("failed to search channels: %T", err))
+		common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
+		return
 	}
 
 	if statusFilter == common.ChannelStatusEnabled || statusFilter == 0 {
@@ -518,20 +547,47 @@ func SearchChannels(c *gin.Context) {
 		channelData = filtered
 	}
 
-	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	}
+	pageInfo := common.GetPageQuery(c)
+	page := max(pageInfo.GetPage(), 1)
+	pageSize := min(max(pageInfo.GetPageSize(), 1), 100)
 
-	total := len(channelData)
-	startIdx := min((page-1)*pageSize, total)
-	endIdx := min(startIdx+pageSize, total)
-
-	pagedData := channelData[startIdx:endIdx]
+	var total int
+	var pagedData []*model.Channel
+	if enableTagMode {
+		grouped := make(map[string][]*model.Channel)
+		nonEmptyTags := make([]string, 0)
+		hasUntagged := false
+		for _, ch := range channelData {
+			tag := ch.GetTag()
+			if tag == "" {
+				if !includeUntagged {
+					continue
+				}
+				hasUntagged = true
+				grouped[""] = append(grouped[""], ch)
+				continue
+			}
+			if _, exists := grouped[tag]; !exists {
+				nonEmptyTags = append(nonEmptyTags, tag)
+			}
+			grouped[tag] = append(grouped[tag], ch)
+		}
+		slices.Sort(nonEmptyTags)
+		tagOrder := nonEmptyTags
+		if hasUntagged {
+			tagOrder = append(tagOrder, "")
+		}
+		total = len(tagOrder)
+		startIdx, endIdx := safePageSliceBounds(page, pageSize, total)
+		pagedData = make([]*model.Channel, 0)
+		for _, tag := range tagOrder[startIdx:endIdx] {
+			pagedData = append(pagedData, grouped[tag]...)
+		}
+	} else {
+		total = len(channelData)
+		startIdx, endIdx := safePageSliceBounds(page, pageSize, total)
+		pagedData = channelData[startIdx:endIdx]
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -539,10 +595,30 @@ func SearchChannels(c *gin.Context) {
 		"data": gin.H{
 			"items":       channelsForReader(c, pagedData),
 			"total":       total,
+			"page":        page,
+			"page_size":   pageSize,
 			"type_counts": typeCounts,
 		},
 	})
 	return
+}
+
+func safePageSliceBounds(page, pageSize, total int) (int, int) {
+	if total <= 0 || page < 1 || pageSize <= 0 {
+		return 0, 0
+	}
+	if page-1 > total/pageSize {
+		return total, total
+	}
+	startIdx := (page - 1) * pageSize
+	if startIdx < 0 || startIdx >= total {
+		return total, total
+	}
+	endIdx := total
+	if pageSize < total-startIdx {
+		endIdx = startIdx + pageSize
+	}
+	return startIdx, endIdx
 }
 
 func GetChannel(c *gin.Context) {
@@ -620,12 +696,140 @@ func normalizePluginConfig(channel *model.Channel, plugin *jsplugin.LoadedPlugin
 	return nil
 }
 
+func channelInputError(err error) error {
+	var field *json.UnmarshalTypeError
+	if errors.As(err, &field) {
+		switch field.Field {
+		case "channel.priority", "priority":
+			return common.NewMessage(model.PriorityRangeMessage)
+		case "channel.weight", "weight":
+			return common.NewMessage(model.WeightRangeMessage)
+		}
+	}
+	return common.NewMessage("Invalid parameters")
+}
+
+func unpricedChannelModels(modelsCSV string) []string {
+	missing := make([]string, 0)
+	seen := make(map[string]struct{})
+	for part := range strings.SplitSeq(modelsCSV, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		if !helper.HasModelBillingConfig(name) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
+// validateRequiredChannelBaseURL rejects an empty address for channel types
+// that have no built-in default. GetBaseURL substitutes a built-in default
+// for an empty string, so types that have one are left alone.
+func validateRequiredChannelBaseURL(channel *model.Channel) error {
+	if strings.TrimSpace(channel.GetBaseURL()) != "" {
+		return nil
+	}
+	switch channel.Type {
+	case constant.ChannelTypeAzure:
+		return fmt.Errorf("Azure channel base URL cannot be empty")
+	case constant.ChannelTypeCustom:
+		return fmt.Errorf("Custom channel base URL cannot be empty")
+	case constant.ChannelTypeSunoAPI:
+		return fmt.Errorf("SunoAPI channel base URL cannot be empty")
+	case constant.ChannelTypeXinference:
+		return fmt.Errorf("Xinference channel base URL cannot be empty")
+	case constant.ChannelTypeSub2API:
+		return fmt.Errorf("Sub2API channel base URL cannot be empty")
+	case constant.ChannelTypeNewAPI:
+		return fmt.Errorf("New API channel base URL cannot be empty")
+	case constant.ChannelTypeVLLM:
+		return fmt.Errorf("vLLM channel base URL cannot be empty")
+	case constant.ChannelTypeSGLang:
+		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	case constant.ChannelTypeMidjourney, constant.ChannelTypeMidjourneyPlus:
+		return fmt.Errorf("Midjourney channel base URL cannot be empty")
+	default:
+		return nil
+	}
+}
+
+const channelGroupNameMaxLen = 64
+
+func validateChannelGroupList(groupList string) error {
+	if len(groupList) > 65535 {
+		return fmt.Errorf("channel groups exceed 65535 bytes")
+	}
+	for _, group := range strings.Split(groupList, ",") {
+		group = strings.TrimSpace(group)
+		if group == "" {
+			continue
+		}
+		if utf8.RuneCountInString(group) > channelGroupNameMaxLen {
+			return fmt.Errorf("channel group name exceeds %d characters", channelGroupNameMaxLen)
+		}
+	}
+	return nil
+}
+
+const maxChannelModelMappingBytes = 65535
+
+func validateChannelModelMapping(raw *string) error {
+	if raw == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" || trimmed == "{}" {
+		return nil
+	}
+	if len(trimmed) > maxChannelModelMappingBytes {
+		return fmt.Errorf("model mapping exceeds %d bytes", maxChannelModelMappingBytes)
+	}
+	modelMap := make(map[string]string)
+	if err := common.Unmarshal([]byte(trimmed), &modelMap); err != nil {
+		return common.NewMessage("Invalid model mapping JSON")
+	}
+	// Detect multi-node cycles (a -> b -> a); self-mapping (a -> a) is allowed.
+	for start := range modelMap {
+		visited := map[string]bool{start: true}
+		current := start
+		for {
+			next, exists := model.LookupMappedModel(modelMap, current)
+			if !exists || next == "" || next == current {
+				break
+			}
+			if visited[next] {
+				return common.NewMessage("Model mapping contains a cycle")
+			}
+			visited[next] = true
+			current = next
+		}
+	}
+	return nil
+}
+
 // validateChannel 通用的渠道校验函数
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
 	}
 
+	if isAdd {
+		if err := model.ValidateChannelRouting(channel.Priority, channel.Weight, nil); err != nil {
+			return err
+		}
+	}
+	if err := validateChannelGroupList(channel.Group); err != nil {
+		return err
+	}
+	if err := validateChannelModelMapping(channel.ModelMapping); err != nil {
+		return err
+	}
 	// 校验 channel settings
 	if err := channel.ValidateSettings(); err != nil {
 		return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": err.Error()})
@@ -712,14 +916,8 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 
-	if channel.Type == constant.ChannelTypeNewAPI && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("New API channel base URL cannot be empty")
-	}
-	if channel.Type == constant.ChannelTypeVLLM && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("vLLM channel base URL cannot be empty")
-	}
-	if channel.Type == constant.ChannelTypeSGLang && strings.TrimSpace(channel.GetBaseURL()) == "" {
-		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	if err := validateRequiredChannelBaseURL(channel); err != nil {
+		return err
 	}
 
 	// 如果是添加操作，检查 channel 和 key 是否为空
@@ -860,9 +1058,9 @@ func getVertexArrayKeys(keys string) ([]string, []int, error) {
 
 func AddChannel(c *gin.Context) {
 	addChannelRequest := AddChannelRequest{}
-	err := c.ShouldBindJSON(&addChannelRequest)
+	err := common.DecodeJsonBody(c.Request.Body, &addChannelRequest)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 
@@ -984,6 +1182,7 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	model.InitChannelCache()
 	createAudit := map[string]any{
 		"name":  addChannelRequest.Channel.Name,
 		"type":  addChannelRequest.Channel.Type,
@@ -1006,9 +1205,10 @@ func AddChannel(c *gin.Context) {
 		data["id"] = ids[0]
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    data,
+		"success":         true,
+		"message":         "",
+		"data":            data,
+		"unpriced_models": unpricedChannelModels(addChannelRequest.Channel.Models),
 	})
 	return
 }
@@ -1053,20 +1253,7 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
-	var ids []int
-	if err := model.DB.Model(&model.Channel{}).
-		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
-		Pluck("id", &ids).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
-		Find(&revoked).Error; err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	rows, err := model.DeleteDisabledChannel()
+	rows, ids, revoked, err := model.DeleteDisabledChannelsAtomic()
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1155,9 +1342,9 @@ func EnableTagChannels(c *gin.Context) {
 
 func EditTagChannels(c *gin.Context) {
 	channelTag := ChannelTag{}
-	err := c.ShouldBindJSON(&channelTag)
+	err := common.DecodeJsonBody(c.Request.Body, &channelTag)
 	if err != nil {
-		common.ApiErrorT(c, "Invalid parameters")
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 	if channelTag.Tag == "" {
@@ -1185,19 +1372,42 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
+	if channelTag.Groups != nil {
+		if err := validateChannelGroupList(*channelTag.Groups); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	if err := validateChannelModelMapping(channelTag.ModelMapping); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
-		common.ApiError(c, err)
+		var message *common.Message
+		if errors.As(err, &message) {
+			common.ApiError(c, message)
+			return
+		}
+		common.SysError(common.LogText("failed to edit channels by tag: %T", err))
+		common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Failed to update channel"))
+		recordManageAudit(c, "channel.tag_edit", map[string]any{
+			"tag": channelTag.Tag, "success": false,
+		})
 		return
 	}
 	model.InitChannelCache()
 	recordManageAudit(c, "channel.tag_edit", map[string]any{
 		"tag": channelTag.Tag,
 	})
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"success": true,
 		"message": "",
-	})
+	}
+	if channelTag.Models != nil {
+		response["unpriced_models"] = unpricedChannelModels(*channelTag.Models)
+	}
+	c.JSON(http.StatusOK, response)
 	return
 }
 
@@ -1263,7 +1473,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	if err := common.Unmarshal(rawBody, &channel); err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelInputError(err))
 		return
 	}
 	var requestData map[string]any
@@ -1286,6 +1496,17 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
+	// The original snapshot is for validation only. Apply edits to the
+	// current keys and status under the channel lock below.
+	originChannel, err := model.GetChannelById(channel.Id, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	omittedBaseURL := channel.BaseURL == nil
+	if omittedBaseURL {
+		channel.BaseURL = originChannel.BaseURL
+	}
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
 		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
 	// 使用统一的校验函数
@@ -1293,11 +1514,22 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	if omittedBaseURL && !baseURLFromPluginDefault {
+		channel.BaseURL = nil
+	}
+	// An omitted type decodes as 0, and validateChannel has already skipped
+	// the empty-address rules. The stored type is what this update keeps.
+	// Leave that type off the request value: copying it back would make the
+	// task-plugin path replace an omitted base_url with the plugin default.
+	// A nil base_url was omitted or JSON null, which GORM does not write, so
+	// only an explicit address is checked.
+	if channel.Type == 0 && channel.BaseURL != nil {
+		checked := channel.Channel
+		checked.Type = originChannel.Type
+		if err := validateRequiredChannelBaseURL(&checked); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
@@ -1320,25 +1552,26 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
-	channel.ChannelInfo = originChannel.ChannelInfo
-
 	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !sensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
 
-	// If the request explicitly specifies a new MultiKeyMode, apply it on top of the original info.
-	if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
-		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
+	effectiveType := channel.Type
+	if effectiveType == 0 {
+		effectiveType = originChannel.Type
+	}
+	effectiveVertexKeyType := originChannel.GetOtherSettings().VertexKeyType
+	if channel.OtherSettings != "" {
+		effectiveVertexKeyType = channel.GetOtherSettings().VertexKeyType
 	}
 
 	// nextKey is the key the edit sets on a stored key: a submitted key replaces
 	// it, and an empty one keeps it.
 	nextKey := func(stored string) (string, error) { return channel.Key, nil }
 	// 处理多key模式下的密钥追加/覆盖逻辑
-	if channel.KeyMode != nil && *channel.KeyMode == "append" && channel.ChannelInfo.IsMultiKey {
+	if channel.KeyMode != nil && *channel.KeyMode == "append" && originChannel.ChannelInfo.IsMultiKey {
 		// 追加模式：将新密钥添加到现有密钥列表
 		nextKey = func(stored string) (string, error) {
 			if stored == "" {
@@ -1351,7 +1584,7 @@ func UpdateChannel(c *gin.Context) {
 			if strings.HasPrefix(strings.TrimSpace(stored), "[") {
 				// JSON数组格式
 				var arr []json.RawMessage
-				if err := json.Unmarshal([]byte(strings.TrimSpace(stored)), &arr); err == nil {
+				if err := common.UnmarshalJsonStr(strings.TrimSpace(stored), &arr); err == nil {
 					existingKeys = make([]string, len(arr))
 					for i, v := range arr {
 						existingKeys[i] = string(v)
@@ -1363,7 +1596,7 @@ func UpdateChannel(c *gin.Context) {
 			}
 
 			// 处理 Vertex AI 的特殊情况
-			if channel.Type == constant.ChannelTypeVertexAi && channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+			if effectiveType == constant.ChannelTypeVertexAi && effectiveVertexKeyType != dto.VertexKeyTypeAPIKey {
 				// 尝试解析新密钥为JSON数组
 				if strings.HasPrefix(strings.TrimSpace(channel.Key), "[") {
 					array, _, err := getVertexArrayKeys(channel.Key)
@@ -1408,6 +1641,24 @@ func UpdateChannel(c *gin.Context) {
 			}
 
 			allKeys := append(existingKeys, dedupedNewKeys...)
+			if effectiveType == constant.ChannelTypeVertexAi && effectiveVertexKeyType != dto.VertexKeyTypeAPIKey {
+				rawItems := make([]json.RawMessage, 0, len(allKeys))
+				for _, key := range allKeys {
+					trimmed := strings.TrimSpace(key)
+					if trimmed == "" {
+						continue
+					}
+					if !json.Valid([]byte(trimmed)) {
+						return "", common.NewMessage("Failed to parse appended keys: {{error}}", map[string]any{"error": "invalid Vertex JSON key"})
+					}
+					rawItems = append(rawItems, json.RawMessage(trimmed))
+				}
+				encoded, err := common.Marshal(rawItems)
+				if err != nil {
+					return "", common.NewMessage("Failed to parse appended keys: {{error}}", map[string]any{"error": err.Error()})
+				}
+				return string(encoded), nil
+			}
 			return strings.Join(allKeys, "\n"), nil
 		}
 	}
@@ -1459,38 +1710,66 @@ func UpdateChannel(c *gin.Context) {
 			return
 		}
 	}
-	// A new key is made from the key stored when the channel's key lock is
-	// held, the lock a credential refresh also takes to write its result.
-	var keyBefore, keyAfter string
-	if keyChanged {
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
-			next, err := nextKey(stored.Key)
-			if err != nil {
-				return err
-			}
-			if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
-				return err
-			}
-			keyBefore, stored.Key = stored.Key, next
-			return nil
-		})
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		keyAfter = stored.Key
-	}
-	err = channel.Update()
+	baseline, err := presentedChannelBaseline(requestData)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	model.InitChannelCache()
+	channel.FieldBaseline = baseline
+	if _, ok := requestData["other"]; ok && channel.Other == "" {
+		channel.ClearOther = true
+	}
+	// A new key is made from the key stored when the channel's key lock is
+	// held, the lock a credential refresh also takes to write its result.
+	var keyBefore string
+	var shouldCloseWebSocket bool
+	err = channel.UpdateWithKeys(func(stored *model.Channel) error {
+		if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" && stored.ChannelInfo.IsMultiKey {
+			stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
+		}
+		if !keyChanged {
+			return nil
+		}
+		next, err := nextKey(stored.Key)
+		if err != nil {
+			return err
+		}
+		if err := service.CheckSubmittedPluginCredentials(keptType, keptPluginKey, next, stored.Key); err != nil {
+			return err
+		}
+		keyBefore = stored.Key
+		stored.ReplaceKeys(next)
+		shouldCloseWebSocket = disableMultiKeyChannelIfUnavailable(stored)
+		if stored.ChannelInfo.IsMultiKey && !shouldCloseWebSocket {
+			restoreMultiKeyChannelIfAvailable(stored)
+		}
+		return nil
+	})
+	if err != nil {
+		var conflict *model.ChannelFieldConflict
+		if errors.As(err, &conflict) {
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(model.ChannelFieldConflictMessage), gin.H{
+				"code":   "version_conflict",
+				"fields": conflict.Fields,
+			})
+			return
+		}
+		var message *common.Message
+		if errors.As(err, &message) {
+			common.ApiError(c, message)
+		} else {
+			common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Failed to update channel"))
+		}
+		return
+	}
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}
 	if keyChanged {
-		service.RevokeRemovedChannelCredentials(originChannel, keyBefore, keyAfter)
+		service.RevokeRemovedChannelCredentials(originChannel, keyBefore, channel.Key)
+	}
+	if shouldCloseWebSocket {
+		closeActiveChannelWebSockets([]int{channel.Id})
 	}
 	// 记录变更的字段名（语言无关的字段标识），密钥仅记录"已更换"绝不记录内容。
 	changedFields := make([]string, 0)
@@ -1520,9 +1799,10 @@ func UpdateChannel(c *gin.Context) {
 	recordManageAudit(c, "channel.update", updateAudit)
 	channel.Channel = channelForReader(&channel.Channel, sensitive).Channel
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    channel,
+		"success":         true,
+		"message":         "",
+		"data":            channel,
+		"unpriced_models": unpricedChannelModels(channel.Models),
 	})
 	return
 }
@@ -1538,7 +1818,18 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	changed, err := model.UpdateChannelStatusWithError(id, "", req.Status, "manual operation")
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			status = http.StatusNotFound
+		}
+		common.ApiErrorStatus(c, status, common.NewMessage("Failed to update channel"))
+		recordManageAudit(c, "channel.status_update", map[string]any{
+			"id": id, "status": req.Status, "changed": false, "success": false,
+		})
+		return
+	}
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
@@ -1595,6 +1886,74 @@ func isManageableChannelStatus(status int) bool {
 	return status == common.ChannelStatusEnabled || status == common.ChannelStatusManuallyDisabled
 }
 
+// presentedChannelBaseline keeps expected values only for fields this request changes.
+func presentedChannelBaseline(request map[string]any) (*model.ChannelFieldBaseline, error) {
+	raw, ok := request["expected"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	encoded, err := common.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var baseline model.ChannelFieldBaseline
+	if err := common.Unmarshal(encoded, &baseline); err != nil {
+		return nil, err
+	}
+	if _, ok := request["models"]; !ok {
+		baseline.Models = nil
+	}
+	if _, ok := request["group"]; !ok {
+		baseline.Group = nil
+	}
+	if _, ok := request["model_mapping"]; !ok {
+		baseline.ModelMapping = nil
+	}
+	if _, ok := request["base_url"]; !ok {
+		baseline.BaseURL = nil
+	}
+	if _, ok := request["param_override"]; !ok {
+		baseline.ParamOverride = nil
+	}
+	if _, ok := request["settings"]; !ok {
+		baseline.Settings = nil
+	}
+	if _, ok := request["setting"]; !ok {
+		baseline.Setting = nil
+	}
+	if _, ok := request["name"]; !ok {
+		baseline.Name = nil
+	}
+	if _, ok := request["type"]; !ok {
+		baseline.Type = nil
+	}
+	if _, ok := request["auto_ban"]; !ok {
+		baseline.AutoBan = nil
+	}
+	if _, ok := request["header_override"]; !ok {
+		baseline.HeaderOverride = nil
+	}
+	if _, ok := request["status_code_mapping"]; !ok {
+		baseline.StatusCodeMapping = nil
+	}
+	if _, ok := request["tag"]; !ok {
+		baseline.Tag = nil
+	}
+	if _, ok := request["remark"]; !ok {
+		baseline.Remark = nil
+	}
+	if _, ok := request["test_model"]; !ok {
+		baseline.TestModel = nil
+	}
+	if _, ok := request["openai_organization"]; !ok {
+		baseline.OpenAIOrganization = nil
+	}
+	if _, ok := request["other"]; !ok {
+		baseline.Other = nil
+	}
+	return &baseline, nil
+}
+
 // equalStringPtr 比较两个 *string 是否相等（均为 nil 视为相等）。
 func equalStringPtr(a, b *string) bool {
 	if a == nil && b == nil {
@@ -1615,19 +1974,29 @@ type fetchModelsRequest struct {
 	AdvancedCustom *string `json:"advanced_custom"`
 	HeaderOverride *string `json:"header_override"`
 	Proxy          *string `json:"proxy"`
+	Other          *string `json:"other"`
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
-	var channel *model.Channel
+	return buildAdvancedCustomModelPreviewChannelWithSaved(req, nil)
+}
+
+func buildAdvancedCustomModelPreviewChannelWithSaved(req fetchModelsRequest, savedChannel *model.Channel) (*model.Channel, error) {
+	var channel, source *model.Channel
 	if req.ChannelID > 0 {
-		savedChannel, err := model.GetChannelById(req.ChannelID, true)
-		if err != nil {
-			return nil, err
+		if savedChannel == nil {
+			var err error
+			savedChannel, err = model.GetChannelById(req.ChannelID, true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
 			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
 		}
-		channel = savedChannel
+		source = savedChannel
+		preview := *savedChannel
+		channel = &preview
 	} else {
 		key := strings.TrimSpace(req.Key)
 		if key != "" {
@@ -1682,6 +2051,15 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 	if err := validateChannel(channel, false); err != nil {
 		return nil, err
 	}
+	if source != nil {
+		// Select from the stored channel before using the administrator's
+		// unsaved preview settings. The preview has no cursor of its own.
+		key, _, keyErr := source.GetNextEnabledKey()
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		channel.Id, channel.Key, channel.Keys, channel.ChannelInfo = 0, key, nil, model.ChannelInfo{}
+	}
 	return channel, nil
 }
 
@@ -1730,6 +2108,27 @@ func applyTaskPluginModelPreview(channel *model.Channel, req fetchModelsRequest)
 	return nil
 }
 
+// applyChannelModelPreviewConnection copies the unsaved form proxy and header
+// override onto a model-list preview channel.
+func applyChannelModelPreviewConnection(channel *model.Channel, req fetchModelsRequest) error {
+	if req.HeaderOverride != nil {
+		rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+		if rawHeaderOverride != "" {
+			var headerOverride map[string]any
+			if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
+				return fmt.Errorf("header_override must be a JSON object: %w", err)
+			}
+		}
+		channel.HeaderOverride = &rawHeaderOverride
+	}
+	if req.Proxy != nil {
+		settings := channel.GetSetting()
+		settings.Proxy = strings.TrimSpace(*req.Proxy)
+		channel.SetSetting(settings)
+	}
+	return nil
+}
+
 func FetchModels(c *gin.Context) {
 	var req fetchModelsRequest
 
@@ -1743,8 +2142,64 @@ func FetchModels(c *gin.Context) {
 
 	var channel *model.Channel
 	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
+		var savedChannel *model.Channel
+		if req.ChannelID > 0 {
+			var err error
+			savedChannel, err = model.GetChannelById(req.ChannelID, true)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
+				common.ApiError(c, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID))
+				return
+			}
+			overridesStoredEndpoint := false
+			savedBaseURL := ""
+			if savedChannel.BaseURL != nil {
+				savedBaseURL = strings.TrimSpace(*savedChannel.BaseURL)
+			}
+			if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != savedBaseURL {
+				overridesStoredEndpoint = true
+			}
+			if req.HeaderOverride != nil {
+				savedHeader := ""
+				if savedChannel.HeaderOverride != nil {
+					savedHeader = strings.TrimSpace(*savedChannel.HeaderOverride)
+				}
+				if strings.TrimSpace(*req.HeaderOverride) != savedHeader {
+					overridesStoredEndpoint = true
+				}
+			}
+			if req.Proxy != nil && strings.TrimSpace(*req.Proxy) != strings.TrimSpace(savedChannel.GetSetting().Proxy) {
+				overridesStoredEndpoint = true
+			}
+			if req.AdvancedCustom != nil {
+				var reqConfig dto.AdvancedCustomConfig
+				if err := common.UnmarshalJsonStr(strings.TrimSpace(*req.AdvancedCustom), &reqConfig); err != nil {
+					common.ApiError(c, err)
+					return
+				}
+				reqBytes, _ := common.Marshal(reqConfig)
+				savedBytes, _ := common.Marshal(savedChannel.GetOtherSettings().AdvancedCustom)
+				if !bytes.Equal(reqBytes, savedBytes) {
+					overridesStoredEndpoint = true
+				}
+			}
+			if overridesStoredEndpoint {
+				actorID := c.GetInt("id")
+				actorRole := c.GetInt("role")
+				patMissingSecretView := c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") &&
+					!service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(authz.ChannelSecretView))
+				if actorRole < common.RoleRootUser || !authz.Can(actorID, actorRole, authz.ChannelSecretView) || patMissingSecretView {
+					logger.LogWarn(c.Request.Context(), common.LogText("Blocked fetch_models stored-secret preview override actor_id=%d channel_id=%d pat_scope_denied=%t", actorID, req.ChannelID, patMissingSecretView))
+					common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+					return
+				}
+			}
+		}
 		var err error
-		channel, err = buildAdvancedCustomModelPreviewChannel(req)
+		channel, err = buildAdvancedCustomModelPreviewChannelWithSaved(req, savedChannel)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1767,8 +2222,16 @@ func FetchModels(c *gin.Context) {
 			Key:     key,
 			BaseURL: &baseURL,
 		}
+		if req.Other != nil {
+			channel.Other = strings.TrimSpace(*req.Other)
+		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
 			if err := applyTaskPluginModelPreview(channel, req); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		} else {
+			if err := applyChannelModelPreviewConnection(channel, req); err != nil {
 				common.ApiError(c, err)
 				return
 			}
@@ -1820,10 +2283,8 @@ func GetTagModels(c *gin.Context) {
 
 	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.SysError(common.LogText("failed to get channels by tag: %s", err.Error()))
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to fetch channels with this tag. Please try again later"))
 		return
 	}
 
@@ -1883,6 +2344,10 @@ func CopyChannel(c *gin.Context) {
 		return
 	}
 
+	if err := model.ValidateChannelRouting(origin.Priority, origin.Weight, nil); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
 	clone.Id = 0     // let DB auto-generate
@@ -1894,6 +2359,8 @@ func CopyChannel(c *gin.Context) {
 		clone.Balance = 0
 		clone.UsedQuota = 0
 	}
+	// VolcAsset credentials live in the isolated volc_asset_credentials table
+	// keyed by channel_id and are intentionally not copied to cloned channels.
 	service.DropPluginCredentials(&clone)
 
 	if err := clone.ValidateSettings(); err != nil {
@@ -2446,7 +2913,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.PullOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.PullOllamaModel(baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -2525,7 +2992,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	// 执行拉取
-	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
+	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, channel.GetSetting(), progressCallback)
 
 	if err != nil {
 		errorData, _ := common.Marshal(gin.H{
@@ -2533,7 +3000,7 @@ func OllamaPullModelStream(c *gin.Context) {
 		})
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(errorData))
 	} else {
-		successData, _ := json.Marshal(gin.H{
+		successData, _ := common.Marshal(gin.H{
 			"message": fmt.Sprintf("Model %s pulled successfully", req.ModelName),
 		})
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(successData))
@@ -2592,7 +3059,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -2641,9 +3108,9 @@ func OllamaVersion(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	version, err := ollama.FetchOllamaVersion(baseURL, key)
+	version, err := ollama.FetchOllamaVersion(baseURL, key, channel.GetSetting())
 	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch Ollama version: {{error}}", map[string]any{"error": err.Error()})
+		common.ApiErrorT(c, "Failed to fetch Ollama version: {{error}}", map[string]any{"error": common.PublicError(err).Error()})
 		return
 	}
 

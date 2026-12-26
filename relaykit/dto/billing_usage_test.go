@@ -177,3 +177,91 @@ func TestBillingUsageJSONUsesProtocolNamedFields(t *testing.T) {
 	assert.Nil(t, clone.ClaudeUsage.BillingUsage)
 	assert.Nil(t, clone.GeminiUsageMetadata.BillingUsage)
 }
+
+func TestCanonicalUsageClampsNegativeTokenFields(t *testing.T) {
+	openAI, ok := (&BillingUsage{
+		Source:   BillingUsageSourceOAIChat,
+		Semantic: BillingUsageSemanticOpenAI,
+		OpenAIUsage: &Usage{
+			PromptTokens:     -10,
+			CompletionTokens: 5,
+			TotalTokens:      -5,
+			PromptTokensDetails: InputTokenDetails{
+				CachedTokens:         -3,
+				CachedCreationTokens: -2,
+				ImageTokens:          -1,
+				AudioTokens:          -4,
+			},
+			CompletionTokenDetails: OutputTokenDetails{
+				ImageTokens:     -2,
+				AudioTokens:     -1,
+				ReasoningTokens: -3,
+			},
+		},
+	}).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 0, openAI.PromptTokens)
+	assert.Equal(t, 5, openAI.CompletionTokens)
+	assert.Equal(t, 5, openAI.TotalTokens)
+	assert.Equal(t, 0, openAI.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 0, openAI.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 0, openAI.CompletionTokenDetails.ReasoningTokens)
+
+	claude, ok := (&BillingUsage{
+		Source:   BillingUsageSourceClaudeMessages,
+		Semantic: BillingUsageSemanticAnthropic,
+		ClaudeUsage: &ClaudeUsage{
+			InputTokens:              -4,
+			OutputTokens:             7,
+			CacheReadInputTokens:     -2,
+			CacheCreationInputTokens: -3,
+		},
+	}).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 0, claude.PromptTokens)
+	assert.Equal(t, 7, claude.CompletionTokens)
+	assert.Equal(t, 7, claude.TotalTokens)
+	assert.Equal(t, 0, claude.InputTokens)
+	assert.Equal(t, 0, claude.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 0, claude.PromptTokensDetails.CachedCreationTokens)
+
+	gemini, ok := (&BillingUsage{
+		Source:   BillingUsageSourceGeminiChat,
+		Semantic: BillingUsageSemanticGemini,
+		GeminiUsageMetadata: &GeminiUsageMetadata{
+			PromptTokenCount:        -5,
+			ToolUsePromptTokenCount: -2,
+			CandidatesTokenCount:    6,
+			ThoughtsTokenCount:      -1,
+			CachedContentTokenCount: -3,
+			TotalTokenCount:         -10,
+		},
+	}).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 0, gemini.PromptTokens)
+	assert.Equal(t, 6, gemini.CompletionTokens)
+	assert.Equal(t, 6, gemini.TotalTokens)
+	assert.Equal(t, 0, gemini.CompletionTokenDetails.ReasoningTokens)
+	assert.Equal(t, 0, gemini.PromptTokensDetails.CachedTokens)
+
+	geminiDetails, ok := (&BillingUsage{
+		Source:   BillingUsageSourceGeminiChat,
+		Semantic: BillingUsageSemanticGemini,
+		GeminiUsageMetadata: &GeminiUsageMetadata{
+			PromptTokenCount:     100,
+			CandidatesTokenCount: 50,
+			PromptTokensDetails: []GeminiPromptTokensDetails{
+				{Modality: "AUDIO", TokenCount: 80},
+			},
+			ToolUsePromptTokensDetails: []GeminiPromptTokensDetails{
+				{Modality: "AUDIO", TokenCount: -60},
+			},
+			CandidatesTokensDetails: []GeminiPromptTokensDetails{
+				{Modality: "IMAGE", TokenCount: -10},
+			},
+		},
+	}).CanonicalUsage()
+	require.True(t, ok)
+	assert.Equal(t, 80, geminiDetails.PromptTokensDetails.AudioTokens)
+	assert.Equal(t, 0, geminiDetails.CompletionTokenDetails.ImageTokens)
+}

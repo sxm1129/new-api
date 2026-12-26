@@ -36,17 +36,17 @@ type VolcengineTTSUser struct {
 }
 
 type VolcengineTTSAudio struct {
-	VoiceType        string  `json:"voice_type"`
-	Encoding         string  `json:"encoding"`
-	SpeedRatio       float64 `json:"speed_ratio"`
-	Rate             int     `json:"rate"`
-	Bitrate          int     `json:"bitrate,omitempty"`
-	LoudnessRatio    float64 `json:"loudness_ratio,omitempty"`
-	EnableEmotion    bool    `json:"enable_emotion,omitempty"`
-	Emotion          string  `json:"emotion,omitempty"`
-	EmotionScale     float64 `json:"emotion_scale,omitempty"`
-	ExplicitLanguage string  `json:"explicit_language,omitempty"`
-	ContextLanguage  string  `json:"context_language,omitempty"`
+	VoiceType        string   `json:"voice_type"`
+	Encoding         string   `json:"encoding"`
+	SpeedRatio       float64  `json:"speed_ratio"`
+	Rate             int      `json:"rate"`
+	Bitrate          *int     `json:"bitrate,omitempty"`
+	LoudnessRatio    *float64 `json:"loudness_ratio,omitempty"`
+	EnableEmotion    *bool    `json:"enable_emotion,omitempty"`
+	Emotion          string   `json:"emotion,omitempty"`
+	EmotionScale     *float64 `json:"emotion_scale,omitempty"`
+	ExplicitLanguage string   `json:"explicit_language,omitempty"`
+	ContextLanguage  string   `json:"context_language,omitempty"`
 }
 
 type VolcengineTTSReqInfo struct {
@@ -55,25 +55,25 @@ type VolcengineTTSReqInfo struct {
 	Operation       string                   `json:"operation"`
 	Model           string                   `json:"model,omitempty"`
 	TextType        string                   `json:"text_type,omitempty"`
-	SilenceDuration float64                  `json:"silence_duration,omitempty"`
+	SilenceDuration *float64                 `json:"silence_duration,omitempty"`
 	WithTimestamp   interface{}              `json:"with_timestamp,omitempty"`
 	ExtraParam      *VolcengineTTSExtraParam `json:"extra_param,omitempty"`
 }
 
 type VolcengineTTSExtraParam struct {
-	DisableMarkdownFilter      bool                      `json:"disable_markdown_filter,omitempty"`
-	EnableLatexTn              bool                      `json:"enable_latex_tn,omitempty"`
+	DisableMarkdownFilter      *bool                     `json:"disable_markdown_filter,omitempty"`
+	EnableLatexTn              *bool                     `json:"enable_latex_tn,omitempty"`
 	MuteCutThreshold           string                    `json:"mute_cut_threshold,omitempty"`
 	MuteCutRemainMs            string                    `json:"mute_cut_remain_ms,omitempty"`
-	DisableEmojiFilter         bool                      `json:"disable_emoji_filter,omitempty"`
-	UnsupportedCharRatioThresh float64                   `json:"unsupported_char_ratio_thresh,omitempty"`
-	AigcWatermark              bool                      `json:"aigc_watermark,omitempty"`
+	DisableEmojiFilter         *bool                     `json:"disable_emoji_filter,omitempty"`
+	UnsupportedCharRatioThresh *float64                  `json:"unsupported_char_ratio_thresh,omitempty"`
+	AigcWatermark              *bool                     `json:"aigc_watermark,omitempty"`
 	CacheConfig                *VolcengineTTSCacheConfig `json:"cache_config,omitempty"`
 }
 
 type VolcengineTTSCacheConfig struct {
-	TextType int  `json:"text_type,omitempty"`
-	UseCache bool `json:"use_cache,omitempty"`
+	TextType *int  `json:"text_type,omitempty"`
+	UseCache *bool `json:"use_cache,omitempty"`
 }
 
 type VolcengineTTSResponse struct {
@@ -143,6 +143,7 @@ func getContentTypeByEncoding(encoding string) string {
 }
 
 func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, encoding string) (usage any, err *types.NewAPIError) {
+	defer resp.Body.Close()
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		return nil, types.NewErrorWithStatusCode(
@@ -151,7 +152,6 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 			http.StatusInternalServerError,
 		)
 	}
-	defer resp.Body.Close()
 
 	var volcResp VolcengineTTSResponse
 	if unmarshalErr := json.Unmarshal(body, &volcResp); unmarshalErr != nil {
@@ -212,6 +212,9 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
 	if dialErr != nil {
 		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return nil, types.NewErrorWithStatusCode(
 				fmt.Errorf("failed to connect to websocket: %w, status: %d", dialErr, resp.StatusCode),
 				types.ErrorCodeBadResponseStatusCode,

@@ -37,6 +37,10 @@ type tokenRequest struct {
 	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
+	// 指针区分“未传”和显式 false：auto 分组新建时未传即开启跨组重试，更新时未传则保留原值。
+	CrossGroupRetry *bool `json:"cross_group_retry"`
+	// 指针区分“未传”和显式额度：更新时未传则保留库里的剩余额度，避免过期快照把已消耗额度写回去。
+	RemainQuota *int `json:"remain_quota"`
 }
 
 type tokenResponse struct {
@@ -129,15 +133,36 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 	return true
 }
 
+func parseTokenStatusQuery(c *gin.Context) (int, bool) {
+	raw := strings.TrimSpace(c.Query("status"))
+	if raw == "" {
+		return 0, true
+	}
+	status, err := strconv.Atoi(raw)
+	if err != nil || status < common.TokenStatusEnabled || status > common.TokenStatusExhausted {
+		common.ApiErrorT(c, "Invalid parameters")
+		return 0, false
+	}
+	return status, true
+}
+
 func GetAllTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	status, ok := parseTokenStatusQuery(c)
+	if !ok {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), status)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
+	total, err := model.CountUserTokens(userId, status)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
@@ -145,12 +170,16 @@ func GetAllTokens(c *gin.Context) {
 
 func SearchTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	status, ok := parseTokenStatusQuery(c)
+	if !ok {
+		return
+	}
 	keyword := c.Query("keyword")
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), status)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -304,13 +333,16 @@ func AddToken(c *gin.Context) {
 		return
 	}
 	token := request.Token
+	if request.RemainQuota != nil {
+		token.RemainQuota = *request.RemainQuota
+	}
 	if len(token.Name) > 50 {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
 	params := tokenAuditParams(c)
 	params["name"] = token.Name
-	// 非无限额度时，检查额度值是否超出有效范围
+	// 非无限额度时检查额度有效范围；无限额度新建时不落库越界额度值。
 	if !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
@@ -321,6 +353,8 @@ func AddToken(c *gin.Context) {
 			common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}", map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
 			return
 		}
+	} else if token.RemainQuota < 0 || token.RemainQuota > maxTokenQuota() {
+		token.RemainQuota = 0
 	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
@@ -336,6 +370,11 @@ func AddToken(c *gin.Context) {
 	if token.Group == "auto" {
 		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
 			return
+		}
+		if request.CrossGroupRetry == nil {
+			token.CrossGroupRetry = true
+		} else {
+			token.CrossGroupRetry = *request.CrossGroupRetry
 		}
 	} else {
 		token.CrossGroupRetry = false
@@ -409,6 +448,9 @@ func UpdateToken(c *gin.Context) {
 		return
 	}
 	token := request.Token
+	if request.RemainQuota != nil {
+		token.RemainQuota = *request.RemainQuota
+	}
 	params := tokenAuditParams(c)
 	if token.Id > 0 {
 		params["id"] = token.Id
@@ -417,7 +459,7 @@ func UpdateToken(c *gin.Context) {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
-	if !token.UnlimitedQuota {
+	if request.RemainQuota != nil && !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
 			return
@@ -445,13 +487,30 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
+	includeRemainQuota := false
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
+		if !token.UnlimitedQuota && request.RemainQuota == nil && previous.UnlimitedQuota {
+			if cleanToken.RemainQuota < 0 {
+				common.ApiErrorT(c, "Quota value cannot be negative")
+				return
+			}
+			maxQuotaValue := maxTokenQuota()
+			if cleanToken.RemainQuota > maxQuotaValue {
+				common.ApiErrorT(c, "Quota value exceeds valid range, maximum is {{max}}", map[string]any{"max": logger.FormatQuota(maxQuotaValue)})
+				return
+			}
+		}
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
-		cleanToken.RemainQuota = token.RemainQuota
+		if request.RemainQuota != nil {
+			if !token.UnlimitedQuota || (*request.RemainQuota >= 0 && *request.RemainQuota <= maxTokenQuota()) {
+				cleanToken.RemainQuota = *request.RemainQuota
+				includeRemainQuota = true
+			}
+		}
 		cleanToken.UnlimitedQuota = token.UnlimitedQuota
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
@@ -460,17 +519,25 @@ func UpdateToken(c *gin.Context) {
 			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
 		}
 		cleanToken.Group = token.Group
-		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.Group != "auto" {
 			cleanToken.CrossGroupRetry = false
 			_ = cleanToken.SetAutoGroups(nil)
-		} else if request.AutoGroups.Set {
-			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
-				return
+		} else {
+			if request.CrossGroupRetry != nil {
+				cleanToken.CrossGroupRetry = *request.CrossGroupRetry
+			}
+			if request.AutoGroups.Set {
+				if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
+					return
+				}
 			}
 		}
 	}
-	err = cleanToken.Update()
+	if statusOnly != "" {
+		err = cleanToken.UpdateStatus()
+	} else {
+		err = cleanToken.UpdateFields(includeRemainQuota)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

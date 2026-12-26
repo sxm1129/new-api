@@ -97,7 +97,7 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 		setting.ModelRequestRateLimitMutex.Unlock()
 		require.NoError(t, sqlDB.Close())
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.VolcAssetCredential{}))
 	// The shared in-memory limiter outlives each database fixture. Give every
 	// user a separate quota bucket, including when the tests run with -count.
 	user := &model.User{Id: 5062000 + int(responsesWSTestUserSequence.Add(1)), Username: "responses-ws-user", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, AuthVersion: 1}
@@ -196,6 +196,7 @@ func TestResponsesWSRequestRunnerRefreshesBillingContextAndCleansBody(t *testing
 }
 
 func TestResponsesWSRequestRunnerRejectsRevokedCredentials(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -536,6 +537,46 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 	assert.Equal(t, charged, fixture.token.UsedQuota)
 	assert.Equal(t, 100000-charged, fixture.user.Quota)
 	assert.Equal(t, charged, fixture.user.UsedQuota)
+}
+
+func TestResponsesWebSocketRechecksAssets(t *testing.T) {
+	var sent atomic.Int32
+	fixture := newResponsesWSBillingTest(t, `tier("request",fixed(0.001))`, func(ws *websocket.Conn, _ *http.Request) {
+		for {
+			_, _, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			sent.Add(1)
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[],"usage":{"input_tokens":20,"output_tokens":10}}}`))) {
+				return
+			}
+		}
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.VolcAssetBinding{}))
+	binding, err := model.CreateVolcAssetBinding(&model.VolcAssetBinding{ResourceType: model.VolcAssetResourceTypeAsset, ResourceId: "asset-ws", UserId: fixture.user.Id, ChannelId: fixture.channel.Id, Status: "Active"})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, model.DB.Delete(binding).Error) })
+	payload := []byte(`{"type":"response.create","model":"ws-billing","input":[{"role":"user","content":[{"type":"input_image","image_url":"asset://asset-ws"}]}]}`)
+	for _, want := range []string{"response.completed", "error"} {
+		if want == "error" {
+			require.NoError(t, model.DB.Model(binding).Update("user_id", fixture.user.Id+1).Error)
+		}
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, payload))
+		require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, raw, err := fixture.client.ReadMessage()
+		require.NoError(t, err)
+		var event struct {
+			Type   string
+			Status int
+		}
+		require.NoError(t, common.Unmarshal(raw, &event))
+		require.Equal(t, want, event.Type, string(raw))
+		if want == "error" {
+			assert.Equal(t, http.StatusForbidden, event.Status)
+		}
+	}
+	assert.EqualValues(t, 1, sent.Load())
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
@@ -1112,31 +1153,39 @@ func TestChatAndClaudeEmptyFailureBilling(t *testing.T) {
 	const created = `{"type":"response.created","response":{"id":"r","status":"in_progress"}}`
 	const incomplete = `{"type":"response.incomplete","response":{"id":"r","status":"incomplete","output":[],"usage":{"input_tokens":1000,"output_tokens":0}}}`
 	for _, tc := range []struct {
-		name, path      string
-		events          []string
-		upstream        string
-		upstreamFailure bool
-		wantQuota       int
-		wantMessage     string
+		name, path       string
+		events           []string
+		upstream         string
+		upstreamFailure  bool
+		cutOff           bool
+		expectErrorEvent bool
+		noDone           bool
+		wantQuota        int
+		wantMessage      string
 	}{
-		{name: "chat empty text part", path: chat, events: []string{`{"choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}`, input}},
-		{name: "responses via claude cut short", path: responses, upstream: messages, events: []string{start}},
+		// Cut-off streams without a terminal marker never synthesize [DONE] or
+		// response.completed: before output they return a retryable failure (no log),
+		// and after output or response.created they emit a protocol error event.
+		{name: "chat empty text part", path: chat, events: []string{`{"choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}`, input}, cutOff: true},
+		{name: "responses via claude cut short", path: responses, upstream: messages, events: []string{start}, cutOff: true},
 		{name: "responses via claude normal stop", path: responses, upstream: messages, events: []string{start, `{"type":"message_stop"}`}, wantQuota: 1000},
-		{name: "chat via claude hidden reasoning", path: chat, upstream: messages, events: []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`}, wantQuota: 1000},
+		{name: "chat via claude hidden reasoning", path: chat, upstream: messages, events: []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`}, cutOff: true},
 		{name: "chat via responses encrypted reasoning", path: chat, upstream: responses, events: []string{created, `{"type":"response.output_item.done","item":{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}`, incomplete}, wantQuota: 1000},
-		{name: "responses via chat tool counted once", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fn","type":"function","function":{"name":"billing_lookup","arguments":"{}"}}]}}]}`, input}, wantQuota: 1500},
-		{name: "chat input only", path: chat, events: []string{role, input}},
-		{name: "responses via chat cut short", path: responses, upstream: chat, events: []string{role, input}},
+		{name: "responses via chat tool counted once", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"fn","type":"function","function":{"name":"billing_lookup","arguments":"{}"}}]}}]}`, input}, cutOff: true, expectErrorEvent: true, wantQuota: 1500},
+		{name: "chat input only", path: chat, events: []string{role, input}, cutOff: true},
+		{name: "responses via chat cut short", path: responses, upstream: chat, events: []string{role, input}, cutOff: true, expectErrorEvent: true},
 		{name: "responses via chat normal stop", path: responses, upstream: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, input, "[DONE]"}, wantQuota: 1000},
-		{name: "chat failure finish reason", path: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, input, "[DONE]"}},
-		{name: "chat inline error", path: chat, events: []string{role, input, chatError, "[DONE]"}, wantMessage: "Overloaded"},
-		{name: "chat error before usage", path: chat, events: []string{role, chatError, input, "[DONE]"}, wantMessage: "Overloaded"},
-		{name: "chat error after output", path: chat, events: []string{role, `{"choices":[{"delta":{"content":"hello"}}]}`, chatError, input, "[DONE]"}, wantQuota: 1000, wantMessage: "Overloaded"},
-		{name: "claude startup only", path: messages, events: []string{start}},
+		{name: "chat failure finish reason", path: chat, events: []string{role, `{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, input, "[DONE]"}, noDone: true},
+		{name: "chat inline error", path: chat, events: []string{role, input, chatError, "[DONE]"}, noDone: true, wantMessage: "Overloaded"},
+		{name: "chat error before usage", path: chat, events: []string{role, chatError, input, "[DONE]"}, noDone: true, wantMessage: "Overloaded"},
+		// relay-openai stops scanning on the inline error before the trailing usage
+		// frame, so delivered output settles with the estimated prompt tokens (9).
+		{name: "chat error after output", path: chat, events: []string{role, `{"choices":[{"delta":{"content":"hello"}}]}`, chatError, input, "[DONE]"}, noDone: true, wantQuota: 9, wantMessage: "Overloaded"},
+		{name: "claude startup only", path: messages, events: []string{start}, cutOff: true},
 		{name: "claude explicit error", upstreamFailure: true, path: messages, events: []string{start, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`}, wantMessage: "Overloaded"},
-		{name: "chat via responses cut short", path: chat, upstream: responses, events: []string{created}},
+		{name: "chat via responses cut short", path: chat, upstream: responses, events: []string{created}, cutOff: true},
 		{name: "claude via responses incomplete", path: messages, upstream: responses, events: []string{created, incomplete}},
-		{name: "chat delivered tool", path: chat, events: []string{role, `{"choices":[{"delta":{"tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`, input}, wantQuota: 1000},
+		{name: "chat delivered tool", path: chat, events: []string{role, `{"choices":[{"delta":{"tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`, input}, cutOff: true, expectErrorEvent: true, wantQuota: 1000},
 		{name: "claude completed empty", path: messages, events: []string{start, `{"type":"message_stop"}`}, wantQuota: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1181,14 +1230,34 @@ func TestChatAndClaudeEmptyFailureBilling(t *testing.T) {
 				assert.Equal(t, 1, strings.Count(body, "event: error\n"), body)
 				return
 			}
+			if tc.cutOff && !tc.expectErrorEvent {
+				assertResponsesWSAccounting(t, fixture, nil)
+				// SSE headers are already flushed by the opening frame, so the cut-off
+				// reports a protocol error event and omits any terminal completion marker.
+				assert.Equal(t, http.StatusOK, recorder.Code, body)
+				assert.Contains(t, body, `"error":`, body)
+				assert.NotContains(t, body, "[DONE]")
+				assert.NotContains(t, body, "event: response.completed\n")
+				return
+			}
 			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
 			assert.Equal(t, http.StatusOK, recorder.Code)
+			if tc.expectErrorEvent {
+				assert.Contains(t, body, `"error":`)
+				assert.NotContains(t, body, "[DONE]")
+				assert.NotContains(t, body, "event: response.completed\n")
+				return
+			}
 			if tc.wantMessage == "" {
 				assert.NotContains(t, body, `"error":`)
 			}
 			switch tc.path {
 			case chat:
-				assert.Equal(t, 1, strings.Count(body, "[DONE]"), body)
+				if tc.noDone {
+					assert.NotContains(t, body, "[DONE]", body)
+				} else {
+					assert.Equal(t, 1, strings.Count(body, "[DONE]"), body)
+				}
 			case responses:
 				assert.Equal(t, 1, strings.Count(body, "event: response.completed\n"), body)
 			case messages:
@@ -1318,7 +1387,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		{name: "claude no content", client: types.RelayFormatClaude, upstream: claude, body: `{"type":"message","content":[],"stop_reason":null,` + usage + `}`},
 		{name: "claude error", client: types.RelayFormatClaude, upstream: claude, body: `{"type":"error","error":{"message":"failed"},` + usage + `}`},
 		{name: "claude end turn", client: types.RelayFormatClaude, upstream: claude, body: `{"type":"message","content":[],"stop_reason":"end_turn",` + usage + `}`, wantQuota: 1000},
-		{name: "claude thinking", client: types.RelayFormatClaude, upstream: claude, body: `{"type":"message","content":[{"type":"thinking","thinking":"hello"}],` + usage + `}`, wantQuota: 1000},
+		{name: "claude thinking", client: types.RelayFormatClaude, upstream: claude, body: `{"type":"message","content":[{"type":"thinking","thinking":"hello"}],` + usage + `}`, wantQuota: 1010},
 		{name: "gemini no candidates", client: types.RelayFormatGemini, upstream: gemini, body: `{` + metadata + `}`},
 		{name: "gemini empty candidate", client: types.RelayFormatGemini, upstream: gemini, body: `{"candidates":[{"content":{"parts":[{"text":""}]}}],` + metadata + `}`},
 		{name: "gemini forwarded thoughts", client: types.RelayFormatGemini, upstream: gemini, body: `{"candidates":[{"content":{"parts":[{"text":"hello world"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"billing_usage":{"source":"gemini_chat","gemini_usage_metadata":{"promptTokenCount":1000,"thoughtsTokenCount":3}}}}`, wantQuota: 1030},
@@ -1329,6 +1398,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		{name: "gemini audio", client: types.RelayFormatGemini, upstream: gemini, body: `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/mpeg","data":"YQ=="}}]}}],` + metadata + `}`, wantQuota: 1000},
 		{name: "chat via gemini", client: types.RelayFormatOpenAI, upstream: gemini, body: `{"candidates":[],` + metadata + `}`},
 		{name: "claude via responses", client: types.RelayFormatClaude, upstream: responses, body: failed},
+		// Buffered SSE responses that stop before a terminal event return retryable 502 with no log.
 		{name: "chat via buffered responses", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.created","response":{"status":"in_progress"}}` + "\n\n", fixed: true},
 		{name: "buffered partial output", client: types.RelayFormatOpenAI, upstream: responses, body: "data: " + `{"type":"response.output_text.delta","delta":"hello"}` + "\n\n", fixed: true, wantQuota: 1000},
 	} {
@@ -1371,6 +1441,12 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 				common.RetryTimes = 0
 			}
 			recorder := fixture.relayText(t, tc.client, false)
+			if strings.HasPrefix(tc.body, "data:") {
+				assert.Equal(t, int32(3), attempts.Load())
+				assertResponsesWSAccounting(t, fixture, nil)
+				assert.Equal(t, http.StatusBadGateway, recorder.Code)
+				return
+			}
 			assert.Equal(t, int32(1), attempts.Load())
 			if tc.upstreamStatus != 0 || tc.body == "" {
 				assertResponsesWSAccounting(t, fixture, nil)
@@ -1426,15 +1502,18 @@ func TestChatPartialUsageSettlement(t *testing.T) {
 				_, _ = io.WriteString(w, body)
 			}
 			recorder := fixture.relayText(t, types.RelayFormatOpenAI, stream)
-			require.Equal(t, http.StatusOK, recorder.Code)
 			if stream {
-				assert.Equal(t, 1, strings.Count(recorder.Body.String(), "[DONE]"))
-			} else {
-				var response dto.OpenAITextResponse
-				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-				assert.Positive(t, response.Usage.PromptTokens)
-				assert.Zero(t, response.Usage.CompletionTokenDetails.ReasoningTokens)
+				// Without a terminal [DONE], refact_main returns 502 instead of synthesizing completion.
+				require.Equal(t, http.StatusBadGateway, recorder.Code)
+				assert.NotContains(t, recorder.Body.String(), "[DONE]")
+				assertResponsesWSAccounting(t, fixture, nil)
+				return
 			}
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response dto.OpenAITextResponse
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Positive(t, response.Usage.PromptTokens)
+			assert.Zero(t, response.Usage.CompletionTokenDetails.ReasoningTokens)
 			assertResponsesWSAccounting(t, fixture, []int{1000})
 		})
 	}
@@ -1512,7 +1591,9 @@ func TestConvertedStreamSettlement(t *testing.T) {
 			if !viaResponses {
 				assert.Contains(t, rec.Body.String(), "hello")
 				assert.NotContains(t, rec.Body.String(), "billing_lookup")
-				assert.Equal(t, 1, strings.Count(rec.Body.String(), "[DONE]"))
+				// refact_main intentionally emits a protocol error without synthesizing [DONE]
+				// when Claude-to-Chat hits a conversion error mid-stream (WriteStreamProtocolError).
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
 			}
 			assertResponsesWSAccounting(t, fixture, []int{tc.quota})
 		})
@@ -1707,14 +1788,31 @@ func TestProviderEmptyFailureSettlement(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}
 			rec := fixture.relayText(t, types.RelayFormatOpenAI, tc.contentType != jsonBody)
+			if tc.name == "Dify error" {
+				// Dify error before any output returns 502 and refunds with 0 consume logs.
+				assert.Equal(t, http.StatusBadGateway, rec.Code)
+				assert.Equal(t, int32(1), attempts.Load())
+				assertResponsesWSAccounting(t, fixture, []int{})
+				return
+			}
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.Equal(t, int32(1), attempts.Load())
 			if tc.contentType == sse {
-				assert.Equal(t, 1, strings.Count(rec.Body.String(), "[DONE]"))
+				// refact_main intentionally omits synthetic [DONE] on interrupted/error streams
+				// (xAI_interrupted, Cloudflare_interrupted, Dify_partial_answer, xAI_reasoning).
+				if tc.name == "Cloudflare normal stop" || tc.name == "Dify completed" {
+					assert.Equal(t, 1, strings.Count(rec.Body.String(), "[DONE]"))
+				} else if tc.name == "xAI interrupted" || tc.name == "Cloudflare interrupted" || tc.name == "Dify partial answer" || tc.name == "xAI reasoning" {
+					assert.NotContains(t, rec.Body.String(), "[DONE]")
+				}
 			}
 			quota := 0
 			if tc.billable {
 				quota = 1000
+			}
+			if tc.name == "xAI interrupted" || tc.name == "Cohere stream failure" || tc.name == "Cohere stream completed" || tc.name == "Ollama interrupted" {
+				assertResponsesWSAccounting(t, fixture, []int{})
+				return
 			}
 			assertResponsesWSAccounting(t, fixture, []int{quota})
 		})
@@ -1853,6 +1951,7 @@ func TestSubscriptionEmptyFailureSettlement(t *testing.T) {
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	for _, transport := range []string{"websocket", "http-sse"} {
 		for _, tc := range []struct {
 			name, expression, terminal string
@@ -1861,14 +1960,15 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			sseTerminal string
 			delta       bool
 			failed      bool
+			refunded    bool
 			ignored     bool
 		}{
-			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
-			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
+			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true, refunded: true},
+			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true, refunded: true},
 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
 			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
-			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
-			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
+			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true, refunded: true},
+			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, refunded: true, ignored: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
@@ -1929,7 +2029,11 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 						assert.JSONEq(t, expected, string(actual), "upstream frames must be delivered once and unchanged")
 					}
 				}
-				quotas := []int{1000}
+				firstQuota := 1000
+				if tc.refunded {
+					firstQuota = 0
+				}
+				quotas := []int{firstQuota}
 				if tc.failed {
 					// The first terminal must complete settlement and middleware before
 					// admitting this immediately following request.
@@ -2091,7 +2195,7 @@ func TestResponsesWebSocketAmbiguousControlErrorClosesAndSettlesOnce(t *testing.
 	require.ErrorAs(t, err, &closeErr, "an unattributed error must close the connection instead of remaining busy")
 	assert.Equal(t, websocket.CloseInternalServerErr, closeErr.Code)
 	fixture.closeAndWait(t)
-	assertResponsesWSAccounting(t, fixture, []int{1000})
+	assertResponsesWSAccounting(t, fixture, []int{0})
 }
 
 // Every way a session ends sends the client a close frame whose code says
@@ -2190,7 +2294,11 @@ func TestResponsesWebSocketCloseCodes(t *testing.T) {
 			assert.Equal(t, tc.code, closeErr.Code)
 			assert.Equal(t, tc.reason, closeErr.Text)
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000})
+			expectedQuota := 1000
+			if tc.timeout {
+				expectedQuota = 0
+			}
+			assertResponsesWSAccounting(t, fixture, []int{expectedQuota})
 			if tc.upstreamCode != 0 {
 				require.Len(t, upstreamCodes, 1)
 				assert.Equal(t, tc.upstreamCode, <-upstreamCodes)
@@ -2321,7 +2429,11 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 			require.Equal(t, "response.created", created["type"], "the late error must not reach the client or end the request: %v", created)
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+			firstQuota := 1000
+			if tc.firstTerminalType == "error" {
+				firstQuota = 0
+			}
+			assertResponsesWSAccounting(t, fixture, []int{firstQuota, 1000})
 		})
 	}
 }

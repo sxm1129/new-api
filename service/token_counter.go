@@ -70,28 +70,33 @@ func CountRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relayco
 			return 0, fmt.Errorf("error parsing multipart form: %v", err)
 		}
 		fileHeaders := multiForm.File["file"]
-		totalAudioToken := 0
-		for _, fileHeader := range fileHeaders {
-			file, err := fileHeader.Open()
-			if err != nil {
-				return 0, fmt.Errorf("error opening audio file: %v", err)
-			}
-			defer file.Close()
-			// get ext and io.seeker
-			ext := filepath.Ext(fileHeader.Filename)
-			duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
-			if err != nil {
-				return 0, fmt.Errorf("error getting audio duration: %v", err)
-			}
-			// duration 来自用户上传文件的元数据，可被伪造成天文数字或负数。
-			// 负值会让 token 估算变成负数（低估预扣费），先钳到 0 再转换。
-			if duration < 0 {
-				duration = 0
-			}
-			// 一分钟 1000 token，与 $price / minute 对齐。
-			totalAudioToken += common.QuotaRound(math.Ceil(duration) / 60.0 * 1000)
+		if len(fileHeaders) == 0 {
+			return 0, nil
 		}
-		return totalAudioToken, nil
+		// Match ConvertAudioRequest, which forwards only fileHeaders[0] upstream.
+		fileHeader := fileHeaders[0]
+		file, err := fileHeader.Open()
+		if err != nil {
+			return 0, fmt.Errorf("error opening audio file: %v", err)
+		}
+		defer file.Close()
+		ext := filepath.Ext(fileHeader.Filename)
+		duration, err := common.GetAudioDuration(c.Request.Context(), file, ext)
+		if err != nil {
+			return 0, fmt.Errorf("error getting audio duration: %v", err)
+		}
+		if math.IsNaN(duration) || duration <= 0 {
+			return 0, nil
+		}
+		if math.IsInf(duration, 1) || duration > 1e300 {
+			duration = 1e300
+		}
+		// 一分钟 1000 token，与 $price / minute 对齐。
+		tokens, clamp := common.QuotaRoundChecked(math.Ceil(duration) / 60.0 * 1000)
+		if clamp != nil && info != nil && info.QuotaClamp == nil {
+			info.QuotaClamp = clamp
+		}
+		return tokens, nil
 	}
 
 	model := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)

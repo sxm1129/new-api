@@ -251,15 +251,32 @@ func TestResponseModelSharedResponsesAccumulator(t *testing.T) {
 }
 
 func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	info := &relaycommon.RelayInfo{
-		OriginModelName: "requested", RelayFormat: types.RelayFormatOpenAI,
-		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
-	}
-	_, apiErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, &http.Response{
-		StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+	t.Run("bare DONE fails as cutoff without recording response model", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "requested", RelayFormat: types.RelayFormatOpenAI,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
+		}
+		_, apiErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+		})
+		require.NotNil(t, apiErr)
+		assert.Nil(t, info.ResponseModel)
 	})
-	require.Nil(t, apiErr)
-	assert.Nil(t, info.ResponseModel)
+
+	t.Run("model-less completed response does not record synthesized model", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "requested", RelayFormat: types.RelayFormatOpenAI,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "mapped"},
+		}
+		body := "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
+		_, apiErr := openai.OaiResponsesToChatBufferedStreamHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)),
+		})
+		require.Nil(t, apiErr)
+		assert.Nil(t, info.ResponseModel)
+	})
 }

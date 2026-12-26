@@ -31,12 +31,16 @@ import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
-import './i18n/config'
+import { initI18n } from './i18n/config'
 // Generated Routes
 import { routeTree } from './routeTree.gen'
 
 // Styles
 import './styles/index.css'
+
+// Start loading the detected locale chunk before React mounts so first paint
+// has translations ready without statically bundling all 7 locales into index.js.
+const i18nReady = initI18n()
 
 // Ensure VChart theme is initialized before any chart mounts (prevents white default theme flash)
 // VChart theme is driven by our ThemeProvider (html.light/html.dark) via per-chart `theme` prop.
@@ -100,7 +104,8 @@ if (!rootElement) {
     /* empty */
   }
 })()
-if (!rootElement.innerHTML) {
+function renderApp() {
+  if (!rootElement || rootElement.innerHTML) return
   const root = ReactDOM.createRoot(rootElement)
   root.render(
     <StrictMode>
@@ -116,3 +121,5 @@ if (!rootElement.innerHTML) {
     </StrictMode>
   )
 }
+
+void i18nReady.catch(() => undefined).finally(renderApp)

@@ -17,6 +17,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+export const ROUTING_LIMITS = {
+  priority: {
+    min: -999,
+    max: 999999,
+    message: 'Priority must be an integer from -999 to 999999.',
+  },
+  weight: {
+    min: 0,
+    max: 999999,
+    message: 'Weight must be an integer from 0 to 999999.',
+  },
+} as const
+
+export function isManualRoutingValue(
+  field: keyof typeof ROUTING_LIMITS,
+  value: number
+) {
+  const { min, max } = ROUTING_LIMITS[field]
+  return Number.isSafeInteger(value) && value >= min && value <= max
+}
+
 export const CHANNEL_PRIORITY_GUIDE_KEYS = {
   card: 'channels:priority-drag-guide:card:v1',
   table: 'channels:priority-drag-guide:v1',
@@ -27,6 +48,10 @@ export const CHANNEL_PRIORITY_GUIDE_KEYS = {
 // ============================================================================
 
 export const CHANNEL_TYPE_OLLAMA = 4
+
+export const CHANNEL_TYPE_VOLCENGINE = 45
+
+export const CHANNEL_TYPE_DOUBAO = 54
 
 export const CHANNEL_TYPE_SUB2API = 59
 
@@ -168,7 +193,10 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
     descriptionKey:
       'Connect to Doubao Seedance video and Seedream image generation through Volcengine Ark',
   },
-  55: { descriptionKey: 'Connect to OpenAI Sora video generation services' },
+  55: {
+    descriptionKey: 'Connect to OpenAI Sora video generation services',
+    badge: { labelKey: 'Deprecated', tone: 'warning' },
+  },
   56: { descriptionKey: 'Access hosted model predictions through Replicate' },
   57: { descriptionKey: 'Access Codex using ChatGPT subscription credentials' },
   58: {
@@ -192,9 +220,9 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 >
 
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
-  1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 61, 42, 34, 20,
-  64, 4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22,
-  21, 44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56,
+  1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 60, 58, 59, 7, 61, 42, 34,
+  20, 64, 4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57,
+  22, 21, 44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56,
 ]
 
 export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {
@@ -369,10 +397,12 @@ export const ERROR_MESSAGES = {
     'HTTP/2 connection shards must be between 1 and 8',
   INVALID_HTTP1_WITH_SHARDS:
     'HTTP/2 connection shards must be 1 when HTTP/1.1 is selected',
+  INVALID_COST_MULTIPLIER: 'Cost multiplier must be a positive number',
   CREATE_FAILED: 'Failed to create channel',
   UPDATE_FAILED: 'Failed to update channel',
   DELETE_FAILED: 'Failed to delete channel',
   TEST_FAILED: 'Failed to test channel',
+  TEST_NOT_SUPPORTED: 'Channel test is not supported',
   BALANCE_QUERY_FAILED: 'Failed to query balance',
   FETCH_MODELS_FAILED: 'Failed to fetch models',
 } as const
@@ -489,6 +519,8 @@ export const FIELD_DESCRIPTIONS = {
     'For this channel, map the model name in client requests to the model name sent upstream.',
   PRIORITY: 'Higher priority channels are selected first',
   WEIGHT: 'Used for load balancing. Higher weight = more requests',
+  COST_MULTIPLIER:
+    'Relative cost factor for cost-first smart routing (default 1.0; lower values are preferred)',
   TEST_MODEL: 'Model to use when testing channel connectivity',
   AUTO_BAN: 'Automatically disable channel on repeated failures',
   STATUS_CODE_MAPPING: 'Map response status codes (JSON format)',
@@ -508,24 +540,29 @@ export const FIELD_DESCRIPTIONS = {
 
 export const MODEL_FETCHABLE_TYPES = new Set([
   1,
+  3,
   4,
+  7,
   14,
   17,
+  19,
   20,
   23,
   24,
   25,
   26,
-  27,
-  31,
   34,
   35,
+  38,
+  39,
   40,
   42,
   43,
   45,
+  46,
   47,
   48,
+  53,
   57,
   58,
   59,
@@ -533,6 +570,40 @@ export const MODEL_FETCHABLE_TYPES = new Set([
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_OPENCODE,
+])
+
+// Built-in asynchronous/task channel types that do not support sync channel tests.
+export const UNSUPPORTED_TEST_CHANNEL_TYPES = new Set([
+  2, // Midjourney
+  5, // MidjourneyPlus
+  36, // SunoAPI
+  50, // Kling
+  51, // Jimeng
+  52, // Vidu
+  54, // DoubaoVideo
+  55, // Sora
+])
+
+// Built-in channel types that can serve both sync models and bound task-plugin models.
+export const BUILTIN_HYBRID_TASK_CHANNEL_TYPES = new Set([
+  17, // Ali (DashScope / Wan)
+  24, // Gemini (Veo)
+  35, // MiniMax (Hailuo)
+  41, // Vertex AI (Veo)
+  45, // VolcEngine (Doubao Seedance)
+  48, // xAI (Grok Imagine Video)
+])
+
+// Relay paths that backend channel testing can execute against a Type 61 plugin channel.
+export const TESTABLE_PLUGIN_RELAY_PATHS = new Set([
+  '/v1/chat/completions',
+  '/v1/responses',
+  '/v1/responses/compact',
+  '/v1/messages',
+  '/v1beta/models/{model}:generateContent',
+  '/v1/embeddings',
+  '/v1/rerank',
+  '/v1/images/generations',
 ])
 
 // A plugin channel relays the formats its plugin's routes serve, so it takes

@@ -1,16 +1,24 @@
 package middleware
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/ext/maas"
+	"github.com/QuantumNous/new-api/ext/maas/credextract"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -363,6 +371,7 @@ func setDashboardAuthContext(c *gin.Context, user *model.UserBase, identity serv
 	c.Set("id", user.Id)
 	c.Set("group", user.Group)
 	c.Set("user_group", user.Group)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, user.Group)
 	c.Set("use_access_token", useAccessToken)
 	c.Set("session_id", identity.SessionID)
 	c.Set("auth_version", identity.UserAuthVersion)
@@ -458,6 +467,9 @@ func TokenOrUserAuth() func(c *gin.Context) {
 // 仍然检查令牌 IP 白名单和用户是否被封禁。
 func TokenAuthReadOnly() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if handleMaaSProjectKeyAuth(c, credextract.EntryTokenAuthReadOnly, credextract.ExtractOptions{}) {
+			return
+		}
 		key := c.Request.Header.Get("Authorization")
 		if key == "" {
 			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenNotProvided)))
@@ -533,6 +545,9 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 
 func TokenAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if handleMaaSProjectKeyAuth(c, credextract.EntryTokenAuth, credextract.ExtractOptions{}) {
+			return
+		}
 		// 先检测是否为ws
 		applyWebSocketSubprotocolAuthorization(c.Request.Header)
 		// 检查path包含/v1/messages 或 /v1/models
@@ -546,10 +561,30 @@ func TokenAuth() func(c *gin.Context) {
 		if c.Request.URL.Path == "/v1/models" ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
 			strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
-			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
-			skKey := c.Query("key")
-			if skKey != "" {
-				c.Request.Header.Set("Authorization", "Bearer "+skKey)
+			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") ||
+			strings.HasPrefix(c.Request.URL.Path, "/v1/engines/") {
+			if c.Request.URL.RawQuery != "" {
+				skKey, removed := "", false
+				kept := make([]string, 0)
+				for part := range strings.SplitSeq(c.Request.URL.RawQuery, "&") {
+					rawName, rawValue, _ := strings.Cut(part, "=")
+					if name, err := url.QueryUnescape(rawName); err != nil || !strings.EqualFold(name, "key") {
+						kept = append(kept, part)
+						continue
+					}
+					removed = true
+					if value, err := url.QueryUnescape(rawValue); err == nil && skKey == "" {
+						skKey = value
+					}
+				}
+				if removed {
+					c.Request.URL.RawQuery = strings.Join(kept, "&")
+					c.Request.RequestURI = c.Request.URL.RequestURI()
+				}
+				if skKey != "" {
+					c.Request.Header.Set("Authorization", "Bearer "+skKey)
+					common.SetContextKey(c, constant.ContextKeyGeminiQueryKeyAuth, true)
+				}
 			}
 			// 从x-goog-api-key header中获取key
 			xGoogKey := c.Request.Header.Get("x-goog-api-key")
@@ -731,4 +766,382 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	return nil
+}
+
+const (
+	maasSchemaStateUnset    int32 = 0
+	maasSchemaStateReady    int32 = 1
+	maasSchemaStateNotReady int32 = -1
+)
+
+var maasSchemaState atomic.Int32
+
+func SetMaaSSchemaReady(ready bool) {
+	if ready {
+		maasSchemaState.Store(maasSchemaStateReady)
+		return
+	}
+	maasSchemaState.Store(maasSchemaStateNotReady)
+}
+
+func IsMaaSSchemaReady() bool {
+	return maasSchemaState.Load() != maasSchemaStateNotReady
+}
+
+// handleMaaSProjectKeyAuth runs unified pre-extraction before any host header/query
+// rewriting or stripping. Returns true when the request was handled/aborted (malformed,
+// conflicting, or MaaS project key); returns false for KindLegacy/KindNone so existing
+// host authentication runs untouched.
+func handleMaaSProjectKeyAuth(c *gin.Context, entry credextract.EntryPoint, opts credextract.ExtractOptions) bool {
+	res, err := credextract.ExtractWithOptions(c.Request, entry, opts)
+	if err != nil {
+		code := "invalid_project_key"
+		switch {
+		case errors.Is(err, credextract.ErrConflictingCredentials):
+			code = "conflicting_credentials"
+		case errors.Is(err, credextract.ErrMalformedProjectKey):
+			code = "malformed_project_key"
+		}
+		abortMaaSJSON(c, http.StatusUnauthorized, code, err.Error())
+		return true
+	}
+	if res.Kind != credextract.KindProjectKey {
+		return false
+	}
+	principal, unavailable := validateActiveMaaSProjectKey(c, res.ProjectKey)
+	if unavailable {
+		abortMaaSJSON(c, http.StatusServiceUnavailable, "maas_unavailable", "MaaS service is temporarily unavailable")
+		return true
+	}
+	if principal == nil {
+		abortMaaSJSON(c, http.StatusUnauthorized, "invalid_project_key", "invalid, revoked, or expired project key")
+		return true
+	}
+
+	path := ""
+	if c.Request != nil && c.Request.URL != nil {
+		path = c.Request.URL.Path
+	}
+	trimmedPath := path
+	if trimmedPath != "/" {
+		trimmedPath = strings.TrimRight(trimmedPath, "/")
+	}
+
+	if c.Request != nil && c.Request.Method == http.MethodGet {
+		switch trimmedPath {
+		case "/v1/models", "/v1beta/models", "/v1beta/openai/models":
+			proto := credextract.DetectModelsListProtocol(c.Request)
+			payload, listErr := listMaaSPublishedModelsResponse(c.Request.Context(), principal, proto)
+			if listErr != nil {
+				common.SysError(common.LogText("MaaS published models list error (project_id=%d): %s", principal.ProjectID, listErr.Error()))
+				abortMaaSJSON(c, http.StatusServiceUnavailable, "maas_unavailable", "MaaS service is temporarily unavailable")
+				return true
+			}
+			c.AbortWithStatusJSON(http.StatusOK, payload)
+			return true
+		}
+		if strings.HasPrefix(trimmedPath, "/v1/models/") {
+			abortMaaSJSON(c, http.StatusNotFound, "model_not_found", "model not found")
+			return true
+		}
+	}
+
+	if entry == credextract.EntryTokenAuth && c.Request != nil {
+		switch c.Request.Method {
+		case http.MethodPost:
+			switch trimmedPath {
+			case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/images/generations", "/v1/images/edits", "/v1/videos", "/v1/audio/speech", "/v1/audio/transcriptions":
+				c.Set(MaaSPrincipalContextKey, principal)
+				common.SetContextKey(c, constant.ContextKeyUserId, principal.ActorUserID)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyTokenId, 0)
+				c.Next()
+				return true
+			}
+		case http.MethodGet:
+			if rest, ok := strings.CutPrefix(trimmedPath, "/v1/videos/"); ok && rest != "" && !strings.Contains(rest, "/") {
+				c.Set(MaaSPrincipalContextKey, principal)
+				common.SetContextKey(c, constant.ContextKeyUserId, principal.ActorUserID)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyTokenId, 0)
+				c.Next()
+				return true
+			}
+		}
+	}
+
+	abortMaaSJSON(c, http.StatusServiceUnavailable, "invocation_not_ready", "MaaS project key invocation is not ready")
+	return true
+}
+
+func validateActiveMaaSProjectKey(c *gin.Context, rawKey string) (*maas.MaaSPrincipal, bool) {
+	if !IsMaaSSchemaReady() {
+		common.SysError(common.LogText("MaaS project key authentication unavailable: MaaS schema is not ready"))
+		return nil, true
+	}
+	if model.DB == nil {
+		common.SysError(common.LogText("MaaS project key authentication unavailable: database is not initialized"))
+		return nil, true
+	}
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	keyHash := maas.SHA256Hex(rawKey)
+
+	var projectKey maas.ProjectKey
+	if err := model.DB.WithContext(ctx).
+		Where("key_hash = ?", keyHash).
+		First(&projectKey).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false
+		}
+		common.SysError(common.LogText("MaaS project key lookup error: %s", err.Error()))
+		return nil, true
+	}
+	if projectKey.Status != maas.ProjectKeyStatusActive || projectKey.IsExpired(time.Now().Unix()) {
+		return nil, false
+	}
+
+	var project maas.Project
+	if err := model.DB.WithContext(ctx).
+		Where("id = ? AND organization_id = ?", projectKey.ProjectID, projectKey.OrganizationID).
+		First(&project).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false
+		}
+		common.SysError(common.LogText("MaaS project lookup error: %s", err.Error()))
+		return nil, true
+	}
+	if project.Status != maas.StatusActive {
+		return nil, false
+	}
+
+	var org maas.Organization
+	if err := model.DB.WithContext(ctx).
+		Where("id = ?", projectKey.OrganizationID).
+		First(&org).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false
+		}
+		common.SysError(common.LogText("MaaS organization lookup error: %s", err.Error()))
+		return nil, true
+	}
+	if org.Status != maas.StatusActive {
+		return nil, false
+	}
+
+	var scopes []maas.KeyModelScope
+	if strings.TrimSpace(projectKey.Scopes) != "" {
+		if err := common.UnmarshalJsonStr(projectKey.Scopes, &scopes); err != nil {
+			common.SysError(common.LogText("MaaS project key scopes parse error (key_id=%d): %s", projectKey.ID, err.Error()))
+			return nil, true
+		}
+	}
+
+	return &maas.MaaSPrincipal{
+		Kind:           maas.PrincipalKindProjectKey,
+		OrganizationID: projectKey.OrganizationID,
+		ProjectID:      projectKey.ProjectID,
+		ProjectKeyID:   projectKey.ID,
+		ActorUserID:    projectKey.CreatedBy,
+		Scopes:         scopes,
+	}, false
+}
+
+func listMaaSPublishedModelsResponse(ctx context.Context, principal *maas.MaaSPrincipal, proto credextract.ModelsProtocol) (any, error) {
+	if model.DB == nil || principal == nil {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	const chunkSize = 500
+	db := model.DB.WithContext(ctx)
+
+	var policies []maas.ProjectModelPolicy
+	if err := db.Where(
+		"organization_id = ? AND project_id = ? AND status = ?",
+		principal.OrganizationID, principal.ProjectID, maas.PolicyStatusActive,
+	).Find(&policies).Error; err != nil {
+		return nil, err
+	}
+	if len(policies) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	policyByModelID := make(map[int64]maas.ProjectModelPolicy, len(policies))
+	modelIDs := make([]int64, 0, len(policies))
+	for _, pol := range policies {
+		policyByModelID[pol.CatalogModelID] = pol
+		modelIDs = append(modelIDs, pol.CatalogModelID)
+	}
+	slices.Sort(modelIDs)
+	modelIDs = slices.Compact(modelIDs)
+
+	var candidates []maas.CatalogModel
+	for chunk := range slices.Chunk(modelIDs, chunkSize) {
+		var batch []maas.CatalogModel
+		if err := db.Where(
+			"id IN ? AND status = ? AND active_revision_id > 0",
+			chunk, maas.CatalogStatusActive,
+		).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, m := range batch {
+			pol, ok := policyByModelID[m.ID]
+			if !ok {
+				continue
+			}
+			keyScenarios, hasScope := principal.ScopesForModel(m.PublicID)
+			if !hasScope || len(keyScenarios) == 0 {
+				continue
+			}
+			policyScenarios, err := pol.ParseOperationScenarios()
+			if err != nil || len(policyScenarios) == 0 {
+				continue
+			}
+			hasOverlap := false
+			for _, sc := range policyScenarios {
+				if slices.Contains(keyScenarios, sc) {
+					hasOverlap = true
+					break
+				}
+			}
+			if !hasOverlap {
+				continue
+			}
+			candidates = append(candidates, m)
+		}
+	}
+	if len(candidates) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	revIDs := make([]int64, 0, len(candidates))
+	prodIDs := make([]int64, 0, len(candidates))
+	for _, m := range candidates {
+		revIDs = append(revIDs, m.ActiveRevisionID)
+		prodIDs = append(prodIDs, m.ProductID)
+	}
+	slices.Sort(revIDs)
+	revIDs = slices.Compact(revIDs)
+	slices.Sort(prodIDs)
+	prodIDs = slices.Compact(prodIDs)
+
+	revByID := make(map[int64]maas.ModelRevision, len(revIDs))
+	for chunk := range slices.Chunk(revIDs, chunkSize) {
+		var batch []maas.ModelRevision
+		if err := db.Where("id IN ? AND lifecycle = ?", chunk, maas.RevisionLifecyclePublished).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range batch {
+			revByID[r.ID] = r
+		}
+	}
+
+	prodByID := make(map[int64]maas.ModelProduct, len(prodIDs))
+	for chunk := range slices.Chunk(prodIDs, chunkSize) {
+		var batch []maas.ModelProduct
+		if err := db.Where("id IN ? AND status = ?", chunk, maas.CatalogStatusActive).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, p := range batch {
+			prodByID[p.ID] = p
+		}
+	}
+
+	type publishedModelEntry struct {
+		id      string
+		created int64
+		ownedBy string
+	}
+	entries := make([]publishedModelEntry, 0, len(candidates))
+	for _, m := range candidates {
+		rev, revOK := revByID[m.ActiveRevisionID]
+		if !revOK || rev.CatalogModelID != m.ID {
+			continue
+		}
+		prod, prodOK := prodByID[m.ProductID]
+		if !prodOK {
+			continue
+		}
+		created := rev.UpdatedAt
+		if created <= 0 {
+			created = rev.CreatedAt
+		}
+		if created <= 0 {
+			created = m.CreatedAt
+		}
+		ownedBy := strings.TrimSpace(prod.DeveloperKey)
+		if ownedBy == "" {
+			ownedBy = "maas"
+		}
+		entries = append(entries, publishedModelEntry{
+			id:      m.PublicModelID,
+			created: created,
+			ownedBy: ownedBy,
+		})
+	}
+	if len(entries) == 0 {
+		return credextract.EmptyModelsListResponse(proto), nil
+	}
+
+	slices.SortFunc(entries, func(a, b publishedModelEntry) int {
+		return cmp.Compare(a.id, b.id)
+	})
+
+	switch proto {
+	case credextract.ProtocolAnthropic:
+		data := make([]any, 0, len(entries))
+		for _, e := range entries {
+			data = append(data, map[string]any{
+				"id":           e.id,
+				"type":         "model",
+				"display_name": e.id,
+				"created_at":   time.Unix(e.created, 0).UTC().Format(time.RFC3339),
+			})
+		}
+		return credextract.AnthropicModelsListResponse{
+			Data:    data,
+			FirstID: entries[0].id,
+			LastID:  entries[len(entries)-1].id,
+			HasMore: false,
+		}, nil
+	case credextract.ProtocolGemini:
+		models := make([]any, 0, len(entries))
+		for _, e := range entries {
+			models = append(models, map[string]any{
+				"name":        "models/" + e.id,
+				"displayName": e.id,
+			})
+		}
+		return credextract.GeminiModelsListResponse{
+			Models:        models,
+			NextPageToken: nil,
+		}, nil
+	default:
+		data := make([]any, 0, len(entries))
+		for _, e := range entries {
+			data = append(data, map[string]any{
+				"id":       e.id,
+				"object":   "model",
+				"created":  e.created,
+				"owned_by": e.ownedBy,
+			})
+		}
+		return credextract.OpenAIModelsListResponse{
+			Success: true,
+			Data:    data,
+			Object:  "list",
+		}, nil
+	}
+}
+
+func abortMaaSJSON(c *gin.Context, statusCode int, code, message string) {
+	c.AbortWithStatusJSON(statusCode, gin.H{
+		"error": gin.H{
+			"message": message,
+			"type":    "maas_error",
+			"code":    code,
+		},
+	})
 }

@@ -10,11 +10,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -630,4 +632,98 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 	// is still forwarded in the data: payload (stream ID 77).
 	require.Contains(t, recorder.Body.String(), `event: upstream_error`)
 	require.Contains(t, recorder.Body.String(), `stream ID 77`)
+	require.True(t, info.StreamStatus.ResponseFailed(), "0-image error stream must mark StreamStatus.ResponseFailed()")
+
+	t.Run("partial completed image before error keeps ResponseFailed false so delivered image bills", func(t *testing.T) {
+		partialBody := strings.Join([]string{
+			`data: {"type":"image_generation.completed","b64_json":"first"}`,
+			``,
+			`data: {"type":"upstream_error","error":{"message":"failed on second image"}}`,
+			``,
+		}, "\n")
+		c2, _, resp2, info2 := newImageTestContext(t, partialBody, "text/event-stream", true)
+		info2.PriceData.UsePrice = true
+		info2.PriceData.AddOtherRatio("n", 3)
+
+		_, err2 := OpenaiImageStreamHandler(c2, info2, resp2)
+		require.Nil(t, err2)
+		require.NotNil(t, info2.StreamStatus)
+		require.True(t, info2.StreamStatus.HasErrors())
+		require.False(t, info2.StreamStatus.ResponseFailed())
+		require.Equal(t, 1.0, info2.PriceData.OtherRatios()["n"])
+	})
+
+	t.Run("empty EOF cutoff without body start returns retryable cutoff error", func(t *testing.T) {
+		c3, recorder3, resp3, info3 := newImageTestContext(t, "", "text/event-stream", true)
+		info3.PriceData.UsePrice = true
+		info3.PriceData.AddOtherRatio("n", 3)
+
+		usage3, err3 := OpenaiImageStreamHandler(c3, info3, resp3)
+		require.Nil(t, usage3)
+		require.NotNil(t, err3)
+		assert.False(t, types.IsSkipRetryError(err3))
+		assert.Empty(t, recorder3.Body.String())
+		require.NotNil(t, info3.StreamStatus)
+		assert.True(t, info3.StreamStatus.ResponseFailed())
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c3, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("partial image then abrupt EOF cutoff marks ResponseFailed and clears usage", func(t *testing.T) {
+		cutBody := "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n"
+		c4, recorder4, resp4, info4 := newImageTestContext(t, cutBody, "text/event-stream", true)
+		info4.PriceData.UsePrice = true
+		info4.PriceData.AddOtherRatio("n", 3)
+
+		usage4, err4 := OpenaiImageStreamHandler(c4, info4, resp4)
+		require.Nil(t, err4)
+		require.NotNil(t, usage4)
+		assert.Zero(t, usage4.TotalTokens)
+		require.NotNil(t, info4.StreamStatus)
+		assert.True(t, info4.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder4.Body.String(), "event: error")
+		ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c4, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, ctxStatus.ResponseFailed())
+	})
+
+	t.Run("client disconnect during partial_image write does not refund reserved images", func(t *testing.T) {
+		partialBody := "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n"
+		c5, _, resp5, info5 := newDisconnectingImageStream(t, partialBody, "partial")
+		info5.PriceData.UsePrice = true
+		info5.PriceData.AddOtherRatio("n", 3)
+
+		usage5, err5 := OpenaiImageStreamHandler(c5, info5, resp5)
+		require.Nil(t, err5)
+		require.NotNil(t, usage5)
+		require.NotNil(t, info5.StreamStatus)
+		assert.False(t, info5.StreamStatus.ResponseFailed())
+		assert.Equal(t, 3.0, info5.PriceData.OtherRatios()["n"])
+	})
+
+	t.Run("client broken-pipe write error during partial_image does not refund reserved images", func(t *testing.T) {
+		partialBody := "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"partial\"}\n\n"
+		writer := &failOnNeedleWriter{ResponseRecorder: httptest.NewRecorder(), needle: "partial"}
+		c6, _ := gin.CreateTestContext(writer)
+		c6.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		resp6 := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(partialBody)),
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		}
+		info6 := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{},
+			IsStream:    true,
+		}
+		info6.PriceData.UsePrice = true
+		info6.PriceData.AddOtherRatio("n", 3)
+
+		usage6, err6 := OpenaiImageStreamHandler(c6, info6, resp6)
+		require.Nil(t, err6)
+		require.NotNil(t, usage6)
+		require.NotNil(t, info6.StreamStatus)
+		assert.False(t, info6.StreamStatus.ResponseFailed())
+		assert.Equal(t, 3.0, info6.PriceData.OtherRatios()["n"])
+	})
 }

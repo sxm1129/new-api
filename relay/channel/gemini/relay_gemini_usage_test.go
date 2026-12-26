@@ -3,8 +3,12 @@ package gemini
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	relaymode "github.com/QuantumNous/new-api/relay/constant"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -653,6 +657,29 @@ func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *tes
 	require.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 }
 
+func TestGeminiStreamHandlerEmptyDoneKeepsPromptEstimate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-3-flash-preview",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-3-flash-preview"},
+	}
+	info.SetEstimatePromptTokens(20)
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}
+
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse) bool { return true })
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 20, usage.PromptTokens)
+	assert.Equal(t, 0, usage.CompletionTokens)
+	assert.Equal(t, 20, usage.TotalTokens)
+}
+
 // geminiInlineFrame is one stream frame carrying a single inlineData part.
 func geminiInlineFrame(mimeType, data string) string {
 	return `{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"` + mimeType + `","data":"` + data + `"}}]},"index":0}],"modelVersion":"gemini-3.8-flash-lite-tts"}`
@@ -794,9 +821,10 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 		parts                []dto.GeminiPart
 		wantCompletionTokens int
 		wantAudioTokens      int
+		upstreamCompTokens   int
 	}{
-		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8},
-		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0},
+		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8, 42},
+		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0, 2580},
 	} {
 		for _, metadata := range []struct {
 			name                 string
@@ -807,7 +835,7 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 		}{
 			{"prompt-only usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, TotalTokenCount: 151}, 151, 0, false},
 			{"no usage", dto.GeminiUsageMetadata{}, 20, 0, false},
-			{"upstream completion usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, CandidatesTokenCount: 42, TotalTokenCount: 193}, 151, 42, true},
+			{"upstream completion usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, CandidatesTokenCount: tc.upstreamCompTokens, TotalTokenCount: 151 + tc.upstreamCompTokens}, 151, tc.upstreamCompTokens, true},
 		} {
 			payload := dto.GeminiChatResponse{
 				Candidates: []dto.GeminiChatCandidate{
@@ -1028,6 +1056,1350 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 	}
 }
 
+func TestGeminiChatEmptyCandidatesAndZeroOutputStreamFailures(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	t.Run("GeminiChatHandler returns formatted error status and preserves upstream usage for settlement on safety block and empty candidates", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			wantStatus int
+			wantCode   types.ErrorCode
+			wantReject bool
+			wantPrompt int
+		}{
+			{
+				name:       "prompt safety block returns 400 and preserves prompt tokens",
+				body:       `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":50,"totalTokenCount":50}}`,
+				wantStatus: http.StatusBadRequest,
+				wantCode:   types.ErrorCodePromptBlocked,
+				wantReject: true,
+				wantPrompt: 50,
+			},
+			{
+				name:       "empty candidates without block reason returns 500 and marks unfinished for settlement",
+				body:       `{"candidates":[]}`,
+				wantStatus: http.StatusInternalServerError,
+				wantCode:   types.ErrorCodeEmptyResponse,
+				wantReject: false,
+				wantPrompt: 120,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gemini-2.5-flash",
+					RelayFormat:     types.RelayFormatOpenAI,
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(120)
+
+				usage, apiErr := GeminiChatHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				})
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, tc.wantPrompt, usage.PromptTokens)
+				assert.Zero(t, usage.CompletionTokens)
+				assert.Equal(t, tc.wantStatus, rec.Code)
+				assert.Contains(t, rec.Body.String(), string(tc.wantCode))
+				assert.Equal(t, tc.wantReject, info.PerformanceBusinessRejection)
+				assert.True(t, info.Generation.JSONUnfinished)
+				assert.False(t, info.Generation.HasOutput)
+			})
+		}
+	})
+
+	t.Run("GeminiChatStreamHandler marks stream failed on zero-output failures while preserving safety-block prompt usage", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			sse        string
+			wantErr    bool
+			wantPrompt int
+		}{
+			{
+				name:       "corrupt JSON frame before output",
+				sse:        "data: {not-valid-json\n\n",
+				wantErr:    true,
+				wantPrompt: 0,
+			},
+			{
+				name:       "safety block with zero candidates",
+				sse:        "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":99,\"totalTokenCount\":99}}\n\n",
+				wantErr:    false,
+				wantPrompt: 99,
+			},
+			{
+				name:       "empty EOF stream without output",
+				sse:        "",
+				wantErr:    true,
+				wantPrompt: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gemini-2.5-flash",
+					RelayFormat:     types.RelayFormatOpenAI,
+					IsStream:        true,
+					DisablePing:     true,
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(333)
+
+				usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.sse)),
+				})
+				if tc.wantErr {
+					require.NotNil(t, apiErr)
+				} else {
+					require.Nil(t, apiErr)
+				}
+				require.NotNil(t, usage)
+				assert.Equal(t, tc.wantPrompt, usage.PromptTokens)
+				assert.Zero(t, usage.CompletionTokens)
+				require.NotNil(t, info.StreamStatus)
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+				require.True(t, ok)
+				assert.True(t, ctxStatus.ResponseFailed())
+				assert.NotContains(t, rec.Body.String(), "[DONE]")
+			})
+		}
+	})
+}
+
+func TestGeminiChatStreamHandlerBillsDeliveredTextAfterLaterFrameFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "hello"}}},
+		}},
+	})
+	require.NoError(t, err)
+	sse := "data: " + string(chunk) + "\n\ndata: {not-valid-json\n\n"
+
+	usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, rec.Body.String(), "hello")
+	assert.Contains(t, rec.Body.String(), "error")
+}
+
+type geminiFailWriteRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *geminiFailWriteRecorder) Write([]byte) (int, error) {
+	return 0, errors.New("downstream write failed")
+}
+
+func (w *geminiFailWriteRecorder) WriteString(string) (int, error) {
+	return 0, errors.New("downstream write failed")
+}
+
+func TestGeminiChatStreamHandlerWriteFailureDoesNotBillChunk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	writer := &geminiFailWriteRecorder{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "secret"}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("data: " + string(chunk) + "\n\n")),
+	})
+	require.NotNil(t, apiErr)
+	assert.NotContains(t, writer.Body.String(), "secret")
+	if usage != nil {
+		assert.Zero(t, usage.CompletionTokens)
+	}
+}
+
+func TestGeminiNativeStreamCutoffAfterFrameWritesProtocolError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini:streamGenerateContent", nil)
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatGemini,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	info.SetEstimatePromptTokens(20)
+	chunk, err := common.Marshal(dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{
+			Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "hello"}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	usage, apiErr := GeminiTextGenerationStreamHandler(c, info, &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(&errAfterReader{
+			data: []byte("data: " + string(chunk) + "\n\n"),
+			err:  io.ErrUnexpectedEOF,
+		}),
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Greater(t, usage.CompletionTokens, 0)
+	assert.Contains(t, rec.Body.String(), "hello")
+	assert.Contains(t, rec.Body.String(), "error")
+	require.NotNil(t, info.StreamStatus)
+	assert.True(t, info.StreamStatus.ResponseFailed())
+	ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+	require.True(t, ok)
+	assert.True(t, ctxStatus.ResponseFailed())
+
+	recChat := httptest.NewRecorder()
+	cChat, _ := gin.CreateTestContext(recChat)
+	cChat.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	infoChat := &relaycommon.RelayInfo{
+		OriginModelName: "gemini-2.5-flash",
+		RelayFormat:     types.RelayFormatOpenAI,
+		IsStream:        true,
+		DisablePing:     true,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+	}
+	infoChat.SetEstimatePromptTokens(20)
+	usageChat, apiErrChat := GeminiChatStreamHandler(cChat, infoChat, &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(&errAfterReader{
+			data: []byte("data: " + string(chunk) + "\n\n"),
+			err:  io.ErrUnexpectedEOF,
+		}),
+	})
+	require.Nil(t, apiErrChat)
+	require.NotNil(t, usageChat)
+	assert.Greater(t, usageChat.CompletionTokens, 0)
+	assert.Contains(t, recChat.Body.String(), "error")
+	require.NotNil(t, infoChat.StreamStatus)
+	assert.True(t, infoChat.StreamStatus.ResponseFailed())
+	ctxChatStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](cChat, constant.ContextKeyResponseStreamStatus)
+	require.True(t, ok)
+	assert.True(t, ctxChatStatus.ResponseFailed())
+}
+
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		if r.err == nil {
+			return 0, io.EOF
+		}
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestGeminiImageGenerationRoutingConvertAndResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adaptor := &Adaptor{}
+
+	t.Run("GetRequestURL honors ApiVersion and routes non-imagen images to generateContent", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesGenerations,
+			IsStream:  true, // even if set, non-imagen image gen uses generateContent
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelBaseUrl:    "https://generativelanguage.googleapis.com",
+				ApiVersion:        "v1alpha",
+				UpstreamModelName: "gemini-nano-banana-3",
+			},
+		}
+		got, err := adaptor.GetRequestURL(info)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1alpha/models/gemini-nano-banana-3:generateContent", got)
+
+		editInfo := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesEdits,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelBaseUrl:    "https://generativelanguage.googleapis.com",
+				UpstreamModelName: "gemini-2.5-flash-image",
+			},
+		}
+		gotEdit, err := adaptor.GetRequestURL(editInfo)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent", gotEdit)
+
+		embedInfo := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeEmbeddings,
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelBaseUrl:    "https://generativelanguage.googleapis.com",
+				UpstreamModelName: "Gemini-embedding-001",
+			},
+		}
+		gotEmbed, err := adaptor.GetRequestURL(embedInfo)
+		require.NoError(t, err)
+		assert.Equal(t, "https://generativelanguage.googleapis.com/v1beta/models/Gemini-embedding-001:embedContent", gotEmbed)
+	})
+
+	t.Run("ConvertImageRequest rejects stream=true and n > MaxImageN", func(t *testing.T) {
+		streamTrue := true
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		}
+		_, err := adaptor.ConvertImageRequest(nil, info, dto.ImageRequest{
+			Model:  "gemini-nano-banana-3",
+			Prompt: "a cat",
+			Stream: &streamTrue,
+		})
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+
+		tooMany := uint(dto.MaxImageN + 1)
+		_, err = adaptor.ConvertImageRequest(nil, info, dto.ImageRequest{
+			Model:  "gemini-nano-banana-3",
+			Prompt: "a cat",
+			N:      &tooMany,
+		})
+		require.Error(t, err)
+	})
+
+	t.Run("ConvertImageRequest builds native imageConfig for 4K/2K/1K and 10 ratios plus multipart edits", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		}
+		two := uint(2)
+		converted, err := adaptor.ConvertImageRequest(nil, info, dto.ImageRequest{
+			Model:   "gemini-nano-banana-3",
+			Prompt:  "mountain lake",
+			Size:    "4:5",
+			Quality: "4K",
+			N:       &two,
+		})
+		require.NoError(t, err)
+		geminiReq, ok := converted.(dto.GeminiChatRequest)
+		require.True(t, ok)
+		require.NotNil(t, geminiReq.GenerationConfig.CandidateCount)
+		assert.Equal(t, 2, *geminiReq.GenerationConfig.CandidateCount)
+		assert.JSONEq(t, `{"aspectRatio":"4:5","imageSize":"4K"}`, string(geminiReq.GenerationConfig.ImageConfig))
+
+		// OutboundImageCount parses candidateCount when instances == nil
+		bodyBytes, err := common.Marshal(geminiReq)
+		require.NoError(t, err)
+		count, err := adaptor.OutboundImageCount(bodyBytes)
+		require.NoError(t, err)
+		require.NotNil(t, count)
+		assert.Equal(t, uint(2), *count)
+
+		// Multipart edits convert uploaded file to inlineData part
+		var formBuf bytes.Buffer
+		mw := multipart.NewWriter(&formBuf)
+		require.NoError(t, mw.WriteField("prompt", "make sky sunset"))
+		part, err := mw.CreateFormFile("image", "pic.png")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("fake-png-bytes"))
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(formBuf.Bytes()))
+		c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+		editInfo := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesEdits,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		}
+		editConverted, err := adaptor.ConvertImageRequest(c, editInfo, dto.ImageRequest{
+			Model:  "gemini-nano-banana-3",
+			Prompt: "make sky sunset",
+			Extra:  map[string]json.RawMessage{"aspect_ratio": json.RawMessage(`"21:9"`), "image_size": json.RawMessage(`"2K"`)},
+		})
+		require.NoError(t, err)
+		editReq, ok := editConverted.(dto.GeminiChatRequest)
+		require.True(t, ok)
+		require.Len(t, editReq.Contents, 1)
+		require.Len(t, editReq.Contents[0].Parts, 2)
+		assert.Equal(t, "make sky sunset", editReq.Contents[0].Parts[0].Text)
+		require.NotNil(t, editReq.Contents[0].Parts[1].InlineData)
+		assert.Equal(t, "image/png", editReq.Contents[0].Parts[1].InlineData.MimeType)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("fake-png-bytes")), editReq.Contents[0].Parts[1].InlineData.Data)
+		assert.JSONEq(t, `{"aspectRatio":"21:9","imageSize":"2K"}`, string(editReq.GenerationConfig.ImageConfig))
+	})
+
+	t.Run("DoResponse native image filters thought/invalid parts, updates count and returns full usage", func(t *testing.T) {
+		validB64 := base64.StdEncoding.EncodeToString([]byte("valid-image-payload"))
+		payload := dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Thought: true, InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "text/plain", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "%%%invalid-base64%%%"}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					},
+				},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     50,
+				CandidatesTokenCount: 1290,
+				TotalTokenCount:      1340,
+			},
+		}
+		raw, err := common.Marshal(payload)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		}
+		info.PriceData.UsePrice = true
+
+		usageAny, apiErr := adaptor.DoResponse(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(raw)),
+		}, info)
+		require.Nil(t, apiErr)
+		usage, ok := usageAny.(*dto.Usage)
+		require.True(t, ok)
+		assert.Equal(t, 50, usage.PromptTokens)
+		assert.Equal(t, 1290, usage.CompletionTokens)
+		assert.Equal(t, 1340, usage.TotalTokens)
+		assert.Equal(t, 1.0, info.PriceData.OtherRatios()["n"])
+
+		var out dto.ImageResponse
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &out))
+		require.Len(t, out.Data, 1)
+		assert.Equal(t, validB64, out.Data[0].B64Json)
+		assert.Empty(t, out.Data[0].Url)
+	})
+
+	t.Run("DoResponse native image returns error before writing 200 when zero valid images", func(t *testing.T) {
+		validB64 := base64.StdEncoding.EncodeToString([]byte("thought-only"))
+		payload := dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Thought: true, InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{Text: "I cannot generate that image."},
+					},
+				},
+			}},
+		}
+		raw, err := common.Marshal(payload)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-nano-banana-3"},
+		}
+
+		usage, apiErr := adaptor.DoResponse(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(raw)),
+		}, info)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.False(t, c.Writer.Written())
+	})
+
+	t.Run("Imagen GeminiImageHandler errors when all predictions filtered and updates count otherwise", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		info := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "imagen-3.0-generate-002"},
+		}
+		_, apiErr := adaptor.DoResponse(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"predictions":[{"raiFilteredReason":"safety"}]}`)),
+		}, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodePromptBlocked, apiErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.False(t, c.Writer.Written())
+
+		rec2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(rec2)
+		info2 := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "imagen-3.0-generate-002"},
+		}
+		info2.PriceData.UsePrice = true
+		_, apiErr2 := adaptor.DoResponse(c2, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"predictions":[{"bytesBase64Encoded":"aGVsbG8="},{"bytesBase64Encoded":"d29ybGQ="}]}`)),
+		}, info2)
+		require.Nil(t, apiErr2)
+		assert.Equal(t, 2.0, info2.PriceData.OtherRatios()["n"])
+	})
+
+	t.Run("ConvertImageRequest prevents duplicate multipart image fetch, orders keys with mask last, and enforces 16-image cap", func(t *testing.T) {
+		dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("img-text"))
+		var formBuf bytes.Buffer
+		mw := multipart.NewWriter(&formBuf)
+		require.NoError(t, mw.WriteField("prompt", "edit"))
+		require.NoError(t, mw.WriteField("image", dataURL))
+		require.NoError(t, mw.WriteField("resolution", "2K"))
+		require.NoError(t, mw.Close())
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(formBuf.Bytes()))
+		c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+		editInfo := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesEdits,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		encodedImage, err := common.Marshal(dataURL)
+		require.NoError(t, err)
+		converted, err := adaptor.ConvertImageRequest(c, editInfo, dto.ImageRequest{
+			Model:  "gemini-2.5-flash-image",
+			Prompt: "edit",
+			Image:  encodedImage, // mirrors GetAndValidOpenAIImageRequest
+		})
+		require.NoError(t, err)
+		geminiReq := converted.(dto.GeminiChatRequest)
+		require.Len(t, geminiReq.Contents[0].Parts, 2, "multipart text image must not be fetched twice")
+		assert.JSONEq(t, `{"imageSize":"2K"}`, string(geminiReq.GenerationConfig.ImageConfig))
+
+		// quality="auto" preserves inferredSize from 4096x4096
+		autoConv, err := adaptor.ConvertImageRequest(nil, &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-3-pro-image-preview"},
+		}, dto.ImageRequest{
+			Model:   "gemini-3-pro-image-preview",
+			Prompt:  "castle",
+			Size:    "4096x4096",
+			Quality: "auto",
+		})
+		require.NoError(t, err)
+		autoReq := autoConv.(dto.GeminiChatRequest)
+		assert.JSONEq(t, `{"aspectRatio":"1:1","imageSize":"4K"}`, string(autoReq.GenerationConfig.ImageConfig))
+
+		// Deterministic ordering with mask last
+		var orderBuf bytes.Buffer
+		omw := multipart.NewWriter(&orderBuf)
+		require.NoError(t, omw.WriteField("prompt", "compose"))
+		for _, item := range []struct{ field, content string }{
+			{"mask", "mask-bytes"},
+			{"image[10]", "img-10"},
+			{"image[2]", "img-2"},
+			{"image[0]", "img-0"},
+		} {
+			part, partErr := omw.CreateFormFile(item.field, item.field+".png")
+			require.NoError(t, partErr)
+			_, partErr = part.Write([]byte(item.content))
+			require.NoError(t, partErr)
+		}
+		require.NoError(t, omw.Close())
+		oc, _ := gin.CreateTestContext(httptest.NewRecorder())
+		oc.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(orderBuf.Bytes()))
+		oc.Request.Header.Set("Content-Type", omw.FormDataContentType())
+		orderConv, err := adaptor.ConvertImageRequest(oc, editInfo, dto.ImageRequest{Model: "gemini-2.5-flash-image", Prompt: "compose"})
+		require.NoError(t, err)
+		orderParts := orderConv.(dto.GeminiChatRequest).Contents[0].Parts
+		require.Len(t, orderParts, 5)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("img-0")), orderParts[1].InlineData.Data)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("img-2")), orderParts[2].InlineData.Data)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("img-10")), orderParts[3].InlineData.Data)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("mask-bytes")), orderParts[4].InlineData.Data)
+
+		// Enforces maxGeminiReferenceImages before fetching any URLs
+		var hits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		urls := make([]string, maxGeminiReferenceImages+1)
+		for i := range urls {
+			urls[i] = srv.URL + "/ref.png"
+		}
+		rawURLs, err := common.Marshal(urls)
+		require.NoError(t, err)
+		_, err = adaptor.ConvertImageRequest(nil, editInfo, dto.ImageRequest{
+			Model:  "gemini-2.5-flash-image",
+			Prompt: "too many",
+			Images: rawURLs,
+		})
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.Zero(t, hits, "must reject oversized reference count before downloading URLs")
+	})
+
+	t.Run("GeminiGenerateContentImageHandler falls back completion tokens for pure inline images without usageMetadata and maps IMAGE_SAFETY to 400 SkipRetry", func(t *testing.T) {
+		validB64 := base64.StdEncoding.EncodeToString([]byte("pure-image-payload"))
+		payload := dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Thought: true, InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					},
+				},
+			}},
+		}
+		raw, err := common.Marshal(payload)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		// Deliberately nil ChannelMeta to verify safe model lookup too
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeImagesGenerations,
+			OriginModelName: "gemini-2.5-flash-image",
+		}
+		info.SetEstimatePromptTokens(25)
+
+		usage, apiErr := GeminiGenerateContentImageHandler(c, info, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(raw)),
+		})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 25, usage.PromptTokens)
+		assert.Equal(t, 2*1400, usage.CompletionTokens)
+		assert.Equal(t, 2*1400, usage.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, 25+2*1400, usage.TotalTokens)
+		require.NotNil(t, usage.BillingUsage)
+		require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
+		assert.Equal(t, 2*1400, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 2*1400, canonical.CompletionTokenDetails.ImageTokens)
+
+		// IMAGE_SAFETY rejection returns 400 + ErrorCodePromptBlocked + SkipRetry
+		safetyReason := "IMAGE_SAFETY"
+		safetyRaw, err := common.Marshal(dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				FinishReason: &safetyReason,
+				Content:      dto.GeminiChatContent{Role: "model"},
+			}},
+		})
+		require.NoError(t, err)
+		rec2 := httptest.NewRecorder()
+		c2, _ := gin.CreateTestContext(rec2)
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		info2 := &relaycommon.RelayInfo{
+			RelayMode:   relayconstant.RelayModeImagesGenerations,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		_, safetyErr := GeminiGenerateContentImageHandler(c2, info2, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(safetyRaw)),
+		})
+		require.NotNil(t, safetyErr)
+		assert.Equal(t, http.StatusBadRequest, safetyErr.StatusCode)
+		assert.Equal(t, types.ErrorCodePromptBlocked, safetyErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(safetyErr))
+		assert.True(t, info2.PerformanceBusinessRejection)
+	})
+
+	t.Run("mixed text and inline image fallback adds 1400 per valid base64 image without usageMetadata", func(t *testing.T) {
+		validB64 := base64.StdEncoding.EncodeToString([]byte("mixed-image-payload"))
+		payload := dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Text: "Here is your generated image."},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "%%%invalid-base64%%%"}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					},
+				},
+			}},
+		}
+		assert.Equal(t, 2, geminiResponseInlineImageCount(&payload))
+
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeImagesGenerations,
+			OriginModelName: "gemini-2.5-flash-image",
+		}
+		info.SetEstimatePromptTokens(20)
+
+		usage := buildUsageFromGeminiResponse(c, info, &payload)
+		assert.Equal(t, 20, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 2*1400, "mixed text+image fallback must include both text tokens and 1400/img")
+		assert.Equal(t, 2*1400, usage.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 2*1400, canonical.CompletionTokenDetails.ImageTokens)
+
+		patched := &dto.Usage{PromptTokens: 20, BillingUsage: dto.NewGeminiChatBillingUsage(&dto.GeminiUsageMetadata{PromptTokenCount: 20, TotalTokenCount: 20})}
+		patchGeminiZeroCompletionUsage(c, info, patched, "Here is your generated image.", geminiInlineOutput{images: 2})
+		assert.Greater(t, patched.CompletionTokens, 2*1400)
+		assert.Equal(t, 2*1400, patched.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, patched.PromptTokens+patched.CompletionTokens, patched.TotalTokens)
+		patchedCanonical, ok := patched.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 2*1400, patchedCanonical.CompletionTokenDetails.ImageTokens)
+	})
+
+	t.Run("ConvertImageRequest rejects imagen models on RelayModeImagesEdits with 400 SkipRetry", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+		info := &relaycommon.RelayInfo{
+			RelayMode:       relayconstant.RelayModeImagesEdits,
+			OriginModelName: "imagen-3.0-generate-002",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "imagen-3.0-generate-002"},
+		}
+		_, err := (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "imagen-3.0-generate-002",
+			Prompt: "edit sky",
+		})
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(apiErr))
+
+		info.UpstreamModelName = "Imagen-3.0-generate-002"
+		_, err = (&Adaptor{}).ConvertImageRequest(c, info, dto.ImageRequest{
+			Model:  "Imagen-3.0-generate-002",
+			Prompt: "edit sky",
+		})
+		require.Error(t, err)
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	})
+}
+
+func TestGeminiStreamHandlerUnaccountedInlineImagesOnAbortAndCompleteResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+
+	validB64 := base64.StdEncoding.EncodeToString([]byte("streamed-image-bytes"))
+
+	marshalChunk := func(t *testing.T, resp dto.GeminiChatResponse) string {
+		t.Helper()
+		raw, err := common.Marshal(resp)
+		require.NoError(t, err)
+		return "data: " + string(raw) + "\n"
+	}
+
+	t.Run("partial stream abort after inline image without candidatesTokenCount increase bills 1400 per unaccounted image", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		info.SetEstimatePromptTokens(20)
+
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "Here is your image:"}}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 12,
+				TotalTokenCount:      112,
+			},
+		})
+		// Image chunk arrives without usageMetadata, then stream ends abruptly before final usage.
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+		})
+		// Even a tiny text follow-up chunk (+3 tokens) does not account for the image.
+		chunk3 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "Done!"}}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 15,
+				TotalTokenCount:      115,
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2 + chunk3)),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 100, usage.PromptTokens)
+		assert.Equal(t, 15+1400, usage.CompletionTokens)
+		assert.Equal(t, 1400, usage.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, 100+15+1400, usage.TotalTokens)
+		require.NotNil(t, usage.BillingUsage)
+		assert.True(t, usage.BillingUsage.Estimated)
+		require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
+		assert.Equal(t, 15+1400, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 1400, canonical.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("complete stream whose usageMetadata accounts for inline image is never double-counted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			finalMeta   dto.GeminiUsageMetadata
+			wantCompTok int
+		}{
+			{
+				name: "candidatesTokenCount jump covers image without modality details",
+				finalMeta: dto.GeminiUsageMetadata{
+					PromptTokenCount:     100,
+					CandidatesTokenCount: 1302,
+					TotalTokenCount:      1402,
+				},
+				wantCompTok: 1302,
+			},
+			{
+				name: "explicit IMAGE modality details cover image",
+				finalMeta: dto.GeminiUsageMetadata{
+					PromptTokenCount:     100,
+					CandidatesTokenCount: 1302,
+					TotalTokenCount:      1402,
+					CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{
+						{Modality: "TEXT", TokenCount: 12},
+						{Modality: "IMAGE", TokenCount: 1290},
+					},
+				},
+				wantCompTok: 1302,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					OriginModelName: "gemini-2.5-flash-image",
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+				}
+				stopReason := "STOP"
+				chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+					Candidates: []dto.GeminiChatCandidate{{
+						Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "Here is your image:"}}},
+					}},
+					UsageMetadata: dto.GeminiUsageMetadata{
+						PromptTokenCount:     100,
+						CandidatesTokenCount: 12,
+						TotalTokenCount:      112,
+					},
+				})
+				chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+					Candidates: []dto.GeminiChatCandidate{{
+						Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+							{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+						}},
+					}},
+				})
+				chunk3 := marshalChunk(t, dto.GeminiChatResponse{
+					Candidates: []dto.GeminiChatCandidate{{
+						FinishReason: &stopReason,
+						Content:      dto.GeminiChatContent{Role: "model"},
+					}},
+					UsageMetadata: tc.finalMeta,
+				})
+
+				usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+					Body: io.NopCloser(strings.NewReader(chunk1 + chunk2 + chunk3 + "data: [DONE]\n")),
+				}, func(string, *dto.GeminiChatResponse) bool { return true })
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 100, usage.PromptTokens)
+				assert.Equal(t, tc.wantCompTok, usage.CompletionTokens)
+				require.NotNil(t, usage.BillingUsage)
+				assert.False(t, usage.BillingUsage.Estimated)
+				assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens), "complete stream with upstream image usage must not pollute local_count_tokens")
+			})
+		}
+	})
+
+	t.Run("pre-image text flushed alongside inline image does not prematurely clear unaccountedImageCount", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+
+		longPreImageText := strings.Repeat("Detailed design notes before generating the inline illustration. ", 30)
+		estPreText := tokenkit.Estimate("gemini-2.5-flash-image", longPreImageText)
+		require.Greater(t, estPreText, minGeminiImageTokenDelta, "pre-image text must exceed minGeminiImageTokenDelta to test false clearing")
+
+		// Chunk 1 streams >200 tokens of text without usageMetadata (unaccountedImageCount is still 0).
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: longPreImageText}}},
+			}},
+		})
+		// Chunk 2 emits the inline image while usageMetadata only flushes Chunk 1's text tokens, then stream aborts.
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: estPreText,
+				TotalTokenCount:      100 + estPreText,
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2)),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 100, usage.PromptTokens)
+		assert.Equal(t, estPreText+1400, usage.CompletionTokens)
+		assert.Equal(t, 1400, usage.CompletionTokenDetails.ImageTokens)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 1400, canonical.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("complete stream with uncounted pre-image text and final upstream image usage does not set local_count_tokens", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		stopReason := "STOP"
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: "Here is the requested diagram:"}}},
+			}},
+		})
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				FinishReason: &stopReason,
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     80,
+				CandidatesTokenCount: 1300,
+				TotalTokenCount:      1380,
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2 + "data: [DONE]\n")),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 1300, usage.CompletionTokens)
+		assert.False(t, usage.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("proportional IMAGE modality decrement keeps remaining unaccounted images when stream aborts mid-multi-image", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+
+		// Chunk 1 emits two inline images without usageMetadata.
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+		})
+		// Chunk 2 only accounts for one 258-token IMAGE modality before stream aborts.
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model"},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     60,
+				CandidatesTokenCount: 258,
+				TotalTokenCount:      318,
+				CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{
+					{Modality: "IMAGE", TokenCount: 258},
+				},
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2)),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 60, usage.PromptTokens)
+		assert.Equal(t, 258+1400, usage.CompletionTokens)
+		assert.Equal(t, 258+1400, usage.CompletionTokenDetails.ImageTokens)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 258+1400, canonical.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("missing-metadata stream inline image fallback populates IMAGE output modality", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		info.SetEstimatePromptTokens(40)
+
+		chunk := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: "hi"},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+		})
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk + "data: [DONE]\n")),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 1400, usage.CompletionTokenDetails.ImageTokens)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 1400, canonical.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("non-stream inline image fallback parity when usageMetadata omits image tokens", func(t *testing.T) {
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+
+		// 1. thoughtsTokenCount > 0 with zero candidatesTokenCount + 1 inline image -> +1400 IMAGE tokens.
+		c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c1.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		respThoughtsOnly := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:   100,
+				ThoughtsTokenCount: 85,
+				TotalTokenCount:    185,
+			},
+		}
+		u1 := buildUsageFromGeminiResponse(c1, info, respThoughtsOnly)
+		assert.Equal(t, 100, u1.PromptTokens)
+		assert.Equal(t, 85+1400, u1.CompletionTokens)
+		assert.Equal(t, 1400, u1.CompletionTokenDetails.ImageTokens)
+		canon1, ok := u1.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 1400, canon1.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c1, constant.ContextKeyLocalCountTokens))
+
+		// 2. Small text-only candidatesTokenCount + thoughtsTokenCount + 2 inline images with zero IMAGE modality -> +2800 IMAGE tokens.
+		c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c2.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		respTextAndThoughtsOnly := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: "Here are two variations:"},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 14,
+				ThoughtsTokenCount:   300,
+				TotalTokenCount:      414,
+			},
+		}
+		u2 := buildUsageFromGeminiResponseWithImageCount(c2, info, respTextAndThoughtsOnly, 2)
+		assert.Equal(t, 314+2800, u2.CompletionTokens)
+		assert.Equal(t, 2800, u2.CompletionTokenDetails.ImageTokens)
+		canon2, ok := u2.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, 2800, canon2.CompletionTokenDetails.ImageTokens)
+		assert.True(t, common.GetContextKeyBool(c2, constant.ContextKeyLocalCountTokens))
+
+		// 3. Full upstream candidatesTokenCount covering the image is untouched and does not set local_count_tokens.
+		c3, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c3.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+		respComplete := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 1290,
+				ThoughtsTokenCount:   200,
+				TotalTokenCount:      1590,
+			},
+		}
+		u3 := buildUsageFromGeminiResponseWithImageCount(c3, info, respComplete, 1)
+		assert.Equal(t, 1490, u3.CompletionTokens)
+		assert.False(t, u3.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c3, constant.ContextKeyLocalCountTokens))
+
+		// 4. Thinking parts (part.Thought == true) + 1 billed inline image must NEVER trigger +1400 double-charge.
+		c4, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c4.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		longThought := strings.Repeat("Step-by-step internal reasoning before drawing the requested scene. ", 80)
+		respThoughtPlusImage := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: longThought, Thought: true},
+					{Text: "Done."},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 500,
+				ThoughtsTokenCount:   900,
+				TotalTokenCount:      1500,
+			},
+		}
+		u4 := buildUsageFromGeminiResponse(c4, info, respThoughtPlusImage)
+		assert.Equal(t, 1400, u4.CompletionTokens)
+		assert.False(t, u4.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c4, constant.ContextKeyLocalCountTokens))
+
+		// 5. Long CJK text + 1 billed 1290-token image must NOT double-charge when candidatesTokenCount >= 1000.
+		c5, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c5.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		longCJK := strings.Repeat("这是一段较长的中文说明文字，用于描述生成的图像细节和构图方案。", 60)
+		respLongCJKPlusImage := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{Text: longCJK},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 1350,
+				TotalTokenCount:      1450,
+			},
+		}
+		u5 := buildUsageFromGeminiResponse(c5, info, respLongCJKPlusImage)
+		assert.Equal(t, 1350, u5.CompletionTokens)
+		assert.False(t, u5.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c5, constant.ContextKeyLocalCountTokens))
+
+		// 6. 2 inline images with only 1 standard 1290-token image billed -> +1400 for the 2nd image.
+		c6, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c6.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		respTwoImagesOneBilled := &dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 1290,
+				TotalTokenCount:      1390,
+				CandidatesTokensDetails: []dto.GeminiPromptTokensDetails{
+					{Modality: "IMAGE", TokenCount: 1290},
+				},
+			},
+		}
+		u6 := buildUsageFromGeminiResponse(c6, info, respTwoImagesOneBilled)
+		assert.Equal(t, 1290+1400, u6.CompletionTokens)
+		assert.Equal(t, 1290+1400, u6.CompletionTokenDetails.ImageTokens)
+		assert.True(t, u6.BillingUsage.Estimated)
+	})
+
+	t.Run("stream with thought parts and billed inline image does not double-charge", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			OriginModelName: "gemini-2.5-flash-image",
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash-image"},
+		}
+		stopReason := "STOP"
+		longThought := strings.Repeat("Internal thinking text that belongs in thoughtsTokenCount not candidatesTokenCount. ", 80)
+		chunk1 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: longThought, Thought: true}}},
+			}},
+		})
+		chunk2 := marshalChunk(t, dto.GeminiChatResponse{
+			Candidates: []dto.GeminiChatCandidate{{
+				FinishReason: &stopReason,
+				Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{
+					{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: validB64}},
+				}},
+			}},
+			UsageMetadata: dto.GeminiUsageMetadata{
+				PromptTokenCount:     100,
+				CandidatesTokenCount: 500,
+				ThoughtsTokenCount:   900,
+				TotalTokenCount:      1500,
+			},
+		})
+
+		usage, apiErr := geminiStreamHandler(c, info, &http.Response{
+			Body: io.NopCloser(strings.NewReader(chunk1 + chunk2 + "data: [DONE]\n")),
+		}, func(string, *dto.GeminiChatResponse) bool { return true })
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 1400, usage.CompletionTokens)
+		assert.False(t, usage.BillingUsage.Estimated)
+		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	})
+
+	t.Run("patchGeminiUnaccountedImages syncs OpenAIUsage when GeminiUsageMetadata is nil", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		usage := &dto.Usage{
+			PromptTokens:     100,
+			CompletionTokens: 20,
+			TotalTokens:      120,
+			BillingUsage: &dto.BillingUsage{
+				Source:   dto.BillingUsageSourceOAIChat,
+				Semantic: dto.BillingUsageSemanticOpenAI,
+				OpenAIUsage: &dto.Usage{
+					PromptTokens:        100,
+					InputTokens:         100,
+					CompletionTokens:    20,
+					OutputTokens:        20,
+					TotalTokens:         120,
+					OutputTokensDetails: &dto.OutputTokenDetails{},
+				},
+			},
+		}
+		patchGeminiUnaccountedImages(c, usage, 1)
+		assert.Equal(t, 1420, usage.CompletionTokens)
+		assert.Equal(t, 1520, usage.TotalTokens)
+		require.NotNil(t, usage.BillingUsage)
+		require.NotNil(t, usage.BillingUsage.OpenAIUsage)
+		assert.True(t, usage.BillingUsage.Estimated)
+		assert.Equal(t, 1420, usage.BillingUsage.OpenAIUsage.CompletionTokens)
+		assert.Equal(t, 1420, usage.BillingUsage.OpenAIUsage.OutputTokens)
+		assert.Equal(t, 1520, usage.BillingUsage.OpenAIUsage.TotalTokens)
+		assert.Equal(t, 1400, usage.BillingUsage.OpenAIUsage.CompletionTokenDetails.ImageTokens)
+		assert.Equal(t, 1400, usage.BillingUsage.OpenAIUsage.OutputTokensDetails.ImageTokens)
+	})
+}
+
+func TestGeminiInlineImageRemainderBoundaries(t *testing.T) {
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = prevTimeout })
+	const model = "gemini-2.5-flash-image"
+	image := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: base64.StdEncoding.EncodeToString([]byte("image"))}}
+	invalid := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "%%%"}}
+	for _, tc := range []struct{ extra, missing int }{{199, 3}, {200, 2}, {999, 2}, {1000, 2}, {1999, 2}, {2000, 1}} {
+		for _, stream := range []bool{false, true} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{OriginModelName: model, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}}
+			resp := dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{image, invalid, image, image}}}}}
+			meta := dto.GeminiUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: tc.extra, ThoughtsTokenCount: 80, TotalTokenCount: tc.extra + 90}
+			var usage dto.Usage
+			if stream {
+				data, err := common.Marshal(resp)
+				require.NoError(t, err)
+				tail, err := common.Marshal(dto.GeminiChatResponse{UsageMetadata: meta})
+				require.NoError(t, err)
+				got, apiErr := geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader("data: " + string(data) + "\ndata: " + string(tail) + "\n"))}, func(string, *dto.GeminiChatResponse) bool { return true })
+				require.Nil(t, apiErr)
+				require.NotNil(t, got)
+				usage = *got
+			} else {
+				resp.UsageMetadata = meta
+				usage = buildUsageFromGeminiResponse(c, info, &resp)
+			}
+			assert.Equal(t, tc.extra+80+1400*tc.missing, usage.CompletionTokens, "remainder %d, stream %t", tc.extra, stream)
+			assert.True(t, usage.BillingUsage.Estimated)
+		}
+	}
+}
+
 type geminiStreamCancelOnClose struct {
 	io.Reader
 	cancel context.CancelFunc
@@ -1072,7 +2444,7 @@ func TestNativeImageQuotaAtSettlement(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/test:generateContent", nil)
 			info := &relaycommon.RelayInfo{
-				RelayMode: relaymode.RelayModeGemini, IsStream: strings.HasPrefix(tc.body, "data:"),
+				RelayMode: relayconstant.RelayModeGemini, IsStream: strings.HasPrefix(tc.body, "data:"),
 				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
 				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
@@ -1105,7 +2477,7 @@ func TestNativeImageQuotaAtSettlement(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1beta/models/test:streamGenerateContent", nil)
 			info := &relaycommon.RelayInfo{
-				RelayMode: relaymode.RelayModeGemini, IsStream: true,
+				RelayMode: relayconstant.RelayModeGemini, IsStream: true,
 				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
 				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
@@ -1129,7 +2501,7 @@ func TestNativeImageQuotaAtSettlement(t *testing.T) {
 	t.Run("flat price stays per request", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/test:generateContent", nil)
-		info := &relaycommon.RelayInfo{RelayMode: relaymode.RelayModeGemini, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"}}
+		info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeGemini, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"}}
 		info.PriceData.UsePrice = true
 		_, err := GeminiTextGenerationHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(mixed))})
 		require.Nil(t, err)

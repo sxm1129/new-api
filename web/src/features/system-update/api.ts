@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { selectLatestRelease, type SystemRelease } from './releases'
 
+// Private deployments must opt in at build time before contacting GitHub.
+export function systemUpdateChecksEnabled(): boolean {
+  return import.meta.env.PUBLIC_ENABLE_SYSTEM_UPDATE_CHECKS === 'true'
+}
+
 export type UpdateCheckErrorCode =
   | 'network'
   | 'rate-limit'
@@ -32,21 +37,24 @@ export class UpdateCheckError extends Error {
 }
 
 export async function fetchLatestSystemRelease(
-  signal: AbortSignal
+  signal?: AbortSignal
 ): Promise<SystemRelease | null> {
-  const controller = new AbortController()
-  const cancel = () => controller.abort()
-  signal.addEventListener('abort', cancel, { once: true })
-  if (signal.aborted) controller.abort()
-  const timeout = setTimeout(cancel, 10_000)
+  if (!systemUpdateChecksEnabled()) return null
+  signal?.throwIfAborted()
+  const timeout = new AbortController()
+  const requestSignal = signal
+    ? AbortSignal.any([signal, timeout.signal])
+    : timeout.signal
+  const timer = setTimeout(() => timeout.abort(), 10_000)
 
   try {
     const response = await fetch(
       'https://api.github.com/repos/QuantumNous/new-api/releases?per_page=100',
       {
         credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         headers: { Accept: 'application/vnd.github+json' },
-        signal: controller.signal,
+        signal: requestSignal,
       }
     )
     if (response.status === 403 || response.status === 429) {
@@ -54,19 +62,18 @@ export async function fetchLatestSystemRelease(
     }
     if (!response.ok) throw new UpdateCheckError('network')
 
+    const body = await response.text()
     try {
-      return selectLatestRelease(await response.json())
-    } catch (error) {
-      if (controller.signal.aborted) throw error
+      return selectLatestRelease(JSON.parse(body))
+    } catch {
       throw new UpdateCheckError('payload')
     }
   } catch (error) {
-    if (signal.aborted) throw error
-    if (controller.signal.aborted) throw new UpdateCheckError('timeout')
+    if (signal?.aborted) throw error
+    if (timeout.signal.aborted) throw new UpdateCheckError('timeout')
     if (error instanceof UpdateCheckError) throw error
     throw new UpdateCheckError('network')
   } finally {
-    clearTimeout(timeout)
-    signal.removeEventListener('abort', cancel)
+    clearTimeout(timer)
   }
 }

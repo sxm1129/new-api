@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -61,6 +61,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { useDebounce } from '@/hooks/use-debounce'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -134,14 +135,27 @@ export function CreateDeploymentDrawer({
     },
   })
 
-  const hardwareId = form.watch('hardware_id')
-  const gpuCount = toNumber(form.watch('gpus_per_container'), 1)
-  const locationIds = form.watch('location_ids')
-  const durationHours = toNumber(form.watch('duration_hours'), 1)
-  const replicaCount = toNumber(form.watch('replica_count'), 1)
-  const trafficPort = toNumber(form.watch('traffic_port'), DEFAULT_TRAFFIC_PORT)
-  const currency = form.watch('currency')
-  const resourceName = form.watch('resource_private_name')
+  const watchedFields = useWatch({
+    control: form.control,
+    name: [
+      'hardware_id',
+      'gpus_per_container',
+      'location_ids',
+      'duration_hours',
+      'replica_count',
+      'traffic_port',
+      'currency',
+      'resource_private_name',
+    ],
+  })
+  const hardwareId = watchedFields[0] ?? ''
+  const gpuCount = toNumber(watchedFields[1], 1)
+  const locationIds = watchedFields[2] ?? []
+  const durationHours = toNumber(watchedFields[3], 1)
+  const replicaCount = toNumber(watchedFields[4], 1)
+  const trafficPort = toNumber(watchedFields[5], DEFAULT_TRAFFIC_PORT)
+  const currency = watchedFields[6]
+  const resourceName = watchedFields[7]
 
   const { data: hardwareTypesData, isLoading: isLoadingHardware } = useQuery({
     queryKey: ['deployment-hardware-types'],
@@ -204,7 +218,7 @@ export function CreateDeploymentDrawer({
     return [...map.values()]
   }, [replicasData])
 
-  const { data: priceData, isLoading: _isLoadingPrice } = useQuery({
+  const { data: priceData, isLoading: isLoadingPrice } = useQuery({
     queryKey: [
       'deployment-price',
       hardwareId,
@@ -234,19 +248,27 @@ export function CreateDeploymentDrawer({
       locationIds.length > 0,
   })
 
+  const trimmedResourceName = (resourceName || '').trim()
+  const debouncedResourceName = useDebounce(trimmedResourceName, 300)
+  const isNameSettling = trimmedResourceName !== debouncedResourceName
+
   const { data: nameCheckData, isFetching: isCheckingName } = useQuery({
-    queryKey: ['deployment-name-check', resourceName],
+    queryKey: ['deployment-name-check', debouncedResourceName],
     queryFn: async () => {
-      const name = (resourceName || '').trim()
-      if (!name) return null
-      return requireServerSuccess(await checkClusterNameAvailability(name))
+      if (!debouncedResourceName) return null
+      return requireServerSuccess(
+        await checkClusterNameAvailability(debouncedResourceName)
+      )
     },
-    enabled: open && Boolean(resourceName && resourceName.trim().length > 0),
+    enabled: open && debouncedResourceName.length > 0,
     staleTime: 10_000,
   })
 
+  const isCheckingNameEffective = isNameSettling || isCheckingName
   const nameAvailable =
-    nameCheckData?.success === true ? nameCheckData?.data?.available : undefined
+    !isNameSettling && nameCheckData?.success === true
+      ? nameCheckData?.data?.available
+      : undefined
 
   const createMutation = useMutation({
     mutationFn: async (values: FormValues) => {
@@ -375,11 +397,10 @@ export function CreateDeploymentDrawer({
       (est as Record<string, unknown>)?.total_cost ??
       (est as Record<string, unknown>)?.total ??
       ''
-    const currency = (est as Record<string, unknown>)?.currency ?? ''
-    if (total === '' && currency === '') return ''
-    return `${total} ${currency}`.trim()
+    const estCurrency = (est as Record<string, unknown>)?.currency ?? ''
+    if (total === '' && estCurrency === '') return ''
+    return `${total} ${estCurrency}`.trim()
   }, [priceData])
-  void priceSummary
 
   return (
     <Sheet
@@ -424,18 +445,14 @@ export function CreateDeploymentDrawer({
                     </FormControl>
                     {open && field.value?.trim() ? (
                       <div className='text-muted-foreground text-xs'>
-                        {isCheckingName && t('Checking name...')}
-                        {!isCheckingName &&
+                        {isCheckingNameEffective && t('Checking name...')}
+                        {!isCheckingNameEffective &&
                           nameAvailable === true &&
                           t('Name is available')}
-                        {!isCheckingName &&
+                        {!isCheckingNameEffective &&
                           !(nameAvailable === true) &&
                           nameAvailable === false &&
                           t('Name is not available')}
-                        {!isCheckingName &&
-                          !(nameAvailable === true) &&
-                          !(nameAvailable === false) &&
-                          ''}
                       </div>
                     ) : null}
                     <FormMessage />
@@ -650,6 +667,17 @@ export function CreateDeploymentDrawer({
                   </FormItem>
                 )}
               />
+
+              {(isLoadingPrice || priceSummary) && (
+                <div className='bg-muted/40 flex items-center justify-between rounded-lg border px-3 py-2 text-xs'>
+                  <span className='text-muted-foreground'>
+                    {t('Estimated cost')}
+                  </span>
+                  <span className='text-foreground font-mono font-semibold tabular-nums'>
+                    {isLoadingPrice ? t('Loading...') : priceSummary}
+                  </span>
+                </div>
+              )}
             </SideDrawerSection>
 
             {/* Advanced Configuration */}

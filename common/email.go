@@ -5,10 +5,37 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
 )
+
+// ParseEmailAddressList splits a semicolon-delimited recipient string and
+// validates that each entry is a bare RFC 5322 email address free of header
+// control characters.
+func ParseEmailAddressList(raw string) ([]string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid email address")
+	}
+	parts := strings.Split(raw, ";")
+	addresses := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, fmt.Errorf("invalid email address")
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed.Address != trimmed {
+			return nil, fmt.Errorf("invalid email address")
+		}
+		addresses = append(addresses, parsed.Address)
+	}
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("invalid email address")
+	}
+	return addresses, nil
+}
 
 // A delivery must use the same server, TLS policy and credentials throughout,
 // even if the administrator edits the mail settings during the handshake.
@@ -42,7 +69,7 @@ func smtpSettingsSnapshot() smtpSettings {
 
 func generateMessageID(from string) (string, error) {
 	_, domain, ok := strings.Cut(from, "@")
-	if !ok {
+	if !ok || domain == "" {
 		return "", fmt.Errorf("invalid SMTP account")
 	}
 	return fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), GetRandomString(12), domain), nil
@@ -102,24 +129,38 @@ func SendEmail(subject string, receiver string, content string) error {
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
 	settings := smtpSettingsSnapshot()
+	if settings.server == "" && settings.username == "" {
+		return NewMessage("SMTP server is not configured")
+	}
 	if settings.from == "" { // for compatibility
 		settings.from = settings.username
+	}
+	if strings.ContainsAny(settings.from, "\r\n\x00") {
+		return fmt.Errorf("invalid SMTP account")
+	}
+	trimmedFrom := strings.TrimSpace(settings.from)
+	parsedFrom, err := mail.ParseAddress(trimmedFrom)
+	if err != nil || parsedFrom.Address != trimmedFrom {
+		return fmt.Errorf("invalid SMTP account")
+	}
+	settings.from = parsedFrom.Address
+	to, err := ParseEmailAddressList(receiver)
+	if err != nil {
+		return err
 	}
 	id, err := generateMessageID(settings.from)
 	if err != nil {
 		return err
 	}
-	if settings.server == "" && settings.username == "" {
-		return NewMessage("SMTP server is not configured")
-	}
+	safeSystemName := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(systemName)
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
-	mail := []byte(fmt.Sprintf("To: %s\r\n"+
+	message := []byte(fmt.Sprintf("To: %s\r\n"+
 		"From: %s <%s>\r\n"+
 		"Subject: %s\r\n"+
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, systemName, settings.from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+		strings.Join(to, ", "), safeSystemName, settings.from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
 	addr := fmt.Sprintf("%s:%d", settings.server, settings.port)
 	client, err := settings.newClient(addr)
 	if err != nil {
@@ -134,8 +175,8 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err = client.Mail(settings.from); err != nil {
 		return err
 	}
-	for receiver := range strings.SplitSeq(receiver, ";") {
-		if err = client.Rcpt(receiver); err != nil {
+	for _, recipient := range to {
+		if err = client.Rcpt(recipient); err != nil {
 			return err
 		}
 	}
@@ -143,7 +184,7 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(mail)
+	_, err = w.Write(message)
 	if err != nil {
 		return err
 	}

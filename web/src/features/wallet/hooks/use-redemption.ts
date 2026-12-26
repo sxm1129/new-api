@@ -17,10 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import i18next from 'i18next'
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { toast } from 'sonner'
 
-import { getSelf } from '@/lib/api'
 import { formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -32,12 +31,15 @@ import { redeemTopupCode } from '../api'
 
 export function useRedemption() {
   const [redeeming, setRedeeming] = useState(false)
+  const redeemingRef = useRef(false)
 
   const redeemCode = useCallback(async (code: string): Promise<boolean> => {
     if (!code || code.trim() === '') {
       toast.error(i18next.t('Please enter a redemption code'))
       return false
     }
+    if (redeemingRef.current) return false
+    redeemingRef.current = true
 
     try {
       setRedeeming(true)
@@ -50,7 +52,6 @@ export function useRedemption() {
             quota: formatQuota(quotaAdded),
           })
         )
-        await getSelf()
         return true
       }
 
@@ -60,6 +61,7 @@ export function useRedemption() {
       handleServerError(_error, i18next.t('Redemption failed'))
       return false
     } finally {
+      redeemingRef.current = false
       setRedeeming(false)
     }
   }, [])

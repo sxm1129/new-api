@@ -245,11 +245,24 @@ func TestJimengNativeBodiesAndReplies(t *testing.T) {
 	})
 
 	t.Run("statuses", func(t *testing.T) {
-		for status, want := range map[string]string{"in_queue": "QUEUED", "generating": "IN_PROGRESS", "done": "SUCCESS", "not_found": "FAILURE", "expired": "FAILURE"} {
+		for status, want := range map[string]string{"in_queue": "QUEUED", "generating": "IN_PROGRESS", "done": "FAILURE", "not_found": "FAILURE", "expired": "FAILURE"} {
 			result, err := call([]string{"parseTaskResult"}, map[string]any{}, map[string]any{"code": 10000, "data": map[string]any{"status": status}})
 			require.NoError(t, err)
 			assert.Equal(t, want, result["status"], status)
 		}
+		for _, code := range []int{50429, 50430, 50500, 50501} {
+			result, err := call([]string{"parseTaskResult"}, map[string]any{}, map[string]any{"code": code, "message": "rate limit"})
+			require.NoError(t, err)
+			assert.Equal(t, "UNKNOWN", result["status"], "code=%d", code)
+		}
+		for _, body := range []any{nil, "<html>502</html>"} {
+			result, err := call([]string{"parseTaskResult"}, map[string]any{}, body)
+			require.NoError(t, err)
+			assert.Equal(t, "UNKNOWN", result["status"], "body=%#v", body)
+		}
+		rejected, err := call([]string{"parseTaskResult"}, map[string]any{}, map[string]any{"code": 50413, "message": "risk"})
+		require.NoError(t, err)
+		assert.Equal(t, "FAILURE", rejected["status"])
 	})
 
 	t.Run("query replies", func(t *testing.T) {
@@ -276,5 +289,30 @@ func TestJimengNativeBodiesAndReplies(t *testing.T) {
 		invalid, err := call([]string{"native", "error"}, map[string]any{"path": "/api/common/v3/submit_task_v2"}, map[string]any{"httpStatus": 400, "message": "req_key is required", "requestId": "r5"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"code": float64(50200), "data": nil, "message": "req_key is required", "request_id": "r5", "status": float64(50200)}, invalid)
+	})
+}
+
+func TestJimengTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	plugin := loadJimengPlugin(t)
+	parse := func(data map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, map[string]any{"code": 10000, "data": data})
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("an unfinished task stays unfinished", func(t *testing.T) {
+		assert.Equal(t, "QUEUED", parse(map[string]any{"status": "in_queue"})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"status": "generating"})["status"])
+		assert.Equal(t, "QUEUED", parse(map[string]any{"status": "in_queue", "video_url": "https://cdn.example/early.mp4"})["status"])
+	})
+	t.Run("done without a video url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "done"})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "done", "video_url": "  "})["status"])
+	})
+	t.Run("done with a video url stays success", func(t *testing.T) {
+		got := parse(map[string]any{"status": "done", "video_url": "https://cdn.example/v.mp4"})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/v.mp4", got["url"])
 	})
 }

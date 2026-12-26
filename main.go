@@ -9,17 +9,22 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/ext/maas"
+	scalebootstrap "github.com/QuantumNous/new-api/ext/scale/bootstrap"
+	scaleconfig "github.com/QuantumNous/new-api/ext/scale/config"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
@@ -40,8 +45,6 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
-
-	_ "net/http/pprof"
 )
 
 //go:embed web/dist
@@ -50,9 +53,14 @@ var buildFS embed.FS
 //go:embed web/dist/index.html
 var indexPage []byte
 
+var maasSchemaReady atomic.Bool
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "plugin" {
 		os.Exit(jsplugin.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if isMaaSMigrateCommand(os.Args[1:]) {
+		os.Exit(runMaaSMigrateCLI())
 	}
 	startTime := time.Now()
 	kitutil.SetLogging(common.SysLog, func(message string) {
@@ -63,6 +71,10 @@ func main() {
 	err := InitResources()
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
+		return
+	}
+	if err := scalebootstrap.Init(); err != nil {
+		common.FatalLog(common.LogText("failed to initialize scale extensions: %s", err.Error()))
 		return
 	}
 
@@ -91,20 +103,10 @@ func main() {
 		common.SysLog(common.LogText("memory cache enabled"))
 		common.SysLog(common.LogText("sync frequency: %d seconds", common.SyncFrequency))
 
-		// Add panic recovery and retry for InitChannelCache
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysLog(common.LogText("InitChannelCache panic: %v, retrying once", r))
-					// Retry once
-					_, _, fixErr := model.FixAbility()
-					if fixErr != nil {
-						common.FatalLog(common.LogText("InitChannelCache failed: %s", fixErr.Error()))
-					}
-				}
-			}()
-			model.InitChannelCache()
-		}()
+		if err := model.ReloadChannelCache(); err != nil {
+			common.FatalLog(common.LogText("failed to initialize channel cache: %v", err))
+			return
+		}
 
 		go model.SyncChannelCache(common.SyncFrequency)
 	}
@@ -124,7 +126,9 @@ func main() {
 	if common.MemoryCacheEnabled || common.IsMasterNode {
 		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
 			if common.MemoryCacheEnabled {
-				model.InitChannelCache()
+				if err := model.ReloadChannelCache(); err != nil {
+					return err
+				}
 			}
 			return service.ScanScheduledPlugins(ctx)
 		})
@@ -193,6 +197,16 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 
+	var maasWorkerCancel context.CancelFunc
+	var maasWorkerWait func()
+	if common.IsMasterNode && middleware.IsMaaSSchemaReady() {
+		var maasWorkerCtx context.Context
+		maasWorkerCtx, maasWorkerCancel = context.WithCancel(context.Background())
+		defer maasWorkerCancel()
+		maasWorkerWait = maas.StartBackgroundWorkersWithWait(maasWorkerCtx, model.DB, maas.DefaultBackgroundWorkerConfig())
+		common.SysLog(common.LogText("MaaS background workers started"))
+	}
+
 	shutdown := accountingShutdown{
 		stopTasks:   service.StopSystemTaskRunner,
 		waitEmails:  controller.WaitForAccountEmails,
@@ -205,8 +219,23 @@ func main() {
 
 	host := os.Getenv("HOST")
 	if os.Getenv("ENABLE_PPROF") == "true" {
+		pprofHost := os.Getenv("PPROF_HOST")
+		if pprofHost == "" {
+			pprofHost = "127.0.0.1"
+		}
+		pprofMux := http.NewServeMux()
+		pprofMux.HandleFunc("/debug/pprof/", pprof.Index)
+		pprofMux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		pprofMux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		pprofMux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		pprofMux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		pprofSrv := &http.Server{
+			Addr:              net.JoinHostPort(pprofHost, "8005"),
+			Handler:           pprofMux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
 		gopool.Go(func() {
-			log.Println(http.ListenAndServe(net.JoinHostPort(host, "8005"), nil))
+			log.Println(pprofSrv.ListenAndServe())
 		})
 		go common.Monitor()
 		common.SysLog(common.LogText("pprof enabled"))
@@ -233,6 +262,10 @@ func main() {
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()
 
+	// Lightweight liveness and dependency-aware readiness probes (registered before SPA/plugin NoRoute).
+	var shuttingDown atomic.Bool
+	registerHealthRoutes(server, &shuttingDown)
+
 	// 设置路由
 	router.SetRouter(server, router.WebAssets{
 		BuildFS:   buildFS,
@@ -243,11 +276,13 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
-	handlers := &httpAccountingDrain{handler: server}
+	handlers := &httpAccountingDrain{handler: middleware.ProtectChannelSearchURLs(server)}
 	shutdown.drainHandlers = handlers.Drain
 	srv := &http.Server{
-		Addr:    net.JoinHostPort(host, port),
-		Handler: handlers,
+		Addr:              net.JoinHostPort(host, port),
+		Handler:           handlers,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, httpConnectionContextKey{}, conn)
 		},
@@ -267,21 +302,47 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
+	shuttingDown.Store(true)
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
-	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
+	httpShutdownTimeout := shutdownDuration("SHUTDOWN_TIMEOUT_SECONDS", 120)
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer httpCancel()
+	if err := srv.Shutdown(httpCtx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 		_ = srv.Close()
+	}
+	if maasWorkerCancel != nil {
+		maasWorkerCancel()
 	}
 	// Allow container stop grace for HTTP/SSE plus 15s for producers, 5s for
 	// submitted work and 30s for the periodic writer to finish and flush.
 	err = shutdownAccounting(shutdown, 15*time.Second, 5*time.Second, 30*time.Second)
+	if maasWorkerWait != nil {
+		workerDone := make(chan struct{})
+		go func() {
+			maasWorkerWait()
+			close(workerDone)
+		}()
+		select {
+		case <-workerDone:
+			common.SysLog(common.LogText("MaaS background workers stopped"))
+		case <-time.After(65 * time.Second):
+			common.SysError(common.LogText("timed out waiting for MaaS background workers to stop"))
+		}
+	}
+
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
+	}
+	// Use an independent timeout context for post-HTTP drain so an exhausted HTTP
+	// shutdown deadline does not starve scale/buffer flushing.
+	drainTimeout := shutdownDuration("SHUTDOWN_DRAIN_TIMEOUT_SECONDS", 30)
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer drainCancel()
+	if scaleErr := scalebootstrap.Shutdown(drainCtx); scaleErr != nil {
+		common.SysError(common.LogText("failed to shutdown scale extensions: %v", scaleErr))
 	}
 	if err != nil {
 		common.SysError(common.LogText("server exited with incomplete accounting drain: %v", err))
@@ -385,6 +446,69 @@ func shutdownAccounting(s accountingShutdown, producerTimeout, workerTimeout, pe
 	return errors.Join(errs...)
 }
 
+func shutdownDuration(envKey string, defaultSeconds int) time.Duration {
+	seconds := common.GetEnvOrDefault(envKey, defaultSeconds)
+	if seconds <= 0 {
+		seconds = defaultSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func shouldInitStandaloneRedis() bool {
+	scaleCfg := scaleconfig.Load()
+	return !scaleCfg.Enabled || len(scaleCfg.RedisClusterAddrs) == 0
+}
+
+func registerHealthRoutes(engine *gin.Engine, shuttingDown *atomic.Bool) {
+	engine.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	engine.GET("/readyz", func(c *gin.Context) {
+		if shuttingDown != nil && shuttingDown.Load() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "shutting_down"})
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		checks := make(map[string]string, 2)
+		ready := true
+
+		if model.DB == nil {
+			checks["db"] = "not_initialized"
+			ready = false
+		} else if sqlDB, err := model.DB.DB(); err != nil {
+			checks["db"] = "unhealthy"
+			ready = false
+		} else if err := sqlDB.PingContext(probeCtx); err != nil {
+			checks["db"] = "unhealthy"
+			ready = false
+		} else {
+			checks["db"] = "ok"
+		}
+
+		if common.RedisEnabled {
+			if common.RDB == nil {
+				checks["redis"] = "not_initialized"
+				ready = false
+			} else if err := common.RDB.Ping(probeCtx).Err(); err != nil {
+				checks["redis"] = "unhealthy"
+				ready = false
+			} else {
+				checks["redis"] = "ok"
+			}
+		} else {
+			checks["redis"] = "disabled"
+		}
+
+		if !ready {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "checks": checks})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready", "checks": checks})
+	})
+}
+
 func InjectUmamiAnalytics() {
 	analyticsInjectBuilder := &strings.Builder{}
 	if os.Getenv("UMAMI_WEBSITE_ID") != "" {
@@ -454,6 +578,9 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
 		return err
 	}
+	if err := initMaaSSchema(); err != nil {
+		return err
+	}
 	// Before the loads below: a write made while they run is reloaded later.
 	service.ReadStartupSyncRevisions()
 	if err = authz.Init(model.DB); err != nil {
@@ -493,10 +620,13 @@ func InitResources() error {
 		return err
 	}
 
-	// Initialize Redis
-	err = common.InitRedisClient()
-	if err != nil {
-		return err
+	// Initialize Redis (skip standalone client when scale mode configures Redis Cluster;
+	// scalebootstrap.Init constructs the single UniversalClient immediately after InitResources).
+	if shouldInitStandaloneRedis() {
+		err = common.InitRedisClient()
+		if err != nil {
+			return err
+		}
 	}
 
 	perfmetrics.Init()
@@ -526,5 +656,81 @@ func InitResources() error {
 
 	service.StartAuthArtifactCleanup()
 
+	return nil
+}
+
+func isMaaSMigrateCommand(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			return i+1 < len(args) && args[i+1] == "maas-migrate"
+		}
+		if strings.HasPrefix(arg, "-") {
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			flagName := strings.TrimLeft(arg, "-")
+			if flagName == "port" || flagName == "log-dir" {
+				i++
+			}
+			continue
+		}
+		return arg == "maas-migrate"
+	}
+	return false
+}
+
+func runMaaSMigrateCLI() int {
+	_ = godotenv.Load(".env")
+	common.InitEnv()
+
+	if err := model.InitDBWithoutHostMigration(); err != nil {
+		common.SysError(common.LogText("maas-migrate: failed to initialize database: %s", err.Error()))
+		return 1
+	}
+	defer func() {
+		if err := model.CloseDB(); err != nil {
+			common.SysError(common.LogText("maas-migrate: failed to close database: %s", err.Error()))
+		}
+	}()
+
+	if err := maas.MigrateMaaS(model.DB); err != nil {
+		common.SysError(common.LogText("maas-migrate: failed to migrate MaaS schema: %s", err.Error()))
+		return 1
+	}
+	if err := maas.VerifyMaaSSchema(model.DB); err != nil {
+		common.SysError(common.LogText("maas-migrate: failed to verify MaaS schema: %s", err.Error()))
+		return 1
+	}
+	maasSchemaReady.Store(true)
+	middleware.SetMaaSSchemaReady(true)
+	common.SysLog(common.LogText("maas-migrate: MaaS schema migration completed"))
+	return 0
+}
+
+func initMaaSSchema() error {
+	if common.GetEnvOrDefaultBool("MAAS_AUTO_MIGRATE", false) {
+		if common.IsMasterNode {
+			if err := maas.MigrateMaaS(model.DB); err != nil {
+				maasSchemaReady.Store(false)
+				middleware.SetMaaSSchemaReady(false)
+				common.SysError(common.LogText("failed to auto-migrate MaaS schema: %s", err.Error()))
+				return err
+			}
+			maasSchemaReady.Store(true)
+			middleware.SetMaaSSchemaReady(true)
+			common.SysLog(common.LogText("MaaS schema auto-migrated and ready"))
+			return nil
+		}
+		common.SysLog(common.LogText("MAAS_AUTO_MIGRATE=true ignored on slave node; verifying MaaS schema read-only"))
+	}
+	if err := maas.VerifyMaaSSchema(model.DB); err != nil {
+		maasSchemaReady.Store(false)
+		middleware.SetMaaSSchemaReady(false)
+		common.SysLog(common.LogText("WARN: MaaS schema not ready (run `new-api maas-migrate` or set MAAS_AUTO_MIGRATE=true): %s", err.Error()))
+		return nil
+	}
+	maasSchemaReady.Store(true)
+	middleware.SetMaaSSchemaReady(true)
 	return nil
 }

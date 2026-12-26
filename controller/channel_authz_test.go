@@ -39,6 +39,10 @@ func TestChannelHasSensitiveChanges(t *testing.T) {
 			"models": updated.Models,
 			"group":  updated.Group,
 		}))
+		assert.False(t, channelHasSensitiveChanges(&updated, origin, map[string]any{
+			"models":   updated.Models,
+			"expected": map[string]any{"models": origin.Models},
+		}), "a field baseline is not a sensitive edit")
 	})
 
 	t.Run("key change", func(t *testing.T) {
@@ -254,7 +258,7 @@ func TestChannelReaderResponses(t *testing.T) {
 		path, body string
 	}{
 		{"list", GetAllChannels, "/api/channel/", ""},
-		{"search", SearchChannels, "/api/channel/search?keyword=routing-only", ""},
+		{"search", SearchChannels, "/api/channel/search", `{"keyword":"routing-only"}`},
 		{"detail", GetChannel, "/api/channel/" + id, ""},
 		{"upstream", ApplyChannelUpstreamModelUpdates, "/api/channel/upstream", fmt.Sprintf(`{"id":%d}`, row.Id)},
 		{"keys", ManageMultiKeys, "/api/channel/multi_key", fmt.Sprintf(`{"channel_id":%d,"action":"get_key_status"}`, row.Id)},

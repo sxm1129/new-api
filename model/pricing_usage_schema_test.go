@@ -588,3 +588,141 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveModelPricingFallsBackDatedAudioRatio(t *testing.T) {
+	values := defaultPricingMaps()
+	values["AudioRatio"] = map[string]any{"gpt-4o-audio-preview": 16.0}
+	values["AudioCompletionRatio"] = map[string]any{"gpt-4o-realtime": 2.0}
+
+	audio := effectiveModelPricing(values, "GPT-4o-audio-preview-2024-10-01")
+	assert.Equal(t, 16.0, audio["AudioRatio"])
+
+	realtime := effectiveModelPricing(values, "GPT-4o-realtime-preview-2024-12-17")
+	assert.Equal(t, 2.0, realtime["AudioCompletionRatio"])
+}
+
+func TestEffectiveModelPricingEvaluatesDraftRatioInsteadOfGlobalCache(t *testing.T) {
+	ratio_setting.InitRatioSettings()
+	saved := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(saved))
+	})
+
+	// Global cache has default ratio for gpt-5.6-luna; draft overrides it to 1.75.
+	draftCustom := defaultPricingMaps()
+	draftCustom["ModelRatio"]["gpt-5.6-luna"] = 1.75
+	effectiveCustom := effectiveModelPricing(draftCustom, "gpt-5.6-luna")
+	assert.NotEqual(t, billing_setting.BillingModeTieredExpr, effectiveCustom["billing_setting.billing_mode"])
+	assert.Equal(t, 1.75, effectiveCustom["ModelRatio"])
+
+	// Global cache has custom override 1.75; draft resets ModelRatio back to default 0.5.
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-5.6-luna":1.75}`))
+	draftDefault := defaultPricingMaps()
+	effectiveDefault := effectiveModelPricing(draftDefault, "gpt-5.6-luna")
+	assert.Equal(t, billing_setting.BillingModeTieredExpr, effectiveDefault["billing_setting.billing_mode"])
+}
+
+func TestNormalizeBaseURLTaskPluginAndProviderModelMapping(t *testing.T) {
+	// Type 61 and Type 60 must strip /api/v1 cleanly instead of mangling to /api.
+	dashBase := "https://dashscope.aliyuncs.com/api/v1"
+	ch61 := &Channel{Type: constant.ChannelTypeTaskPlugin, BaseURL: &dashBase}
+	assert.Equal(t, "https://dashscope.aliyuncs.com", ch61.GetBaseURL())
+
+	compatBase := "https://dashscope.aliyuncs.com/compatible-mode"
+	ch61Compat := &Channel{Type: constant.ChannelTypeTaskPlugin, BaseURL: &compatBase}
+	assert.Equal(t, "https://dashscope.aliyuncs.com", ch61Compat.GetBaseURL())
+
+	ch60 := &Channel{Type: constant.ChannelTypeNewAPI, BaseURL: &dashBase}
+	assert.Equal(t, "https://dashscope.aliyuncs.com", ch60.GetBaseURL())
+
+	// Provider plugin relay route matching must follow channel model_mapping for lf/* aliases.
+	const providerSrc = `
+export const meta = {
+  apiVersion: 1, key: "%KEY%", name: "MappedRelay", version: "1.0.0", author: {name: "Test"},
+  models: ["cosyvoice-v3.5-flash"], fetchMode: "per_task",
+  relay: [{incoming_path: "/v1/audio/speech", upstream_path: "/api/v1/tts", models: ["cosyvoice-v3.5-flash"]}]
+};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit"}; }
+export function parseSubmitResponse() { return {taskId: "id"}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl + "/query"}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`
+	registerModelTestPlugin(t, providerSrc, "mapped-relay-provider")
+	mapping := `{"lf/cosyvoice-v3.5-flash":"cosyvoice-v3.5-flash"}`
+	setting := `{"task_plugin_key":"mapped-relay-provider"}`
+	providerCh := &Channel{
+		Type:         constant.ChannelTypeTaskPlugin,
+		Models:       "lf/cosyvoice-v3.5-flash",
+		ModelMapping: &mapping,
+		Setting:      &setting,
+	}
+	assert.True(t, providerChannelServes(providerCh, "/v1/audio/speech", "lf/cosyvoice-v3.5-flash"))
+	assert.False(t, providerChannelServes(providerCh, "/v1/audio/speech", "lf/other-model"))
+}
+
+func TestMultiPluginAndMultiTargetTaskAliasPricingValidation(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+
+	alphaSrc := `
+export const meta = {
+  apiVersion: 1, key: "%KEY%", name: "AliasAlpha", version: "1.0.0", author: {name: "Test"},
+  models: ["alpha-img", "alpha-vid"], fetchMode: "per_task",
+  usageSchema: {fallback: {type: "number", unit: "count"}},
+  usageProfiles: [
+    {models: ["alpha-img"], schema: {image_count: {type: "number", unit: "count"}}},
+    {models: ["alpha-vid"], schema: {seconds: {type: "number", unit: "second"}}}
+  ]
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+`
+	betaSrc := `
+export const meta = {
+  apiVersion: 1, key: "%KEY%", name: "AliasBeta", version: "1.0.0", author: {name: "Test"},
+  models: ["beta-img"], fetchMode: "per_task",
+  usageSchema: {images_above_1_5k: {type: "number", unit: "count"}}
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+`
+	registerModelTestPlugin(t, alphaSrc, "alias-alpha")
+	registerModelTestPlugin(t, betaSrc, "alias-beta")
+
+	m1 := `{"lf/shared-img":"alpha-img","lf/ambig":"alpha-img"}`
+	s1 := `{"task_plugin_key":"alias-alpha"}`
+	require.NoError(t, DB.Create(&Channel{Id: 960, Type: constant.ChannelTypeTaskPlugin, Status: 1, Name: "a1", Models: "lf/shared-img,lf/ambig", ModelMapping: &m1, Setting: &s1}).Error)
+	m2 := `{"lf/ambig":"alpha-vid"}`
+	require.NoError(t, DB.Create(&Channel{Id: 961, Type: constant.ChannelTypeTaskPlugin, Status: 1, Name: "a2", Models: "lf/ambig", ModelMapping: &m2, Setting: &s1}).Error)
+	m3 := `{"lf/shared-img":"beta-img"}`
+	s2 := `{"task_plugin_key":"alias-beta"}`
+	require.NoError(t, DB.Create(&Channel{Id: 962, Type: constant.ChannelTypeTaskPlugin, Status: 1, Name: "b1", Models: "lf/shared-img", ModelMapping: &m3, Setting: &s2}).Error)
+	InitChannelCache()
+
+	// Multi-plugin alias supports model-level billing_expr for one plugin + plugin_billing_expr override for the other.
+	require.NoError(t, ValidateModelPricing("lf/shared-img", PricingValues{
+		"billing_setting.billing_mode":          billing_setting.BillingModeTieredExpr,
+		"billing_setting.billing_expr":          `u("image_count") * 0.04`,
+		billing_setting.PluginBillingExprOption: map[string]any{"alias-beta": `u("images_above_1_5k") * 0.05`},
+	}))
+	require.ErrorContains(t, ValidateModelPricing("lf/shared-img", PricingValues{
+		"billing_setting.billing_mode": billing_setting.BillingModeTieredExpr,
+		"billing_setting.billing_expr": `u("image_count") * 0.04`,
+	}), "plugin alias-beta")
+
+	// Same-plugin multi-target alias uses plugin default schema ("fallback") without marking variant stale.
+	snap, err := GetModelPricingSnapshot([]string{"lf/ambig"})
+	require.NoError(t, err)
+	require.Len(t, snap.Entries, 1)
+	require.Len(t, snap.Entries[0].PluginVariants, 1)
+	assert.False(t, snap.Entries[0].PluginVariants[0].Stale)
+	assert.Contains(t, snap.Entries[0].PluginVariants[0].UsageSchema, "fallback")
+	require.NoError(t, ValidateModelPricing("lf/ambig", PricingValues{
+		billing_setting.PluginBillingExprOption: map[string]any{"alias-alpha": `u("fallback") * 0.1`},
+	}))
+}

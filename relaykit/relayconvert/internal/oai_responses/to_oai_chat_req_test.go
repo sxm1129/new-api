@@ -19,13 +19,14 @@ func TestResponsesRequestToChatCompletionsRequestInstructionsAndScalarInput(t *t
 	topP := 0.9
 	maxOutputTokens := uint(128)
 	parallelToolCalls := true
+	includeUsage := true
 
 	got, err := ResponsesRequestToChatCompletionsRequest(context.Background(), &dto.OpenAIResponsesRequest{
 		Model:                "gpt-test",
 		Instructions:         mustRawMessage(t, "system rules"),
 		Input:                mustRawMessage(t, "hello"),
 		Stream:               &stream,
-		StreamOptions:        &dto.StreamOptions{IncludeUsage: true},
+		StreamOptions:        &dto.StreamOptions{IncludeUsage: &includeUsage},
 		MaxOutputTokens:      &maxOutputTokens,
 		Temperature:          &temperature,
 		TopP:                 &topP,
@@ -45,7 +46,8 @@ func TestResponsesRequestToChatCompletionsRequestInstructionsAndScalarInput(t *t
 	assert.Equal(t, dto.Message{Role: "user", Content: "hello"}, got.Messages[1])
 	assert.Same(t, &stream, got.Stream)
 	require.NotNil(t, got.StreamOptions)
-	assert.True(t, got.StreamOptions.IncludeUsage)
+	require.NotNil(t, got.StreamOptions.IncludeUsage)
+	assert.True(t, *got.StreamOptions.IncludeUsage)
 	assert.Equal(t, maxOutputTokens, lo.FromPtr(got.MaxCompletionTokens))
 	assert.Equal(t, 0.0, lo.FromPtr(got.Temperature))
 	assert.Equal(t, 0.9, lo.FromPtr(got.TopP))

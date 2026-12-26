@@ -3,7 +3,10 @@ package controller
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -19,8 +22,6 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	"github.com/QuantumNous/new-api/relay/channel/providerplugin"
-	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -246,13 +247,36 @@ func readPluginUpstream(ctx context.Context, c *gin.Context, plugin *jsplugin.Lo
 }
 
 func fetchPluginResource(ctx context.Context, plugin *jsplugin.LoadedPlugin, candidate *model.Channel, path string) (int, []byte, error) {
+	const maxReadResponseBytes = 1 << 20
 	channel, err := candidate.PluginReadSnapshot(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
-	base, err := url.Parse(channel.GetBaseURL())
+	baseURL := channel.GetBaseURL()
+	base, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.Fragment != "" || base.RawQuery != "" {
 		return 0, nil, errors.New("read route requires an HTTPS channel base URL")
+	}
+	parsedPath, err := url.Parse(path)
+	if err != nil || parsedPath.Scheme != "" || parsedPath.Host != "" || parsedPath.User != nil || parsedPath.Fragment != "" {
+		return 0, nil, errors.New("read route path must be relative")
+	}
+	// Join escaped paths so encoded slashes stay inside their segments.
+	base.RawPath = strings.TrimRight(base.EscapedPath(), "/") + parsedPath.EscapedPath()
+	base.Path, err = url.PathUnescape(base.RawPath)
+	if err != nil {
+		return 0, nil, err
+	}
+	base.RawQuery = parsedPath.RawQuery
+	if err := jsplugin.ValidateRequestURL(base.String(), baseURL, plugin.Meta.AllowedHosts); err != nil {
+		return 0, nil, err
+	}
+	if !jsplugin.SameHTTPOrigin(base.String(), baseURL) || !strings.EqualFold(base.Scheme, "https") || base.User != nil {
+		return 0, nil, errors.New("read route must stay on the HTTPS channel origin")
+	}
+
+	if common.TLSInsecureSkipVerify {
+		return 0, nil, errors.New("plugin read blocked: verified TLS required")
 	}
 	line, index, err := service.PluginManagementKey(channel, plugin)
 	if err != nil {
@@ -262,43 +286,161 @@ func fetchPluginResource(ctx context.Context, plugin *jsplugin.LoadedPlugin, can
 	if err != nil {
 		return 0, nil, err
 	}
+	credential, hasCredential := jsplugin.ParseCredential(key)
+	if hasCredential && credential.Plugin != plugin.Meta.Key {
+		return 0, nil, fmt.Errorf("channel credential belongs to plugin %s", credential.Plugin)
+	}
 	settings := channel.GetSetting()
 	settings.TLSInsecureSkipVerify = false
+	config := plugin.ChannelConfigFor(channel.GetOtherSettings().PluginConfig)
+	var token []byte
+	hasExchange := plugin.HasProviderHook("exchangeKey")
+	hasRefresh := plugin.HasProviderHook("refresh")
+	hasSign := plugin.HasProviderHook("signRequest")
+	if !hasCredential && hasExchange {
+		token, err = service.PluginKeyToken(ctx, plugin, channel.Id, key, config, baseURL, settings.Proxy)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	// Execute the read directly so neither cross-origin nor same-origin 3xx
+	// redirects are followed and the channel binding is rechecked before every send.
+	// providerplugin.ReadResource follows same-origin 3xx and skips these strict read invariants.
 	client, err := service.GetHttpClientWithProxySettings(settings.Proxy, settings)
 	if err != nil {
 		return 0, nil, err
 	}
 	noRedirects := *client
 	noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
-		ChannelType:          channel.Type,
-		ChannelId:            channel.Id,
-		ChannelBaseUrl:       channel.GetBaseURL(),
-		ChannelIsMultiKey:    channel.ChannelInfo.IsMultiKey,
-		ChannelMultiKeyIndex: index,
-		ApiKey:               key,
-		ChannelSetting:       settings,
-		ChannelOtherSettings: channel.GetOtherSettings(),
-	}}
-	return providerplugin.ReadResource(ctx, plugin, info, path, providerplugin.ManagementClient{
-		Override: func(headers http.Header, apiKey string) error {
-			return applyFetchModelsHeaderOverrides(channel, apiKey, headers)
-		},
-		Send: func(req *http.Request) (*http.Response, error) {
-			// Both proactive refresh and a 401 retry can obtain credentials
-			// from a newer channel row. Check the binding before either send.
-			if plugin.HasProviderHook("refresh") || plugin.HasProviderHook("exchangeKey") {
-				current, err := channel.PluginReadSnapshot(ctx)
-				if err != nil {
-					return nil, err
-				}
-				stored, slot, err := service.PluginManagementKey(current, plugin)
-				if err != nil || slot != index || stored != info.ApiKey ||
-					lo.FromPtr(current.HeaderOverride) != lo.FromPtr(channel.HeaderOverride) {
-					return nil, model.ErrChannelKeyChanged
-				}
+	emptySum := sha256.Sum256(nil)
+	emptyBodySHA256 := hex.EncodeToString(emptySum[:])
+	canRenew := (hasCredential && hasRefresh) || (!hasCredential && hasExchange)
+	renewed := false
+	for {
+		if hasRefresh || hasExchange {
+			current, err := channel.PluginReadSnapshot(ctx)
+			if err != nil {
+				return 0, nil, err
 			}
-			return noRedirects.Do(req)
-		},
-	})
+			stored, slot, err := service.PluginManagementKey(current, plugin)
+			if err != nil || slot != index || stored != key ||
+				lo.FromPtr(current.HeaderOverride) != lo.FromPtr(channel.HeaderOverride) {
+				return 0, nil, model.ErrChannelKeyChanged
+			}
+		}
+		target := *base
+		header := http.Header{}
+		if !hasCredential && key != "" && !hasSign && !hasExchange {
+			header.Set("Authorization", "Bearer "+key)
+		}
+		apiKey := key
+		if hasCredential {
+			apiKey = ""
+			for name, value := range credential.Headers {
+				header.Set(name, value)
+			}
+		}
+		if err := applyFetchModelsHeaderOverrides(channel, apiKey, header); err != nil {
+			return 0, nil, err
+		}
+		if hasCredential && len(credential.Query) > 0 {
+			query := target.Query()
+			for name, value := range credential.Query {
+				query.Set(name, value)
+			}
+			target.RawQuery = query.Encode()
+		}
+		if hasSign {
+			flatHeaders := make(map[string]string, len(header))
+			for name := range header {
+				flatHeaders[name] = header.Get(name)
+			}
+			hookCtx := jsplugin.CredentialContext{BaseURL: baseURL, APIKey: key, Config: config, Token: token}
+			if hasCredential {
+				hookCtx = jsplugin.CredentialContext{BaseURL: baseURL, Credential: credential.Data, Config: config}
+			}
+			signed, err := plugin.CallSignRequest(ctx, hookCtx, http.MethodGet, target.String(), flatHeaders, emptyBodySHA256)
+			if err != nil {
+				return 0, nil, err
+			}
+			for name, value := range signed.Headers {
+				header.Set(name, value)
+			}
+			if len(signed.Query) > 0 {
+				query := target.Query()
+				for name, value := range signed.Query {
+					query.Set(name, value)
+				}
+				target.RawQuery = query.Encode()
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return 0, nil, errors.New("build plugin read request failed")
+		}
+		for name, values := range header {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+			if strings.EqualFold(name, "Host") {
+				req.Host = header.Get(name)
+			}
+		}
+		resp, err := noRedirects.Do(req)
+		if err != nil {
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) && urlErr != nil {
+				sanitized := *urlErr
+				if parsed, parseErr := url.Parse(strings.TrimSpace(urlErr.URL)); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
+					sanitized.URL = strings.ToLower(parsed.Scheme) + "://" + parsed.Host
+				} else {
+					sanitized.URL = "[invalid-url]"
+				}
+				return 0, nil, &sanitized
+			}
+			return 0, nil, err
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReadResponseBytes+1))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return resp.StatusCode, nil, readErr
+			}
+			if int64(len(raw)) > maxReadResponseBytes {
+				return resp.StatusCode, nil, fmt.Errorf("upstream response exceeds %d bytes", maxReadResponseBytes)
+			}
+			return resp.StatusCode, raw, nil
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || !canRenew {
+			return resp.StatusCode, nil, errors.New("upstream read failed")
+		}
+		if renewed || ctx.Err() != nil {
+			if !hasCredential {
+				service.InvalidatePluginKeyToken(plugin, channel.Id, key, config, baseURL, token)
+			}
+			return resp.StatusCode, nil, errors.New("upstream read unauthorized")
+		}
+		renewed = true
+		if !hasCredential {
+			service.InvalidatePluginKeyToken(plugin, channel.Id, key, config, baseURL, token)
+			token, err = service.PluginKeyToken(ctx, plugin, channel.Id, key, config, baseURL, settings.Proxy)
+			if err != nil {
+				return resp.StatusCode, nil, err
+			}
+			continue
+		}
+		refreshed, err := service.RefreshPluginCredential(ctx, channel.Id, index, key)
+		if err != nil {
+			return resp.StatusCode, nil, err
+		}
+		nextCred, ok := jsplugin.ParseCredential(refreshed)
+		if !ok {
+			return resp.StatusCode, nil, errors.New("refreshed key is not a plugin credential")
+		}
+		if nextCred.Plugin != plugin.Meta.Key {
+			return resp.StatusCode, nil, fmt.Errorf("channel credential belongs to plugin %s", nextCred.Plugin)
+		}
+		credential, key = nextCred, refreshed
+	}
 }

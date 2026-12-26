@@ -89,8 +89,21 @@ func (cm *ConfigManager) SaveToDB(updateFunc func(key, value string) error) erro
 	return nil
 }
 
+// syncConfig allows a registered config struct to guard its fields against
+// concurrent reads while ConfigManager loads, updates, or exports them.
+type syncConfig interface {
+	RLockConfig()
+	RUnlockConfig()
+	LockConfig()
+	UnlockConfig()
+}
+
 // 辅助函数：将配置对象转换为map
 func configToMap(config any) (map[string]string, error) {
+	if guarded, ok := config.(syncConfig); ok {
+		guarded.RLockConfig()
+		defer guarded.RUnlockConfig()
+	}
 	result := make(map[string]string)
 
 	val := reflect.ValueOf(config)
@@ -163,6 +176,10 @@ func configToMap(config any) (map[string]string, error) {
 
 // 辅助函数：从map更新配置对象
 func updateConfigFromMap(config any, configMap map[string]string) error {
+	if guarded, ok := config.(syncConfig); ok {
+		guarded.LockConfig()
+		defer guarded.UnlockConfig()
+	}
 	val := reflect.ValueOf(config)
 	if val.Kind() != reflect.Pointer {
 		return nil

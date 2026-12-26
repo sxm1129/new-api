@@ -48,6 +48,7 @@ import {
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_VLLM,
 } from '../../constants'
+import { channelsQueryKeys, handleUpdateChannelField } from '../../lib'
 import { channelSchema, type Channel } from '../../types'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelsProvider } from '../channels-provider'
@@ -373,7 +374,8 @@ test.each([
     expect(address).toHaveAttribute('aria-expanded', 'false')
     await user.click(screen.getByRole('button', { name: 'Update Channel' }))
     await waitFor(() => expect(put).toHaveBeenCalled())
-    expect(put.mock.calls[0]?.[1]).toMatchObject({ type, base_url: endpoint })
+    expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, base_url: endpoint })
+    expect(put.mock.calls[0]?.[1]).not.toHaveProperty('type')
   }
 )
 
@@ -427,6 +429,79 @@ test('an unavailable default URL endpoint keeps the fallback placeholder and all
   })
   expect(api.get).toHaveBeenCalledWith('/api/channel/default_base_urls')
   expect(onInternalServerError).not.toHaveBeenCalled()
+})
+
+test('saving a dirty drawer omits models the administrator did not change after another entry updated them', async () => {
+  const put = vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const name = await screen.findByDisplayValue('Existing channel')
+  await user.clear(name)
+  await user.type(name, 'Renamed channel')
+  editingChannel.models = 'from-another-entry'
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const body = put.mock.calls[0]?.[1] as Record<string, unknown>
+  expect(body).toMatchObject({ id: 42, name: 'Renamed channel' })
+  expect(body).not.toHaveProperty('models')
+  expect(body).not.toHaveProperty('other')
+})
+
+test('a locally edited address that diverged from the latest channel is sent with its opened value and a version conflict is not saved again', async () => {
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 409,
+      data: {
+        success: false,
+        code: 'version_conflict',
+        message:
+          'This channel changed while you were editing. Refresh and try again.',
+        fields: ['base_url'],
+      },
+    },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const address = screen.getByRole('textbox', { name: 'Base URL' })
+  await user.clear(address)
+  await user.type(address, 'https://edited.example')
+  editingChannel.base_url = 'https://other-entry.example'
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const body = put.mock.calls[0]?.[1] as {
+    base_url?: string
+    expected?: { base_url?: string }
+  }
+  expect(body.base_url).toBe('https://edited.example')
+  expect(body.expected?.base_url).toBe('https://saved.example')
+  expect(put).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: 'Update Channel' })).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /overwrite/i })
+  ).not.toBeInTheDocument()
+})
+
+test('a 409 that is not a version conflict does not save the channel again', async () => {
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 409,
+      data: { success: false, code: 'edit_rejected', message: 'Edit rejected' },
+    },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const address = screen.getByRole('textbox', { name: 'Base URL' })
+  await user.clear(address)
+  await user.type(address, 'https://edited.example')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('button', { name: 'Update Channel' })).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /overwrite/i })
+  ).not.toBeInTheDocument()
 })
 
 test('model mapping help opens on click, stays open after pointer exit, and closes without dismissing the channel', async () => {
@@ -746,15 +821,23 @@ test('a plugin that only processes requests is not offered as a channel provider
 })
 
 test('creating a migrated provider uses its plugin binding instead of the legacy type', async () => {
-  pluginOptions = [soraPlugin]
+  pluginOptions = [
+    {
+      key: 'vidu',
+      name: 'Vidu',
+      icon: 'text',
+      baseUrl: 'https://video.example',
+      models: ['viduq3'],
+    },
+  ]
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
   const user = userEvent.setup()
   render(<ConfigurationHarness />)
-  const plugin = await screen.findByRole('option', { name: 'Sora Plugin sora' })
+  const plugin = await screen.findByRole('option', { name: 'Vidu Plugin vidu' })
   expect(
-    screen.queryByRole('option', { name: 'Sora Built-in #55' })
+    screen.queryByRole('option', { name: 'Vidu Built-in #52' })
   ).not.toBeInTheDocument()
   await user.click(plugin)
   fireEvent.change(screen.getByLabelText('API Key *'), {
@@ -772,7 +855,7 @@ test('creating a migrated provider uses its plugin binding instead of the legacy
   )
   const payload = post.mock.calls[0]?.[1] as { channel: { setting: string } }
   expect(JSON.parse(payload.channel.setting)).toMatchObject({
-    task_plugin_key: 'sora',
+    task_plugin_key: 'vidu',
   })
 })
 
@@ -782,6 +865,7 @@ test.each(['create', 'edit'])(
     pluginOptions = [
       {
         ...soraPlugin,
+        key: mode === 'create' ? 'video-ext' : 'sora',
         channelTypes: [1, 55],
         description: { en: 'Video generation' },
         models: [
@@ -902,16 +986,21 @@ test.each(['create', 'edit'])(
         expect(put).toHaveBeenCalledWith(
           '/api/channel/',
           expect.objectContaining({
-            type: 1,
-            base_url: 'https://saved.example',
+            id: 42,
             models: 'custom-model,sora-2',
-            model_mapping: '{"custom-model":"upstream-model"}',
+            expected: { models: 'custom-model' },
           }),
           expect.anything()
         )
       )
-      const payload = put.mock.calls[0]?.[1] as { setting: string }
-      expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
+      const payload = put.mock.calls[0]?.[1] as {
+        base_url?: string
+        model_mapping?: string
+      }
+      expect(payload).not.toHaveProperty('base_url')
+      expect(payload).not.toHaveProperty('model_mapping')
+      expect(payload).not.toHaveProperty('type')
+      expect(payload).not.toHaveProperty('setting')
     }
   }
 )
@@ -1043,7 +1132,7 @@ test('loading a replacement plugin preserves an already selected legacy creation
     .mockResolvedValue({ data: { success: true } })
   const user = userEvent.setup()
   render(<ConfigurationHarness />)
-  await user.click(screen.getByRole('option', { name: 'Sora Built-in #55' }))
+  await user.click(screen.getByRole('option', { name: 'Vidu Built-in #52' }))
   fireEvent.change(screen.getByLabelText('Name *'), {
     target: { value: 'Legacy draft' },
   })
@@ -1060,13 +1149,26 @@ test('loading a replacement plugin preserves an already selected legacy creation
   await user.keyboard('{Escape}')
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await act(async () => {
-    reply.resolve({ data: { success: true, data: [soraPlugin] } })
+    reply.resolve({
+      data: {
+        success: true,
+        data: [
+          {
+            key: 'vidu',
+            name: 'Vidu',
+            icon: 'text',
+            baseUrl: 'https://video.example',
+            models: ['viduq3'],
+          },
+        ],
+      },
+    })
     await reply.promise
   })
   expect(
-    await screen.findByRole('option', { name: 'Sora Plugin sora' })
+    await screen.findByRole('option', { name: 'Vidu Plugin vidu' })
   ).toBeVisible()
-  const legacy = screen.getByRole('option', { name: 'Sora Built-in #55' })
+  const legacy = screen.getByRole('option', { name: 'Vidu Built-in #52' })
   expect(legacy).toHaveAttribute('aria-current', 'true')
   await user.click(legacy)
   expect(screen.getByLabelText('Name *')).toHaveValue('Legacy draft')
@@ -1078,7 +1180,7 @@ test('loading a replacement plugin preserves an already selected legacy creation
     expect(post).toHaveBeenCalledWith(
       '/api/channel',
       expect.objectContaining({
-        channel: expect.objectContaining({ type: 55, name: 'Legacy draft' }),
+        channel: expect.objectContaining({ type: 52, name: 'Legacy draft' }),
       }),
       expect.anything()
     )
@@ -1366,19 +1468,15 @@ test('quick options and detailed settings share changes across tabs and save the
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as {
-    auto_ban: number
     setting: string
-    settings: string
+    settings?: string
   }
-  expect(payload.auto_ban).toBe(0)
+  expect(payload).not.toHaveProperty('auto_ban')
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
     responses_websocket_enabled: false,
   })
-  expect(JSON.parse(payload.settings)).toMatchObject({
-    upstream_model_update_check_enabled: true,
-    upstream_model_update_auto_sync_enabled: true,
-  })
+  expect(payload).not.toHaveProperty('settings')
 })
 
 test.each(['stacked', 'inline'])(
@@ -1600,14 +1698,15 @@ test('editing legacy channels retains the full provider list and saves the origi
       '/api/channel/',
       expect.objectContaining({
         id: 42,
-        type: 55,
         name: 'Renamed legacy channel',
+        expected: { name: 'Existing channel' },
       }),
       expect.anything()
     )
   )
-  const payload = put.mock.calls[0]?.[1] as { setting: string }
-  expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
+  const payload = put.mock.calls[0]?.[1]
+  expect(payload).not.toHaveProperty('type')
+  expect(payload).not.toHaveProperty('setting')
 })
 
 test('opening and reselecting an existing plugin preserves its saved configuration', async () => {
@@ -1660,8 +1759,10 @@ test('an unavailable plugin keeps its identifier and binding when other fields a
   })
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { setting: string }
-  expect(JSON.parse(payload.setting).task_plugin_key).toBe('removed-plugin')
+  const payload = put.mock.calls[0]?.[1] as { name?: string }
+  expect(payload.name).toBe('Updated name')
+  expect(payload).not.toHaveProperty('setting')
+  expect(payload).not.toHaveProperty('type')
 })
 
 test('a failed detail request blocks updating until retry loads the saved channel', async () => {
@@ -2517,7 +2618,8 @@ test('an unknown saved type remains editable without selecting a new provider', 
   expect(screen.getByText('#999')).toBeVisible()
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, type: 999 })
+  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42 })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('type')
 })
 
 test('a background refresh updates untouched values without moving the selected category', async () => {
@@ -3857,3 +3959,80 @@ test.each([true, false])(
     }
   }
 )
+
+test('renaming a channel after an inline save never restores a cached weight', async () => {
+  client = createAppQueryClient()
+  editingChannel = { ...editingChannel, weight: 10 }
+  client.setQueryData(channelsQueryKeys.detail(42), {
+    success: true,
+    data: editingChannel,
+  })
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, data) => {
+    editingChannel = { ...editingChannel, ...(data as Partial<Channel>) }
+    return { data: { success: true, data: editingChannel } }
+  })
+  expect(await handleUpdateChannelField(42, 'weight', 11, client)).toBe(true)
+  expect(client.getQueryData(channelsQueryKeys.detail(42))).toMatchObject({
+    data: { weight: 11 },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await user.type(
+    await screen.findByDisplayValue('Existing channel'),
+    ' updated'
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+  expect(put.mock.calls[1][1]).not.toHaveProperty('weight')
+  expect(put.mock.calls[1][1]).not.toHaveProperty('priority')
+  expect(editingChannel).toMatchObject({
+    name: 'Existing channel updated',
+    weight: 11,
+  })
+})
+
+test('editing routing can explicitly clear nonzero weight while leaving priority untouched', async () => {
+  editingChannel = { ...editingChannel, priority: 5, weight: 7 }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '0' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toMatchObject({ id: 42, weight: 0 })
+  expect(put.mock.calls[0][1]).not.toHaveProperty('priority')
+})
+
+test('an unrelated edit retains legacy routing and a different out-of-range priority blocks saving', async () => {
+  editingChannel = { ...editingChannel, priority: 1000009, weight: 1000001 }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await user.type(
+    await screen.findByDisplayValue('Existing channel'),
+    ' renamed'
+  )
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  const priority = screen.getByLabelText('Priority')
+  expect(priority).toHaveValue(1000009)
+  expect(screen.getByLabelText('Weight')).toHaveValue(1000001)
+  expect(screen.getByText(/Legacy or sort-generated priority/)).toBeVisible()
+  fireEvent.change(priority, { target: { value: '1000010' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(priority).toHaveAttribute('aria-invalid', 'true'))
+  expect(put).not.toHaveBeenCalled()
+  fireEvent.change(priority, { target: { value: '1000009' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toMatchObject({
+    name: 'Existing channel renamed',
+  })
+  expect(put.mock.calls[0][1]).not.toHaveProperty('priority')
+  expect(put.mock.calls[0][1]).not.toHaveProperty('weight')
+})

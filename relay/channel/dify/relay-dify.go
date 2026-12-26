@@ -105,13 +105,13 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 			common.SysLog(common.LogText("failed to send request: %s", err.Error()))
 			return nil
 		}
-		defer resp.Body.Close()
+		defer service.CloseResponseBodyGracefully(resp)
 
 		// Parse response
 		var result struct {
 			Id string `json:"id"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := common.DecodeJson(resp.Body, &result); err != nil {
 			common.SysLog(common.LogText("failed to decode response: %s", err.Error()))
 			return nil
 		}
@@ -136,7 +136,7 @@ func requestOpenAI2Dify(c *gin.Context, info *relaycommon.RelayInfo, request dto
 		user = json.RawMessage(helper.GetResponseID(c))
 	}
 	var stringUser string
-	err := json.Unmarshal(user, &stringUser)
+	err := common.Unmarshal(user, &stringUser)
 	if err != nil {
 		common.SysLog(common.LogText("failed to unmarshal user: %s", err.Error()))
 		stringUser = helper.GetResponseID(c)
@@ -225,65 +225,150 @@ func streamResponseDify2OpenAI(difyResponse DifyChunkChatCompletionResponse) *dt
 }
 
 func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	if resp == nil || resp.Body == nil {
+		return nil, types.NewError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponseBody)
+	}
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText string
-	usage := &dto.Usage{}
+	var deliveredUsage *dto.Usage
 	var nodeToken int
 	helper.SetEventStreamHeaders(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
 		if err := common.UnmarshalJsonStr(data, &difyResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-			sr.Error(err)
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+			}
+			sr.Stop(types.NewError(err, types.ErrorCodeBadResponseBody))
 			return
 		}
 		info.Generation.HasOutput = info.Generation.HasOutput || difyResponse.Answer != "" ||
 			service.UsageHasOutputTokens(&difyResponse.MetaData.Usage)
 		switch difyResponse.Event {
 		case "message_end":
-			info.StreamStatus.MarkCompleted()
-			usage = &difyResponse.MetaData.Usage
+			if info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed()) {
+				sr.Stop(types.NewError(fmt.Errorf("dify stream failed before message_end"), types.ErrorCodeBadResponseBody))
+				return
+			}
+			endUsage := difyResponse.MetaData.Usage
+			deliveredUsage = &endUsage
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkCompleted()
+			}
 			sr.Done()
 			return
 		case "error":
-			info.StreamStatus.MarkFailed("error", "", 0)
-			sr.Stop(fmt.Errorf("dify error event"))
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkFailed("error", "", 0)
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+			}
+			sr.Stop(types.NewError(fmt.Errorf("dify error event"), types.ErrorCodeBadResponseBody))
 			return
 		case "workflow_finished":
 			if difyResponse.Data.Status == "failed" {
-				info.StreamStatus.MarkFailed("failed", "", 0)
-			} else {
+				if info.StreamStatus != nil {
+					info.StreamStatus.MarkFailed("failed", "", 0)
+					if c != nil {
+						common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+					}
+				}
+			} else if info.StreamStatus != nil {
 				info.StreamStatus.MarkCompleted()
 			}
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
+		var chunkText string
+		hasReasoning := false
 		if len(openaiResponse.Choices) != 0 {
-			responseText += openaiResponse.Choices[0].Delta.GetContentString()
-			if openaiResponse.Choices[0].Delta.ReasoningContent != nil {
-				nodeToken += 1
-			}
+			chunkText = openaiResponse.Choices[0].Delta.GetContentString()
+			hasReasoning = openaiResponse.Choices[0].Delta.ReasoningContent != nil
+		}
+		if chunkText == "" && !hasReasoning {
+			return
 		}
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
-			sr.Error(err)
+			info.Generation.DownstreamStopped = true
+			if info.StreamStatus != nil {
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+			}
+			sr.Stop(types.NewError(err, types.ErrorCodeBadResponseBody))
+			return
+		}
+		responseText += chunkText
+		if hasReasoning {
+			nodeToken += 1
 		}
 	})
-	info.StreamStatus.RequireTerminal()
-	helper.Done(c)
-	if usage.TotalTokens == 0 {
+	if info.StreamStatus != nil {
+		info.StreamStatus.RequireTerminal()
+	}
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	clientCanceled := (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone) ||
+		(c != nil && c.Request != nil && c.Request.Context().Err() != nil)
+	failed := info.StreamStatus != nil && (info.StreamStatus.HasErrors() || info.StreamStatus.ResponseFailed())
+	cutoff := info.StreamStatus != nil && info.StreamStatus.CutOff()
+	if failed || cutoff || (clientCanceled && responseText == "" && nodeToken == 0) {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+		}
+		if clientCanceled && responseText == "" && nodeToken == 0 {
+			return nil, types.NewOpenAIError(fmt.Errorf("client disconnected before the response was written"), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		if !clientCanceled && helper.ResponseBodyStarted(c) {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		} else if !clientCanceled {
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if responseText == "" && nodeToken == 0 {
+			return &dto.Usage{}, nil
+		}
+		usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage.CompletionTokens += nodeToken
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		return usage, nil
+	}
+	if !clientCanceled {
+		helper.EndOpenAIStream(c, info, nil)
+	}
+	usage := deliveredUsage
+	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 	usage.CompletionTokens += nodeToken
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return usage, nil
 }
 
 func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	if resp == nil || resp.Body == nil {
+		return nil, types.NewError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponseBody)
+	}
+	defer service.CloseResponseBodyGracefully(resp)
 	var difyResponse DifyChatCompletionResponse
 	responseBody, err := io.ReadAll(resp.Body)
 
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	service.CloseResponseBodyGracefully(resp)
 	err = common.Unmarshal(responseBody, &difyResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)

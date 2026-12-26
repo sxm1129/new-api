@@ -8,17 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -26,7 +31,141 @@ import (
 
 // MaxFollowUps is how many requests a plugin may chain after the first one
 // of a client request, a model list fetch or a balance query.
-const MaxFollowUps = 32
+const (
+	MaxFollowUps = 32
+
+	internalTTSBillableCharsHeader   = "X-New-API-TTS-Billable-Chars"
+	internalSTTDurationSecondsHeader = "X-New-API-STT-Duration-Seconds"
+	internalSTTInputTokensHeader     = "X-New-API-STT-Input-Tokens"
+	internalSTTOutputTokensHeader    = "X-New-API-STT-Output-Tokens"
+	maxPluginTTSBillableChars        = 10_000_000
+	maxPluginSTTDurationSeconds      = 86400
+	maxPluginSTTTokens               = 100_000_000
+)
+
+func stripInternalBillingHeaders(header http.Header) {
+	if header == nil {
+		return
+	}
+	for key := range header {
+		if strings.EqualFold(key, internalTTSBillableCharsHeader) ||
+			strings.EqualFold(key, internalSTTDurationSecondsHeader) ||
+			strings.EqualFold(key, internalSTTInputTokensHeader) ||
+			strings.EqualFold(key, internalSTTOutputTokensHeader) {
+			delete(header, key)
+		}
+	}
+}
+
+func consumePluginBillingHeader(c *gin.Context, info *relaycommon.RelayInfo, name, value string) bool {
+	trimmedName := strings.TrimSpace(name)
+	trimmedValue := strings.TrimSpace(value)
+	switch {
+	case strings.EqualFold(trimmedName, internalTTSBillableCharsHeader):
+		if chars, err := strconv.Atoi(trimmedValue); err == nil && chars >= 1 && chars <= maxPluginTTSBillableChars {
+			if info != nil {
+				info.PluginTTSBillableChars = chars
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalTTSBillableCharsHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTDurationSecondsHeader):
+		if secs, err := strconv.ParseFloat(trimmedValue, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 && secs <= maxPluginSTTDurationSeconds {
+			if info != nil {
+				info.PluginSTTDurationSeconds = secs
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTDurationSecondsHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTInputTokensHeader):
+		if tokens, err := strconv.Atoi(trimmedValue); err == nil && tokens >= 0 && tokens <= maxPluginSTTTokens {
+			if info != nil {
+				info.PluginSTTInputTokens = tokens
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTInputTokensHeader, value))
+		}
+		return true
+	case strings.EqualFold(trimmedName, internalSTTOutputTokensHeader):
+		if tokens, err := strconv.Atoi(trimmedValue); err == nil && tokens >= 0 && tokens <= maxPluginSTTTokens {
+			if info != nil {
+				info.PluginSTTOutputTokens = tokens
+			}
+		} else if c != nil {
+			logger.LogWarn(c, common2.LogText("ignoring invalid %s header value %q", internalSTTOutputTokensHeader, value))
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func httpOriginCheckURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(strings.ToLower(trimmed), "wss://"):
+		return "https://" + trimmed[len("wss://"):]
+	case strings.HasPrefix(strings.ToLower(trimmed), "ws://"):
+		return "http://" + trimmed[len("ws://"):]
+	default:
+		return trimmed
+	}
+}
+
+func (a *Adaptor) isCredentialTargetAllowed(targetURL, baseURL string) bool {
+	if jsplugin.SameHTTPOrigin(targetURL, baseURL) {
+		return true
+	}
+	if a.plugin == nil || len(a.plugin.Meta.AllowedHosts) == 0 {
+		return false
+	}
+	return jsplugin.ValidateServiceURL(targetURL, a.plugin.Meta.AllowedHosts) == nil
+}
+
+// resolveTargetURL resolves the effective target URL and computes dynamic
+// cross-origin SSRF and credential-allowance flags uniformly across native
+// HTTP, chained HTTP, and WebSocket paths. Static meta.relay[].upstream_path
+// routes (including admin-configured {config.*} URLs) are operator/manifest
+// routes and receive channel credentials without SSRF blocking; dynamic
+// runtime overrideURL targets (convertRequest url, step.URL, ws.URL) enforce
+// cross-origin SSRF checks and strip credentials outside meta.allowedHosts.
+func (a *Adaptor) resolveTargetURL(info *relaycommon.RelayInfo) (string, bool, bool, error) {
+	if a.overrideURL == "" {
+		fullURL, err := a.GetRequestURL(info)
+		if err != nil {
+			return "", false, false, err
+		}
+		return fullURL, false, true, nil
+	}
+	checkURL := httpOriginCheckURL(a.overrideURL)
+	baseURL := httpOriginCheckURL(info.ChannelBaseUrl)
+	target, err := url.Parse(checkURL)
+	base, baseErr := url.Parse(baseURL)
+	if err != nil || baseErr != nil || target.Hostname() == "" || base.Hostname() == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return "", false, false, errors.New("invalid dynamic plugin target")
+	}
+	crossOrigin := !jsplugin.SameHTTPOrigin(checkURL, baseURL)
+	allowCredentials := a.isCredentialTargetAllowed(checkURL, baseURL)
+	if (base.Scheme == "https" && target.Scheme == "http" && strings.EqualFold(base.Hostname(), target.Hostname())) ||
+		(allowCredentials && (target.Scheme != "https" || info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify)) {
+		return "", false, false, errors.New("dynamic plugin target blocked: verified TLS required")
+	}
+	if crossOrigin {
+		if err := service.ValidatePluginCrossOriginURL(checkURL, info.ChannelSetting.Proxy); err != nil {
+			return "", false, false, types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if allowCredentials {
+		fullURL, err := a.GetRequestURL(info)
+		if err != nil {
+			return "", false, false, err
+		}
+		return fullURL, crossOrigin, true, nil
+	}
+	return a.overrideURL, crossOrigin, false, nil
+}
 
 // stepOutcome is what the response to one request of a chain led to: the
 // client response, or the next request with the state it carries.
@@ -66,6 +205,12 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 		if rejected && !renewed {
 			renewed = true
 			if a.renew(c, info) == nil {
+				if info != nil {
+					info.PluginTTSBillableChars = 0
+					info.PluginSTTDurationSeconds = 0
+					info.PluginSTTInputTokens = 0
+					info.PluginSTTOutputTokens = 0
+				}
 				outcome.close()
 				continue
 			}
@@ -135,7 +280,7 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
-	requestURL, err := a.GetRequestURL(info)
+	requestURL, crossOrigin, allowCredentials, err := a.resolveTargetURL(info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
@@ -149,25 +294,81 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	headers := req.Header
-	if err = a.SetupRequestHeader(c, &headers, info); err != nil {
-		return nil, fmt.Errorf("setup request header failed: %w", err)
-	}
-	if body == nil {
-		req.Header.Del("Content-Type")
+	if allowCredentials {
+		headers := req.Header
+		if err = a.SetupRequestHeader(c, &headers, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		if body == nil {
+			req.Header.Del("Content-Type")
+		}
+	} else if body != nil && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if err = a.applyStepHeaders(req.Header, step.Headers); err != nil {
 		return nil, err
 	}
-	if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
-		return nil, err
+	if !allowCredentials {
+		stripAnonymousCredentials(req.Header)
+	} else {
+		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
+			return nil, err
+		}
+		if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
 	}
-	if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
-		return nil, fmt.Errorf("sign request failed: %w", err)
+	var resp *http.Response
+	if crossOrigin {
+		resp, err = a.doCrossOriginStepRequest(c, req, info)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		resp, err = channel.DoRequest(c, req, info)
+		if err != nil {
+			return nil, fmt.Errorf("do request failed: %w", err)
+		}
 	}
-	resp, err := channel.DoRequest(c, req, info)
+	stripInternalBillingHeaders(resp.Header)
+	return resp, nil
+}
+
+func (a *Adaptor) doCrossOriginStepRequest(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) (*http.Response, error) {
+	if err := service.ValidatePluginCrossOriginURL(req.URL.String(), info.ChannelSetting.Proxy); err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	client := service.GetSSRFProtectedHTTPClient()
+	if client == nil {
+		return nil, errors.New("protected HTTP client unavailable")
+	}
+	relayClient := *client
+	relayClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if c != nil && c.Request != nil {
+		req = req.WithContext(c.Request.Context())
+		common2.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	}
+	resp, err := relayClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("do request failed: %w", err)
+		reason := err.Error()
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, req.URL.Host, urlErr.Err)
+		}
+		if c != nil {
+			logger.LogError(c, common2.LogText("do cross-origin plugin request failed: %s", reason))
+		}
+		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
+	}
+	if resp == nil {
+		return nil, errors.New("resp is nil")
+	}
+	if c != nil {
+		if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
+			c.Set(common2.UpstreamRequestIdKey, upID)
+		}
 	}
 	return resp, nil
 }
@@ -175,11 +376,24 @@ func (a *Adaptor) sendStep(c *gin.Context, info *relaycommon.RelayInfo, step jsp
 // useTarget sends the next request to path or target, or to the route's
 // address when both are empty.
 func (a *Adaptor) useTarget(path, target string) {
+	a.overrideURL = target
 	if target != "" {
 		a.Adaptor.UseUpstreamURL(target)
 		return
 	}
 	a.Adaptor.UseUpstreamPath(path)
+}
+
+// Anonymous media requests may retain representation and range headers,
+// but neither channel overrides nor hook-provided credentials.
+func stripAnonymousCredentials(header http.Header) {
+	for key := range header {
+		switch http.CanonicalHeaderKey(key) {
+		case "Accept", "Accept-Language", "Content-Type", "Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since":
+		default:
+			delete(header, key)
+		}
+	}
 }
 
 // applyStepHeaders sets the headers a hook gave a request. They cannot touch
@@ -202,6 +416,7 @@ func (a *Adaptor) applyStepHeaders(header http.Header, stepHeaders map[string]st
 // or when its content type is an event stream; its conversion is the client
 // response. Any other response goes to convertResponse.
 func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, step jsplugin.ConvertedRequest, state json.RawMessage, first bool) (stepOutcome, error) {
+	stripInternalBillingHeaders(resp.Header)
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if success && step.NativeResponse {
 		return stepOutcome{response: resp}, nil
@@ -210,11 +425,12 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		converter := a.newStreamConverter(c, info, state, resp.Body, nil)
 		converter.source = converter.streamSource(resp)
 		response, err := converter.respond(c, resp.Header)
-		return stepOutcome{response: response}, err
+		return stepOutcome{response: response, tools: converter.tools}, err
 	}
 	header := resp.Header.Clone()
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
+	stripInternalBillingHeaders(header)
 	limit := maxBodyBytes()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -246,6 +462,12 @@ func (a *Adaptor) readStep(c *gin.Context, info *relaycommon.RelayInfo, resp *ht
 		return stepOutcome{response: resp}, nil
 	case err != nil:
 		return stepOutcome{}, err
+	}
+	for name, value := range converted.Headers {
+		if consumePluginBillingHeader(c, info, name, value) {
+			continue
+		}
+		header.Set(name, value)
 	}
 	header.Set("Content-Type", converted.ContentType)
 	return stepOutcome{tools: converted.Tools, response: &http.Response{
@@ -296,7 +518,11 @@ func (a *Adaptor) openWebSocket(c *gin.Context, info *relaycommon.RelayInfo, con
 			return nil, types.NewError(fmt.Errorf("upstream WebSocket write failed: %w", err), types.ErrorCodeDoRequestFailed)
 		}
 	}
-	return converter.respond(c, http.Header{})
+	response, err := converter.respond(c, http.Header{})
+	if err == nil {
+		a.addTools(converter.tools)
+	}
+	return response, err
 }
 
 // dialWebSocket opens the upstream session of request.
@@ -309,7 +535,7 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		info.ApiKey = ""
 		defer func() { info.ApiKey = line }()
 	}
-	requestURL, err := a.GetRequestURL(info)
+	requestURL, crossOrigin, allowCredentials, err := a.resolveTargetURL(info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
@@ -318,22 +544,38 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
 	header := http.Header{}
-	if err = a.SetupRequestHeader(c, &header, info); err != nil {
-		return nil, fmt.Errorf("setup request header failed: %w", err)
+	if allowCredentials {
+		if err = a.SetupRequestHeader(c, &header, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		header.Del("Content-Type")
 	}
-	header.Del("Content-Type")
 	if err = a.applyStepHeaders(header, request.Headers); err != nil {
 		return nil, err
 	}
-	overrides, err := channel.ResolveHeaderOverride(info, c)
-	if err != nil {
-		return nil, err
+	if !allowCredentials {
+		stripAnonymousCredentials(header)
+	} else {
+		overrides, err := channel.ResolveHeaderOverride(info, c)
+		if err != nil {
+			return nil, err
+		}
+		for name, value := range overrides {
+			header.Set(name, value)
+		}
+		if err = a.sign(c.Request.Context(), info, http.MethodGet, target, header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
 	}
-	for name, value := range overrides {
-		header.Set(name, value)
-	}
-	if err = a.sign(c.Request.Context(), info, http.MethodGet, target, header); err != nil {
-		return nil, fmt.Errorf("sign request failed: %w", err)
+	if crossOrigin {
+		if err := service.ValidatePluginCrossOriginURL(httpOriginCheckURL(target.String()), info.ChannelSetting.Proxy); err != nil {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("plugin cross-origin WebSocket request blocked: %w", err),
+				types.ErrorCodeDoRequestFailed,
+				http.StatusForbidden,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
 	}
 	switch target.Scheme {
 	case "https":
@@ -348,15 +590,18 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	dialer := *websocket.DefaultDialer
 	dialer.Subprotocols = request.Protocols
 	dialer.HandshakeTimeout = 30 * time.Second
-	if info.ChannelSetting.Proxy != "" {
+	if strings.TrimSpace(info.ChannelSetting.Proxy) != "" {
 		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
+	} else if crossOrigin {
+		dialer.Proxy = nil
+		dialer.NetDialContext = service.NewSSRFProtectedDialContext(nil)
 	}
-	if info.ChannelSetting.TLSInsecureSkipVerify {
-		dialer.TLSClientConfig = common2.InsecureTLSConfig
+	if a.overrideURL == "" && (info.ChannelSetting.TLSInsecureSkipVerify || common2.TLSInsecureSkipVerify) {
+		dialer.TLSClientConfig = common2.InsecureTLSConfig.Clone()
 	}
 	session, resp, err := dialer.DialContext(c.Request.Context(), target.String(), header)
 	if err != nil {

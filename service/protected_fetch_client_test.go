@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -211,6 +213,22 @@ func TestGetSSRFProtectedHTTPClientFallsBackToDefaultClientWhenProtectionDisable
 	ssrfProtectedHTTPClient = &http.Client{}
 
 	require.Same(t, expected, GetSSRFProtectedHTTPClient())
+}
+
+func TestPluginCrossOriginProxyPolicy(t *testing.T) {
+	// net/http caches the environment proxy on first use.
+	if os.Getenv("PLUGIN_PROXY_FIXTURE") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPluginCrossOriginProxyPolicy$")
+		cmd.Env = append(os.Environ(), "PLUGIN_PROXY_FIXTURE=1", "HTTPS_PROXY=http://proxy.example:8080", "NO_PROXY=direct.example")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		return
+	}
+	setting := system_setting.GetFetchSetting()
+	setting.ApplyIPFilterForDomain = false
+	require.ErrorContains(t, ValidatePluginCrossOriginURL("https://remote.example/file?sig=private", ""), "environment proxy")
+	require.NoError(t, ValidatePluginCrossOriginURL("https://direct.example/file", ""))
+	require.ErrorContains(t, ValidatePluginCrossOriginURL("https://direct.example/file", "http://proxy.example"), "proxy")
 }
 
 func TestProtectedFetchRoundTripperUsesConfiguredProxy(t *testing.T) {

@@ -22,6 +22,43 @@ import (
 type Adaptor struct {
 }
 
+// EnforceMaaSClaudeMaxTokens clamps Anthropic Messages max_tokens/thinking
+// to the MaaS admission reservation ceiling for the current request context.
+func EnforceMaaSClaudeMaxTokens(c *gin.Context, request *dto.ClaudeRequest) error {
+	if request == nil {
+		return nil
+	}
+	if request.MaxTokens == nil {
+		if service.HasMaaSAdmittedOperation(c) && request.MaxTokensToSample != nil && *request.MaxTokensToSample > 0 {
+			v := *request.MaxTokensToSample
+			request.MaxTokens = &v
+		} else if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxTokens = &bounded
+		}
+	}
+	perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c)
+	if !ok {
+		return nil
+	}
+	if request.MaxTokens == nil || *request.MaxTokens > perChoiceCap {
+		if request.Thinking != nil && request.Thinking.Type == "enabled" && perChoiceCap <= 1024 {
+			return types.NewError(
+				errors.New("max_tokens must be greater than 1024 when thinking is enabled"),
+				types.ErrorCodeInvalidRequest,
+				types.ErrOptionWithStatusCode(http.StatusBadRequest),
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		capCopy := perChoiceCap
+		request.MaxTokens = &capCopy
+		if request.Thinking != nil && request.Thinking.BudgetTokens != nil && uint(*request.Thinking.BudgetTokens) >= perChoiceCap {
+			adjusted := int(perChoiceCap) - 1
+			request.Thinking.BudgetTokens = &adjusted
+		}
+	}
+	return nil
+}
+
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
@@ -30,12 +67,25 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
+	if claudeReq, ok := result.Value.(*dto.ClaudeRequest); ok {
+		if err := EnforceMaaSClaudeMaxTokens(c, claudeReq); err != nil {
+			return nil, err
+		}
+	}
 	return result.Value, nil
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
 	if request.MaxTokens != nil && *request.MaxTokens == 0 {
 		request.MaxTokens = nil
+	}
+	if request.MaxTokens == nil {
+		if service.HasMaaSAdmittedOperation(c) && request.MaxTokensToSample != nil && *request.MaxTokensToSample > 0 {
+			v := *request.MaxTokensToSample
+			request.MaxTokens = &v
+		} else if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxTokens = &bounded
+		}
 	}
 	if err := relayconvert.ApplyClaudeThinkingModel(request, info); err != nil {
 		return nil, err
@@ -50,6 +100,9 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request.MaxTokens == nil {
 		defaultMaxTokens := uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(request.Model))
 		request.MaxTokens = &defaultMaxTokens
+	}
+	if err := EnforceMaaSClaudeMaxTokens(c, request); err != nil {
+		return nil, err
 	}
 	// ApplyClaudeThinkingModel no longer rewrites request.Model. Do not write
 	// a still-suffixed name back over the entry-normalized UpstreamModelName
@@ -133,6 +186,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
+	if claudeReq, ok := result.Value.(*dto.ClaudeRequest); ok {
+		if err := EnforceMaaSClaudeMaxTokens(c, claudeReq); err != nil {
+			return nil, err
+		}
+	}
 	return result.Value, nil
 }
 
@@ -153,6 +211,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	claudeRequest, ok := result.Value.(*dto.ClaudeRequest)
 	if !ok {
 		return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
+	}
+	if err := EnforceMaaSClaudeMaxTokens(c, claudeRequest); err != nil {
+		return nil, err
 	}
 	return claudeRequest, nil
 }

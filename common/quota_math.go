@@ -63,10 +63,19 @@ func (c *QuotaClamp) AuditMap() map[string]any {
 	if c == nil {
 		return nil
 	}
+	var original any = c.Original
+	switch {
+	case math.IsNaN(c.Original):
+		original = "NaN"
+	case math.IsInf(c.Original, 1):
+		original = "+Inf"
+	case math.IsInf(c.Original, -1):
+		original = "-Inf"
+	}
 	return map[string]any{
 		"op":       c.Op,
 		"kind":     c.Kind,
-		"original": c.Original,
+		"original": original,
 		"clamped":  c.Clamped,
 	}
 }

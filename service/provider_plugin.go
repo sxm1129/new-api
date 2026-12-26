@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -54,14 +55,51 @@ func PluginOfChannel(channel *model.Channel) (*jsplugin.LoadedPlugin, bool) {
 	return jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 }
 
-// PluginFetcher returns the utils.fetch of a plugin's hooks on a channel: the
-// base URL host and the plugin's allowedHosts only, through the channel proxy,
-// with a redirect returned to the plugin as it is. setting decides TLS
-// verification; credential hooks pass none, so they always verify TLS.
+// NewSSRFProtectedDialContext wraps dialer with the active fetch SSRF policy.
+func NewSSRFProtectedDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	protected := &protectedFetchDialer{
+		resolver:      net.DefaultResolver,
+		dialContext:   dialer.DialContext,
+		getProtection: currentFetchProtection,
+	}
+	return protected.DialContext
+}
+
+// ValidatePluginRequestURL permits the operator's configured transport for
+// the base origin. Extra credential recipients require verified HTTPS and
+// a protected connection, including task redirects and hook fetches.
+func ValidatePluginRequestURL(raw, base, proxy string, setting dto.ChannelSettings, hosts []string) error {
+	if err := jsplugin.ValidateRequestURL(raw, base, hosts); err != nil {
+		return err
+	}
+	if jsplugin.SameHTTPOrigin(raw, base) {
+		return nil
+	}
+	if !strings.HasPrefix(strings.ToLower(raw), "https://") || common.TLSInsecureSkipVerify || setting.TLSInsecureSkipVerify {
+		return errors.New("cross-origin plugin request blocked: verified TLS required")
+	}
+	return ValidatePluginCrossOriginURL(raw, proxy)
+}
+
+// PluginFetcher applies the task transport policy to channel hooks.
+// Each redirect is returned to the plugin as a response.
 func PluginFetcher(plugin *jsplugin.LoadedPlugin, baseURL, proxy string, setting dto.ChannelSettings) jsplugin.Fetcher {
 	return func(ctx context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
-		if err := jsplugin.ValidateRequestURL(request.URL, baseURL, plugin.Meta.AllowedHosts); err != nil {
+		if err := ValidatePluginRequestURL(request.URL, baseURL, proxy, setting, plugin.Meta.AllowedHosts); err != nil {
 			return jsplugin.FetchResponse{}, err
+		}
+		if !jsplugin.SameHTTPOrigin(request.URL, baseURL) {
+			client := GetSSRFProtectedHTTPClient()
+			if client == nil {
+				return jsplugin.FetchResponse{}, errors.New("protected HTTP client unavailable")
+			}
+			return sendPluginFetch(ctx, plugin, client, request)
 		}
 		client, err := GetHttpClientWithProxySettings(proxy, setting)
 		if err != nil {
@@ -81,6 +119,9 @@ func RequestPluginFetcher(plugin *jsplugin.LoadedPlugin, config json.RawMessage)
 		hosts := append(slices.Clone(plugin.Meta.AllowedHosts), plugin.ConfigURLHosts(config)...)
 		if err := jsplugin.ValidateServiceURL(request.URL, hosts); err != nil {
 			return jsplugin.FetchResponse{}, err
+		}
+		if common.TLSInsecureSkipVerify {
+			return jsplugin.FetchResponse{}, errors.New("request plugin request blocked: verified TLS required")
 		}
 		client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
 		if err != nil {
@@ -141,6 +182,11 @@ func sendPluginFetch(ctx context.Context, plugin *jsplugin.LoadedPlugin, client 
 // call on a channel: utils.fetch may POST, through the channel proxy, and
 // always verifies TLS whatever the channel's TLS setting is.
 func PluginCredentialHookContext(ctx context.Context, plugin *jsplugin.LoadedPlugin, baseURL, proxy string) context.Context {
+	if common.TLSInsecureSkipVerify {
+		return jsplugin.WithFetcher(ctx, func(context.Context, jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			return jsplugin.FetchResponse{}, errors.New("credential plugin request blocked: verified TLS required")
+		})
+	}
 	return jsplugin.WithFetcher(ctx, PluginFetcher(plugin, baseURL, proxy, dto.ChannelSettings{}))
 }
 

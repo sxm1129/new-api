@@ -17,6 +17,11 @@ func TestParseGeminiModelSuffixNoThinkingDisablesReasoning(t *testing.T) {
 	assert.Equal(t, ModeDisabled, intent.Mode)
 	assert.Equal(t, EffortNone, intent.Effort)
 	assert.Equal(t, SourceSuffix, intent.Source)
+
+	base, intent, found, err = ParseGeminiModelSuffix("Gemini-2.5-flash-nothinking", true)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "gemini-2.5-flash", base)
 }
 
 func TestParseKnownProviderModelSuffix(t *testing.T) {
@@ -189,4 +194,26 @@ func TestParseThinkingModifier(t *testing.T) {
 
 func intPtr(v int) *int {
 	return &v
+}
+
+func TestReasoningCapabilitiesStripNamespacePrefix(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, IsKnownClaudeModel("anthropic/claude-opus-4-7"))
+	assert.True(t, IsKnownClaudeModel("lf/claude-sonnet-4-6-high"))
+	assert.Equal(t, EffortHigh, ClaudeEffort("anthropic/claude-opus-4-7", EffortHigh))
+	assert.Equal(t, EffortMedium, ClaudeDefaultEffort("lf/claude-opus-5-5"))
+
+	gemCaps := geminiCapabilitiesFor("google/gemini-3.1-pro-preview")
+	assert.Equal(t, geminiThinkingLevel, gemCaps.kind)
+	assert.Equal(t, EffortHigh, geminiDefaultEffort("lf/gemini-3.1-pro-preview"))
+
+	flashLiteDefault := ResolveGeminiDefault("lf/gemini-2.5-flash-lite", Intent{})
+	assert.Equal(t, ModeDisabled, flashLiteDefault.Mode)
+
+	base, mode, effort, ok := ParseDeepSeekV4ThinkingSuffix("lf/deepseek-v4-chat-max")
+	require.True(t, ok)
+	assert.Equal(t, "lf/deepseek-v4-chat", base)
+	assert.Equal(t, "enabled", mode)
+	assert.Equal(t, "max", effort)
 }

@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { createRef } from 'react'
+import { createRef, useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import type {
@@ -240,6 +240,134 @@ it('keeps long provider names accessible while allowing the tabs to wrap', () =>
   )
   expect(screen.getByText(longName)).toHaveAttribute('title', longName)
 })
+
+it('shows the incompatible model expression instead of a stale plugin snapshot when un-overridden', async () => {
+  const staleTaskExpr = 'tier("base", u("seconds") * 0.06)'
+  const modelExpr = 'tier("output", p * 0 + c * 0)'
+  render(
+    <TaskPluginPricingEditor
+      variants={[
+        {
+          plugin_key: 'hailuo',
+          plugin_name: 'Hailuo Video',
+          usage_schema: {
+            seconds: {
+              type: 'number',
+              unit: 'second',
+              description: { en: 'Video generation unit price' },
+            },
+          },
+          configured: '',
+          effective: staleTaskExpr,
+          compatible: true,
+        },
+      ]}
+      expressions={{}}
+      onChange={vi.fn()}
+      modelExpression={modelExpr}
+      modelBillingMode='tiered_expr'
+      currency={USD_PRICING_CURRENCY}
+    >
+      <span>Default editor</span>
+    </TaskPluginPricingEditor>
+  )
+
+  expect(
+    screen.getByText(
+      'The model-level expression cannot be evaluated by: Hailuo Video'
+    )
+  ).toBeVisible()
+  await userEvent
+    .setup()
+    .click(screen.getByRole('tab', { name: 'Hailuo Video' }))
+  const panel = screen.getByRole('tabpanel', { name: 'Hailuo Video' })
+  expect(within(panel).getByText(modelExpr)).toBeVisible()
+  expect(within(panel).queryByText(staleTaskExpr)).not.toBeInTheDocument()
+  expect(
+    within(panel).getByText('Not configured for this provider')
+  ).toBeVisible()
+  expect(
+    within(panel).queryByText(
+      'Plugin expressions are independent from the default price.'
+    )
+  ).not.toBeInTheDocument()
+})
+
+it.each([
+  {
+    scenario: 'incompatible model expression',
+    modelExpr: 'tier("output", p * 0 + c * 0)',
+    staleEffective: 'tier("base", u("seconds") * 0.06)',
+    expectedSeed: 'tier("base", u("seconds") * 0)',
+    expectedInputValue: '0',
+  },
+  {
+    scenario: 'compatible model expression with stale numeric snapshot',
+    modelExpr: 'tier("base", u("seconds") * 0.4)',
+    staleEffective: 'tier("base", u("seconds") * 0.06)',
+    expectedSeed: 'tier("base", u("seconds") * 0.4)',
+    expectedInputValue: '0.4',
+  },
+  {
+    scenario: 'compatible model expression with stale free snapshot',
+    modelExpr: 'tier("base", u("seconds") * 0.4)',
+    staleEffective: 'tier("free", 0)',
+    expectedSeed: 'tier("base", u("seconds") * 0.4)',
+    expectedInputValue: '0.4',
+  },
+])(
+  'seeds separate pricing from the model or schema default for $scenario and removes the override when toggled off',
+  async (testCase) => {
+    let latest: Record<string, string> = {}
+    const user = userEvent.setup()
+    function Harness() {
+      const [expressions, setExpressions] = useState<Record<string, string>>({})
+      latest = expressions
+      return (
+        <TaskPluginPricingEditor
+          variants={[
+            {
+              plugin_key: 'hailuo',
+              plugin_name: 'Hailuo Video',
+              usage_schema: {
+                seconds: {
+                  type: 'number',
+                  unit: 'second',
+                  description: { en: 'Video generation unit price' },
+                },
+              },
+              configured: '',
+              effective: testCase.staleEffective,
+              compatible: true,
+            },
+          ]}
+          expressions={expressions}
+          onChange={setExpressions}
+          modelExpression={testCase.modelExpr}
+          modelBillingMode='tiered_expr'
+          currency={USD_PRICING_CURRENCY}
+        >
+          <span>Default editor</span>
+        </TaskPluginPricingEditor>
+      )
+    }
+    render(<Harness />)
+
+    await user.click(screen.getByRole('tab', { name: 'Hailuo Video' }))
+    const separate = screen.getByRole('switch', {
+      name: 'Set separately for this provider',
+    })
+    await user.click(separate)
+    expect(latest).toEqual({ hailuo: testCase.expectedSeed })
+    expect(screen.getByRole('textbox', { name: 'seconds' })).toHaveValue(
+      testCase.expectedInputValue
+    )
+
+    await user.click(separate)
+    expect(latest).toEqual({})
+    expect(screen.getByText(testCase.modelExpr)).toBeVisible()
+  }
+)
 
 it('lets an administrator remove an unavailable provider’s saved price', async () => {
   const expression = 'u("images")'

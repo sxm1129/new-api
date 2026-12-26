@@ -5,15 +5,30 @@
 // separately) and whether audio output is priced separately (Seedance 1.5 pro;
 // generate_audio defaults to true). Seedance 1.0 lite is no longer listed and
 // keeps the 1.0 pro tiers.
+const SEEDANCE_1_0_PROFILE = { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 };
+const SEEDANCE_2_0_PROFILE = { resolutions: ["480p", "720p", "1080p", "4k"], maxDuration: 15, videoInput: true };
+const SEEDANCE_2_0_LIGHT_PROFILE = { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true };
+const SEEDANCE_2_5_PROFILE = { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true };
+const SEEDANCE_2_5_FLASH_PROFILE = { resolutions: ["480p", "720p"], maxDuration: 30, videoInput: true };
+
 const VIDEO_MODELS = {
-  "doubao-seedance-1-0-pro-250528": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
-  "doubao-seedance-1-0-lite-t2v": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
-  "doubao-seedance-1-0-lite-i2v": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12 },
+  "doubao-seedance-1-0-pro-250528": SEEDANCE_1_0_PROFILE,
+  "doubao-seedance-1.0-pro": SEEDANCE_1_0_PROFILE,
+  "doubao-seedance-1.0-pro-fast": SEEDANCE_1_0_PROFILE,
+  "doubao-seedance-1-0-lite-t2v": SEEDANCE_1_0_PROFILE,
+  "doubao-seedance-1-0-lite-i2v": SEEDANCE_1_0_PROFILE,
   "doubao-seedance-1-5-pro-251215": { resolutions: ["480p", "720p", "1080p"], maxDuration: 12, audio: true },
-  "doubao-seedance-2-0-260128": { resolutions: ["480p", "720p", "1080p", "4k"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-0-fast-260128": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
-  "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-0-260128": SEEDANCE_2_0_PROFILE,
+  "doubao-seedance-2.0": SEEDANCE_2_0_PROFILE,
+  "doubao-seedance-2-0-fast-260128": SEEDANCE_2_0_LIGHT_PROFILE,
+  "doubao-seedance-2.0-fast": SEEDANCE_2_0_LIGHT_PROFILE,
+  "doubao-seedance-2-0-mini-260615": SEEDANCE_2_0_LIGHT_PROFILE,
+  "doubao-seedance-2.0-mini": SEEDANCE_2_0_LIGHT_PROFILE,
+  "doubao-seedance-2-5-260628": SEEDANCE_2_5_PROFILE,
+  "doubao-seedance-2-5": SEEDANCE_2_5_PROFILE,
+  "doubao-seedance-2.5": SEEDANCE_2_5_PROFILE,
+  "doubao-seedance-2.5-flash": SEEDANCE_2_5_FLASH_PROFILE,
+  "doubao-seedance-2-5-flash-261115": SEEDANCE_2_5_FLASH_PROFILE,
 };
 // Every Ark resolution tier; an endpoint ID reached through channel mapping
 // without a declared profile keeps them all and the longest Seedance duration.
@@ -28,93 +43,95 @@ const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 
 // native transparency output (background auto, no transparent input needed);
 // layerImages is the ceiling of layer_decomposition_options.max_images and
 // replaces MAX_IMAGE_OUTPUTS for the model.
+const SEEDREAM_5_5_PROFILE = {
+  presets: ["1K", "1.5K", "2K"],
+  minPixels: 921600,
+  maxPixels: 4624220,
+  maxReferenceImages: 10,
+  sequential: false,
+  layers: true,
+  outputFormat: true,
+  background: true,
+  tools: false,
+  fastPromptMode: false,
+  rgba: true,
+  layerImages: 100,
+};
+const SEEDREAM_5_0_PRO_PROFILE = {
+  presets: ["1K", "1.5K", "2K"],
+  minPixels: 921600,
+  maxPixels: 4624220,
+  maxReferenceImages: 10,
+  sequential: false,
+  layers: true,
+  outputFormat: true,
+  background: true,
+  tools: false,
+  fastPromptMode: true,
+};
+const SEEDREAM_5_0_FLASH_PROFILE = {
+  presets: ["1K", "1.5K", "2K"],
+  minPixels: 921600,
+  maxPixels: 4624220,
+  maxReferenceImages: 10,
+  sequential: false,
+  layers: true,
+  outputFormat: true,
+  background: true,
+  tools: false,
+  fastPromptMode: false,
+};
+const SEEDREAM_5_0_PROFILE = {
+  presets: ["2K", "3K", "4K"],
+  minPixels: 3686400,
+  maxPixels: 16777216,
+  maxReferenceImages: 14,
+  sequential: true,
+  layers: false,
+  outputFormat: true,
+  background: false,
+  tools: true,
+  fastPromptMode: false,
+};
+const SEEDREAM_4_5_PROFILE = {
+  presets: ["2K", "4K"],
+  minPixels: 3686400,
+  maxPixels: 16777216,
+  maxReferenceImages: 14,
+  sequential: true,
+  layers: false,
+  outputFormat: false,
+  background: false,
+  tools: false,
+  fastPromptMode: false,
+};
+const SEEDREAM_4_0_PROFILE = {
+  presets: ["1K", "2K", "4K"],
+  minPixels: 921600,
+  maxPixels: 16777216,
+  maxReferenceImages: 14,
+  sequential: true,
+  layers: false,
+  outputFormat: false,
+  background: false,
+  tools: false,
+  fastPromptMode: true,
+};
+
 const IMAGE_MODELS = {
-  "doubao-seedream-5-5-261028": {
-    presets: ["1K", "1.5K", "2K"],
-    minPixels: 921600,
-    maxPixels: 4624220,
-    maxReferenceImages: 10,
-    sequential: false,
-    layers: true,
-    outputFormat: true,
-    background: true,
-    tools: false,
-    fastPromptMode: false,
-    rgba: true,
-    layerImages: 100,
-  },
-  "doubao-seedream-5-0-pro-260628": {
-    presets: ["1K", "1.5K", "2K"],
-    minPixels: 921600,
-    maxPixels: 4624220,
-    maxReferenceImages: 10,
-    sequential: false,
-    layers: true,
-    outputFormat: true,
-    background: true,
-    tools: false,
-    fastPromptMode: true,
-  },
-  "doubao-seedream-5-0-flash-260915": {
-    presets: ["1K", "1.5K", "2K"],
-    minPixels: 921600,
-    maxPixels: 4624220,
-    maxReferenceImages: 10,
-    sequential: false,
-    layers: true,
-    outputFormat: true,
-    background: true,
-    tools: false,
-    fastPromptMode: false,
-  },
-  "doubao-seedream-5-0-lite-260128": {
-    presets: ["2K", "3K", "4K"],
-    minPixels: 3686400,
-    maxPixels: 16777216,
-    maxReferenceImages: 14,
-    sequential: true,
-    layers: false,
-    outputFormat: true,
-    background: false,
-    tools: true,
-    fastPromptMode: false,
-  },
-  "doubao-seedream-5-0-260128": {
-    presets: ["2K", "3K", "4K"],
-    minPixels: 3686400,
-    maxPixels: 16777216,
-    maxReferenceImages: 14,
-    sequential: true,
-    layers: false,
-    outputFormat: true,
-    background: false,
-    tools: true,
-    fastPromptMode: false,
-  },
-  "doubao-seedream-4-5-251128": {
-    presets: ["2K", "4K"],
-    minPixels: 3686400,
-    maxPixels: 16777216,
-    maxReferenceImages: 14,
-    sequential: true,
-    layers: false,
-    outputFormat: false,
-    background: false,
-    tools: false,
-    fastPromptMode: false,
-  },
-  "doubao-seedream-4-0-250828": {
-    presets: ["1K", "2K", "4K"],
-    minPixels: 921600,
-    maxPixels: 16777216,
-    maxReferenceImages: 14,
-    sequential: true,
-    layers: false,
-    outputFormat: false,
-    background: false,
-    tools: false,
-    fastPromptMode: true,
-  },
+  "doubao-seedream-5-5-261028": SEEDREAM_5_5_PROFILE,
+  "doubao-seedream-5.5": SEEDREAM_5_5_PROFILE,
+  "doubao-seedream-5-0-pro-260628": SEEDREAM_5_0_PRO_PROFILE,
+  "doubao-seedream-5.0-pro": SEEDREAM_5_0_PRO_PROFILE,
+  "doubao-seedream-5-0-flash-260915": SEEDREAM_5_0_FLASH_PROFILE,
+  "doubao-seedream-5.0-flash": SEEDREAM_5_0_FLASH_PROFILE,
+  "doubao-seedream-5-0-lite-260128": SEEDREAM_5_0_PROFILE,
+  "doubao-seedream-5-0-260128": SEEDREAM_5_0_PROFILE,
+  "doubao-seedream-5.0": SEEDREAM_5_0_PROFILE,
+  "doubao-seedream-4-5-251128": SEEDREAM_4_5_PROFILE,
+  "doubao-seedream-4.5": SEEDREAM_4_5_PROFILE,
+  "doubao-seedream-4-0-250828": SEEDREAM_4_0_PROFILE,
+  "doubao-seedream-4.0": SEEDREAM_4_0_PROFILE,
 };
 const IMAGE_RESOLUTIONS = ["1K", "1.5K", "2K", "3K", "4K"];
 // Square pixel area of each preset, used only for the submit-time tier estimate.
@@ -358,6 +375,42 @@ function trimmed(value) {
   return String(value || "").trim();
 }
 
+// Shanhaix Nova `/api/v3/contents/generations/tasks` strictly rejects unsupported
+// Ark options (`seed`, `camera_fixed`, `watermark`, `return_last_frame`, `service_tier`,
+// `execution_expires_after`, `priority`, `draft`, `draft_task_id`, `output_format`, etc.)
+// and unknown top-level keys with HTTP 400 InvalidParameter.UnsupportedParameter.
+const SHANHAI_NOVA_SEEDANCE_ALLOWLIST = [
+  "model",
+  "content",
+  "resolution",
+  "ratio",
+  "duration",
+  "generate_audio",
+  "omni_reference_task_type",
+  "safety_identifier",
+];
+
+function isShanhaiNovaBaseUrl(baseUrl) {
+  const match = /^https?:\/\/([^/?#\s]+)(?:[/?#]|$)/i.exec(trimmed(baseUrl));
+  if (!match) return false;
+  let host = match[1].toLowerCase();
+  const atIdx = host.lastIndexOf("@");
+  if (atIdx >= 0) host = host.slice(atIdx + 1);
+  const colonIdx = host.lastIndexOf(":");
+  if (colonIdx >= 0 && host.indexOf("]") < 0) host = host.slice(0, colonIdx);
+  return host === "nova.shanhaix.com" || host.endsWith(".nova.shanhaix.com");
+}
+
+function sanitizeShanhaiSeedanceBody(body) {
+  const out = {};
+  for (const key of SHANHAI_NOVA_SEEDANCE_ALLOWLIST) {
+    if (Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined) {
+      out[key] = body[key];
+    }
+  }
+  return out;
+}
+
 // Another New API gateway serves the Ark wire format under /doubao, the form
 // every gateway release serves; Ark itself serves the unprefixed paths.
 function apiRoot(ctx) {
@@ -407,10 +460,17 @@ function rewriteDraftTaskContent(content, originTasks) {
 
 function normalizeResolution(value) {
   const raw = trimmed(value).toLowerCase();
-  if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
-  const parts = raw.replace("*", "x").split("x");
-  if (parts.length !== 2) return "720p";
-  const max = Math.max(Number(parts[0]), Number(parts[1]));
+  if (SEEDANCE_RESOLUTIONS.includes(raw)) return raw;
+  const parts = raw.replace(/[×*]/g, "x").split("x");
+  if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+    throw new Error("Invalid resolution format: " + raw);
+  }
+  const width = Number(parts[0]);
+  const height = Number(parts[1]);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    throw new Error("Invalid resolution dimensions: " + raw);
+  }
+  const max = Math.max(width, height);
   if (max >= 3840) return "4k";
   if (max >= 1920) return "1080p";
   if (max >= 1280) return "720p";
@@ -421,26 +481,40 @@ function hasVideo(content) {
   return Array.isArray(content) && content.some((item) => item && (item.type === "video_url" || Object.prototype.hasOwnProperty.call(item, "video_url")));
 }
 
+// ant_Seedance2.5-RP (upstream model `doubao-seedance-2-5`) requires an
+// explicit resolution; omitted requests default to 720p so submission and
+// billing reservation stay strictly aligned.
+function requiresExplicitDefault720p(ctx) {
+  return trimmed(ctx && ctx.upstreamModel).toLowerCase() === "doubao-seedance-2-5";
+}
+
 // Capability profile of the executing Seedance model. Channel mapping may send
-// a declared model to an Ark endpoint ID; the declared name still describes it.
+// a declared model to an Ark endpoint ID or upstream alias; the declared name
+// still describes it.
 function videoProfile(ctx) {
   for (const model of [ctx && ctx.upstreamModel, ctx && ctx.model].map(trimmed)) {
     if (Object.prototype.hasOwnProperty.call(VIDEO_MODELS, model)) return VIDEO_MODELS[model];
+    if (model.toLowerCase() === "doubao-seedance-2-5") return SEEDANCE_2_5_PROFILE;
   }
   return DEFAULT_VIDEO_PROFILE;
 }
 
 // Resolution tier the reservation is estimated at: the requested tier or the
-// tier of a WxH size, rejecting tiers the model does not offer. A request that
-// leaves the resolution to Ark reserves the model's highest tier up to 1080p;
-// completion overlays the delivered resolution.
+// tier of a WxH size, rejecting tiers the model does not offer. Upstream
+// `doubao-seedance-2-5` defaults omitted resolutions explicitly to 720p; other
+// models that leave resolution to Ark reserve their highest tier up to 1080p,
+// and completion overlays the delivered resolution.
 function videoResolution(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.vendorBody || req.metadata || {};
   const profile = videoProfile(ctx);
-  const raw = trimmed(metadata.resolution || req.size).toLowerCase();
-  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  if (!recognized) return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
+  const raw = trimmed(metadata.resolution || req.resolution || req.size).toLowerCase();
+  const hasDimSep = /[x×*]/.test(raw);
+  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || hasDimSep;
+  if (!recognized) {
+    if (requiresExplicitDefault720p(ctx)) return "720p";
+    return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
+  }
   const resolution = normalizeResolution(raw);
   if (!profile.resolutions.includes(resolution))
     throw new Error(trimmed(ctx.upstreamModel || ctx.model) + " resolution must be one of " + profile.resolutions.join(", "));
@@ -463,20 +537,26 @@ function estimateTokens(seconds, resolution) {
   return (seconds * dims[0] * dims[1] * 24) / 1024;
 }
 
-function videoInputRatio(model, resolution, content) {
+function videoInputRatio(models, resolution, content) {
   const video = hasVideo(content);
   const res = trimmed(resolution).toLowerCase();
-  if (model === "doubao-seedance-2-5-260628") {
-    if (res === "1080p") return video ? 7.0 / 10.7 : 11.7 / 10.7;
-    return video ? 42 / 70 : 1;
+  const candidates = (Array.isArray(models) ? models : [models]).map((value) => trimmed(value).toLowerCase()).filter(Boolean);
+  for (const model of candidates) {
+    if (model === "doubao-seedance-2-5-260628" || model === "doubao-seedance-2.5" || model === "doubao-seedance-2-5") {
+      if (res === "1080p") return video ? 7.0 / 10.7 : 11.7 / 10.7;
+      return video ? 42 / 70 : 1;
+    }
+    if (model === "doubao-seedance-2-5-flash-261115" || model === "doubao-seedance-2.5-flash") {
+      return video ? 28 / 46 : 1;
+    }
+    if (model === "doubao-seedance-2-0-260128" || model === "doubao-seedance-2.0") {
+      if (res === "1080p") return video ? 31 / 46 : 51 / 46;
+      if (res === "4k") return video ? 16 / 46 : 26 / 46;
+      return video ? 28 / 46 : 1;
+    }
+    if (model === "doubao-seedance-2-0-fast-260128" || model === "doubao-seedance-2.0-fast") return video ? 22 / 37 : 1;
+    if (model === "doubao-seedance-2-0-mini-260615" || model === "doubao-seedance-2.0-mini") return video ? 14 / 23 : 1;
   }
-  if (model === "doubao-seedance-2-0-260128") {
-    if (res === "1080p") return video ? 31 / 46 : 51 / 46;
-    if (res === "4k") return video ? 16 / 46 : 26 / 46;
-    return video ? 28 / 46 : 1;
-  }
-  if (model === "doubao-seedance-2-0-fast-260128") return video ? 22 / 37 : 1;
-  if (model === "doubao-seedance-2-0-mini-260615") return video ? 14 / 23 : 1;
   return 1;
 }
 
@@ -557,7 +637,7 @@ function convertImage(ctx) {
   body.model = model;
   // Seedream 5.0 lite, 4.5 and 4.0 stream each image as it is generated; Ark
   // answers for the other models.
-  if (req.stream !== undefined && typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
+  if (req.stream !== undefined && req.stream !== null && typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
   if (req.stream === true) body.stream = true;
   for (const key of ["watermark", "optimize_prompt", "layer_decomposition"]) {
     if (body[key] !== undefined && typeof body[key] !== "boolean") throw new Error(key + " must be a boolean");
@@ -619,9 +699,10 @@ function convertImage(ctx) {
   }
   const layerOptions = objectValue(body.layer_decomposition_options, "layer_decomposition_options");
   let layerImages = profile.layerImages ? DEFAULT_LAYER_IMAGES : MAX_IMAGE_OUTPUTS;
-  if (profile.layerImages && layerOptions.max_images !== undefined) {
-    if (!Number.isInteger(layerOptions.max_images) || layerOptions.max_images < 2 || layerOptions.max_images > profile.layerImages)
-      throw new Error("layer_decomposition_options.max_images must be an integer between 2 and " + profile.layerImages);
+  if (profile.layers && layerOptions.max_images !== undefined) {
+    const layerCap = profile.layerImages || MAX_IMAGE_OUTPUTS;
+    if (!Number.isInteger(layerOptions.max_images) || layerOptions.max_images < 2 || layerOptions.max_images > layerCap)
+      throw new Error("layer_decomposition_options.max_images must be an integer between 2 and " + layerCap);
     layerImages = layerOptions.max_images;
   }
   const size = imageSize(body.size, profile, layered);
@@ -846,10 +927,15 @@ export function buildSubmitRequest(ctx) {
   }
   const req = ctx.requestBody;
   // Reject output tiers the model does not offer before any quota is reserved.
-  videoResolution(ctx);
+  const resolvedResolution = videoResolution(ctx);
+  const shanhaiNova = isShanhaiNovaBaseUrl(ctx && ctx.baseUrl);
   if (req.vendorBody) {
-    const sent = Object.assign({}, req.vendorBody, { model: ctx.upstreamModel || req.vendorBody.model });
+    let sent = Object.assign({}, req.vendorBody, { model: ctx.upstreamModel || req.vendorBody.model });
     sent.content = rewriteDraftTaskContent(sent.content, ctx.originTasks);
+    if (requiresExplicitDefault720p(ctx) && (!trimmed(sent.resolution) || SEEDANCE_RESOLUTIONS.includes(trimmed(sent.resolution).toLowerCase()))) {
+      sent.resolution = resolvedResolution;
+    }
+    if (shanhaiNova) sent = sanitizeShanhaiSeedanceBody(sent);
     return {
       url: apiRoot(ctx) + "/api/v3/contents/generations/tasks",
       method: "POST",
@@ -861,11 +947,13 @@ export function buildSubmitRequest(ctx) {
   }
   // The host protocols map the prompt, images and seconds onto Ark's fields.
   const metadata = req.metadata || {};
-  const body = Object.assign({ model: req.model || "", content: [] }, metadata);
+  let body = Object.assign({ model: req.model || "", content: [] }, metadata);
   const imageContent = [];
-  const images = Array.isArray(req.images) ? req.images : [];
-  for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
+  const images = Array.isArray(req.images) ? req.images.filter(trimmed) : [];
   const metadataContent = Array.isArray(body.content) ? body.content : [];
+  if (images.length > 0) {
+    for (const url of images) imageContent.push({ type: "image_url", image_url: { url: trimmed(url) } });
+  }
   body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
   // Explicit media and draft tasks take precedence over a single frame URL.
   const reference = req.input_reference ?? req.image;
@@ -879,7 +967,11 @@ export function buildSubmitRequest(ctx) {
   // -1 lets the model pick the length; extractUsage reserves the longest one.
   const seconds = Number.parseInt(req.seconds || "", 10);
   if (seconds > 0 || seconds === -1) body.duration = seconds;
+  if (requiresExplicitDefault720p(ctx) && (!trimmed(body.resolution) || SEEDANCE_RESOLUTIONS.includes(trimmed(body.resolution).toLowerCase()))) {
+    body.resolution = resolvedResolution;
+  }
   body.model = ctx.upstreamModel || body.model;
+  if (shanhaiNova) body = sanitizeShanhaiSeedanceBody(body);
   return {
     url: apiRoot(ctx) + "/api/v3/contents/generations/tasks",
     method: "POST",
@@ -957,17 +1049,31 @@ export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.vendorBody || req.metadata || {};
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    const ratio = videoInputRatio(
+      [ctx.upstreamModel, ctx.model],
+      metadata.resolution || req.resolution || (requiresExplicitDefault720p(ctx) ? "720p" : ""),
+      metadata.content
+    );
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
   const profile = videoProfile(ctx);
   // A missing duration or -1 (the model picks the length; Seedance 2.5
   // defaults to it) reserves the longest duration the model can produce.
-  const stated = req.seconds || req.duration || metadata.duration;
+  // Align with buildSubmitRequest: only valid positive integers (or -1) override
+  // metadata.duration; fractional inputs cannot under-reserve a longer metadata.duration.
+  const rawSeconds = req.seconds !== undefined && req.seconds !== "" ? req.seconds : req.duration;
+  const parsedTopSeconds = typeof rawSeconds === "number" || typeof rawSeconds === "string" ? Number.parseInt(String(rawSeconds), 10) : NaN;
+  const stated = Number.isFinite(parsedTopSeconds) && (parsedTopSeconds > 0 || parsedTopSeconds === -1) ? parsedTopSeconds : metadata.duration;
   let seconds = typeof stated === "number" || typeof stated === "string" ? Number(stated) : 0;
-  if (!Number.isFinite(seconds) || seconds <= 0) {
-    const frames = Number(metadata.frames);
-    seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : profile.maxDuration;
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    seconds = profile.maxDuration;
+  } else if (seconds === 0) {
+    // sanitizeShanhaiSeedanceBody strips `frames` before sending to Shanhai Nova,
+    // so skip the frames fallback there and reserve profile.maxDuration.
+    const frames = isShanhaiNovaBaseUrl(ctx && ctx.baseUrl) ? NaN : Number(metadata.frames);
+    seconds = Number.isFinite(frames) && frames > 0 ? Math.ceil(frames / 24) : profile.maxDuration;
+  } else if (seconds > 0 && seconds < 1) {
+    seconds = 1;
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
@@ -1003,7 +1109,9 @@ export function parseTaskResult(ctx, body) {
   if (body.status === "queued") return { status: "QUEUED", progress: "10%" };
   if (body.status === "running") return { status: "IN_PROGRESS", progress: "50%" };
   if (body.status === "succeeded") {
-    const result = { status: "SUCCESS", progress: "100%", url: body.content && body.content.video_url ? body.content.video_url : "" };
+    const url = body.content && typeof body.content.video_url === "string" ? body.content.video_url.trim() : "";
+    if (!url) return { status: "FAILURE", progress: "100%", reason: "video task succeeded without a video url" };
+    const result = { status: "SUCCESS", progress: "100%", url: url };
     const usage = body.usage || {};
     const completionTokens = Number(usage.completion_tokens || 0);
     const totalTokens = Number(usage.total_tokens || 0);
@@ -1122,7 +1230,10 @@ export const protocols = {
       if (!prompt && images.length === 0) throw new Error("input is required");
       const metadata = Object.assign({}, req.metadata || {});
       if (Object.prototype.hasOwnProperty.call(req, "resolution")) metadata.resolution = req.resolution;
-      else if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size);
+      else if (req.size && !metadata.resolution) {
+        const sizeToken = trimmed(req.size).toLowerCase();
+        if (SEEDANCE_RESOLUTIONS.includes(sizeToken) || /[x×*]/.test(sizeToken)) metadata.resolution = normalizeResolution(sizeToken);
+      }
       const requestBody = { model: model, prompt: prompt, metadata: metadata };
       if (images.length) requestBody.images = images;
       if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.seconds = req.seconds;
@@ -1194,8 +1305,8 @@ export const protocols = {
           if (req[key] === undefined) continue;
           try {
             req[key] = JSON.parse(req[key]);
-          } catch (e) {
-            throw new Error(key + " must be a JSON string");
+          } catch (cause) {
+            throw new Error(key + " must be a JSON string", { cause });
           }
         }
         for (const file of ctx.body.files || []) {
@@ -1210,7 +1321,7 @@ export const protocols = {
           });
         }
       } else throw new Error("JSON or multipart body required");
-      if (req.stream !== undefined && req.stream !== false)
+      if (req.stream !== undefined && req.stream !== null && req.stream !== false)
         throw new Error("stream is not supported; the complete image response is returned once all images are generated");
       if (req.response_format !== undefined && req.response_format !== "url" && req.response_format !== "b64_json")
         throw new Error("response_format must be url or b64_json");
@@ -1247,7 +1358,11 @@ const legacyRenderers = {
       object: "video",
       model: task.properties ? task.properties.origin_model_name || "" : "",
       status: statusMap[task.status] || "unknown",
-      progress: Number(String(task.progress || "0").replace("%", "")),
+      progress: (function () {
+        if (typeof task.progress === "boolean") return 0;
+        const pct = Number(String(task.progress || "0").replace("%", ""));
+        return Number.isFinite(pct) && pct >= 0 && pct <= 100 ? pct : 0;
+      })(),
       created_at: task.created_at,
       completed_at: task.updated_at,
     };
@@ -1263,7 +1378,7 @@ protocols.openai_video = {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
       const req = ctx.body.value;
       const seconds = req.seconds === undefined ? req.duration : req.seconds;
-      if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+      if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isInteger(Number(seconds)) || Number(seconds) < 1 || Number(seconds) > 3600))
         throw new Error("seconds must be -1 or between 1 and 3600");
       const requestBody = Object.assign({}, req, { model: ctx.model });
       // vendorBody carries a native request's own body; clients of this protocol cannot set it.
@@ -1294,8 +1409,8 @@ protocols.openai_video = {
       let parsed;
       try {
         parsed = JSON.parse(req.metadata);
-      } catch (e) {
-        throw new Error("metadata must be a JSON object string");
+      } catch (cause) {
+        throw new Error("metadata must be a JSON object string", { cause });
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
       req.metadata = parsed;
@@ -1304,7 +1419,7 @@ protocols.openai_video = {
     if (req.seconds !== undefined) req.seconds = Number(req.seconds);
     else if (req.duration !== undefined) req.seconds = Number(req.duration);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
-    if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
+    if (seconds !== undefined && Number(seconds) !== -1 && (!Number.isInteger(Number(seconds)) || Number(seconds) < 1 || Number(seconds) > 3600))
       throw new Error("seconds must be -1 or between 1 and 3600");
     // vendorBody carries a native request's own body; clients of this protocol cannot set it.
     delete req.vendorBody;

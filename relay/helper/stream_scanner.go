@@ -174,8 +174,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		writer.stop()
 	}
 
-	// 无条件新建 StreamStatus
+	// Each scan starts clean. A caller may still require a terminal event;
+	// that flag is kept, earlier errors are not.
+	expectsTerminal := info.StreamStatus != nil && info.StreamStatus.ExpectsTerminal()
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	if expectsTerminal {
+		info.StreamStatus.RequireTerminal()
+	}
 	// Text the upstream sends outside SSE events before its first event, such
 	// as a JSON error body returned with status 200, explains a stream that
 	// never produces one. Only the scanner goroutine writes it, and it is read
@@ -186,6 +191,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	ctx, cancel := context.WithCancel(context.Background())
 
 	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
+	if streamingTimeout <= 0 {
+		streamingTimeout = 30 * time.Second
+	}
 
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
@@ -196,6 +204,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
 		cleanupOnce sync.Once
 		stopOnce    sync.Once
+		scanErr     error
 	)
 
 	stop := func() {
@@ -235,6 +244,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			wg.Wait()
+			// Handlers such as Dify message_end record Done while draining.
+			// EOF must not win that race.
+			if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
+				if scanErr != nil && scanErr != io.EOF {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+				} else {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+				}
+			}
 		})
 	}
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
@@ -314,6 +332,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				dataHandler(data, sr)
+				if info.IsFirstResponsePending() && !info.StreamStatus.ResponseFailed() && !info.StreamStatus.HasErrors() {
+					if cfg.isFirstResponse != nil {
+						if cfg.isFirstResponse(data) {
+							info.SetFirstResponseTime()
+						}
+					} else if ResponseBodyStarted(c) {
+						info.SetFirstResponseTime()
+					}
+				}
 			}()
 			if sr.IsStopped() {
 				return
@@ -366,9 +393,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
-				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
-					info.SetFirstResponseTime()
-				}
 				info.ReceivedResponseCount++
 
 				select {
@@ -390,13 +414,16 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if ctx.Err() != nil {
 			return
 		}
-		if err := scanner.Err(); err != nil {
-			if err != io.EOF {
-				logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
+		if err := scanner.Err(); err != nil && err != io.EOF {
+			logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
+			scanErr = err
+			// A real read error is the transport outcome. Record it before the
+			// handler drains, so a queued completion cannot hide it. Clean EOF
+			// stays deferred and still loses to message_end / sr.Done().
+			if info.StreamStatus != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
 			}
 		}
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})
 
 	// 主循环等待完成或超时

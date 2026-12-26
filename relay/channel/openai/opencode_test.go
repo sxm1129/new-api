@@ -96,10 +96,11 @@ func TestOpenCodeAdaptorPreservesStreamUsageOption(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
 	stream := true
+	includeUsage := true
 	request := &dto.GeneralOpenAIRequest{
 		Model:         "deepseek-v4.1-flash",
 		Stream:        &stream,
-		StreamOptions: &dto.StreamOptions{IncludeUsage: true},
+		StreamOptions: &dto.StreamOptions{IncludeUsage: &includeUsage},
 	}
 	info := &relaycommon.RelayInfo{
 		OriginModelName: "deepseek-v4.1-flash",

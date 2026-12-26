@@ -387,9 +387,13 @@ export function buildQueryRequest(ctx) {
 
 // done only ends the task; the outer code tells success from failure.
 export function parseTaskResult(ctx, body) {
-  const data = body.data || {};
-  if (body.code !== 10000) {
-    return { code: body.code || 0, status: "FAILURE", progress: "100%", reason: body.message || "" };
+  const obj = body && typeof body === "object" ? body : {};
+  const data = obj.data && typeof obj.data === "object" ? obj.data : {};
+  if (obj.code !== 10000) {
+    if (obj.code === undefined || obj.code === null || obj.code === 50429 || obj.code === 50430 || obj.code === 50500 || obj.code === 50501) {
+      return { code: obj.code || 0, status: "UNKNOWN", reason: obj.message || "transient jimeng query error" };
+    }
+    return { code: obj.code || 0, status: "FAILURE", progress: "100%", reason: obj.message || "" };
   }
   if (data.status === "in_queue") {
     const result = { code: 0, status: "QUEUED", progress: "10%", reason: "" };
@@ -400,9 +404,9 @@ export function parseTaskResult(ctx, body) {
   if (data.status === "not_found") return { code: 0, status: "FAILURE", progress: "100%", reason: "the task was not found or has expired" };
   if (data.status === "expired") return { code: 0, status: "FAILURE", progress: "100%", reason: "the task has expired" };
   if (data.status === "done") {
-    const result = { code: 0, status: "SUCCESS", progress: "100%", reason: "" };
-    if (data.video_url) result.url = data.video_url;
-    return result;
+    const url = typeof data.video_url === "string" ? data.video_url.trim() : "";
+    if (!url) return { code: 0, status: "FAILURE", progress: "100%", reason: "video task completed without a video url" };
+    return { code: 0, status: "SUCCESS", progress: "100%", reason: "", url: url };
   }
   return { code: 0, status: "UNKNOWN", reason: "unrecognized status: " + String(data.status || "") };
 }
@@ -530,8 +534,8 @@ protocols.openai_video = {
         let parsed;
         try {
           parsed = JSON.parse(req.metadata);
-        } catch (e) {
-          throw new Error("metadata must be a JSON object string");
+        } catch (cause) {
+          throw new Error("metadata must be a JSON object string", { cause });
         }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
         req.metadata = parsed;

@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { useForm, type SubmitErrorHandler } from 'react-hook-form'
+import { useForm, useWatch, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -64,14 +64,17 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { RelatedPolicyLink } from '@/features/system-settings/request-policies/related-policy-link'
 import { useStatus } from '@/hooks/use-status'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   requireServerSuccess,
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createApiKey,
@@ -106,7 +109,9 @@ export function ApiKeysMutateDrawer({
   onOpenChange,
   currentRow,
 }: ApiKeyMutateDrawerProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const userGroup = useAuthStore((s) => s.auth.user?.group || '')
   const isUpdate = !!currentRow
   const currentRowId = currentRow?.id
   const { triggerRefresh } = useApiKeys()
@@ -116,15 +121,11 @@ export function ApiKeysMutateDrawer({
   const [initializedTarget, setInitializedTarget] = useState<string | null>(
     null
   )
+  const [openedQuotaBaseline, setOpenedQuotaBaseline] = useState<{
+    unlimitedQuota: boolean
+    remainQuota: number
+  } | null>(null)
   const defaultUseAutoGroup = status?.default_use_auto_group === true
-
-  // Fetch models
-  const { data: modelsData } = useQuery({
-    queryKey: ['user-models'],
-    queryFn: async () => requireServerSuccess(await getUserModels()),
-    enabled: open,
-    staleTime: 0,
-  })
 
   // Fetch groups
   const {
@@ -161,7 +162,6 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
-  const models = modelsData?.data || []
   const groups = useMemo<ApiKeyGroupOption[]>(
     () =>
       Object.entries(groupsData?.data || {}).map(([key, info]) => ({
@@ -216,6 +216,7 @@ export function ApiKeysMutateDrawer({
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
       setInitializedTarget(null)
+      setOpenedQuotaBaseline(null)
       return
     }
     if (
@@ -233,19 +234,25 @@ export function ApiKeysMutateDrawer({
     if (initializedTarget === target) return
     if (isUpdate && currentRow) {
       if (apiKeyData?.success && apiKeyData.data) {
-        form.reset(
-          transformApiKeyToFormDefaults(
-            apiKeyData.data,
-            availableAutoGroupNames,
-            maxAutoGroups
-          )
+        const loadedDefaults = transformApiKeyToFormDefaults(
+          apiKeyData.data,
+          availableAutoGroupNames,
+          maxAutoGroups
         )
+        form.reset(loadedDefaults)
+        setOpenedQuotaBaseline({
+          unlimitedQuota: apiKeyData.data.unlimited_quota,
+          remainQuota: apiKeyData.data.unlimited_quota
+            ? 0
+            : (transformFormDataToPayload(loadedDefaults).remain_quota ?? 0),
+        })
         setInitializedTarget(target)
       }
     } else {
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      setOpenedQuotaBaseline(null)
       setInitializedTarget(target)
     }
   }, [
@@ -271,7 +278,91 @@ export function ApiKeysMutateDrawer({
   const formTarget =
     isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
   const isFormInitialized = initializedTarget === formTarget
-  const selectedGroup = form.watch('group')
+  const selectedGroup = useWatch({ control: form.control, name: 'group' })
+  const autoGroupsMode = useWatch({
+    control: form.control,
+    name: 'auto_groups_mode',
+  })
+  const selectedAutoGroups = useWatch({
+    control: form.control,
+    name: 'auto_groups',
+  })
+  const selectedModelLimits = useWatch({
+    control: form.control,
+    name: 'model_limits',
+  })
+
+  const isEmptyCustomAuto =
+    selectedGroup === 'auto' &&
+    autoGroupsMode === 'custom' &&
+    selectedAutoGroups.length === 0
+
+  const modelQueryGroups = useMemo(() => {
+    if (selectedGroup === 'auto') {
+      if (autoGroupsMode === 'custom') {
+        return selectedAutoGroups
+      }
+      return ['auto']
+    }
+    if (selectedGroup) {
+      return [selectedGroup]
+    }
+    return userGroup ? [userGroup] : []
+  }, [selectedGroup, autoGroupsMode, selectedAutoGroups, userGroup])
+
+  const modelQueryKey = modelQueryGroups.join(',')
+  const {
+    data: scopedModels,
+    isFetching: modelsFetching,
+    isError: modelsError,
+  } = useQuery({
+    queryKey: ['user-models', modelQueryKey],
+    queryFn: async () => {
+      if (modelQueryGroups.length === 0) {
+        return requireServerSuccess(await getUserModels()).data || []
+      }
+      if (modelQueryGroups.length === 1) {
+        return (
+          requireServerSuccess(await getUserModels(modelQueryGroups[0])).data ||
+          []
+        )
+      }
+      const responses = await Promise.all(
+        modelQueryGroups.map(async (group) =>
+          requireServerSuccess(await getUserModels(group))
+        )
+      )
+      const seen = new Set<string>()
+      const merged: string[] = []
+      for (const response of responses) {
+        for (const name of response.data || []) {
+          if (!seen.has(name)) {
+            seen.add(name)
+            merged.push(name)
+          }
+        }
+      }
+      merged.sort((a, b) => a.localeCompare(b))
+      return merged
+    },
+    enabled: open && isFormInitialized && !isEmptyCustomAuto,
+    staleTime: 0,
+  })
+
+  const models = useMemo(
+    () => (isEmptyCustomAuto ? [] : (scopedModels ?? [])),
+    [isEmptyCustomAuto, scopedModels]
+  )
+  const modelLimitOptions = useMemo(() => {
+    const seen = new Set<string>()
+    const merged: Array<{ label: string; value: string }> = []
+    for (const modelName of [...models, ...selectedModelLimits]) {
+      if (!modelName || seen.has(modelName)) continue
+      seen.add(modelName)
+      merged.push({ label: modelName, value: modelName })
+    }
+    return merged
+  }, [models, selectedModelLimits])
 
   // Correct group after groups load: if the form value is not in available groups, fall back
   useEffect(() => {
@@ -297,10 +388,22 @@ export function ApiKeysMutateDrawer({
       const basePayload = transformFormDataToPayload(data)
 
       if (isUpdate && currentRow) {
-        const result = await updateApiKey({
+        const payload = {
           ...basePayload,
           id: currentRow.id,
-        })
+        }
+        const baselineUnlimited =
+          openedQuotaBaseline?.unlimitedQuota ?? currentRow.unlimited_quota
+        const openedRemainQuota =
+          openedQuotaBaseline?.remainQuota ??
+          (currentRow.unlimited_quota ? 0 : currentRow.remain_quota)
+        if (
+          data.unlimited_quota === baselineUnlimited &&
+          (basePayload.remain_quota ?? 0) === openedRemainQuota
+        ) {
+          delete payload.remain_quota
+        }
+        const result = await updateApiKey(payload)
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.API_KEY_UPDATED))
           onOpenChange(false)
@@ -371,8 +474,34 @@ export function ApiKeysMutateDrawer({
   const quotaPlaceholder = tokensOnly
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
-  const autoGroupsMode = form.watch('auto_groups_mode')
-  const unlimitedQuota = form.watch('unlimited_quota')
+  const unlimitedQuota = useWatch({
+    control: form.control,
+    name: 'unlimited_quota',
+  })
+
+  let groupCoverageText: string | null = null
+  if (
+    isFormInitialized &&
+    !modelsError &&
+    (modelQueryGroups.length > 0 || isEmptyCustomAuto)
+  ) {
+    if (!isEmptyCustomAuto && modelsFetching && scopedModels === undefined) {
+      groupCoverageText = t('Loading available models...')
+    } else if (selectedModelLimits.length > 0) {
+      groupCoverageText = t(
+        'Group covers {{count}} models; restricted to {{limited}} selected model(s).',
+        {
+          count: formatNumber(models.length, locale),
+          limited: formatNumber(selectedModelLimits.length, locale),
+        }
+      )
+    } else {
+      groupCoverageText = t(
+        'Covers {{count}} available models (leave Model Limits empty to allow all).',
+        { count: formatNumber(models.length, locale) }
+      )
+    }
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -443,6 +572,11 @@ export function ApiKeysMutateDrawer({
                         placeholder={t('Select a group')}
                       />
                     </FormControl>
+                    {groupCoverageText && (
+                      <FormDescription data-slot='group-model-coverage'>
+                        {groupCoverageText}
+                      </FormDescription>
+                    )}
                     <FormMessage />
                   </FormItem>
                 )}
@@ -705,10 +839,7 @@ export function ApiKeysMutateDrawer({
                           <FormLabel>{t('Model Limits')}</FormLabel>
                           <FormControl>
                             <MultiSelect
-                              options={models.map((m) => ({
-                                label: m,
-                                value: m,
-                              }))}
+                              options={modelLimitOptions}
                               selected={field.value}
                               onChange={field.onChange}
                               placeholder={t(

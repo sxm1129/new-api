@@ -23,7 +23,11 @@ import type {
 import { getGroups as getUserGroups } from '@/features/users/api'
 import { api, type ApiRequestConfig } from '@/lib/api'
 import type { LocalizedTextValue } from '@/lib/localized-text'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  createServerError,
+  getServerErrorStatus,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
 import type { InferenceStatus } from './lib/inference-status'
@@ -32,6 +36,7 @@ import type {
   PluginLoginInput,
   PluginLoginStep,
 } from './lib/plugin-login'
+import { normalizeVolcAssetConfig } from './lib/volc-asset'
 import type {
   AddChannelRequest,
   BatchDeleteParams,
@@ -46,11 +51,20 @@ import type {
   GetChannelResponse,
   GetChannelsParams,
   GetChannelsResponse,
+  GetModelRoutingParams,
+  GetModelRoutingResponse,
+  SimulateChannelModelRoutingParams,
+  SimulateChannelModelRoutingResponse,
   MultiKeyManageParams,
   MultiKeyStatusResponse,
   SearchChannelsParams,
   SearchChannelsResponse,
   TagOperationParams,
+  UpsertVolcAssetRequest,
+  VolcAssetConfig,
+  VolcAssetResponse,
+  VolcAssetTestRequest,
+  VolcAssetTestResponse,
 } from './types'
 
 const channelActionConfig = (
@@ -194,22 +208,59 @@ export type CodexCredentialRefreshResponse = {
 // ============================================================================
 
 /**
- * Get paginated list of channels
+ * React Query owns request deduplication for these snapshots. A post-save
+ * refetch must never join an older request still running in the HTTP client.
  */
 export async function getChannels(
   params: GetChannelsParams = {}
 ): Promise<GetChannelsResponse> {
-  const res = await api.get('/api/channel', { params })
+  const res = await api.get('/api/channel', { params, disableDuplicate: true })
   return res.data
 }
 
-/**
- * Search channels with filters
- */
+async function channelSearch<T>(
+  url: string,
+  { keyword, ...params }: SearchChannelsParams | GetModelRoutingParams
+): Promise<T> {
+  if (!keyword) {
+    return (await api.get<T>(url, { params, disableDuplicate: true })).data
+  }
+  try {
+    return (await api.post<T>(url, { keyword }, { params })).data
+  } catch (error) {
+    // Axios errors retain the submitted body in config.data.
+    throw createServerError({
+      status: getServerErrorStatus(error),
+      message: 'Failed to fetch channels. Please try again later',
+    })
+  }
+}
+
 export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
-  const res = await api.get('/api/channel/search', { params })
+  return channelSearch('/api/channel/search', params)
+}
+
+/**
+ * Get model-centric routing overview across all matching channels
+ */
+export async function getChannelModelRouting(
+  params: GetModelRoutingParams = {}
+): Promise<GetModelRoutingResponse> {
+  return channelSearch('/api/channel/model-routing', params)
+}
+
+/**
+ * Simulate read-only routing for a user group, token group, model, and endpoint
+ */
+export async function simulateChannelModelRouting(
+  params: SimulateChannelModelRoutingParams
+): Promise<SimulateChannelModelRoutingResponse> {
+  const res = await api.get<SimulateChannelModelRoutingResponse>(
+    '/api/channel/model-routing/simulate',
+    { params, disableDuplicate: true }
+  )
   return res.data
 }
 
@@ -217,7 +268,7 @@ export async function searchChannels(
  * Get single channel by ID
  */
 export async function getChannel(id: number): Promise<GetChannelResponse> {
-  const res = await api.get(`/api/channel/${id}`)
+  const res = await api.get(`/api/channel/${id}`, { disableDuplicate: true })
   return res.data
 }
 
@@ -250,9 +301,12 @@ export async function getChannelDefaultBaseURLs(): Promise<
  * Create new channel(s)
  * Supports single, batch, and multi-key modes
  */
-export async function createChannel(
-  data: AddChannelRequest
-): Promise<{ success: boolean; message?: string; data?: { ids?: number[] } }> {
+export async function createChannel(data: AddChannelRequest): Promise<{
+  success: boolean
+  message?: string
+  data?: { ids?: number[] }
+  unpriced_models?: string[]
+}> {
   const res = await api.post('/api/channel', data, channelActionConfig())
   return res.data
 }
@@ -263,7 +317,12 @@ export async function createChannel(
 export async function updateChannel(
   id: number,
   data: Partial<Channel>
-): Promise<{ success: boolean; message?: string; data?: Channel }> {
+): Promise<{
+  success: boolean
+  message?: string
+  data?: Channel
+  unpriced_models?: string[]
+}> {
   const res = await api.put(
     '/api/channel/',
     { id, ...data },
@@ -489,6 +548,55 @@ export async function resetCodexUsage(
 }
 
 // ============================================================================
+// VolcEngine Asset Library Operations
+// ============================================================================
+
+export async function getChannelVolcAsset(
+  channelId: number,
+  signal?: AbortSignal
+): Promise<VolcAssetConfig> {
+  const res = await api.get<VolcAssetResponse>(
+    `/api/channel/${channelId}/volc-asset`,
+    channelActionConfig({ signal, disableDuplicate: true })
+  )
+  return normalizeVolcAssetConfig(requireServerSuccess(res.data).data)
+}
+
+export async function upsertChannelVolcAsset(
+  channelId: number,
+  data: UpsertVolcAssetRequest
+): Promise<VolcAssetResponse> {
+  const res = await api.put<VolcAssetResponse>(
+    `/api/channel/${channelId}/volc-asset`,
+    data,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function deleteChannelVolcAsset(
+  channelId: number
+): Promise<{ success: boolean; message?: string }> {
+  const res = await api.delete<{ success: boolean; message?: string }>(
+    `/api/channel/${channelId}/volc-asset`,
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function testChannelVolcAsset(
+  channelId: number,
+  data?: VolcAssetTestRequest
+): Promise<VolcAssetTestResponse> {
+  const res = await api.post<VolcAssetTestResponse>(
+    `/api/channel/${channelId}/volc-asset/test`,
+    data ?? {},
+    channelActionConfig()
+  )
+  return res.data
+}
+
+// ============================================================================
 // Plugin Login
 // ============================================================================
 
@@ -703,9 +811,11 @@ export async function disableTagChannels(
 /**
  * Edit all channels with a specific tag
  */
-export async function editTagChannels(
-  params: TagOperationParams
-): Promise<{ success: boolean; message?: string }> {
+export async function editTagChannels(params: TagOperationParams): Promise<{
+  success: boolean
+  message?: string
+  unpriced_models?: string[]
+}> {
   const res = await api.put('/api/channel/tag', params, channelActionConfig())
   return res.data
 }
@@ -736,6 +846,7 @@ export async function fetchModels(data: {
   advanced_custom?: string
   header_override?: string
   proxy?: string
+  other?: string
 }): Promise<FetchModelsResponse> {
   const res = await api.post(
     '/api/channel/fetch_models',
@@ -820,6 +931,17 @@ export async function getAllModels(): Promise<{
   data?: Array<{ id: string; [key: string]: unknown }>
 }> {
   const res = await api.get('/api/channel/models')
+  return res.data
+}
+
+export async function getChannelTypeModels(channelType: number): Promise<{
+  success: boolean
+  message?: string
+  data?: Array<{ id: string; [key: string]: unknown }>
+}> {
+  const res = await api.get('/api/channel/models', {
+    params: { type: channelType },
+  })
   return res.data
 }
 

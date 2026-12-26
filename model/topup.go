@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/mail"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -28,6 +29,7 @@ type TopUp struct {
 	// Stripe's Money holds credited units for older fulfillment nodes. Keep
 	// the local-currency checkout price separate so they cannot credit it.
 	CheckoutMoney   *float64 `json:"-"`
+	Currency        string   `json:"currency,omitempty" gorm:"type:varchar(16);default:''"`
 	TradeNo         string   `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string   `json:"payment_method" gorm:"type:varchar(50)"`
 	PaymentProvider string   `json:"payment_provider" gorm:"type:varchar(50);default:''"`
@@ -57,6 +59,7 @@ var (
 	ErrPaymentMethodMismatch = errors.New("payment method mismatch")
 	ErrTopUpNotFound         = errors.New("topup not found")
 	ErrTopUpStatusInvalid    = errors.New("topup status invalid")
+	ErrTopUpAmountMismatch   = errors.New("topup amount mismatch")
 	// The quota errors reach the web console, so they carry message keys.
 	ErrInvalidTopUpQuota        error = common.NewMessage("Invalid top-up quota")
 	ErrTopUpQuotaLimitExceeded  error = common.NewMessage("Top-up quota limit exceeded")
@@ -206,9 +209,54 @@ func GetTopUpById(id int) *TopUp {
 	return topUp
 }
 
-func GetTopUpByTradeNo(tradeNo string) *TopUp {
-	order, _ := FindTopUpByTradeNo(tradeNo)
-	return order
+const maxPaidAmountLength = 64
+
+// zeroDecimalCurrencies lists currencies formatted and billed without fractional units.
+var zeroDecimalCurrencies = map[string]bool{
+	"IDR": true, "JPY": true, "KRW": true, "VND": true,
+}
+
+// IsZeroDecimalCurrency reports whether currency is billed in whole major units.
+func IsZeroDecimalCurrency(currency string) bool {
+	return zeroDecimalCurrencies[strings.ToUpper(strings.TrimSpace(currency))]
+}
+
+// PaidAmountCovers reports whether a webhook's major-unit amount is at least
+// the local order price rounded to the expected order currency's minor-unit
+// scale. A short, non-positive, or unparsable amount must not be credited.
+func PaidAmountCovers(paid string, money float64, currency string) (bool, error) {
+	if math.IsNaN(money) || math.IsInf(money, 0) || money < 0 {
+		return false, errors.New("invalid order amount")
+	}
+	if money == 0 {
+		return true, nil
+	}
+	trimmed := strings.TrimSpace(paid)
+	if trimmed == "" || len(trimmed) > maxPaidAmountLength || strings.ContainsAny(trimmed, "eE") {
+		return false, errors.New("invalid paid amount")
+	}
+	amount, err := decimal.NewFromString(trimmed)
+	if err != nil {
+		return false, err
+	}
+	if !amount.IsPositive() {
+		return false, nil
+	}
+	scale := int32(2)
+	if IsZeroDecimalCurrency(currency) {
+		scale = 0
+	}
+	// The provider was charged the rounded major-unit string, not the raw
+	// float64 bits. 9.99 * 0.9 formats as 8.99 while NewFromFloat is 8.991.
+	return !amount.LessThan(decimal.NewFromFloat(money).Round(scale)), nil
+}
+
+func GetTopUpByTradeNo(tradeNo string) (*TopUp, error) {
+	var topUp *TopUp
+	if err := DB.Where("trade_no = ?", tradeNo).First(&topUp).Error; err != nil {
+		return nil, err
+	}
+	return topUp, nil
 }
 
 // FindTopUpByTradeNo returns (nil, nil) for a missing order and
@@ -241,7 +289,10 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 	return DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
-			return ErrTopUpNotFound
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrTopUpNotFound
+			}
+			return err
 		}
 		if expectedPaymentProvider != "" && topUp.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
@@ -259,7 +310,7 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // 在同一个事务内完成，因此同一订单的并发/重复回调（包括多实例部署下）最多充值一次。
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
-func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+func RechargeEpay(tradeNo string, actualPaymentMethod string, paidAmount string, callerIp string) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -285,6 +336,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if topUp.Status != common.TopUpStatusPending {
 			return ErrTopUpStatusInvalid
 		}
+		covered, coverErr := PaidAmountCovers(paidAmount, topUp.Money, "")
+		if coverErr != nil || !covered {
+			return ErrTopUpAmountMismatch
+		}
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
 		}
@@ -301,7 +356,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
 	})
 	if err != nil {
-		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
+		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) && !errors.Is(err, ErrTopUpAmountMismatch) {
 			common.SysError(common.LogText("epay topup failed: %s", err.Error()))
 		}
 		return false, err
@@ -558,6 +613,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var quotaToAdd int
 	var payMoney float64
 	var paymentMethod string
+	credited := false
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
@@ -566,7 +622,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return common.NewMessage("Top-up order does not exist")
 		}
 
-		// 幂等处理：已成功直接返回
+		// 幂等处理：已成功直接返回，事务外不再写日志或增加缓存。
 		if topUp.Status == common.TopUpStatusSuccess {
 			return nil
 		}
@@ -597,11 +653,15 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		userId = topUp.UserId
 		payMoney = topUp.PaymentAmount()
 		paymentMethod = topUp.PaymentMethod
+		credited = true
 		return nil
 	})
 
 	if err != nil {
 		return err
+	}
+	if !credited {
+		return nil
 	}
 
 	// 事务外记录日志，避免阻塞
@@ -651,18 +711,30 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		// 构建更新字段，优先使用邮箱，如果邮箱为空则使用用户名
 		updateFields := map[string]any{}
 
-		// 如果有客户邮箱，尝试更新用户邮箱（仅当用户邮箱为空时）
-		if customerEmail != "" {
-			// 先检查用户当前邮箱是否为空
-			var user User
-			err = tx.Where("id = ?", topUp.UserId).First(&user).Error
-			if err != nil {
-				return err
-			}
-
-			// 如果用户邮箱为空，则更新为支付时使用的邮箱
-			if user.Email == "" {
-				updateFields["email"] = customerEmail
+		// 如果有客户邮箱，仅在合法、规范化且无冲突、用户当前邮箱为空时原子回填
+		if trimmedEmail := strings.TrimSpace(customerEmail); trimmedEmail != "" {
+			if parsed, parseErr := mail.ParseAddress(trimmedEmail); parseErr == nil && strings.EqualFold(parsed.Address, trimmedEmail) {
+				normalized := NormalizeEmail(parsed.Address)
+				if normalized != "" && len(normalized) <= 50 {
+					// Preserve global lock order (email -> user) matching withNormalizedEmailLock callers.
+					if err = lockNormalizedEmail(tx, normalized); err != nil {
+						return err
+					}
+					var user User
+					err = lockForUpdate(tx).Select("id", "email").Where("id = ?", topUp.UserId).First(&user).Error
+					if err != nil {
+						return err
+					}
+					if user.Email == "" {
+						var existingCount int64
+						if err = emailQuery(tx, normalized).Count(&existingCount).Error; err != nil {
+							return err
+						}
+						if existingCount == 0 {
+							updateFields["email"] = normalized
+						}
+					}
+				}
 			}
 		}
 

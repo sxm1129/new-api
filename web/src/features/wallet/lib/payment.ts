@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { getSafeExternalHttpUrl } from '@/lib/dom-utils'
 import { getServerMessage } from '@/lib/server-error-message'
 
 import {
@@ -63,13 +64,18 @@ export function submitPaymentForm(
   url: string,
   params: Record<string, unknown>
 ): void {
+  const safeUrl = getSafeExternalHttpUrl(url)
+  if (!safeUrl) {
+    throw new Error('Invalid payment form URL')
+  }
   const form = document.createElement('form')
-  form.action = url
+  form.action = safeUrl
   form.method = 'POST'
 
   // Don't open in new tab for Safari
   if (!isSafariBrowser()) {
     form.target = '_blank'
+    form.rel = 'noopener noreferrer'
   }
 
   // Add form parameters

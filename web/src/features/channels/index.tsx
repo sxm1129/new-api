@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import { Settings2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -28,6 +28,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ForbiddenError } from '@/features/errors/forbidden'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
@@ -37,14 +39,27 @@ import { ChannelsDialogs } from './components/channels-dialogs'
 import { ChannelsPrimaryButtons } from './components/channels-primary-buttons'
 import { ChannelsProvider } from './components/channels-provider'
 import { ChannelsTable } from './components/channels-table'
+import { ModelRoutingView } from './components/model-routing-view'
+
+const route = getRouteApi('/_authenticated/channels/')
 
 export function Channels() {
+  const canRead = useAuthStore((state) =>
+    hasPermission(state.auth.user, 'channel', 'read')
+  )
+  return canRead ? <ChannelWorkspace /> : <ForbiddenError />
+}
+
+function ChannelWorkspace() {
   const { t } = useTranslation()
+  const search = route.useSearch()
+  const activeView = search.view ?? 'provider'
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
   const channelOpsQuery = useQuery({
     queryKey: ['channel-ops'],
+    meta: { channelRead: true, redirectOnServerError: false },
     queryFn: async () => requireServerSuccess(await getChannelOps()),
     retry: false,
     staleTime: 5 * 60 * 1000,
@@ -98,7 +113,11 @@ export function Channels() {
           <ChannelsPrimaryButtons />
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
-          <ChannelsTable />
+          {activeView === 'model-routing' ? (
+            <ModelRoutingView />
+          ) : (
+            <ChannelsTable />
+          )}
         </SectionPageLayout.Content>
       </SectionPageLayout>
 

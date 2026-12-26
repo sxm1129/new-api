@@ -63,7 +63,7 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 	var state any
 	var data []string
 	var eventName, lastID string
-	var frame strings.Builder
+	var frame, pendingPrefix strings.Builder
 	relayed, completed := false, false
 	var readErr error
 	frameBytes := 0
@@ -103,14 +103,29 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			continue
 		}
 		frameBytes = 0
-		if stream.client != nil {
-			relaySubmitEvent(stream.client, frame.String())
-			frame.Reset()
-			relayed = true
-		}
 		if len(data) == 0 {
+			if stream.client != nil {
+				if relayed {
+					relaySubmitEvent(stream.client, frame.String())
+				} else if int64(pendingPrefix.Len()+frame.Len()) <= stream.frameLimit {
+					// Hold comment-only keep-alives until real data arrives so a
+					// heartbeat before disconnect never commits 200 or sets relayed.
+					pendingPrefix.WriteString(frame.String())
+				}
+				frame.Reset()
+			}
 			eventName = ""
 			continue
+		}
+		if stream.client != nil {
+			if pendingPrefix.Len() > 0 {
+				relaySubmitEvent(stream.client, pendingPrefix.String()+frame.String())
+				pendingPrefix.Reset()
+			} else {
+				relaySubmitEvent(stream.client, frame.String())
+			}
+			frame.Reset()
+			relayed = true
 		}
 		if eventName == "" {
 			eventName = "message"

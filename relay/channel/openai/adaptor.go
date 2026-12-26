@@ -54,7 +54,7 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 	if info.SupportStreamOptions && info.IsStream {
 		openaiRequest.StreamOptions = &dto.StreamOptions{
-			IncludeUsage: true,
+			IncludeUsage: common.GetPointer(true),
 		}
 	}
 	return a.ConvertOpenAIRequest(c, info, openaiRequest)
@@ -90,7 +90,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	//}
 	if info.SupportStreamOptions && info.IsStream {
 		aiRequest.StreamOptions = &dto.StreamOptions{
-			IncludeUsage: true,
+			IncludeUsage: common.GetPointer(true),
 		}
 	}
 	return a.ConvertOpenAIRequest(c, info, aiRequest)
@@ -197,6 +197,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, header)
+	if info.RelayMode == relayconstant.RelayModeAudioSpeech {
+		header.Set("Content-Type", "application/json")
+	}
 	if info.ChannelType == constant.ChannelTypeAzure {
 		header.Set("api-key", info.ApiKey)
 		return nil
@@ -265,7 +268,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAzure && info.ChannelType != constant.ChannelTypeOpenCode {
+	if !info.SupportStreamOptions && !relaycommon.ChannelSupportsStreamOptions(info.ChannelType) {
 		request.StreamOptions = nil
 	}
 	// Nested reasoning is an OpenRouter-compatible input dialect and needs
@@ -430,11 +433,29 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 
+	if request.MaxTokens == nil && request.MaxCompletionTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxTokens = &bounded
+		}
+	}
 	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
 	if capabilities.UseMaxCompletionTokens {
+		if service.HasMaaSAdmittedOperation(c) && request.MaxCompletionTokens != nil && *request.MaxCompletionTokens == 0 {
+			return nil, errors.New("max_completion_tokens must be greater than 0")
+		}
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
+		}
+	}
+	if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok {
+		if request.MaxTokens != nil && *request.MaxTokens > perChoiceCap {
+			capCopy := perChoiceCap
+			request.MaxTokens = &capCopy
+		}
+		if request.MaxCompletionTokens != nil && *request.MaxCompletionTokens > perChoiceCap {
+			capCopy := perChoiceCap
+			request.MaxCompletionTokens = &capCopy
 		}
 	}
 	if !capabilities.SupportsTemperature {
@@ -528,6 +549,20 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	}
 }
 
+var openAIImageEditMultipartScalarKeys = []string{
+	"model",
+	"n",
+	"parameters",
+	"quality",
+	"size",
+	"response_format",
+	"stream",
+	"background",
+	"output_format",
+	"moderation",
+	"input_fidelity",
+}
+
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesEdits:
@@ -535,10 +570,6 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 			return request, nil
 		}
 
-		var requestBody bytes.Buffer
-		writer := multipart.NewWriter(&requestBody)
-
-		writer.WriteField("model", request.Model)
 		// 使用已解析的 multipart 表单，避免重复解析
 		mf := c.Request.MultipartForm
 		if mf == nil {
@@ -550,6 +581,23 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 			c.Request.PostForm = url.Values(form.Value)
 			mf = form
 		}
+		if mf != nil {
+			for _, key := range openAIImageEditMultipartScalarKeys {
+				if len(mf.Value[key]) > 1 {
+					return nil, types.NewErrorWithStatusCode(
+						fmt.Errorf("duplicate multipart form field %q", key),
+						types.ErrorCodeInvalidRequest,
+						http.StatusBadRequest,
+						types.ErrOptionWithSkipRetry(),
+					)
+				}
+			}
+		}
+
+		var requestBody bytes.Buffer
+		writer := multipart.NewWriter(&requestBody)
+
+		writer.WriteField("model", request.Model)
 
 		// 写入所有非文件字段
 		if mf != nil {
@@ -688,6 +736,15 @@ func detectImageMimeType(filename string) string {
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
+	if request.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxOutputTokens = &bounded
+		}
+	}
+	if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok && request.MaxOutputTokens != nil && *request.MaxOutputTokens > perChoiceCap {
+		capCopy := perChoiceCap
+		request.MaxOutputTokens = &capCopy
+	}
 	//  转换模型推理力度后缀
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
 	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(request.Model) || (info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName))
@@ -775,7 +832,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	case relayconstant.RelayModeRealtime:
 		err, usage = OpenaiRealtimeHandler(c, info)
 	case relayconstant.RelayModeAudioSpeech:
-		usage = OpenaiTTSHandler(c, resp, info)
+		usage, err = OpenaiTTSHandler(c, resp, info)
 	case relayconstant.RelayModeAudioTranslation:
 		fallthrough
 	case relayconstant.RelayModeAudioTranscription:

@@ -52,6 +52,32 @@ func TestGeneralOpenAIRequestPreserveExplicitZeroValues(t *testing.T) {
 	require.True(t, ojson.GetBytes(encoded, "return_related_questions").Exists())
 }
 
+func TestStreamOptionsPreserveExplicitFalse(t *testing.T) {
+	raw := []byte(`{"include_usage":false,"include_obfuscation":false}`)
+	var opts StreamOptions
+	require.NoError(t, kitutil.Unmarshal(raw, &opts))
+	encoded, err := kitutil.Marshal(opts)
+	require.NoError(t, err)
+	usage := ojson.GetBytes(encoded, "include_usage")
+	obfuscation := ojson.GetBytes(encoded, "include_obfuscation")
+	require.True(t, usage.Exists())
+	require.True(t, obfuscation.Exists())
+	assert.False(t, usage.Bool())
+	assert.False(t, obfuscation.Bool())
+
+	encoded, err = kitutil.Marshal(StreamOptions{})
+	require.NoError(t, err)
+	assert.False(t, ojson.GetBytes(encoded, "include_usage").Exists())
+	assert.False(t, ojson.GetBytes(encoded, "include_obfuscation").Exists())
+
+	raw = []byte(`{"include_usage":true,"include_obfuscation":true}`)
+	require.NoError(t, kitutil.Unmarshal(raw, &opts))
+	encoded, err = kitutil.Marshal(opts)
+	require.NoError(t, err)
+	assert.True(t, ojson.GetBytes(encoded, "include_usage").Bool())
+	assert.True(t, ojson.GetBytes(encoded, "include_obfuscation").Bool())
+}
+
 func TestGeneralOpenAIRequestPreserveQwenThinkingBudget(t *testing.T) {
 	raw := []byte(`{
 		"model":"qwen-plus",
@@ -338,4 +364,23 @@ func TestImageRequestPreserveGPTImage26Fields(t *testing.T) {
 	encoded, err := kitutil.Marshal(req)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(raw), string(encoded))
+}
+
+func TestOpenAIChatCapabilitiesStripNamespacePrefix(t *testing.T) {
+	assert.True(t, IsOpenAIReasoningOModel("lf/o3-mini"))
+	assert.True(t, IsOpenAIGPT5Model("openai/gpt-5.4"))
+
+	caps := GetOpenAIChatCapabilities("lf/gpt-5.4", "high")
+	assert.True(t, caps.UseMaxCompletionTokens)
+	assert.True(t, caps.UseDeveloperRole)
+	assert.False(t, caps.SupportsTemperature)
+
+	capsNoEffort := GetOpenAIChatCapabilities("openai/gpt-5.4", "none")
+	assert.True(t, capsNoEffort.UseMaxCompletionTokens)
+	assert.True(t, capsNoEffort.SupportsTemperature)
+
+	o3Caps := GetOpenAIChatCapabilities("lf/o3-mini", "")
+	assert.True(t, o3Caps.UseMaxCompletionTokens)
+	assert.True(t, o3Caps.UseDeveloperRole)
+	assert.False(t, o3Caps.SupportsTemperature)
 }

@@ -87,4 +87,24 @@ describe('flow sankey tooltip', () => {
     expect(root.querySelector('b')).toBeNull()
     expect(root.textContent).toContain(markupName)
   })
+
+  test('keeps both labels and literal entities intact in a link title', () => {
+    const username = '<em>A &amp; B</em>'
+    const nodeName = '<strong>east</strong>'
+    const { flow } = buildDashboardFlowData(
+      [{ ...row, username, node_name: nodeName }],
+      'quota',
+      { role: 'root' }
+    )
+    const spec = buildFlowSankeySpec(flow, 'Flow')
+    const link = spec.data[0].values[0].links.find(
+      (item: Record<string, unknown>) => item.source === 'user:1'
+    )
+    expect(link).toBeDefined()
+    const title = spec.tooltip.mark.title.value({ datum: link })
+    const root = new TitleRenderingTooltipHandler().renderTitle(title)
+
+    expect(root.querySelector('em, strong')).toBeNull()
+    expect(root.textContent).toBe(`${username} -> ${nodeName}`)
+  })
 })

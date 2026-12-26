@@ -42,6 +42,7 @@ import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import { openSafeExternalUrl } from '@/lib/dom-utils'
 import {
   Collapsible,
   CollapsibleContent,
@@ -283,7 +284,11 @@ export function ViewDetailsDialog({
                           <Button
                             variant='outline'
                             size='sm'
-                            onClick={() => window.open(url, '_blank')}
+                            onClick={() => {
+                              if (!openSafeExternalUrl(url)) {
+                                toast.error(t('Invalid URL'))
+                              }
+                            }}
                           >
                             <ExternalLink className='mr-2 h-4 w-4' />
                             {t('Open')}

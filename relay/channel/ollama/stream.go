@@ -164,7 +164,23 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 	defer service.CloseResponseBodyGracefully(resp)
 
-	helper.SetEventStreamHeaders(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	markFailed := func() {
+		if info.StreamStatus == nil {
+			info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+	}
+	isClientGone := func() bool {
+		return c != nil && c.Request != nil && c.Request.Context().Err() != nil
+	}
+
 	scanner := helper.NewStreamScanner(resp.Body)
 	defer helper.TrackGenerationStream(c, info, scanner)()
 	usage := &dto.Usage{}
@@ -172,9 +188,48 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var responseId = common.GetUUID()
 	var created = time.Now().Unix()
 	var toolCallIndex int
-	start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
-	if data, err := common.Marshal(start); err == nil {
-		_ = helper.StringData(c, string(data))
+	var deliveredText strings.Builder
+	var sawDone bool
+	var startSent bool
+	emitStart := func() error {
+		if startSent {
+			return nil
+		}
+		// Delay committing SSE headers and the empty start frame until a valid
+		// upstream chunk arrives so immediate upstream failures remain retryable.
+		helper.SetEventStreamHeaders(c)
+		start := helper.GenerateStartEmptyResponse(responseId, created, model, nil)
+		data, err := common.Marshal(start)
+		if err != nil {
+			return err
+		}
+		if err := helper.StringData(c, string(data)); err != nil {
+			return err
+		}
+		startSent = true
+		return nil
+	}
+	writeFailureResult := func(err error) (*dto.Usage, *types.NewAPIError) {
+		clientGone := isClientGone()
+		if clientGone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+		} else {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
+		}
+		if deliveredText.Len() == 0 {
+			markFailed()
+			if clientGone {
+				return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if !clientGone {
+			markFailed()
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		} else if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
 	}
 
 	for scanner.Scan() {
@@ -186,7 +241,14 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		var chunk ollamaChatStreamChunk
 		if err := common.Unmarshal([]byte(line), &chunk); err != nil {
 			logger.LogError(c, common.LogText("ollama stream json decode error: %s line=%s", err.Error(), line))
-			return usage, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
+			markFailed()
+			apiErr := types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			if deliveredText.Len() > 0 {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
+				return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
+			}
+			return nil, apiErr
 		}
 		chunk.observeGeneration(info)
 		if chunk.Model != "" {
@@ -194,23 +256,61 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		created = toUnix(chunk.CreatedAt)
 
+		if err := emitStart(); err != nil {
+			return writeFailureResult(err)
+		}
+
 		if !chunk.Done {
-			delta, _ := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex)
-			if data, err := common.Marshal(delta); err == nil {
-				_ = helper.StringData(c, string(data))
+			delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex)
+			data, err := common.Marshal(delta)
+			if err != nil {
+				continue
+			}
+			if err := helper.StringData(c, string(data)); err != nil {
+				return writeFailureResult(err)
+			}
+			if hasPayload {
+				info.SetFirstResponseTime()
+				appendOllamaDeliveredText(&deliveredText, &chunk)
 			}
 			continue
 		}
 		// done frame
 		if delta, hasPayload := buildOllamaStreamDelta(&chunk, responseId, created, model, &toolCallIndex); hasPayload {
-			if data, err := common.Marshal(delta); err == nil {
-				_ = helper.StringData(c, string(data))
+			data, err := common.Marshal(delta)
+			if err != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
+				markFailed()
+				apiErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+				if deliveredText.Len() > 0 {
+					helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, apiErr)
+					return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
+				}
+				return nil, apiErr
 			}
+			if err := helper.StringData(c, string(data)); err != nil {
+				return writeFailureResult(err)
+			}
+			info.SetFirstResponseTime()
+			appendOllamaDeliveredText(&deliveredText, &chunk)
 		}
-		// finalize once and break loop
-		usage.PromptTokens = chunk.PromptEvalCount
-		usage.CompletionTokens = chunk.EvalCount
-		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		sawDone = true
+		info.StreamStatus.MarkCompleted()
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		if chunk.PromptEvalCount == 0 && chunk.EvalCount == 0 {
+			usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
+		} else {
+			promptTokens := chunk.PromptEvalCount
+			if promptTokens == 0 {
+				promptTokens = info.GetEstimatePromptTokens()
+			}
+			usage.PromptTokens = promptTokens
+			usage.CompletionTokens = chunk.EvalCount
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+		}
 		finishReason := chunk.DoneReason
 		if finishReason == "" {
 			finishReason = "stop"
@@ -235,18 +335,87 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		break
 	}
 	if err := scanner.Err(); err != nil && err != io.EOF {
-		logger.LogError(c, common.LogText("ollama stream scan error: %s", err.Error()))
+		clientGone := isClientGone()
+		if clientGone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+		} else {
+			logger.LogError(c, common.LogText("ollama stream scan error: %s", err.Error()))
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+		}
+		markFailed()
+		if deliveredText.Len() > 0 || usage.TotalTokens > 0 {
+			if usage.TotalTokens == 0 {
+				usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
+			}
+			if !clientGone {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway))
+			}
+			return usage, nil
+		}
+		if clientGone {
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway)
+	}
+	if !sawDone {
+		clientGone := isClientGone()
+		if clientGone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+		} else {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		}
+		markFailed()
+		if deliveredText.Len() == 0 {
+			if clientGone {
+				return nil, types.NewOpenAIError(c.Request.Context().Err(), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+			cutOffErr := helper.UpstreamStreamCutOffError()
+			if info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure && startSent {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, cutOffErr)
+				if usage.TotalTokens == 0 {
+					usage = service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens())
+				}
+				return usage, nil
+			}
+			return nil, cutOffErr
+		}
+		if !clientGone {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		}
+		return service.ResponseText2Usage(c, deliveredText.String(), model, info.GetEstimatePromptTokens()), nil
 	}
 	return usage, nil
 }
 
+func appendOllamaDeliveredText(dst *strings.Builder, chunk *ollamaChatStreamChunk) {
+	if dst == nil || chunk == nil {
+		return
+	}
+	if chunk.Message != nil {
+		dst.WriteString(chunk.Message.Content)
+		if len(chunk.Message.Thinking) > 0 {
+			dst.Write(chunk.Message.Thinking)
+		}
+		for _, call := range chunk.Message.ToolCalls {
+			dst.WriteString(call.Function.Name)
+			if call.Function.Arguments != nil {
+				if encoded, err := common.Marshal(call.Function.Arguments); err == nil {
+					dst.Write(encoded)
+				}
+			}
+		}
+		return
+	}
+	dst.WriteString(chunk.Response)
+}
+
 // non-stream handler for chat/generate
 func ollamaChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.CloseResponseBodyGracefully(resp)
 	raw := string(body)
 	if common.DebugEnabled {
 		println("ollama non-stream raw resp:", raw)

@@ -21,6 +21,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAliCodingPlanUsesPlanOpenAIAndAnthropicPaths(t *testing.T) {
+	chatInfo := &relaycommon.RelayInfo{
+		RelayMode:   constant.RelayModeChatCompletions,
+		RelayFormat: types.RelayFormatOpenAI,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "ali-coding-plan", UpstreamModelName: "qwen-plus"},
+	}
+	chatURL, err := (&Adaptor{}).GetRequestURL(chatInfo)
+	require.NoError(t, err)
+	assert.Equal(t, "https://coding.dashscope.aliyuncs.com/v1/chat/completions", chatURL)
+
+	claudeInfo := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "ali-coding-plan-international", UpstreamModelName: "qwen-plus"},
+	}
+	claudeURL, err := (&Adaptor{}).GetRequestURL(claudeInfo)
+	require.NoError(t, err)
+	assert.Equal(t, "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1/messages", claudeURL)
+}
+
 func TestConvertOpenAIRequestFiltersThinkingBudgetByUpstreamModel(t *testing.T) {
 	tests := []struct {
 		name          string

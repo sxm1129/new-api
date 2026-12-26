@@ -653,10 +653,18 @@ export function buildContentRequest(ctx) { return {url:"https://cdn.example/vide
 
 func TestTaskAdaptorHookFetchReachesRequestHostsOnly(t *testing.T) {
 	service.InitHttpClient()
-	extra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	extra := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"from":"extra"}`))
 	}))
 	defer extra.Close()
+	setting := system_setting.GetFetchSetting()
+	original := *setting
+	*setting = system_setting.FetchSetting{EnableSSRFProtection: true, AllowPrivateIp: true, AllowedPorts: []string{"1-65535"}}
+	t.Cleanup(func() { *setting = original })
+	client := service.GetSSRFProtectedHTTPClient()
+	transport := client.Transport
+	client.Transport = extra.Client().Transport
+	t.Cleanup(func() { client.Transport = transport })
 	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/info":
@@ -669,12 +677,12 @@ func TestTaskAdaptorHookFetchReachesRequestHostsOnly(t *testing.T) {
 		}
 	}))
 	defer base.Close()
-	source := strings.Replace(mockPlugin, `fetchMode: "per_task",`, `fetchMode: "per_task", allowedHosts: ["`+strings.TrimPrefix(extra.URL, "http://")+`"],`, 1)
+	source := strings.Replace(mockPlugin, `fetchMode: "per_task",`, `fetchMode: "per_task", allowedHosts: ["`+strings.TrimPrefix(extra.URL, "https://")+`"],`, 1)
 	source = strings.Replace(source, `export function listArtifacts() { return []; }
 export function buildContentRequest() { throw new Error("artifact_not_found"); }`, `export function listArtifacts() { return [{key: "video", type: "video"}]; }
 export function buildContentRequest(ctx) {
   const base = utils.fetch({url: ctx.baseUrl + "/info", headers: {Authorization: "Bearer " + ctx.apiKey}});
-  const extra = utils.fetch({url: "http://" + meta.allowedHosts[0] + "/info"});
+  const extra = utils.fetch({url: "https://" + meta.allowedHosts[0] + "/info"});
   const moved = utils.fetch({url: ctx.baseUrl + "/moved"});
   let denied = "";
   try { utils.fetch({url: "https://other.example/info"}); } catch (e) { denied = e.message; }
@@ -686,6 +694,14 @@ export function buildContentRequest(ctx) {
 		`render: function(ctx, task) { return utils.fetch({url: "https://provider.example/info"}).body; }`, 1)
 	plugin, err := pluginruntime.NewRegistry().Register(source, pluginruntime.Options{})
 	require.NoError(t, err)
+	for _, tc := range []struct{ target, proxy, reason string }{
+		{strings.Replace(extra.URL, "https:", "http:", 1), "", "verified TLS"},
+		{extra.URL, "http://proxy.invalid", "proxy policy"},
+	} {
+		fetch := service.PluginFetcher(plugin, base.URL, tc.proxy, dto.ChannelSettings{})
+		_, err := fetch(t.Context(), pluginruntime.FetchRequest{URL: tc.target, Method: http.MethodGet})
+		require.ErrorContains(t, err, tc.reason)
+	}
 	adaptor := New(plugin)
 	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base.URL, ApiKey: "key"}})
 
@@ -755,6 +771,7 @@ export function parseBatchResult() {return [];}
 		{name: "port change is cross origin", locations: []string{"https://api.example:8443/final"}, wantRequests: 2, credentialHops: 1},
 		{name: "subdomain is cross origin", locations: []string{"https://sub.api.example/final"}, wantRequests: 2, credentialHops: 1},
 		{name: "HTTPS upgrade keeps the configured host", start: "http://api.example/query", locations: []string{"https://api.example/final"}, wantRequests: 2, credentialHops: 2},
+		{name: "HTTP cannot carry credentials to a second host", start: "http://api.example/query", locations: []string{"http://cdn.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 1, credentialHops: 1, wantError: "verified TLS"},
 		{name: "authorized cross origin", locations: []string{"https://cdn.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 2, credentialHops: 2},
 		{name: "allowedHosts does not authorize unlisted hosts", locations: []string{"https://other.example/final"}, allowedHosts: []string{"cdn.example"}, wantRequests: 2, credentialHops: 1},
 		{name: "explicit allowed port", locations: []string{"https://api.example:8443/final"}, allowedHosts: []string{"api.example:8443"}, wantRequests: 2, credentialHops: 2},
@@ -828,6 +845,10 @@ export function parseBatchResult() {return [];}
 				}
 				return resp, nil
 			})
+			protected := service.GetSSRFProtectedHTTPClient()
+			originalTransport := protected.Transport
+			protected.Transport = client.Transport
+			t.Cleanup(func() { protected.Transport = originalTransport })
 			pluginSource := source
 			if len(tc.allowedHosts) > 0 {
 				hosts, marshalErr := common.Marshal(tc.allowedHosts)
@@ -1457,6 +1478,24 @@ export function extractUsageOnComplete(task, result, body) { return (body || {})
 		})
 	}
 
+	t.Run("legacy numeric completion extensions share the submission ceiling", func(t *testing.T) {
+		for _, literal := range []string{"-1", "3601", "NaN", "Infinity", "-Infinity", "0", "3600"} {
+			code := strings.Replace(source, "return (body || {}).completionUsage || {};", "return {legacy:"+literal+", label:'ok', count:128, tokens:500000};", 1)
+			loaded, err := pluginruntime.NewRegistry().Register(code, pluginruntime.Options{})
+			require.NoError(t, err)
+			result, err := New(loaded).ParseTaskResult(&model.Task{}, &http.Response{StatusCode: 200}, []byte(`{}`))
+			require.NoError(t, err)
+			if literal == "0" || literal == "3600" {
+				want := 0.0
+				if literal == "3600" {
+					want = 3600
+				}
+				assert.Equal(t, map[string]any{"legacy": want, "label": "ok", "count": 128.0, "tokens": 500000.0}, result.UsageFacts)
+			} else {
+				assert.Nil(t, result.UsageFacts, literal)
+			}
+		}
+	})
 	t.Run("declared completion token unit is saturated instead of discarded", func(t *testing.T) {
 		adaptor, _, _ := newRequest(t, map[string]any{})
 		body, err := common.Marshal(map[string]any{"completionUsage": map[string]any{"tokens": 500000}})
@@ -2338,6 +2377,14 @@ func TestTaskSubmitStreamRelaysToNativeClients(t *testing.T) {
 		require.NotNil(t, taskErr)
 		assert.True(t, taskErr.NoRetry)
 		assert.Empty(t, recorder.Body.String())
+	})
+
+	t.Run("keep-alive comment before data does not mark stream relayed", func(t *testing.T) {
+		_, _, recorder, _, taskErr := nativeSubmit(t, strings.NewReader(": keep-alive\n\n"))
+		require.NotNil(t, taskErr)
+		assert.True(t, taskErr.NoRetry)
+		assert.Empty(t, recorder.Body.String())
+		assert.False(t, recorder.Flushed)
 	})
 
 	// A downstream gateway relaying this gateway's stream must see the same

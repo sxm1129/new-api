@@ -33,11 +33,11 @@ func ConvertRerankRequest(request dto.RerankRequest) *AliRerankRequest {
 }
 
 func RerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*types.NewAPIError, *dto.Usage) {
+	defer service.CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
-	service.CloseResponseBodyGracefully(resp)
 
 	var aliResponse AliRerankResponse
 	err = json.Unmarshal(responseBody, &aliResponse)
@@ -54,10 +54,11 @@ func RerankHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayI
 		}, resp.StatusCode), nil
 	}
 
+	totalTokens := max(aliResponse.Usage.TotalTokens, 0)
 	usage := dto.Usage{
-		PromptTokens:     aliResponse.Usage.TotalTokens,
+		PromptTokens:     totalTokens,
 		CompletionTokens: 0,
-		TotalTokens:      aliResponse.Usage.TotalTokens,
+		TotalTokens:      totalTokens,
 	}
 	rerankResponse := dto.RerankResponse{
 		Results: aliResponse.Output.Results,

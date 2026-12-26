@@ -102,9 +102,19 @@ describe('nextTaskPluginBaseUrl', () => {
     )
   })
 
-  test('changes nothing when the selected plugin declares no default', () => {
+  test('clears a previous plugin default when switching to a plugin with no default while preserving custom URLs', () => {
     assert.equal(nextTaskPluginBaseUrl('', pluginA, undefined), null)
-    assert.equal(nextTaskPluginBaseUrl(pluginA, pluginA, ''), null)
+    assert.equal(nextTaskPluginBaseUrl('', pluginA, ''), null)
+    assert.equal(nextTaskPluginBaseUrl(pluginA, pluginA, ''), '')
+    assert.equal(nextTaskPluginBaseUrl(`${pluginA}/`, pluginA, undefined), '')
+    assert.equal(
+      nextTaskPluginBaseUrl('https://my-proxy.example', pluginA, ''),
+      null
+    )
+    assert.equal(
+      nextTaskPluginBaseUrl('https://my-proxy.example', undefined, undefined),
+      null
+    )
   })
 
   test('changes nothing when the field already holds the new default', () => {

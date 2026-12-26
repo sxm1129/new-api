@@ -40,13 +40,15 @@ export function useDebouncedColumnFilter({
       | undefined) ?? ''
   const [inputValue, setInputValue] = React.useState(value)
   const [pendingValue, setPendingValue] = React.useState(value)
+  const hasLocalEdit = React.useRef(false)
   const isComposingRef = React.useRef(false)
   const debouncedValue = useDebounce(pendingValue, delay)
   const onColumnFiltersChangeRef = React.useRef(onColumnFiltersChange)
   onColumnFiltersChangeRef.current = onColumnFiltersChange
 
   React.useEffect(() => {
-    // Keep the input aligned when URL state changes outside the local field.
+    // Back/forward navigation supersedes any outstanding debounced edit.
+    hasLocalEdit.current = false
     if (!isComposingRef.current) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setInputValue(value)
@@ -56,6 +58,8 @@ export function useDebouncedColumnFilter({
   }, [value])
 
   React.useEffect(() => {
+    if (!hasLocalEdit.current || debouncedValue !== pendingValue) return
+    hasLocalEdit.current = false
     if (debouncedValue === value) return
 
     onColumnFiltersChangeRef.current((previous) => {
@@ -64,12 +68,13 @@ export function useDebouncedColumnFilter({
         ? [...filters, { id: columnId, value: debouncedValue }]
         : filters
     })
-  }, [columnId, debouncedValue, value])
+  }, [columnId, debouncedValue, pendingValue, value])
 
   const updateInputValue = React.useCallback((nextValue: string) => {
     setInputValue(nextValue)
 
     if (!isComposingRef.current) {
+      hasLocalEdit.current = true
       setPendingValue(nextValue)
     }
   }, [])
@@ -90,6 +95,7 @@ export function useDebouncedColumnFilter({
       isComposingRef.current = false
       const nextValue = event.currentTarget.value
       setInputValue(nextValue)
+      hasLocalEdit.current = true
       setPendingValue(nextValue)
     },
     []
@@ -97,6 +103,7 @@ export function useDebouncedColumnFilter({
 
   const resetInput = React.useCallback(() => {
     isComposingRef.current = false
+    hasLocalEdit.current = true
     setInputValue('')
     setPendingValue('')
   }, [])

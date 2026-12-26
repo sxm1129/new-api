@@ -20,6 +20,12 @@ func ValidateRequestURL(requestURL, baseURL string, allowedHosts []string) error
 	if err != nil || base.Host == "" {
 		return fmt.Errorf("channel base URL is invalid")
 	}
+	if request.User != nil || (request.Scheme != "http" && request.Scheme != "https") {
+		return fmt.Errorf("plugin request URL is not allowed")
+	}
+	if strings.EqualFold(base.Scheme, "https") && strings.EqualFold(request.Scheme, "http") {
+		return fmt.Errorf("plugin request scheme downgrade from https to http for host %q is not allowed", request.Host)
+	}
 	if canonicalHost(request) == canonicalHost(base) || hostAllowed(request, allowedHosts) {
 		return nil
 	}
@@ -32,6 +38,9 @@ func ValidateServiceURL(requestURL string, hosts []string) error {
 	request, err := url.Parse(requestURL)
 	if err != nil || request.Scheme == "" || request.Host == "" {
 		return fmt.Errorf("plugin request URL must be absolute")
+	}
+	if request.User != nil || (request.Scheme != "http" && request.Scheme != "https") {
+		return fmt.Errorf("plugin request URL is not allowed")
 	}
 	if hostAllowed(request, hosts) {
 		return nil
@@ -76,10 +85,21 @@ func ValidateRequestHeaders(headers map[string]string) error {
 	return nil
 }
 
+// SameHTTPOrigin compares the scheme, hostname and effective port.
+// Being in allowedHosts alone does not grant base-origin transport privileges.
+func SameHTTPOrigin(targetURL, baseURL string) bool {
+	target, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || target.Scheme == "" || target.Hostname() == "" {
+		return false
+	}
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	return err == nil && strings.EqualFold(target.Scheme, base.Scheme) && canonicalHost(target) == canonicalHost(base)
+}
+
 func canonicalHost(value *url.URL) string {
 	host := strings.ToLower(value.Hostname())
 	port := value.Port()
-	if port == "" || port == "80" && value.Scheme == "http" || port == "443" && value.Scheme == "https" {
+	if port == "" || port == "80" && strings.EqualFold(value.Scheme, "http") || port == "443" && strings.EqualFold(value.Scheme, "https") {
 		return host
 	}
 	return net.JoinHostPort(host, port)

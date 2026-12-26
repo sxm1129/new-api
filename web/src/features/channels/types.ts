@@ -125,6 +125,7 @@ export interface ChannelSettings {
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
+  cost_multiplier?: number
   no_charge_empty_failure?: boolean
 }
 
@@ -145,6 +146,7 @@ export interface ChannelOtherSettings {
   claude_beta_query?: boolean
   ollama_openai_chat?: boolean
   disable_task_polling_sleep?: boolean
+  skip_balance_sync?: boolean
   upstream_model_update_check_enabled?: boolean
   upstream_model_update_auto_sync_enabled?: boolean
   upstream_model_update_ignored_models?: string[]
@@ -211,6 +213,7 @@ export interface SearchChannelsResponse {
   data?: {
     items: Channel[]
     total: number
+    page_size?: number
     type_counts?: Record<string, number>
   }
 }
@@ -237,6 +240,7 @@ export interface ChannelTestResponse {
   success: boolean
   message?: string
   error_code?: string
+  request_id?: string
   time?: number
   data?: {
     response_time?: number
@@ -327,6 +331,7 @@ export interface GetChannelsParams {
   group?: string
   id_sort?: boolean
   tag_mode?: boolean
+  include_untagged?: boolean
   sort_by?: ChannelSortBy
   sort_order?: ChannelSortOrder
 }
@@ -339,10 +344,89 @@ export interface SearchChannelsParams {
   type?: number
   id_sort?: boolean
   tag_mode?: boolean
+  include_untagged?: boolean
   sort_by?: ChannelSortBy
   sort_order?: ChannelSortOrder
   p?: number
   page_size?: number
+}
+
+export type ModelRoutingTierRole =
+  | 'primary'
+  | 'co_primary'
+  | 'backup'
+  | 'fallback'
+  | 'disabled'
+
+export type ModelRoutingStrategy =
+  | 'cost_first'
+  | 'weighted_random'
+  | 'adaptive_ewma'
+  | 'latency_p2c'
+  | (string & {})
+
+export interface ModelRoutingChannel {
+  id: number
+  name: string
+  tag: string
+  type: number
+  task_plugin_key?: string
+  plugin_routes?: Record<string, boolean>
+  status: number
+  status_reason?: string
+  priority: number
+  weight: number
+  weight_defaulted?: boolean
+  cost_multiplier: number
+  group: string
+  response_time: number
+  test_time: number
+  upstream_model?: string
+  pool_id?: number
+  pool_group?: string
+  tier_rank: number
+  tier_role: ModelRoutingTierRole
+  estimated_share: number
+}
+
+export interface ModelRoutingItem {
+  model: string
+  enabled_count: number
+  total_count: number
+  single_point?: boolean
+  single_point_groups?: string[]
+  unavailable_groups?: string[]
+  min_cost_multiplier: number
+  groups: string[]
+  channels: ModelRoutingChannel[]
+}
+
+export interface ModelRoutingSummary {
+  total_models: number
+  active_models: number
+  single_point_models: number
+  disabled_only_models: number
+  partial_outage_models?: number
+}
+
+export interface GetModelRoutingParams {
+  keyword?: string
+  model?: string
+  group?: string
+  status?: string
+  type?: number
+  single_point_only?: boolean
+  disabled_only?: boolean
+}
+
+export interface GetModelRoutingResponse {
+  success: boolean
+  message?: string
+  data?: {
+    strategy?: ModelRoutingStrategy
+    summary: ModelRoutingSummary
+    items: ModelRoutingItem[]
+  }
 }
 
 export interface ChannelTestParams {
@@ -430,4 +514,103 @@ export interface AddChannelRequest {
   multi_key_mode?: 'random' | 'polling'
   batch_add_set_key_prefix_2_name?: boolean
   channel: Partial<Channel>
+}
+
+// ============================================================================
+// VolcEngine Asset Library Types
+// ============================================================================
+
+export type VolcAssetProviderFlavor = '' | 'volcengine' | 'shanhai'
+
+export interface VolcAssetConfig {
+  configured: boolean
+  base_url: string
+  access_key_id: string
+  has_secret_key: boolean
+  project_name: string
+  default_group: string
+  provider_flavor: VolcAssetProviderFlavor
+  updated_time: number
+}
+
+export interface UpsertVolcAssetRequest {
+  base_url: string
+  access_key_id: string
+  secret_key?: string
+  project_name?: string
+  default_group?: string
+  provider_flavor?: VolcAssetProviderFlavor
+}
+
+export interface VolcAssetResponse {
+  success: boolean
+  message?: string
+  data?: VolcAssetConfig
+}
+
+export interface VolcAssetTestRequest {
+  base_url?: string
+  access_key_id?: string
+  secret_key?: string
+  project_name?: string
+  default_group?: string
+  provider_flavor?: VolcAssetProviderFlavor
+}
+
+export interface VolcAssetTestResponse {
+  success: boolean
+  message?: string
+  time?: number
+  data?: {
+    ok?: boolean
+    latency_ms?: number
+    message?: string
+  }
+}
+
+// ============================================================================
+// Routing Dry-Run Simulation Types
+// ============================================================================
+
+export interface SimulateChannelModelRoutingParams {
+  model: string
+  user_group?: string
+  token_group?: string
+  token_auto_groups?: string
+  endpoint?: string
+  model_limits?: string
+}
+
+export interface RoutingSimulationGroupResult {
+  group: string
+  group_ratio: number
+  selected: boolean
+  chat_supported: boolean
+  eligible_count: number
+  channels: ModelRoutingChannel[]
+}
+
+export interface RoutingSimulationResult {
+  allowed: boolean
+  blocked_stage?: string
+  blocked_reason?: string
+  strategy: ModelRoutingStrategy
+  user_group: string
+  token_group: string
+  effective_group: string
+  selected_group?: string
+  selected_group_ratio?: number
+  model: string
+  endpoint: string
+  pricing_ready: boolean
+  self_use_mode: boolean
+  usable_groups: string[]
+  resolved_groups: string[]
+  groups: RoutingSimulationGroupResult[]
+}
+
+export interface SimulateChannelModelRoutingResponse {
+  success: boolean
+  message?: string
+  data?: RoutingSimulationResult
 }

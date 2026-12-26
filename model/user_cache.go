@@ -168,15 +168,19 @@ func cacheDecrUserQuota(userId int, delta int64) error {
 	return cacheIncrUserQuota(userId, -delta)
 }
 
-// syncCreditUserQuotaCache 在授信事务（充值/兑换等）提交后同步把增量补进缓存
-// 余额。预扣以缓存值为准（存在期间），授信不能绕过它，否则新到账的额度在
-// 缓存过期前不可用；缓存未命中无需处理，下次读取会从已提交的数据库余额水合。
+// syncCreditUserQuotaCache 在授信事务（充值、兑换、邀请额度划转等）提交后
+// 同步把增量补进缓存余额。预扣以缓存值为准（存在期间），授信不能绕过它，
+// 否则新到账的额度在缓存过期前不可用。缓存未命中无需处理，下次读取会从已提交
+// 的数据库余额水合。增量失败时删掉该用户额度哈希，避免预扣继续用旧余额。
 func syncCreditUserQuotaCache(userId int, quota int, operation string) {
 	if quota <= 0 {
 		return
 	}
 	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
 		common.SysLog(common.LogText("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
+		if delErr := invalidateUserCache(userId); delErr != nil {
+			common.SysLog(common.LogText("failed to drop user quota cache after %s credit sync error: %s", operation, delErr.Error()))
+		}
 	}
 	rearmWalletQuotaReminderIfRecovered(userId)
 }

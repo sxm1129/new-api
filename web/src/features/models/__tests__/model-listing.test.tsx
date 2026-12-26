@@ -153,7 +153,10 @@ async function renderList(
         },
       }
     }
-    return { data: { success: true, data: { items: [] } } }
+    if (url === '/api/vendors/') {
+      return { data: { success: true, data: { items: [] } } }
+    }
+    throw new Error(`Unexpected GET ${url}`)
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -214,6 +217,7 @@ it('requests channel models and distinguishes catalog policy from availability u
   expect(get).toHaveBeenCalledWith('/api/models/', {
     params: expect.objectContaining({ include_channel_models: true }),
   })
+  expect(get.mock.calls.map(([url]) => url)).not.toContain('/api/option/')
   expect(screen.getAllByText('Unavailable')).toHaveLength(3)
   const warning = screen
     .getAllByText('Unavailable')[0]

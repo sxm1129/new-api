@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -57,6 +58,12 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
+	markFailed := func() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+	}
 	accumulator := relayconvert.NewResponsesBufferedAccumulator()
 	billing := service.NewResponsesUsageAccumulator(info)
 	defer billing.Finish()
@@ -74,6 +81,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		data = strings.TrimSpace(data)
 		if data == "" || data == "[DONE]" {
 			if data == "[DONE]" {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				break
 			}
 			continue
@@ -88,6 +96,10 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		accumulator.ProcessEvent(streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
+			if info.StreamStatus.ResponseFailed() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+				streamErr = responsesStreamEventError(streamResp, data)
+				break
+			}
 			finalResponse = streamResp.Response
 			if streamResp.Type == "response.incomplete" {
 				if finalResponse == nil {
@@ -97,34 +109,47 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 					finalResponse.Status = []byte(`"incomplete"`)
 				}
 			}
-		case "response.failed", "response.error":
-			if streamResp.Response != nil {
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					break
-				}
+		case "error", "response.failed", "response.error", "response.cancelled", "response.canceled":
+			streamErr = responsesStreamEventError(streamResp, data)
+		default:
+			if info.StreamStatus.ResponseFailed() || info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCancelled) {
+				streamErr = responsesStreamEventError(streamResp, data)
 			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 		}
 		if streamErr != nil || finalResponse != nil {
 			break
 		}
 	}
 	if streamErr != nil {
+		markFailed()
 		return nil, streamErr
 	}
 	if err := scanner.Err(); err != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+			markFailed()
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+		markFailed()
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
-	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	if finalResponse == nil {
-		finalResponse = &dto.OpenAIResponsesResponse{
-			ID:        helper.GetResponseID(c),
-			CreatedAt: dto.IntValue(time.Now().Unix()),
-			Model:     info.UpstreamModelName,
-			Status:    []byte(`"completed"`),
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			reqErr := c.Request.Context().Err()
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, reqErr)
+			markFailed()
+			return nil, types.NewOpenAIError(reqErr, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
+		if info.StreamStatus.EndReason == relaycommon.StreamEndReasonNone {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		}
+		// Never fabricate a completed response when no terminal event arrived
+		// (including bare EOF, [DONE] without terminal, or missing response payload).
+		markFailed()
+		return nil, helper.UpstreamStreamCutOffError()
 	}
+	info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	accumulator.SupplementResponseOutput(finalResponse)
 
 	responseValue, usage, err := convertResponsesResponseForClient(c, info, finalResponse)
@@ -180,10 +205,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	streamErr := (*types.NewAPIError)(nil)
-	// upstreamFailed records a response.failed / response.error event and
-	// failedUsage the usage it reported, if any.
-	upstreamFailed := false
-	var failedUsage *dto.Usage
 	billing := service.NewResponsesUsageAccumulator(info)
 	defer billing.Finish()
 
@@ -191,11 +212,20 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
 	}
 
+	markFailed := func() {
+		if info.StreamStatus == nil {
+			info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+	}
 	// writeFailed stops the stream after a failed client write. When the client
 	// went away the upstream already produced output, so the request settles
 	// normally instead of failing; any other write error stays a server error.
 	writeFailed := func(err error) bool {
-		if c.Request.Context().Err() != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return false
 		}
@@ -203,6 +233,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return false
 	}
 
+	var deliveredText strings.Builder
 	sendGeminiResponse := func(geminiResponse *dto.GeminiChatResponse) bool {
 		if geminiResponse == nil {
 			return true
@@ -212,8 +243,14 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError)
 			return false
 		}
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(geminiResponseStr)})
-		_ = helper.FlushWriter(c)
+		event := common.CustomEvent{Data: "data: " + string(geminiResponseStr)}
+		if err := event.Render(c.Writer); err != nil {
+			return writeFailed(err)
+		}
+		if err := helper.FlushWriter(c); err != nil {
+			return writeFailed(err)
+		}
+		noteDeliveredGeminiText(&deliveredText, geminiResponse)
 		return true
 	}
 
@@ -226,6 +263,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if err := helper.ObjectData(c, &value); err != nil {
 				return writeFailed(err)
 			}
+			noteDeliveredChatText(&deliveredText, &value)
 			return true
 		case *dto.ChatCompletionsStreamResponse:
 			if value == nil || (len(value.Choices) == 0 && value.Usage == nil) {
@@ -234,11 +272,13 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if err := helper.ObjectData(c, value); err != nil {
 				return writeFailed(err)
 			}
+			noteDeliveredChatText(&deliveredText, value)
 			return true
 		case dto.ClaudeResponse:
 			if err := helper.ClaudeData(c, value); err != nil {
 				return writeFailed(err)
 			}
+			noteDeliveredClaudeText(&deliveredText, &value)
 			return true
 		case *dto.ClaudeResponse:
 			if value == nil {
@@ -247,6 +287,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			if err := helper.ClaudeData(c, *value); err != nil {
 				return writeFailed(err)
 			}
+			noteDeliveredClaudeText(&deliveredText, value)
 			return true
 		case dto.GeminiChatResponse:
 			return sendGeminiResponse(&value)
@@ -264,29 +305,30 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
-		streamResp, err := billing.Decode(data)
-		if err != nil {
+		var streamResp dto.ResponsesStreamResponse
+		if err := common.UnmarshalJsonStr(data, &streamResp); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal responses stream event: %s", err.Error()))
 			sr.Error(err)
 			return
 		}
 
-		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
-			upstreamFailed = true
-			if streamResp.Response != nil {
-				failedUsage = streamResp.Response.Usage
-				if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
-					streamErr = types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
-					stopStream(sr, streamErr)
-					return
-				}
-			}
-			streamErr = types.NewOpenAIError(fmt.Errorf("responses stream error: %s", streamResp.Type), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		if streamResp.Response != nil {
+			info.ObserveResponseModel(streamResp.Response.Model)
+		}
+		var responseStatus string
+		if streamResp.Response != nil {
+			_ = common.Unmarshal(streamResp.Response.Status, &responseStatus)
+		}
+		if streamResp.Type == "error" || streamResp.Type == "response.error" || streamResp.Type == "response.failed" ||
+			streamResp.Type == "response.cancelled" || streamResp.Type == "response.canceled" ||
+			responseStatus == "failed" || responseStatus == "cancelled" {
+			billing.Observe(&streamResp, common.StringToByteSlice(data))
+			streamErr = responsesStreamEventError(&streamResp, data)
 			stopStream(sr, streamErr)
 			return
 		}
 
-		results, err := service.ConvertStreamResponseChunk(c, info, state, streamResp)
+		results, err := service.ConvertStreamResponseChunk(c, info, state, &streamResp)
 		if err != nil {
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 			stopStream(sr, streamErr)
@@ -298,55 +340,69 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 		}
+		billing.Observe(&streamResp, common.StringToByteSlice(data))
 	})
-	info.StreamStatus.RequireTerminal()
 
+	info.StreamStatus.RequireTerminal()
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+
+	// Official usage can be attached before the converted frame is written.
+	// Failure, cutoff, and client disconnect bill only text that flush succeeded.
+	deliveredUsage := func() *dto.Usage {
+		if deliveredText.Len() == 0 {
+			return nil
+		}
+		return service.ResponseText2Usage(c, deliveredText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	}
 	if streamErr != nil {
-		if !upstreamFailed || state.UsageText() == "" {
+		markFailed()
+		usage := deliveredUsage()
+		if usage == nil {
 			return nil, streamErr
 		}
-		// The upstream failed after output reached the client: bill the
-		// delivered output (upstream usage when reported, otherwise the
-		// estimate) and send the client the same error the failed request
-		// path writes. stream_status already records the failure.
-		usage := relayconvert.UsageFromResponsesUsage(failedUsage)
-		if usage.TotalTokens == 0 {
-			usage = state.Usage()
-		}
-		if usage == nil || usage.TotalTokens == 0 {
-			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		} else if usage.CompletionTokens == 0 || usage.PromptTokens == 0 {
-			// As in the native Responses accumulator, reported usage that
-			// omits the output or the prompt is completed from the estimate of
-			// the delivered output and the prompt.
-			estimate := service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-			if usage.CompletionTokens == 0 {
-				usage.CompletionTokens = estimate.CompletionTokens
-			}
-			if usage.PromptTokens == 0 {
-				usage.PromptTokens = estimate.PromptTokens
-			}
-			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-			if usage.BillingUsage != nil {
-				usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(usage.BillingUsage, usage.CompletionTokens)
-			}
-		}
 		logger.LogError(c, common.LogText("responses stream failed after output was delivered, billing the delivered output: %s", streamErr.Error()))
-		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
-		if info.RelayFormat == types.RelayFormatClaude {
-			c.JSON(streamErr.StatusCode, gin.H{"type": "error", "error": streamErr.ToClaudeError(common.UpstreamAddresses(c)...)})
-		} else {
-			c.JSON(streamErr.StatusCode, gin.H{"error": streamErr.ToOpenAIError(common.UpstreamAddresses(c)...)})
+		helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+		return usage, nil
+	}
+	if info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		clientGone := c != nil && c.Request != nil && c.Request.Context().Err() != nil
+		markFailed()
+		usage := deliveredUsage()
+		if usage == nil {
+			if clientGone {
+				return nil, types.NewOpenAIError(c.Request.Context().Err(), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if !clientGone {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, helper.UpstreamStreamCutOffError())
 		}
 		return usage, nil
 	}
 
 	usage := state.Usage()
-	if usage == nil || usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	// Official usage with tokens wins. Otherwise the settlement is an estimate
+	// and must be taken again after the final frames flush: a tool-only stream
+	// emits its function call there, and the pre-finalize text is still empty.
+	estimatedUsage := usage == nil || usage.TotalTokens == 0
+	if estimatedUsage {
+		usage = deliveredUsage()
+		if usage == nil {
+			// Nothing reached the client, but the request still consumed the
+			// prompt. A zero Usage is non-nil, so settlement refunds that hold.
+			// Failure paths keep the nil from deliveredUsage and refund.
+			usage = service.ResponseText2Usage(c, "", info.UpstreamModelName, info.GetEstimatePromptTokens())
+		}
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		usage = deliveredUsage()
+		if usage == nil {
+			markFailed()
+			return nil, types.NewOpenAIError(fmt.Errorf("upstream stream ended before a terminal event"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		return usage, nil
 	}
 
@@ -355,20 +411,51 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
+		markFailed()
+		if helper.ResponseBodyStarted(c) {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError))
+			return usage, nil
+		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	for _, result := range finalResults {
+		if estimatedUsage && info.RelayFormat == types.RelayFormatClaude {
+			refreshClaudeMessageDelta(result, deliveredUsage(), usage)
+		}
 		if !sendStreamResult(result) {
-			if streamErr != nil {
+			markFailed()
+			usage = deliveredUsage()
+			if usage == nil {
+				if streamErr == nil {
+					if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+						streamErr = types.NewOpenAIError(fmt.Errorf("upstream stream ended before a terminal event"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+					} else {
+						streamErr = helper.UpstreamStreamCutOffError()
+					}
+				}
 				return nil, streamErr
 			}
 			return usage, nil
 		}
 	}
+	if estimatedUsage {
+		if delivered := deliveredUsage(); delivered != nil {
+			usage = delivered
+			state.SetUsage(usage)
+		}
+	}
 	if info.RelayFormat == types.RelayFormatOpenAI && info.ShouldIncludeUsage && usage != nil {
 		if err := helper.ObjectData(c, helper.GenerateFinalUsageResponse(responseId, createAt, info.UpstreamModelName, *usage)); err != nil {
 			writeFailed(err)
-			if streamErr != nil {
+			markFailed()
+			if !helper.ResponseBodyStarted(c) {
+				if streamErr == nil {
+					if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+						streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+					} else {
+						streamErr = helper.UpstreamStreamCutOffError()
+					}
+				}
 				return nil, streamErr
 			}
 			return usage, nil
@@ -379,4 +466,122 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		helper.Done(c)
 	}
 	return usage, nil
+}
+
+func responsesStreamEventError(streamResp *dto.ResponsesStreamResponse, rawData string) *types.NewAPIError {
+	if streamResp != nil && streamResp.Response != nil {
+		if oaiErr := streamResp.Response.GetOpenAIError(); oaiErr != nil && oaiErr.Type != "" {
+			return types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+		}
+	}
+	if streamResp != nil && streamResp.Type == "error" {
+		if streamResp.Message != "" || streamResp.Code != "" {
+			msg := streamResp.Message
+			if msg == "" {
+				msg = fmt.Sprintf("responses stream error: %s", streamResp.Code)
+			}
+			return types.WithOpenAIError(types.OpenAIError{
+				Message: msg,
+				Type:    "server_error",
+				Param:   streamResp.Param,
+				Code:    streamResp.Code,
+			}, http.StatusInternalServerError)
+		}
+		if rawData != "" {
+			var envelope struct {
+				Error any `json:"error"`
+			}
+			if err := common.UnmarshalJsonStr(rawData, &envelope); err == nil {
+				if oaiErr := dto.GetOpenAIError(envelope.Error); oaiErr != nil && (oaiErr.Message != "" || oaiErr.Type != "") {
+					if oaiErr.Type == "" {
+						oaiErr.Type = "server_error"
+					}
+					return types.WithOpenAIError(*oaiErr, http.StatusInternalServerError)
+				}
+			}
+		}
+	}
+	eventType := ""
+	if streamResp != nil {
+		eventType = streamResp.Type
+	}
+	return types.NewOpenAIError(fmt.Errorf("responses stream error: %s", eventType), types.ErrorCodeBadResponse, http.StatusInternalServerError)
+}
+
+func noteDeliveredChatText(dst *strings.Builder, chunk *dto.ChatCompletionsStreamResponse) {
+	if dst == nil || chunk == nil {
+		return
+	}
+	for _, choice := range chunk.Choices {
+		dst.WriteString(choice.Delta.GetContentString())
+		dst.WriteString(choice.Delta.GetReasoningContent())
+		for _, call := range choice.Delta.ToolCalls {
+			dst.WriteString(call.Function.Name)
+			dst.WriteString(call.Function.Arguments)
+		}
+	}
+}
+
+func noteDeliveredGeminiText(dst *strings.Builder, resp *dto.GeminiChatResponse) {
+	if dst == nil || resp == nil {
+		return
+	}
+	for _, candidate := range resp.Candidates {
+		for _, part := range candidate.Content.Parts {
+			// Match geminiResponseUsageText: thoughts stay billable, and a
+			// function call with no text is still delivered output.
+			if part.Text != "" {
+				dst.WriteString(part.Text)
+			}
+			if part.FunctionCall != nil {
+				dst.WriteString(part.FunctionCall.FunctionName)
+				args, _ := common.Marshal(part.FunctionCall.Arguments)
+				dst.Write(args)
+			}
+		}
+	}
+}
+
+func noteDeliveredClaudeText(dst *strings.Builder, chunk *dto.ClaudeResponse) {
+	if dst == nil || chunk == nil {
+		return
+	}
+	if chunk.Type == "content_block_start" && chunk.ContentBlock != nil {
+		block := chunk.ContentBlock
+		switch block.Type {
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			dst.WriteString(block.Name)
+		}
+	}
+	if chunk.Delta == nil {
+		return
+	}
+	if chunk.Delta.Text != nil {
+		dst.WriteString(*chunk.Delta.Text)
+	}
+	if chunk.Delta.Thinking != nil {
+		dst.WriteString(*chunk.Delta.Thinking)
+	}
+	if chunk.Delta.PartialJson != nil {
+		dst.WriteString(*chunk.Delta.PartialJson)
+	}
+}
+
+// refreshClaudeMessageDelta updates the usage snapshot on a not-yet-sent
+// message_delta so the client sees the text that already flushed. The wallet
+// still settles the handler's returned usage.
+func refreshClaudeMessageDelta(result relayconvert.ResponseResult, delivered, fallback *dto.Usage) {
+	chunk, ok := result.Value.(*dto.ClaudeResponse)
+	if !ok || chunk == nil || chunk.Type != "message_delta" || chunk.Usage == nil {
+		return
+	}
+	bill := delivered
+	if bill == nil {
+		bill = fallback
+	}
+	if bill == nil {
+		return
+	}
+	chunk.Usage.InputTokens = bill.PromptTokens
+	chunk.Usage.OutputTokens = bill.CompletionTokens
 }

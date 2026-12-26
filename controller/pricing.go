@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -39,10 +40,35 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 	return filtered
 }
 
+func acceptUnsetRatioPricing(c *gin.Context) bool {
+	if operation_setting.SelfUseModeEnabled {
+		return true
+	}
+	userId := c.GetInt("id")
+	if userId <= 0 {
+		return false
+	}
+	userSettings, err := model.GetUserSetting(userId, false)
+	return err == nil && userSettings.AcceptUnsetRatioModel
+}
+
+func filterPricingByBillingConfig(c *gin.Context, pricing []model.Pricing) []model.Pricing {
+	if acceptUnsetRatioPricing(c) {
+		return pricing
+	}
+	filtered := make([]model.Pricing, 0, len(pricing))
+	for _, item := range pricing {
+		if helper.HasModelBillingConfig(item.ModelName) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
 func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	usableGroup := service.GetUserUsableGroups(userGroup)
-	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	pricing := filterPricingByBillingConfig(c, filterPricingByUsableGroups(model.GetPricing(), usableGroup))
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {

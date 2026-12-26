@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -350,4 +351,69 @@ func TestAdminResetPlanSubscriptionsNoMatchSucceeds(t *testing.T) {
 	assert.Zero(t, result.ResetCount)
 	assert.Zero(t, result.UserCount)
 	assert.Empty(t, result.AffectedUserIds)
+}
+
+func TestRefundSubscriptionPreConsumeAndDuplicateRequestId(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&SubscriptionPreConsumeRecord{}))
+	t.Cleanup(func() {
+		DB.Exec("DELETE FROM subscription_pre_consume_records")
+	})
+
+	now := GetDBTimestamp()
+	plan := &SubscriptionPlan{Id: 9701, Title: "Dual", PriceAmount: 10, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 1000}
+	seedSubscriptionResetPlan(t, plan)
+	seedSubscriptionResetSub(t, &UserSubscription{Id: 9711, UserId: 701, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 0, StartTime: now - 10, EndTime: now + 3600, Status: "active"})
+	seedSubscriptionResetSub(t, &UserSubscription{Id: 9712, UserId: 701, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 200, StartTime: now - 10, EndTime: now + 7200, Status: "active"})
+	require.NoError(t, DB.Create(&SubscriptionPreConsumeRecord{
+		RequestId: "req-dup-sub-701", UserId: 701, UserSubscriptionId: 9712, PreConsumed: 150, Status: "consumed",
+	}).Error)
+
+	res, err := PreConsumeUserSubscription("req-dup-sub-701", 701, "gpt-4o", 0, 100)
+	require.NoError(t, err)
+	assert.Equal(t, 9712, res.UserSubscriptionId, "duplicate request_id must return original subscription id")
+	assert.EqualValues(t, 150, res.PreConsumed)
+	assert.EqualValues(t, 200, res.AmountUsedBefore)
+
+	require.NoError(t, RefundSubscriptionPreConsume("req-dup-sub-701"))
+	assert.EqualValues(t, 50, getSubscriptionResetSub(t, 9712).AmountUsed)
+	assert.EqualValues(t, 0, getSubscriptionResetSub(t, 9711).AmountUsed)
+
+	require.NoError(t, RefundSubscriptionPreConsume("req-dup-sub-701"))
+	assert.EqualValues(t, 50, getSubscriptionResetSub(t, 9712).AmountUsed, "refund must be idempotent")
+
+	require.NoError(t, PostConsumeUserSubscriptionDelta(9712, math.MinInt64))
+	assert.Zero(t, getSubscriptionResetSub(t, 9712).AmountUsed)
+}
+
+func TestCreateUserSubscriptionFromPlanTx_StackedSameGroupInheritsPrevGroup(t *testing.T) {
+	truncateTables(t)
+	user := &User{Id: 9801, Username: "stack_user", Password: "hashed-password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(user).Error)
+	t.Cleanup(func() {
+		DB.Unscoped().Where("id = ?", user.Id).Delete(&User{})
+	})
+	plan := &SubscriptionPlan{
+		Id:            9802,
+		Title:         "VIP",
+		PriceAmount:   10,
+		DurationUnit:  SubscriptionDurationMonth,
+		DurationValue: 1,
+		TotalAmount:   1000,
+		UpgradeGroup:  "vip",
+	}
+	seedSubscriptionResetPlan(t, plan)
+
+	var first, second *UserSubscription
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		first, err = CreateUserSubscriptionFromPlanTx(tx, user.Id, plan, "order")
+		if err != nil {
+			return err
+		}
+		second, err = CreateUserSubscriptionFromPlanTx(tx, user.Id, plan, "order")
+		return err
+	}))
+	assert.Equal(t, "default", first.PrevUserGroup)
+	assert.Equal(t, "default", second.PrevUserGroup)
 }

@@ -273,6 +273,18 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 		lockedContext: map[constant.ContextKey]any{constant.ContextKeyChannelBaseUrl: channel.GetBaseURL(), constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride()}}
 	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
 
+	constraints := service.GetChannelConstraints(c)
+	constraints.AddPin(appdto.ChannelPin{ChannelId: channel.Id + 1, Source: appdto.PinSourceVolcAsset, Rank: appdto.PinRankVolcAsset})
+	require.ErrorContains(t, session.restoreConnectionContext(c, "ws-model"), "reconnect")
+	constraints.Pins = constraints.Pins[:1]
+	constraints.AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceVolcAsset, Rank: appdto.PinRankVolcAsset})
+	require.NoError(t, database.AutoMigrate(&model.Ability{}))
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	require.ErrorContains(t, session.restoreConnectionContext(c, "ws-model"), "group")
+	require.NoError(t, database.Create(&model.Ability{ChannelId: channel.Id, Model: "ws-model", Group: "default", Enabled: true}).Error)
+	session.lockedGroup = "default"
+	require.Nil(t, session.restoreConnectionContext(c, "ws-model"))
+
 	// Request-level edits (model list, explicit none converter) keep the connection.
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses", Converter: "none", Models: []string{"ws-model", "other-model"}}}}})
 	require.NoError(t, database.Model(channel).Update("settings", channel.OtherSettings).Error)
@@ -772,4 +784,157 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 			assert.Equal(t, tc.controlError, controlError)
 		})
 	}
+}
+
+func TestArmRollbackSkipsFrameAlreadySent(t *testing.T) {
+	info := &relaycommon.RelayInfo{}
+	info.StartTime = time.Now().Add(-time.Second)
+	info.FirstResponseTime = time.Now()
+	require.True(t, info.HasSendResponse())
+	state := &responsesWSCallState{}
+	session := &responsesWSSession{}
+	session.armUndeliveredTerminalRollback(state, info)
+	assert.Nil(t, state.rollbackUndelivered)
+}
+
+func TestUndeliveredTerminalRollbackHoldsNextRequest(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	accepted := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		require.NoError(t, err)
+		accepted <- conn
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	serverConn := <-accepted
+	require.NoError(t, serverConn.Close())
+	require.NoError(t, client.Close())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	session := &responsesWSSession{ctx: ctx, cancel: cancel, client: serverConn}
+	state := &responsesWSCallState{
+		done:     make(chan struct{}),
+		terminal: &responsesWSMessage{kind: websocket.TextMessage, body: []byte(`{"type":"response.failed"}`)},
+	}
+	session.current = state
+	started := make(chan struct{})
+	release := make(chan struct{})
+	state.rollbackUndelivered = func() {
+		close(started)
+		<-release
+	}
+	finished := make(chan struct{})
+	go func() {
+		session.finishRequest(state, state.terminal)
+		close(finished)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed terminal write did not roll the settlement back")
+	}
+	other := &responsesWSCallState{done: make(chan struct{})}
+	assert.False(t, session.tryReserveCurrent(other), "the next request must wait until the rollback finishes")
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not finish after the rollback")
+	}
+	assert.True(t, session.tryReserveCurrent(other))
+}
+
+func TestResponsesWSRejectsStaleCredentialsAfterReloadFailure(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	common.MemoryCacheEnabled = true
+	require.NoError(t, database.AutoMigrate(&model.Ability{}))
+	channel := model.Channel{Name: "pinned", Models: "chat", Group: "default", Key: "initial", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, database.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(database))
+	require.NoError(t, model.ReloadChannelCache())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken})
+	session := &responsesWSSession{lockedChannelID: channel.Id, lockedModel: "chat", lockedKey: channel.Key,
+		lockedContext: map[constant.ContextKey]any{constant.ContextKeyChannelBaseUrl: channel.GetBaseURL(), constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride()}}
+	require.Nil(t, session.restoreConnectionContext(c, "chat"))
+	require.NoError(t, channel.DeleteAbilities())
+	require.NoError(t, database.Model(&channel).Update("key", "rotated").Error)
+	require.Error(t, model.ReloadChannelCache())
+	retry := &service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: "chat"}
+	selected, _, selectionErr := service.SelectChannelForRequest(c, "chat", retry)
+	assert.Nil(t, selected)
+	assert.NotNil(t, selectionErr)
+	apiErr := session.restoreConnectionContext(c, "chat")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	require.NoError(t, channel.AddAbilities(database))
+	require.NoError(t, model.ReloadChannelCache())
+	selected, _, selectionErr = service.SelectChannelForRequest(c, "chat", retry)
+	require.Nil(t, selectionErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, "rotated", selected.Key)
+	assert.NotNil(t, session.restoreConnectionContext(c, "chat"))
+}
+
+func TestResponsesWSRepeatsLastResponse(t *testing.T) {
+	assert.True(t, responsesWSRepeatsLastResponse("resp_old", "resp_old"))
+	assert.False(t, responsesWSRepeatsLastResponse("", "resp_old"))
+	assert.False(t, responsesWSRepeatsLastResponse("resp_new", "resp_old"))
+}
+
+type fakeResponsesWSBilling struct {
+	pre      int
+	settled  int
+	refunded bool
+	open     bool
+}
+
+func (f *fakeResponsesWSBilling) Settle(quota int) error {
+	f.settled = quota
+	f.open = false
+	return nil
+}
+func (f *fakeResponsesWSBilling) Refund(*gin.Context) { f.refunded = true; f.open = false }
+func (f *fakeResponsesWSBilling) NeedsRefund() bool   { return f.open }
+func (f *fakeResponsesWSBilling) GetPreConsumedQuota() int {
+	return f.pre
+}
+func (f *fakeResponsesWSBilling) Reserve(int) error             { return nil }
+func (f *fakeResponsesWSBilling) ReserveBeforeSubmit(int) error { return nil }
+
+func TestFinishResponsesWSBillingSettlesPanicAfterWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	billing := &fakeResponsesWSBilling{pre: 30, open: true}
+	info := &relaycommon.RelayInfo{
+		Billing:           billing,
+		StartTime:         time.Now().Add(-time.Second),
+		FirstResponseTime: time.Now(),
+	}
+	require.True(t, info.HasSendResponse())
+	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
+	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	require.Equal(t, apiErr, got)
+	assert.Equal(t, 30, billing.settled)
+	assert.False(t, billing.refunded)
+}
+
+func TestFinishResponsesWSBillingRefundsPanicBeforeWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	billing := &fakeResponsesWSBilling{pre: 30, open: true}
+	info := &relaycommon.RelayInfo{Billing: billing, StartTime: time.Now()}
+	require.False(t, info.HasSendResponse())
+	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
+	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	require.Equal(t, apiErr, got)
+	assert.True(t, billing.refunded)
+	assert.Zero(t, billing.settled)
 }

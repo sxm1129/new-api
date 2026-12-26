@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
 )
 
@@ -107,10 +106,13 @@ func (token *Token) GetIpLimits() []string {
 	return ipLimits
 }
 
-func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
+func GetAllUserTokens(userId int, startIdx int, num int, status ...int) ([]*Token, error) {
 	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	query := DB.Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		query = query.Where("status = ?", status[0])
+	}
+	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
 	return tokens, err
 }
 
@@ -122,20 +124,21 @@ func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
 //  4. 含 % 时（模糊搜索），去掉 % 后关键词长度必须 >= 2
 //  5. 不含 % 时按精确匹配
 func sanitizeLikePattern(input string) (string, error) {
-	// 1. 先转义 ESCAPE 字符 ! 自身，再转义 _
-	//    使用 ! 而非 \ 作为 ESCAPE 字符，避免 MySQL 中反斜杠的字符串转义问题
+	if err := ValidateLikePattern(input); err != nil {
+		return "", err
+	}
+	// 先转义 ESCAPE 字符 ! 自身，再转义 _
+	// 使用 ! 而非 \ 作为 ESCAPE 字符，避免 MySQL 中反斜杠的字符串转义问题
 	input = strings.ReplaceAll(input, "!", "!!")
 	input = strings.ReplaceAll(input, `_`, `!_`)
 
-	if err := validateLikePattern(input); err != nil {
-		return "", err
-	}
-
-	// 5. 无 % 时，精确全匹配
+	// 无 % 时，精确全匹配
 	return input, nil
 }
 
-func validateLikePattern(input string) error {
+// ValidateLikePattern checks user-supplied LIKE search patterns against
+// unbounded wildcard scans (no consecutive %, at most 2 %, and >=2 non-% chars).
+func ValidateLikePattern(input string) error {
 	// 1. 连续的 % 直接拒绝
 	if strings.Contains(input, "%%") {
 		return common.NewMessage("The search pattern cannot contain consecutive % wildcards")
@@ -160,7 +163,7 @@ func validateLikePattern(input string) error {
 
 const searchHardLimit = 100
 
-func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+func SearchUserTokens(userId int, keyword string, token string, offset int, limit int, status ...int) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -188,6 +191,9 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		baseQuery = baseQuery.Where("status = ?", status[0])
+	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -226,6 +232,11 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		return nil, ErrTokenNotProvided
 	}
 	token, err = GetTokenByKey(key, false)
+	// A refund can commit while Redis is unavailable. Re-read the entire
+	// token, including status and expiry, before rejecting a cached zero.
+	if err == nil && common.RedisEnabled && !token.UnlimitedQuota && token.RemainQuota <= 0 {
+		token, err = GetTokenByKey(key, true)
+	}
 	if err == nil {
 		if token.Status == common.TokenStatusExhausted ||
 			token.Status == common.TokenStatusExpired ||
@@ -291,7 +302,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Don't return error - fall through to DB
 	}
 	token = &Token{}
-	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
+	if err = DB.Where(map[string]any{"key": key}).First(token).Error; err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
@@ -312,13 +323,32 @@ func (token *Token) Insert() error {
 
 // Update Make sure your token's fields is completed, because this will update non-zero values
 func (token *Token) Update() (err error) {
+	return token.UpdateFields(true)
+}
+
+// UpdateFields updates token metadata and omits remain_quota when includeRemainQuota
+// is false so non-quota edits cannot race with concurrent DecreaseTokenQuota calls.
+func (token *Token) UpdateFields(includeRemainQuota bool) error {
 	// 写库前失效缓存并设置 fence，防止并发读者把过期快照重新写回缓存。
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before update: %s", cacheErr.Error()))
 	}
-	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query").Updates(token).Error
+	columns := []string{
+		"name", "status", "expired_time", "unlimited_quota",
+		"model_limits_enabled", "model_limits", "allow_ips", "group",
+		"cross_group_retry", "auto_groups", "allow_user_quota_query",
+	}
+	if includeRemainQuota {
+		columns = append(columns, "remain_quota")
+	}
+	return DB.Model(token).Select(columns).Updates(token).Error
+}
+
+func (token *Token) UpdateStatus() error {
+	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before status update: %s", cacheErr.Error()))
+	}
+	return DB.Model(token).Select("status").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {
@@ -344,7 +374,16 @@ func (token *Token) GetModelLimits() []string {
 	if token.ModelLimits == "" {
 		return []string{}
 	}
-	return strings.Split(token.ModelLimits, ",")
+	limits := strings.Split(token.ModelLimits, ",")
+	trimmed := make([]string, 0, len(limits))
+	for _, limit := range limits {
+		limit = strings.TrimSpace(limit)
+		if limit == "" {
+			continue
+		}
+		trimmed = append(trimmed, limit)
+	}
+	return trimmed
 }
 
 func (token *Token) GetModelLimitsMap() map[string]bool {
@@ -379,24 +418,45 @@ func DeleteTokenById(id int, userId int) (err error) {
 	return token.Delete()
 }
 
-func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
+func IncreaseTokenQuota(tokenId int, key string, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			// 守卫式增量：哈希不存在时跳过，由下次读取从数据库水合，
-			// 绝不创建只有配额字段的残缺哈希。
-			if _, err := cacheApplyTokenQuotaDelta(tokenId, key, int64(quota)); err != nil {
-				common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
-			}
+	return DefaultQuotaWrites.ApplyTokenQuotaDelta(tokenId, key, quota)
+}
+
+func DecreaseTokenQuota(id int, key string, quota int) error {
+	if quota < 0 {
+		return errors.New("quota cannot be negative")
+	}
+	return DefaultQuotaWrites.ApplyTokenQuotaDelta(id, key, -quota)
+}
+
+func (QuotaWriteMode) ApplyTokenQuotaDelta(id int, key string, delta int) error {
+	var tokenGen string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+			"used_quota":    gorm.Expr("used_quota - ?", delta),
+			"accessed_time": common.GetTimestamp(),
 		})
-	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
+		if result.Error != nil {
+			return result.Error
+		}
+		if delta != 0 && result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if delta != 0 {
+			_, tokenGen = settlementCacheGenerations(0, &SettlementToken{ID: id, Key: key})
+		}
 		return nil
+	})
+	if err == nil && delta != 0 {
+		syncCommittedTokenQuotaDelta(id, key, delta, tokenGen)
+	} else if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+		invalidateQuotaSnapshot(getTokenCacheKey(key))
 	}
-	return increaseTokenQuota(DB, tokenId, quota)
+	return err
 }
 
 func increaseTokenQuota(db *gorm.DB, id, quota int) error {
@@ -409,39 +469,14 @@ func increaseTokenQuota(db *gorm.DB, id, quota int) error {
 	).Error
 }
 
-func DecreaseTokenQuota(id int, key string, quota int) (err error) {
-	if quota < 0 {
-		return errors.New("quota cannot be negative")
-	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
-				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
-			}
-		})
-	}
-	if common.BatchUpdateEnabled {
-		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
-		return nil
-	}
-	return decreaseTokenQuota(id, quota)
-}
-
-func decreaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
-}
-
-// CountUserTokens returns total number of tokens for the given user, used for pagination
-func CountUserTokens(userId int) (int64, error) {
+// CountUserTokens returns total number of tokens for the given user, optionally filtered by status, used for pagination
+func CountUserTokens(userId int, status ...int) (int64, error) {
 	var total int64
-	err := DB.Model(&Token{}).Where("user_id = ?", userId).Count(&total).Error
+	query := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		query = query.Where("status = ?", status[0])
+	}
+	err := query.Count(&total).Error
 	return total, err
 }
 

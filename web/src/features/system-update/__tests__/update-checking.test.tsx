@@ -73,6 +73,7 @@ function respondWithRelease(tag = release.tag_name): void {
 }
 
 beforeEach(() => {
+  vi.stubEnv('PUBLIC_ENABLE_SYSTEM_UPDATE_CHECKS', 'true')
   localStorage.clear()
   useSystemUpdateStore.setState({ snapshot: null })
   useSystemUpdatePreferencesStore.setState({ ignoredVersionsByUserId: {} })
@@ -102,7 +103,43 @@ afterEach(() => {
   onlineManager.setOnline(true)
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
+})
+
+describe('private deployment', () => {
+  test('keeps the fallback version read-only in the header and maintenance by default', () => {
+    vi.stubEnv('PUBLIC_ENABLE_SYSTEM_UPDATE_CHECKS', undefined)
+    client.setQueryData(STATUS_QUERY_KEY, { version: '' })
+    render(
+      <>
+        <SystemUpdateAction presentation='version' />
+        <UpdateCheckerSection />
+      </>,
+      { wrapper: Wrapper }
+    )
+    expect(screen.getByTitle('v1.0.0')).toHaveTextContent('v1.0.0')
+    expect(screen.getAllByText('v1.0.0')).toHaveLength(2)
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('disables automatic and manual checks without overwriting a cached release when opted out', async () => {
+    vi.stubEnv('PUBLIC_ENABLE_SYSTEM_UPDATE_CHECKS', 'false')
+    const lastCheck = Date.now() - SYSTEM_UPDATE_INTERVAL - 1
+    const snapshot = {
+      release,
+      lastCheckedAt: lastCheck,
+      lastAttemptAt: lastCheck,
+      error: null,
+    }
+    useSystemUpdateStore.getState().setSnapshot(snapshot)
+    const hook = renderHook(useSystemUpdate, { wrapper: Wrapper })
+    await act(async () => hook.result.current.checkNow())
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(hook.result.current.shouldNotify).toBe(false)
+    expect(useSystemUpdateStore.getState().snapshot).toEqual(snapshot)
+  })
 })
 
 describe('administrator update entry', () => {
@@ -140,11 +177,18 @@ describe('administrator update entry', () => {
         'https://api.github.com/repos/QuantumNous/new-api/releases?per_page=100'
       )
       expect(options?.credentials).toBe('omit')
+      expect(options?.referrerPolicy).toBe('no-referrer')
       expect(options?.headers).toEqual({
         Accept: 'application/vnd.github+json',
       })
     }
   )
+
+  test('shows an unknown version in maintenance for an unversioned server', () => {
+    client.setQueryData(STATUS_QUERY_KEY, { version: '0.0.0' })
+    render(<UpdateCheckerSection />, { wrapper: Wrapper })
+    expect(screen.getByText('Unknown version')).toBeInTheDocument()
+  })
 
   test('shares results with maintenance, opens release details by keyboard and returns focus on Escape', async () => {
     const user = userEvent.setup()

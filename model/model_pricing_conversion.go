@@ -10,7 +10,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
@@ -224,11 +226,34 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	}
 
 	generation := jsplugin.DefaultRegistry.Generation()
-	if _, task := generation.GetByModel(name); task {
+	isGloballyTaskOnlyModel := func(modelName string) bool {
+		plugins := generation.PluginsByModel(modelName)
+		if len(plugins) == 0 {
+			return false
+		}
+		// Native vendor task plugins (declaring channelTypes) own their models
+		// globally. Pure ChannelTypeTaskPlugin adapters without channelTypes
+		// only block relay conversion for built-in relay models when a task
+		// plugin channel actually serves the model (checked in the channel
+		// loop below).
+		_, hasBuiltinExpr := billing_setting.GetBuiltinBillingExpr(modelName)
+		hasBuiltinRelay := hasBuiltinExpr || model_setting.IsGeminiModelSupportImagine(modelName)
+		hasNativeTaskPlugin := slices.ContainsFunc(plugins, func(p *jsplugin.LoadedPlugin) bool {
+			return p != nil && len(p.Meta.ChannelTypes) > 0
+		})
+		return hasNativeTaskPlugin || !hasBuiltinRelay
+	}
+	if isGloballyTaskOnlyModel(name) {
 		return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
 	}
-	if _, task := ResolveTaskModelAlias(generation, name); task {
-		return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+	if target, task := ResolveTaskModelAlias(generation, name); task {
+		if target.Declared != "" {
+			if isGloballyTaskOnlyModel(target.Declared) {
+				return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+			}
+		} else if plugin, ok := generation.Get(target.PluginKey); !ok || len(plugin.Meta.ChannelTypes) > 0 {
+			return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+		}
 	}
 
 	// Inspect non-secret routing metadata so aliases cannot disguise a special
@@ -243,10 +268,20 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 		if !slices.Contains(channel.GetModels(), name) {
 			continue
 		}
-		// The relay models of a plugin's provider part price like ordinary
-		// models; its task models were caught above.
-		if channel.Type == constant.ChannelTypeTaskPlugin && channelRelayConfig(&channel) == nil {
-			return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+		var taskPlugin *jsplugin.LoadedPlugin
+		if channel.Type == constant.ChannelTypeTaskPlugin {
+			if channel.Setting != nil && *channel.Setting != "" {
+				var setting dto.ChannelSettings
+				if err := common.UnmarshalJsonStr(*channel.Setting, &setting); err == nil && setting.TaskPluginKey != "" {
+					taskPlugin, _ = generation.Get(setting.TaskPluginKey)
+				}
+			}
+			// A task-only plugin channel has no relay routes at all; a hybrid
+			// plugin channel (with both relay routes and task models) still
+			// serves its declared meta.models as task models.
+			if channelRelayConfig(&channel) == nil || pluginDeclaresTaskModel(generation, taskPlugin, name) {
+				return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+			}
 		}
 		if slices.Contains(common.GetEndpointTypesByChannelType(channel.Type, name), constant.EndpointTypeOpenAIVideo) {
 			return &ModelPricingConversion{UnsupportedReason: "Video pricing must be converted manually."}, nil
@@ -279,6 +314,10 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 				return &ModelPricingConversion{UnsupportedReason: "The model routing configuration could not be verified."}, nil
 			}
 			if upstream != name {
+				if isGloballyTaskOnlyModel(upstream) ||
+					(channel.Type == constant.ChannelTypeTaskPlugin && pluginDeclaresTaskModel(generation, taskPlugin, upstream)) {
+					return &ModelPricingConversion{UnsupportedReason: "Task pricing must be converted manually using the task usage schema."}, nil
+				}
 				names = append(names, upstream)
 			}
 		}
@@ -407,4 +446,19 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	}
 	preview.Expression = expression
 	return preview, nil
+}
+
+func pluginDeclaresTaskModel(generation *jsplugin.RoutingGeneration, plugin *jsplugin.LoadedPlugin, modelName string) bool {
+	if plugin == nil || modelName == "" {
+		return false
+	}
+	if slices.Contains(plugin.Meta.Models, modelName) {
+		return true
+	}
+	if generation != nil {
+		if canonical, ok := generation.CanonicalModel(modelName); ok && slices.Contains(plugin.Meta.Models, canonical) {
+			return true
+		}
+	}
+	return false
 }

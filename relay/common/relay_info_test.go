@@ -210,6 +210,19 @@ func TestGenRelayInfoKeepsOriginAndLeavesBillingUnset(t *testing.T) {
 	assert.Equal(t, model, info.GetBillingModelName())
 }
 
+func TestInitChannelMetaEnablesStreamOptionsForOpenRouterAndXinference(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, channelType := range []int{constant.ChannelTypeOpenRouter, constant.ChannelTypeXinference} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		common.SetContextKey(ctx, constant.ContextKeyChannelType, channelType)
+		info, err := GenRelayInfo(ctx, types.RelayFormatOpenAI, &dto.GeneralOpenAIRequest{Model: "m"}, nil)
+		require.NoError(t, err)
+		info.InitChannelMeta(ctx)
+		assert.True(t, info.SupportStreamOptions, "channel type %d", channelType)
+	}
+}
+
 func TestInitChannelMetaRestoresRequestReasoningEffortForRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -395,6 +408,77 @@ func TestInitChannelMetaResetsPerAttemptStreamStateAndPreservesRequestState(t *t
 	assert.Equal(t, "message_start", responses[0].Type)
 }
 
+func TestRelayInfoToStringSanitizesRequestURLPath(t *testing.T) {
+	info := &RelayInfo{
+		RequestURLPath: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-secret-user-key&alt=sse",
+	}
+
+	got := info.ToString()
+	assert.NotContains(t, got, "sk-secret-user-key")
+	assert.Contains(t, got, "alt=sse")
+	assert.Contains(t, got, "masked")
+}
+
+func TestSanitizeURLForLogHandlesInvalidPercentEncoding(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://example.test/v1beta/models/gemini:generateContent?key=sk-secret%ZZ&alt=sse",
+		"https://example.test/v1beta/models/gemini:generateContent?%6bey=sk-secret%ZZ&alt=sse",
+		"https://example.test/bad%ZZpath?key=sk-secret&alt=sse#frag",
+	} {
+		got := SanitizeURLForLog(rawURL)
+		assert.NotContains(t, got, "sk-secret", rawURL)
+		assert.Contains(t, got, "alt=sse", rawURL)
+		assert.Contains(t, got, "masked", rawURL)
+	}
+}
+
 func ptr[T any](value T) *T {
 	return &value
+}
+
+func TestInitChannelMetaAdvancedCustomModelMappingNoNilDerefOrRetryBleed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Attempt 1: info.ChannelMeta is nil, channel has no catch-all route, chained + case-folded + @modifier mapping.
+	info := &RelayInfo{
+		OriginModelName: "lf/gpt-5.4@thinking:high",
+		ReasoningEffort: "high",
+	}
+	c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c1.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	common.SetContextKey(c1, constant.ContextKeyChannelType, constant.ChannelTypeAdvancedCustom)
+	common.SetContextKey(c1, constant.ContextKeyOriginalModel, "lf/gpt-5.4@thinking:high")
+	c1.Set("model_mapping", `{"LF/GPT-5.4":"mid-alias","mid-alias":"gpt-5.4"}`)
+	common.SetContextKey(c1, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{
+				{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions", Models: []string{"gpt-5.4"}, PassThroughBodyEnabled: true},
+			},
+		},
+	})
+
+	require.NotPanics(t, func() { info.InitChannelMeta(c1) })
+	require.NotNil(t, info.ChannelMeta)
+	assert.True(t, info.ChannelMeta.ChannelSetting.PassThroughBodyEnabled)
+	assert.Empty(t, info.ReasoningEffort)
+
+	// Retry on channel 2: stale channel-1 UpstreamModelName must NOT match channel-2's pass-through route.
+	info.ChannelMeta.UpstreamModelName = "native-passthrough-model"
+	info.OriginModelName = "lf/alias"
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	common.SetContextKey(c2, constant.ContextKeyChannelType, constant.ChannelTypeAdvancedCustom)
+	common.SetContextKey(c2, constant.ContextKeyOriginalModel, "lf/alias")
+	c2.Set("model_mapping", `{"lf/alias":"other-model"}`)
+	common.SetContextKey(c2, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{
+				{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/chat/completions", Models: []string{"native-passthrough-model"}, PassThroughBodyEnabled: true},
+				{IncomingPath: "/v1/chat/completions", UpstreamPath: "/v1/messages", Models: []string{"other-model"}, Converter: "openai_chat_to_claude_messages"},
+			},
+		},
+	})
+
+	info.InitChannelMeta(c2)
+	assert.False(t, info.ChannelMeta.ChannelSetting.PassThroughBodyEnabled)
 }

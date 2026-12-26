@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/ext/maas"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/clickhouse"
@@ -19,13 +20,13 @@ import (
 	"gorm.io/gorm"
 )
 
-var commonGroupCol string
-var commonKeyCol string
-var commonTrueVal string
-var commonFalseVal string
+var commonGroupCol = "`group`"
+var commonKeyCol = "`key`"
+var commonTrueVal = "1"
+var commonFalseVal = "0"
 
-var logKeyCol string
-var logGroupCol string
+var logKeyCol = "`key`"
+var logGroupCol = "`group`"
 
 // jsonScanBytes 归一化 json 列的驱动返回值:不同驱动/协议模式下同一列可能
 // 以 []byte 或 string 返回,静默丢弃 string 会导致字段被清零而不报错。
@@ -65,7 +66,21 @@ func initCol() {
 
 var DB *gorm.DB
 
+// ReadDB optionally points to a read-replica pool (configured by ext/scale/replica).
+// When nil, GetReadDB() falls back to primary DB.
+var ReadDB *gorm.DB
+
 var LOG_DB *gorm.DB
+
+// DBInitHooks are invoked after primary DB pool initialization (ext/scale seam).
+var DBInitHooks []func(*gorm.DB) error
+
+func GetReadDB() *gorm.DB {
+	if ReadDB != nil {
+		return ReadDB
+	}
+	return DB
+}
 
 func createRootAccountIfNeed() error {
 	var user User
@@ -184,11 +199,38 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 	return db, common.DatabaseTypeSQLite, err
 }
 
+// InitDBWithoutHostMigration connects to the primary database and configures the
+// connection pool without running host schema migrations or legacy token checks.
+// Intended for scoped CLI subcommands such as `new-api maas-migrate`.
+func InitDBWithoutHostMigration() error {
+	db, dbType, err := chooseDB("SQL_DSN", false)
+	if err != nil {
+		return err
+	}
+	common.SetMainDatabaseType(dbType)
+	if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) == "" {
+		common.SetLogDatabaseType(dbType)
+	}
+	initCol()
+	if common.DebugEnabled {
+		db = db.Debug()
+	}
+	DB = db
+	sqlDB, err := DB.DB()
+	if err != nil {
+		return err
+	}
+	sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
+	sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
+	sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
+	return nil
+}
+
 func InitDB() (err error) {
 	db, dbType, err := chooseDB("SQL_DSN", false)
 	if err == nil {
 		common.SetMainDatabaseType(dbType)
-		if os.Getenv("LOG_SQL_DSN") == "" {
+		if strings.TrimSpace(os.Getenv("LOG_SQL_DSN")) == "" {
 			common.SetLogDatabaseType(dbType)
 		}
 		initCol()
@@ -213,6 +255,12 @@ func InitDB() (err error) {
 		sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
+		for _, hook := range DBInitHooks {
+			if hookErr := hook(DB); hookErr != nil {
+				return hookErr
+			}
+		}
+
 		if !common.IsMasterNode {
 			// Only the master node migrates. A node that cannot read the deadline
 			// keeps rejecting legacy access tokens instead of refusing to start.
@@ -234,7 +282,12 @@ func InitDB() (err error) {
 }
 
 func InitLogDB() (err error) {
-	if os.Getenv("LOG_SQL_DSN") == "" {
+	sqlitePath, _, _ := strings.Cut(common.SQLitePath, "?")
+	logSQLDSN := strings.TrimSpace(os.Getenv("LOG_SQL_DSN"))
+	if err := maas.ValidateLogDBTarget(os.Getenv("SQL_DSN"), logSQLDSN, sqlitePath); err != nil {
+		return err
+	}
+	if logSQLDSN == "" {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
@@ -336,6 +389,12 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
+	if err := migrateChannelGroupListToText(); err != nil {
+		return err
+	}
+	if err := migrateChannelBaseURLToText(); err != nil {
+		return err
+	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
@@ -344,6 +403,7 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&User{},
+		&UserInviteReward{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -357,6 +417,8 @@ func migrateDB() error {
 		&TopUp{},
 		&QuotaData{},
 		&Task{},
+		&VideoOrder{},
+		&VideoOrderEvent{},
 		&TaskPlugin{},
 		&Model{},
 		&Vendor{},
@@ -377,6 +439,8 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&VolcAssetCredential{},
+		&VolcAssetBinding{},
 	)
 	if err != nil {
 		return err
@@ -388,6 +452,9 @@ func migrateDB() error {
 		return fmt.Errorf("initialize legacy access token deadline: %w", err)
 	}
 	if err := InitializeExternalIdentityClaims(); err != nil {
+		return err
+	}
+	if err := repairChannelRoutingLists(); err != nil {
 		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -638,6 +705,161 @@ func migrateTokenModelLimitsToText() error {
 	return nil
 }
 
+// migrateChannelGroupListToText expands channels.group from varchar(64) to text
+// so one channel can serve many groups. Safe to run multiple times.
+func migrateChannelGroupListToText() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+
+	tableName := "channels"
+	columnName := "group"
+
+	if !DB.Migrator().HasTable(tableName) {
+		return nil
+	}
+	if !DB.Migrator().HasColumn(&Channel{}, columnName) {
+		return nil
+	}
+
+	var alterSQL string
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		var dataType string
+		if err := DB.Raw(`SELECT data_type FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&dataType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if dataType == "text" {
+			return nil
+		}
+		alterSQL = `ALTER TABLE channels ALTER COLUMN "group" TYPE text`
+	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		var columnType string
+		if err := DB.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&columnType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if strings.ToLower(columnType) == "text" {
+			return nil
+		}
+		alterSQL = "ALTER TABLE channels MODIFY COLUMN `group` text"
+	} else {
+		return nil
+	}
+
+	if alterSQL != "" {
+		if err := DB.Exec(alterSQL).Error; err != nil {
+			return fmt.Errorf("failed to migrate %s.%s to text: %w", tableName, columnName, err)
+		}
+		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
+	}
+	return nil
+}
+
+// migrateChannelBaseURLToText expands channels.base_url from varchar(191) to text
+// so pasted documentation URLs are not truncated or rejected. Safe to run multiple times.
+func migrateChannelBaseURLToText() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+
+	tableName := "channels"
+	columnName := "base_url"
+
+	if !DB.Migrator().HasTable(tableName) {
+		return nil
+	}
+	if !DB.Migrator().HasColumn(&Channel{}, columnName) {
+		return nil
+	}
+
+	var alterSQL string
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		var dataType string
+		if err := DB.Raw(`SELECT data_type FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&dataType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if dataType == "text" {
+			return nil
+		}
+		alterSQL = `ALTER TABLE channels ALTER COLUMN "base_url" TYPE text`
+	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		var columnType string
+		if err := DB.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns
+				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			tableName, columnName).Scan(&columnType).Error; err != nil {
+			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
+		} else if strings.ToLower(columnType) == "text" {
+			return nil
+		}
+		alterSQL = "ALTER TABLE channels MODIFY COLUMN `base_url` text"
+	} else {
+		return nil
+	}
+
+	if alterSQL != "" {
+		if err := DB.Exec(alterSQL).Error; err != nil {
+			return fmt.Errorf("failed to migrate %s.%s to text: %w", tableName, columnName, err)
+		}
+		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
+	}
+	return nil
+}
+
+func repairChannelRoutingLists() error {
+	if !DB.Migrator().HasTable(&Channel{}) {
+		return nil
+	}
+	var channels []Channel
+	if err := DB.Find(&channels).Error; err != nil {
+		return err
+	}
+	for i := range channels {
+		beforeModels, beforeGroup := channels[i].Models, channels[i].Group
+		channels[i].normalizeRoutingLists()
+		needsRepair := channels[i].Models != beforeModels || channels[i].Group != beforeGroup
+		if !needsRepair {
+			var abilities []Ability
+			if err := DB.Where("channel_id = ?", channels[i].Id).Find(&abilities).Error; err != nil {
+				return err
+			}
+			expected := make(map[string]struct{})
+			for _, group := range channels[i].GetGroups() {
+				for _, modelName := range channels[i].GetModels() {
+					expected[group+"|"+modelName] = struct{}{}
+				}
+			}
+			if len(abilities) != len(expected) {
+				needsRepair = true
+			}
+			for _, ability := range abilities {
+				if ability.Group != strings.TrimSpace(ability.Group) || ability.Model != strings.TrimSpace(ability.Model) {
+					needsRepair = true
+					break
+				}
+				if _, ok := expected[ability.Group+"|"+ability.Model]; !ok {
+					needsRepair = true
+					break
+				}
+			}
+		}
+		if !needsRepair {
+			continue
+		}
+		if err := DB.Model(&Channel{}).Where("id = ?", channels[i].Id).Updates(map[string]any{
+			"models": channels[i].Models,
+			"group":  channels[i].Group,
+		}).Error; err != nil {
+			return err
+		}
+		if err := channels[i].UpdateAbilities(nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // migrateSubscriptionPlanPriceAmount migrates price_amount column from float/double to decimal(10,6)
 // This is safe to run multiple times - it checks the column type first
 func migrateSubscriptionPlanPriceAmount() {
@@ -699,6 +921,9 @@ func migrateSubscriptionPlanPriceAmount() {
 }
 
 func closeDB(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
@@ -708,7 +933,7 @@ func closeDB(db *gorm.DB) error {
 }
 
 func CloseDB() error {
-	if LOG_DB != DB {
+	if LOG_DB != nil && LOG_DB != DB {
 		err := closeDB(LOG_DB)
 		if err != nil {
 			return err

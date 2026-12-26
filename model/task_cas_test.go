@@ -149,6 +149,37 @@ func TestUnfinishedTaskQueriesDatabaseMatrix(t *testing.T) {
 			assert.False(t, HasUnfinishedSyncTasks())
 
 			const cutoff int64 = 1_800_000_000
+			t.Run("pending submission cannot occupy the poll or timeout limit", func(t *testing.T) {
+				for _, state := range []string{TaskSubmitPending, TaskSubmitFundingError, TaskSubmitTokenError} {
+					task := &Task{TaskID: state, Status: TaskStatusSubmitted, SubmitTime: cutoff - 2}
+					task.PrivateData.SubmitBilling = &TaskSubmitBilling{State: state, PreConsumedQuota: 10}
+					insertTask(t, task)
+					t.Cleanup(func() { assert.NoError(t, db.Delete(task).Error) })
+				}
+				assert.False(t, HasUnfinishedSyncTasks())
+				assert.Empty(t, GetTimedOutUnfinishedTasks(cutoff, 1))
+				ready := &Task{TaskID: "ready", Status: TaskStatusSubmitted, SubmitTime: cutoff - 1}
+				ready.PrivateData.SubmitBilling = &TaskSubmitBilling{State: TaskSubmitSettled}
+				ready.PrivateData.PluginState = json.RawMessage(`{"video":true,"preset":"sample"}`)
+				insertTask(t, ready)
+				t.Cleanup(func() { assert.NoError(t, db.Delete(ready).Error) })
+				require.True(t, HasUnfinishedSyncTasks())
+				for _, tasks := range [][]*Task{GetAllUnFinishSyncTasks(1), GetTimedOutUnfinishedTasks(cutoff, 1)} {
+					require.Len(t, tasks, 1)
+					assert.Equal(t, ready.ID, tasks[0].ID)
+				}
+				unpersisted := &Task{Status: TaskStatusSubmitted, Quota: 100}
+				assert.Error(t, unpersisted.UpdateQuotaAndPrivateData())
+				unpersisted.Status = TaskStatusFailure
+				won, err := unpersisted.UpdateWithStatus(TaskStatusSubmitted)
+				assert.Error(t, err)
+				assert.False(t, won)
+				require.NoError(t, ready.UpdateQuotaAndPrivateData())
+				require.NoError(t, ready.UpdateQuotaAndPrivateData())
+				require.NoError(t, db.Delete(ready).Error)
+				assert.Error(t, ready.UpdatePrivateData())
+				assert.Error(t, ready.UpdateQuotaAndPrivateData())
+			})
 			for _, status := range []TaskStatus{"", TaskStatusNotStart, TaskStatusSubmitted, TaskStatusQueued, TaskStatusInProgress, TaskStatusUnknown, TaskStatusSuccess, TaskStatusFailure} {
 				for _, progress := range []string{"99%", "100%"} {
 					t.Run(string(status)+"/"+progress, func(t *testing.T) {

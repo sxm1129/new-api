@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/regexp"
+	"golang.org/x/net/http/httpguts"
 )
 
 // CredentialType marks a channel key line that holds a plugin credential.
@@ -1054,11 +1055,13 @@ func (e *UpstreamError) Error() string {
 }
 
 // ConvertedResponse is a convertResponse result: the body the client gets
-// and its content type, or the Next request of a chain with the State the
-// next call reads. Tools are the tool calls the response counts.
+// and its content type (plus optional response headers), or the Next request
+// of a chain with the State the next call reads. Tools are the tool calls the
+// response counts.
 type ConvertedResponse struct {
 	Body        []byte
 	ContentType string
+	Headers     map[string]string
 	Next        *ConvertedRequest
 	State       json.RawMessage
 	Tools       map[string]int
@@ -1101,7 +1104,7 @@ func (p *LoadedPlugin) CallConvertResponse(ctx context.Context, hookCtx HookCont
 	const subject = "convertResponse result"
 	object, err := resultObject(result, subject)
 	if err == nil {
-		err = allowMembers(object, subject, "body", "bodyBase64", "contentType", "error", "next", "state", "tools")
+		err = allowMembers(object, subject, "body", "bodyBase64", "contentType", "headers", "error", "next", "state", "tools")
 	}
 	var upstreamErr *UpstreamError
 	if err == nil {
@@ -1141,7 +1144,7 @@ func decodeConvertedResponse(object map[string]any, text json.RawMessage) (Conve
 		return ConvertedResponse{}, err
 	}
 	if next, exists := object["next"]; exists && next != nil {
-		for _, name := range []string{"body", "bodyBase64", "contentType"} {
+		for _, name := range []string{"body", "bodyBase64", "contentType", "headers"} {
 			if object[name] != nil {
 				return ConvertedResponse{}, fmt.Errorf("%s with next has no %s", subject, name)
 			}
@@ -1160,10 +1163,14 @@ func decodeConvertedResponse(object map[string]any, text json.RawMessage) (Conve
 	if err != nil {
 		return ConvertedResponse{}, err
 	}
+	headers, err := responseHeadersMember(object, "headers", subject)
+	if err != nil {
+		return ConvertedResponse{}, err
+	}
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	return ConvertedResponse{Body: body, ContentType: contentType, Tools: tools}, nil
+	return ConvertedResponse{Body: body, ContentType: contentType, Headers: headers, Tools: tools}, nil
 }
 
 // decodeNextRequest reads the next request and state of a chain result;
@@ -1807,6 +1814,78 @@ func requestHeadersMember(object map[string]any, name, subject string) (map[stri
 	return headers, nil
 }
 
+func responseHeadersMember(object map[string]any, name, subject string) (map[string]string, error) {
+	headers, err := stringMapMember(object, name, subject)
+	if err != nil || len(headers) == 0 {
+		return nil, err
+	}
+	prefix := strings.TrimSpace(subject)
+	if len(headers) > 64 {
+		return nil, fmt.Errorf("%s %s: at most 64 response headers are allowed", prefix, name)
+	}
+	normalized := make(map[string]string, len(headers))
+	seen := make(map[string]struct{}, len(headers))
+	for key, value := range headers {
+		trimmed := strings.TrimSpace(key)
+		if !httpguts.ValidHeaderFieldName(trimmed) {
+			return nil, fmt.Errorf("%s %s: response header name %q is invalid", prefix, name, trimmed)
+		}
+		if !httpguts.ValidHeaderFieldValue(value) || len(value) > 8192 {
+			return nil, fmt.Errorf("%s %s: response header %q has an invalid or oversized value", prefix, name, trimmed)
+		}
+		lower := strings.ToLower(trimmed)
+		if _, dup := seen[lower]; dup {
+			return nil, fmt.Errorf("%s %s: duplicate response header %q", prefix, name, trimmed)
+		}
+		seen[lower] = struct{}{}
+		if strings.HasPrefix(lower, "access-control-") ||
+			strings.HasPrefix(lower, "cross-origin-") ||
+			strings.HasPrefix(lower, "x-accel-") {
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
+		}
+		if strings.HasPrefix(lower, "x-new-api-") &&
+			lower != "x-new-api-tts-billable-chars" &&
+			lower != "x-new-api-stt-duration-seconds" &&
+			lower != "x-new-api-stt-input-tokens" &&
+			lower != "x-new-api-stt-output-tokens" {
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
+		}
+		switch lower {
+		case "content-type",
+			"content-encoding",
+			"content-length",
+			"transfer-encoding",
+			"connection",
+			"proxy-connection",
+			"keep-alive",
+			"proxy-authenticate",
+			"proxy-authorization",
+			"te",
+			"trailer",
+			"upgrade",
+			"set-cookie",
+			"set-cookie2",
+			"location",
+			"refresh",
+			"www-authenticate",
+			"content-security-policy",
+			"content-security-policy-report-only",
+			"strict-transport-security",
+			"clear-site-data",
+			"x-frame-options",
+			"x-content-type-options",
+			"vary",
+			"link",
+			"x-sendfile",
+			"x-sendfile-type",
+			"x-lighttpd-send-file":
+			return nil, fmt.Errorf("%s %s: response header %q is not allowed", prefix, name, trimmed)
+		}
+		normalized[trimmed] = value
+	}
+	return normalized, nil
+}
+
 func queryMember(object map[string]any, name, subject string) (map[string]string, error) {
 	query, err := stringMapMember(object, name, subject)
 	if err != nil || query == nil {
@@ -2139,4 +2218,19 @@ func floatValue(value any) (float64, bool) {
 		return float64(number), true
 	}
 	return 0, false
+}
+
+// CatalogModels lists task models plus relay-only model IDs so channel forms
+// can add every model the plugin actually serves.
+func (m Meta) CatalogModels() []string {
+	models := append([]string(nil), m.Models...)
+	for _, route := range m.Relay {
+		for _, name := range route.Models {
+			if name == "" || slices.Contains(models, name) {
+				continue
+			}
+			models = append(models, name)
+		}
+	}
+	return models
 }

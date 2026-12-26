@@ -27,6 +27,7 @@ import {
   Puzzle,
   ChevronDown,
   ClipboardPaste,
+  Info,
   Loader2,
   Server,
   Sparkles,
@@ -55,6 +56,7 @@ import { type SubmitErrorHandler, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   sideDrawerContentClassName,
   sideDrawerFooterClassName,
@@ -133,10 +135,8 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
-  getAllModels,
   getChannel,
   getChannelDefaultBaseURLs,
-  getGroups,
   getPrefillGroups,
   getTaskPluginOptions,
   refreshCodexCredential,
@@ -145,11 +145,13 @@ import {
   ADD_MODE_OPTIONS,
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_STATUS_LABELS,
+  CHANNEL_TYPE_DOUBAO,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
   CHANNEL_TYPE_OPTIONS,
   CHANNEL_TYPE_TASK_PLUGIN,
   CHANNEL_TYPE_VLLM,
+  CHANNEL_TYPE_VOLCENGINE,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_WARNINGS,
   ERROR_MESSAGES,
@@ -158,6 +160,8 @@ import {
   FIELD_PLACEHOLDERS,
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
+  ROUTING_LIMITS,
+  isManualRoutingValue,
 } from '../../constants'
 import { useChannelKeyDisclosure } from '../../hooks/use-channel-key-disclosure'
 import {
@@ -173,10 +177,19 @@ import {
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
+  channelFormForEdit,
+  routingFormForEdit,
   routingFormSchema,
   channelsQueryKeys,
+  channelGroupOptions,
+  channelModelOptions,
+  channelTypeModelOptions,
+  channelSnapshotMeta,
   getAdvancedCustomStats,
+  invalidateChannelQueries,
+  parseCostMultiplierInput,
   transformChannelToFormDefaults,
+  type ChannelFieldBaseline,
   type ChannelFormValues,
   deduplicateKeys,
   getKeyPromptForType,
@@ -257,6 +270,7 @@ import {
   ChannelEditorLoadingState,
   ChannelModelsSection,
 } from './sections'
+import { VolcAssetPanel } from './volc-asset-panel'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -343,6 +357,7 @@ const SENSITIVE_FORM_FIELDS = [
   'http_protocol',
   'http2_connection_shards',
   'tls_insecure_skip_verify',
+  'cost_multiplier',
   'no_charge_empty_failure',
   'pass_through_body_enabled',
   'responses_websocket_enabled',
@@ -357,6 +372,7 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_beta_query',
   'ollama_openai_chat',
   'disable_task_polling_sleep',
+  'skip_balance_sync',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
   'upstream_model_update_ignored_models',
@@ -576,14 +592,19 @@ export function ChannelMutateDrawer({
     }
     previousProviderPicker.current = showProviderPicker
   }, [open, showProviderPicker])
-  const loadedForm = useRef<{ channelId: number; snapshot: string } | null>(
-    null
-  )
+  const loadedForm = useRef<{
+    channelId: number
+    snapshot: string
+    routing: Pick<ChannelFormValues, 'priority' | 'weight'>
+    form: ChannelFormValues
+    baseline: ChannelFieldBaseline
+  } | null>(null)
 
   const { data: defaultBaseURLs } = useQuery({
     queryKey: channelsQueryKeys.defaultBaseURLs(),
-    // Optional hints must not trigger the global error-page redirect.
-    queryFn: () => getChannelDefaultBaseURLs().catch(() => null),
+    queryFn: getChannelDefaultBaseURLs,
+    meta: channelSnapshotMeta,
+    retry: false,
     enabled: open,
     staleTime: 5 * 60 * 1000,
   })
@@ -599,20 +620,18 @@ export function ChannelMutateDrawer({
     queryKey: channelsQueryKeys.detail(channelId || 0),
     queryFn: async () => requireServerSuccess(await getChannel(channelId || 0)),
     enabled: open && isEditing && Boolean(channelId),
-    meta: { errorToast: false },
+    meta: channelSnapshotMeta,
   })
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    ...channelGroupOptions,
     enabled: open && !showProviderPicker,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['channel_models'],
-    queryFn: async () => requireServerSuccess(await getAllModels()),
+    ...channelModelOptions,
     enabled: open && !showProviderPicker,
   })
 
@@ -634,9 +653,22 @@ export function ChannelMutateDrawer({
 
   // Form setup
   const form = useForm<ChannelFormValues>({
-    resolver: zodResolver(
-      sensitiveLocked ? routingFormSchema : channelFormSchema
-    ),
+    resolver: (values, context, options) => {
+      const loaded = loadedForm.current
+      const originalRouting =
+        isEditing && loaded && loaded.channelId === channelId
+          ? loaded.routing
+          : undefined
+      let schema = channelFormSchema
+      if (sensitiveLocked) {
+        schema = originalRouting
+          ? routingFormForEdit(originalRouting)
+          : routingFormSchema
+      } else if (originalRouting) {
+        schema = channelFormForEdit(originalRouting)
+      }
+      return zodResolver(schema)(values, context, options)
+    },
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
 
@@ -647,6 +679,11 @@ export function ChannelMutateDrawer({
   const keyMode = formValues.key_mode
   const currentGroups = formValues.group
   const currentType = formValues.type
+
+  const { data: channelTypeModelsData } = useQuery({
+    ...channelTypeModelOptions(currentType),
+    enabled: open && !showProviderPicker && currentType > 0,
+  })
   const baseUrlPlaceholder = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
     currentType
   )
@@ -686,7 +723,33 @@ export function ChannelMutateDrawer({
   const currentAdvancedCustom = formValues.advanced_custom
   const currentHeaderOverride = formValues.header_override
   const currentProxy = formValues.proxy
+  const currentOther = formValues.other
   const currentHttpProtocol = formValues.http_protocol
+  const currentCostMultiplier = formValues.cost_multiplier
+  const [costMultiplierInput, setCostMultiplierInput] = useState('')
+  const lastCostMultiplierRef = useRef<number | undefined>(undefined)
+  const [volcAssetDirty, setVolcAssetDirty] = useState(false)
+  const [volcAssetBusy, setVolcAssetBusy] = useState(false)
+  const [volcAssetDiscardAction, setVolcAssetDiscardAction] = useState<
+    'close' | 'submit' | null
+  >(null)
+  const [formDiscardOpen, setFormDiscardOpen] = useState(false)
+  const volcAssetDiscardResolveRef = useRef<
+    ((confirmed: boolean) => void) | null
+  >(null)
+
+  useEffect(() => {
+    if (Object.is(currentCostMultiplier, lastCostMultiplierRef.current)) {
+      return
+    }
+    lastCostMultiplierRef.current = currentCostMultiplier
+    setCostMultiplierInput(
+      typeof currentCostMultiplier === 'number' &&
+        Number.isFinite(currentCostMultiplier)
+        ? String(currentCostMultiplier)
+        : ''
+    )
+  }, [currentCostMultiplier])
   const {
     unlocked: doubaoApiEditUnlocked,
     handleClick: handleApiConfigSecretClick,
@@ -702,6 +765,13 @@ export function ChannelMutateDrawer({
   useEffect(() => {
     if (!open) {
       resetDoubaoApiUnlock()
+      lastCostMultiplierRef.current = undefined
+      setCostMultiplierInput('')
+      setVolcAssetDirty(false)
+      setVolcAssetBusy(false)
+      setVolcAssetDiscardAction(null)
+      volcAssetDiscardResolveRef.current?.(false)
+      volcAssetDiscardResolveRef.current = null
     }
   }, [open, resetDoubaoApiUnlock])
 
@@ -740,31 +810,8 @@ export function ChannelMutateDrawer({
     }
   }, [applyConnectionInfo, t])
 
-  useEffect(() => {
-    if (!open || isEditing || showProviderPicker) {
-      setClipboardConnectionInfo(null)
-      return
-    }
-
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-      return
-    }
-
-    let cancelled = false
-    void navigator.clipboard
-      .readText()
-      .then((text) => {
-        if (cancelled) return
-        setClipboardConnectionInfo(parseChannelConnectionInfo(text))
-      })
-      .catch(() => {
-        /* Clipboard detection is best-effort on drawer open. */
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [isEditing, open, showProviderPicker])
+  // Do not read navigator.clipboard automatically on drawer open (avoids unsolicited
+  // permission prompts and silent reads of secrets); users trigger handlePasteConnectionInfo explicitly.
 
   // Helper computed values
   const isBatchMode =
@@ -803,17 +850,13 @@ export function ChannelMutateDrawer({
     [allModelsData]
   )
 
-  // Get basic models for the current channel type
-  const basicModels = useMemo(() => {
-    if (!allModelsList.length) return []
-    // Filter models based on common patterns for specific types
-    if (currentType === 1) {
-      return allModelsList.filter(
-        (model) => model.startsWith('gpt-') || model.startsWith('text-')
-      )
-    }
-    return allModelsList
-  }, [allModelsList, currentType])
+  // Fill Related Models uses the catalog for the selected channel type.
+  const basicModels = useMemo(
+    () =>
+      channelTypeModelsData?.data?.map((model) => model.id).filter(Boolean) ||
+      [],
+    [channelTypeModelsData]
+  )
 
   // Get prefill groups
   const prefillGroups = useMemo(
@@ -856,11 +899,12 @@ export function ChannelMutateDrawer({
       currentType,
       taskPluginOptionsQuery.data,
       currentTaskExtendPluginKeys
-    )
+    ).filter((plugin) => isEditing || plugin.key !== 'sora')
   }, [
     canBindTaskPlugin,
     currentType,
     currentTaskExtendPluginKeys,
+    isEditing,
     taskPluginOptionsQuery.isSuccess,
     taskPluginOptionsQuery.data,
   ])
@@ -1174,10 +1218,41 @@ export function ChannelMutateDrawer({
       }
       const defaults = transformChannelToFormDefaults(channelData.data)
       form.reset(defaults)
+      lastCostMultiplierRef.current = defaults.cost_multiplier
+      setCostMultiplierInput(
+        typeof defaults.cost_multiplier === 'number' &&
+          Number.isFinite(defaults.cost_multiplier)
+          ? String(defaults.cost_multiplier)
+          : ''
+      )
       resetModelMappingSync(defaults.model_mapping, defaults.models)
       loadedForm.current = {
         channelId: channelData.data.id,
         snapshot: JSON.stringify(form.getValues()),
+        routing: { priority: defaults.priority, weight: defaults.weight },
+        form: structuredClone(form.getValues()),
+        baseline: {
+          models: channelData.data.models || '',
+          group: channelData.data.group || '',
+          model_mapping: channelData.data.model_mapping || '',
+          base_url: channelData.data.base_url || '',
+          param_override: channelData.data.param_override || '',
+          settings: channelData.data.settings || '',
+          setting: channelData.data.setting || '',
+          name: channelData.data.name || '',
+          type: String(channelData.data.type ?? ''),
+          auto_ban:
+            channelData.data.auto_ban == null
+              ? ''
+              : String(channelData.data.auto_ban),
+          header_override: channelData.data.header_override || '',
+          status_code_mapping: channelData.data.status_code_mapping || '',
+          tag: channelData.data.tag || '',
+          remark: channelData.data.remark || '',
+          test_model: channelData.data.test_model || '',
+          openai_organization: channelData.data.openai_organization || '',
+          other: channelData.data.other || '',
+        },
       }
       setProviderTarget(
         defaults.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -1189,6 +1264,11 @@ export function ChannelMutateDrawer({
         setChoosingProvider(false)
         setConfigurationSection('connection')
         setPendingErrorFocus(null)
+        setVolcAssetDirty(false)
+        setVolcAssetBusy(false)
+        setVolcAssetDiscardAction(null)
+        volcAssetDiscardResolveRef.current?.(false)
+        volcAssetDiscardResolveRef.current = null
       }
       // Store initial values for comparison
       initialModelsRef.current = parseModelsString(
@@ -1199,6 +1279,11 @@ export function ChannelMutateDrawer({
         channelData.data.status_code_mapping || ''
     } else if (!isEditing) {
       form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+      lastCostMultiplierRef.current =
+        CHANNEL_FORM_DEFAULT_VALUES.cost_multiplier
+      setCostMultiplierInput('')
+      setVolcAssetDirty(false)
+      setVolcAssetBusy(false)
       resetModelMappingSync()
       initialModelsRef.current = []
       initialModelMappingRef.current = ''
@@ -1349,6 +1434,7 @@ export function ChannelMutateDrawer({
         advanced_custom: currentAdvancedCustom,
         header_override: currentHeaderOverride,
         proxy: currentProxy,
+        other: currentOther,
       },
     }),
     [
@@ -1361,6 +1447,7 @@ export function ChannelMutateDrawer({
       currentAdvancedCustom,
       currentHeaderOverride,
       currentProxy,
+      currentOther,
     ]
   )
   const savedRequest = useMemo<ChannelModelDiscoveryRequest>(
@@ -1479,13 +1566,14 @@ export function ChannelMutateDrawer({
     () =>
       (taskPluginOptionsQuery.data ?? [])
         .filter(supportsNewAPIUpstream)
+        .filter((plugin) => isEditing || plugin.key !== 'sora')
         .map((plugin) => ({
           value: plugin.key,
           label: plugin.name,
           hint: plugin.key,
           icon: <PluginIcon plugin={plugin} size={16} />,
         })),
-    [taskPluginOptionsQuery.data]
+    [isEditing, taskPluginOptionsQuery.data]
   )
 
   // Binding an upstream plugin publishes its models like the type-61 prefill;
@@ -1644,7 +1732,7 @@ export function ChannelMutateDrawer({
 
   // Handle successful submission
   const handleSuccess = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+    void invalidateChannelQueries(queryClient)
     if (channelId) {
       queryClient.invalidateQueries({
         queryKey: channelsQueryKeys.detail(channelId),
@@ -1725,6 +1813,56 @@ export function ChannelMutateDrawer({
     }
   }, [])
 
+  const confirmDiscardVolcAsset = useCallback(
+    (): Promise<boolean> =>
+      new Promise((resolve) => {
+        volcAssetDiscardResolveRef.current?.(false)
+        volcAssetDiscardResolveRef.current = resolve
+        setVolcAssetDiscardAction('submit')
+      }),
+    []
+  )
+
+  const closeDrawerNow = useCallback(() => {
+    onOpenChange(false)
+    form.reset(CHANNEL_FORM_DEFAULT_VALUES)
+    lastCostMultiplierRef.current = undefined
+    setCostMultiplierInput('')
+    setClipboardConnectionInfo(null)
+    setVolcAssetDirty(false)
+    setVolcAssetBusy(false)
+    setVolcAssetDiscardAction(null)
+    setFormDiscardOpen(false)
+  }, [onOpenChange, form])
+
+  const handleVolcAssetDiscardCancel = useCallback(() => {
+    setVolcAssetDiscardAction(null)
+    if (volcAssetDiscardResolveRef.current) {
+      volcAssetDiscardResolveRef.current(false)
+      volcAssetDiscardResolveRef.current = null
+    }
+  }, [])
+
+  const handleVolcAssetDiscardConfirm = useCallback(() => {
+    const action = volcAssetDiscardAction
+    setVolcAssetDiscardAction(null)
+    if (action === 'close') {
+      closeDrawerNow()
+      return
+    }
+    if (volcAssetDiscardResolveRef.current) {
+      volcAssetDiscardResolveRef.current(true)
+      volcAssetDiscardResolveRef.current = null
+    }
+  }, [volcAssetDiscardAction, closeDrawerNow])
+
+  useEffect(() => {
+    return () => {
+      volcAssetDiscardResolveRef.current?.(false)
+      volcAssetDiscardResolveRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
     return () => {
       if (statusCodeRiskResolveRef.current) {
@@ -1738,6 +1876,12 @@ export function ChannelMutateDrawer({
     currentRow,
     isEditing,
     isMultiKeyChannel,
+    routingDefaults: form.formState.defaultValues,
+    openedChannelEdit: () => {
+      const loaded = loadedForm.current
+      if (!loaded || loaded.channelId !== channelId) return null
+      return { form: loaded.form, baseline: loaded.baseline }
+    },
     onSuccess: handleSuccess,
   })
 
@@ -1746,6 +1890,7 @@ export function ChannelMutateDrawer({
   // Submit handler
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
+      if (volcAssetBusy) return
       if (isEditing && !channelData?.data) return
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
@@ -1885,6 +2030,11 @@ export function ChannelMutateDrawer({
       const loginPlugin = pluginLogin ? boundTaskPlugin : undefined
       if (loginPlugin) data.key = ''
 
+      if (volcAssetDirty) {
+        const confirmed = await confirmDiscardVolcAsset()
+        if (!confirmed) return
+      }
+
       try {
         const result = await channelMutation.mutateAsync(data)
         if (!isEditing && loginPlugin && result.channelId) {
@@ -1910,6 +2060,9 @@ export function ChannelMutateDrawer({
       form,
       confirmMissingModelMappings,
       confirmStatusCodeRisk,
+      confirmDiscardVolcAsset,
+      volcAssetBusy,
+      volcAssetDirty,
       channelMutation,
       t,
     ]
@@ -1933,7 +2086,10 @@ export function ChannelMutateDrawer({
       const panel = channelFormRef.current?.querySelector(
         '[role="tabpanel"]:not([hidden])'
       )
-      const invalid = panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
+      const invalid = [
+        ...(panel?.querySelectorAll<HTMLElement>('[aria-invalid="true"]') ??
+          []),
+      ].find((el) => !el.closest('[data-slot="volc-asset-panel"]'))
       const item = invalid?.closest<HTMLElement>('[data-slot="form-item"]')
       const controls =
         'input:not([type="hidden"]), textarea, button, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
@@ -1952,7 +2108,10 @@ export function ChannelMutateDrawer({
     NonNullable<ComponentProps<typeof Sheet>['onOpenChange']>
   >(
     (v, details) => {
-      if (!v && isSubmitting) return
+      if (!v && (isSubmitting || volcAssetBusy)) {
+        details.cancel()
+        return
+      }
       if (
         !v &&
         showProviderPicker &&
@@ -1963,13 +2122,32 @@ export function ChannelMutateDrawer({
         setChoosingProvider(false)
         return
       }
-      onOpenChange(v)
-      if (!v) {
-        form.reset(CHANNEL_FORM_DEFAULT_VALUES)
-        setClipboardConnectionInfo(null)
+      if (!v && volcAssetDirty) {
+        details.cancel()
+        setVolcAssetDiscardAction('close')
+        return
       }
+      if (!v && form.formState.isDirty) {
+        details.cancel()
+        setFormDiscardOpen(true)
+        return
+      }
+      if (!v) {
+        closeDrawerNow()
+        return
+      }
+      onOpenChange(v)
     },
-    [onOpenChange, form, isSubmitting, showProviderPicker, providerTarget]
+    [
+      onOpenChange,
+      closeDrawerNow,
+      form.formState.isDirty,
+      isSubmitting,
+      volcAssetBusy,
+      volcAssetDirty,
+      showProviderPicker,
+      providerTarget,
+    ]
   )
 
   const proxyFields = (
@@ -2118,6 +2296,32 @@ export function ChannelMutateDrawer({
             <Switch
               disabled={sensitiveLocked}
               checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const skipBalanceSyncFields = (
+    <FormField
+      control={form.control}
+      name='skip_balance_sync'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Skip Balance Sync')}</FormLabel>
+            <FormDescription>
+              {t(
+                'Skip this channel during bulk balance sync to avoid duplicate upstream queries on split sub-channels'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value === true}
               onCheckedChange={field.onChange}
             />
           </FormControl>
@@ -2378,7 +2582,7 @@ export function ChannelMutateDrawer({
         icon={<Route className='h-3.5 w-3.5' />}
         iconTone='info'
       />
-      <div className='grid gap-4 sm:grid-cols-2'>
+      <div className='grid gap-4 sm:grid-cols-3'>
         <FormField
           control={form.control}
           name='priority'
@@ -2388,13 +2592,26 @@ export function ChannelMutateDrawer({
               <FormControl>
                 <Input
                   type='number'
+                  step='any'
                   placeholder='0'
                   {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : e.target.valueAsNumber
+                    )
+                  }
                 />
               </FormControl>
               <FormDescription>
-                {t(FIELD_DESCRIPTIONS.PRIORITY)}
+                {t(FIELD_DESCRIPTIONS.PRIORITY)} ·{' '}
+                {t(ROUTING_LIMITS.priority.message)}{' '}
+                {field.value !== undefined &&
+                  !isManualRoutingValue('priority', field.value) &&
+                  field.value === form.formState.defaultValues?.priority &&
+                  t(
+                    'Legacy or sort-generated priority. Leave unchanged to preserve it.'
+                  )}
               </FormDescription>
               <FormMessage />
             </FormItem>
@@ -2410,12 +2627,55 @@ export function ChannelMutateDrawer({
               <FormControl>
                 <Input
                   type='number'
+                  step='any'
                   placeholder='0'
                   {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
+                  value={field.value ?? ''}
+                  onChange={(e) =>
+                    field.onChange(
+                      e.target.value === '' ? undefined : e.target.valueAsNumber
+                    )
+                  }
                 />
               </FormControl>
-              <FormDescription>{t(FIELD_DESCRIPTIONS.WEIGHT)}</FormDescription>
+              <FormDescription>
+                {t(ROUTING_LIMITS.weight.message)}{' '}
+                {field.value === 0 &&
+                  t('Channels with zero weight can still receive requests.')}
+              </FormDescription>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+
+        <FormField
+          control={form.control}
+          name='cost_multiplier'
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>{t('Cost Multiplier')}</FormLabel>
+              <FormControl>
+                <Input
+                  type='text'
+                  inputMode='decimal'
+                  placeholder='1.0'
+                  disabled={sensitiveLocked}
+                  name={field.name}
+                  ref={field.ref}
+                  onBlur={field.onBlur}
+                  value={costMultiplierInput}
+                  onChange={(e) => {
+                    const nextText = e.target.value
+                    setCostMultiplierInput(nextText)
+                    const parsed = parseCostMultiplierInput(nextText)
+                    lastCostMultiplierRef.current = parsed
+                    field.onChange(parsed)
+                  }}
+                />
+              </FormControl>
+              <FormDescription>
+                {t(FIELD_DESCRIPTIONS.COST_MULTIPLIER)}
+              </FormDescription>
               <FormMessage />
             </FormItem>
           )}
@@ -4056,7 +4316,7 @@ export function ChannelMutateDrawer({
                     </FormControl>
                     <FormDescription>
                       {t(
-                        'For private deployments, format: https://fastgpt.run/api/openapi'
+                        'For private deployments, format: https://cloud.fastgpt.io/api (China: https://cloud.fastgpt.cn/api)'
                       )}
                     </FormDescription>
                     <FormMessage />
@@ -5038,6 +5298,30 @@ export function ChannelMutateDrawer({
           <>
             {basicSection}
             {connectionSection}
+            {isEditing &&
+              channelId !== null &&
+              (currentType === CHANNEL_TYPE_VOLCENGINE ||
+                currentType === CHANNEL_TYPE_DOUBAO) && (
+                <VolcAssetPanel
+                  key={channelId}
+                  channelId={channelId}
+                  disabled={sensitiveLocked}
+                  onDirtyChange={setVolcAssetDirty}
+                  onBusyChange={setVolcAssetBusy}
+                />
+              )}
+            {!isEditing &&
+              (currentType === CHANNEL_TYPE_VOLCENGINE ||
+                currentType === CHANNEL_TYPE_DOUBAO) && (
+                <Alert className='border-border/60 bg-muted/30'>
+                  <Info className='text-muted-foreground' aria-hidden='true' />
+                  <AlertDescription>
+                    {t(
+                      'Volcengine Asset Library credentials can be configured after saving this channel.'
+                    )}
+                  </AlertDescription>
+                </Alert>
+              )}
           </>
         }
         models={modelsSection}
@@ -5121,6 +5405,7 @@ export function ChannelMutateDrawer({
                 className='space-y-4 disabled:opacity-60'
               >
                 {taskPollingFields}
+                {skipBalanceSyncFields}
                 {proxyFields}
                 {httpProtocolFields}
                 {httpShardsFields}
@@ -5352,14 +5637,19 @@ export function ChannelMutateDrawer({
               <Button
                 type='button'
                 variant='outline'
-                disabled={isSubmitting}
+                disabled={isSubmitting || volcAssetBusy}
                 onClick={() => setChoosingProvider(false)}
               >
                 {t('Cancel')}
               </Button>
             ) : (
               <SheetClose
-                render={<Button variant='outline' disabled={isSubmitting} />}
+                render={
+                  <Button
+                    variant='outline'
+                    disabled={isSubmitting || volcAssetBusy}
+                  />
+                }
               >
                 {t('Cancel')}
               </SheetClose>
@@ -5370,6 +5660,7 @@ export function ChannelMutateDrawer({
                 type='submit'
                 disabled={
                   isSubmitting ||
+                  volcAssetBusy ||
                   (!isEditing && !canEditSensitive) ||
                   (isEditing && !channelData?.data)
                 }
@@ -5498,6 +5789,42 @@ export function ChannelMutateDrawer({
         handleConfirm={() => handlePassthroughWarningAction(true)}
       />
 
+      <ConfirmDialog
+        open={volcAssetDiscardAction !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) handleVolcAssetDiscardCancel()
+        }}
+        destructive
+        title={t('Unsaved Asset Library Changes')}
+        desc={
+          volcAssetDiscardAction === 'submit'
+            ? t(
+                'Volcengine Asset Library credentials are saved separately and have unsaved changes. Updating this channel will close the drawer and discard those unsaved changes.'
+              )
+            : t(
+                'Volcengine Asset Library credentials have unsaved changes. Closing the drawer will discard those changes.'
+              )
+        }
+        confirmText={
+          volcAssetDiscardAction === 'submit'
+            ? t('Discard & Save Channel')
+            : t('Discard & Close')
+        }
+        handleConfirm={handleVolcAssetDiscardConfirm}
+      />
+
+      <ConfirmDialog
+        open={formDiscardOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setFormDiscardOpen(false)
+        }}
+        destructive
+        title={t('Discard changes?')}
+        desc={t('You have unsaved changes. Closing will discard them.')}
+        confirmText={t('Discard & Close')}
+        handleConfirm={closeDrawerNow}
+      />
+
       {loginRequest && (
         <PluginLoginDialog
           open
@@ -5509,13 +5836,11 @@ export function ChannelMutateDrawer({
           add={loginRequest.add}
           plugin={loginRequest.plugin}
           onDone={() => {
-            // A login can enable the channel, so the list refreshes too.
+            // A login can enable the channel, so the list and routing views refresh too.
             void queryClient.invalidateQueries({
               queryKey: channelsQueryKeys.detail(loginRequest.channelId),
             })
-            void queryClient.invalidateQueries({
-              queryKey: channelsQueryKeys.lists(),
-            })
+            void invalidateChannelQueries(queryClient)
           }}
         />
       )}

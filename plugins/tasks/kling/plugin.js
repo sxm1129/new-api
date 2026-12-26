@@ -378,11 +378,14 @@ function kling4ReservedUnits(body) {
 function kling4Entry(reply, taskId) {
   const data = plainObject(reply).data;
   if (!Array.isArray(data)) return plainObject(data);
-  return (
-    data.find(function (entry) {
-      return entry && taskId && entry.id === taskId;
-    }) || plainObject(data[0])
-  );
+  if (taskId) {
+    return (
+      data.find(function (entry) {
+        return entry && entry.id === taskId;
+      }) || {}
+    );
+  }
+  return data.length === 1 ? plainObject(data[0]) : {};
 }
 
 // A Kling 4.0 reply carries the task as data, or as the only entry of the list
@@ -416,7 +419,7 @@ function kling4CompletedUnits(ctx, body) {
     const units = Number.parseFloat(type === "unit" ? item.amount : type === "cash" ? item.list_price : "");
     return units >= 0 ? sum + units : Number.NaN;
   }, 0);
-  if (deductions.length && Number.isFinite(deducted)) return { units: deducted };
+  if (deductions.length && Number.isFinite(deducted) && deducted > 0) return { units: deducted };
   const videos = kling4Videos(entry);
   const output = reportedSeconds(videos.length ? videos[0].duration : "");
   if (!output) return null;
@@ -506,7 +509,7 @@ export const native = {
     const entry = Object.assign(
       { status: statusMap[task.status] || "submitted", create_time: task.created_at * 1000, update_time: (task.updated_at || task.created_at) * 1000 },
       kling4Entry(result),
-      { id: task.task_id },
+      { id: task.task_id }
     );
     if (task.status === "FAILURE" && entry.status !== "failed") {
       entry.status = "failed";
@@ -548,7 +551,8 @@ export function buildSubmitRequest(ctx) {
     if (req.prompt) body.prompt = req.prompt;
     if (req.image) body.image = req.image;
     if (req.mode) body.mode = req.mode;
-    if (action === "text_to_video" && req.size !== undefined && req.size !== null && req.size !== "") body.aspect_ratio = aspectRatio(sizeDimensions(req.size), KLING_ASPECT_RATIOS);
+    if (action === "text_to_video" && req.size !== undefined && req.size !== null && req.size !== "")
+      body.aspect_ratio = aspectRatio(sizeDimensions(req.size), KLING_ASPECT_RATIOS);
     Object.assign(body, metadata);
     body.model_name = model;
     body.mode = klingMode(body.mode);
@@ -607,7 +611,12 @@ function parseKling4Result(ctx, body) {
   if (!status) return { status: "UNKNOWN", reason: "unknown task status: " + String(entry.status || "") };
   const result = { code: body.code || 0, taskId: entry.id, status: status, reason: entry.message || "" };
   const videos = status === "SUCCESS" ? kling4Videos(entry) : [];
-  if (videos.length && videos[0].url) result.url = videos[0].url;
+  const rawURL = videos.length && videos[0].url ? videos[0].url : "";
+  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  if (status === "SUCCESS" && !url) {
+    return { code: body.code || 0, taskId: entry.id, status: "FAILURE", reason: "video task succeeded without a video url" };
+  }
+  if (url) result.url = url;
   const usage = kling4CompletedUnits(ctx, body);
   if (usage && usage.units > 0) {
     result.completionTokens = Math.ceil(usage.units);
@@ -623,8 +632,13 @@ export function parseTaskResult(ctx, body) {
   const status = statuses[data.task_status];
   if (!status) return { status: "UNKNOWN", reason: "unknown task status: " + String(data.task_status || "") };
   const videos = status === "SUCCESS" && data.task_result && data.task_result.videos ? data.task_result.videos : [];
+  const rawURL = videos.length && videos[0].url ? videos[0].url : "";
+  const url = typeof rawURL === "string" ? rawURL.trim() : "";
+  if (status === "SUCCESS" && !url) {
+    return { code: body.code || 0, taskId: data.task_id, status: "FAILURE", reason: data.task_status_msg || "video task succeeded without a video url" };
+  }
   const result = { code: body.code || 0, taskId: data.task_id, status: status, reason: data.task_status_msg || "" };
-  if (videos.length && videos[0].url) result.url = videos[0].url;
+  if (url) result.url = url;
   const units = Number.parseFloat(data.final_unit_deduction || "");
   if (Number.isFinite(units) && units > 0) {
     result.completionTokens = Math.ceil(units);
@@ -641,7 +655,7 @@ function artifactData(ctx) {
 
 function artifactVideoURL(ctx) {
   if (isKling4Task(ctx)) {
-    const videos = kling4Videos(kling4Entry(artifactData(ctx), ctx.taskId));
+    const videos = kling4Videos(kling4Entry(artifactData(ctx), ctx.upstreamTaskId));
     return videos.length ? String(videos[0].url || "").trim() : "";
   }
   const result = (artifactData(ctx).data || {}).task_result || {};
@@ -672,7 +686,7 @@ export function extractUsageOnComplete(ctx, _taskResult, body) {
     return null;
   }
   const units = Number.parseFloat(data.final_unit_deduction);
-  if (!Number.isFinite(units)) return null;
+  if (!Number.isFinite(units) || units <= 0) return null;
   return { units: units };
 }
 
@@ -765,8 +779,8 @@ export const protocols = {
           let parsed;
           try {
             parsed = JSON.parse(req.metadata);
-          } catch (e) {
-            throw new Error("metadata must be a JSON object string");
+          } catch (cause) {
+            throw new Error("metadata must be a JSON object string", { cause });
           }
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
           req.metadata = parsed;

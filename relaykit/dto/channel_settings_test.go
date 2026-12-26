@@ -342,6 +342,9 @@ func TestAdvancedCustomMatchPathForModel(t *testing.T) {
 
 	chatRoute, ok := config.MatchPathForModel("/v1/responses", "gpt-4o")
 	require.True(t, ok)
+	foldedRoute, ok := config.MatchPathForModel("/v1/responses", "GPT-4o")
+	require.True(t, ok)
+	assert.Equal(t, chatRoute.Converter, foldedRoute.Converter)
 	assert.Equal(t, advancedCustomConverterOpenAIResponsesToOpenAIChat, chatRoute.Converter)
 
 	fallbackRoute, ok := config.MatchPathForModel("/v1/responses", "unknown-model")
@@ -738,4 +741,16 @@ func TestChannelOtherSettingsValidateToolLossPolicy(t *testing.T) {
 	err := (&ChannelOtherSettings{ToolLossPolicy: "drop"}).ValidateToolLossPolicy()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tool_loss_policy")
+}
+
+func TestMatchAdvancedCustomIncomingPathTemplateNamespacedModels(t *testing.T) {
+	const tmpl = "/v1beta/models/{model}:generateContent"
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/gemini-2.5-pro:generateContent"))
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/gemini-2.5-pro:generateContent"))
+	assert.True(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/gemini-2.5-pro:streamGenerateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models//gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf//gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/../gemini-2.5-pro:generateContent"))
+	assert.False(t, matchAdvancedCustomIncomingPath(tmpl, "/v1beta/models/lf/:generateContent"))
 }

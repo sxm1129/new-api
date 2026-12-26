@@ -35,7 +35,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			sr.Stop(upstreamErr)
 			return
 		}
-		if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
+		if info.HasChannelMeta() && claudeResponse.Type == "message_start" && claudeResponse.Message != nil && claudeResponse.Message.Model != "" {
 			info.UpstreamModelName = claudeResponse.Message.Model
 		}
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
@@ -44,16 +44,14 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			sr.Stop(upstreamErr)
 			return
 		}
-		if consumed {
-			stream.acceptBlock(info, &claudeResponse)
-		}
 		for _, event := range hostedEvents {
-			if writeErr = stream.sendResponsesEvent(c, event); writeErr != nil {
+			if writeErr = stream.sendResponsesEvent(c, info, event); writeErr != nil {
 				sr.Stop(writeErr)
 				return
 			}
 		}
 		if consumed {
+			stream.acceptBlock(info, &claudeResponse)
 			return
 		}
 
@@ -63,12 +61,35 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			sr.Stop(upstreamErr)
 			return
 		}
-		stream.acceptBlock(info, &claudeResponse)
-		if writeErr = stream.sendResponsesResults(c, results); writeErr != nil {
+		if writeErr = stream.sendResponsesResults(c, info, results); writeErr != nil {
 			sr.Stop(writeErr)
+			return
 		}
+		stream.acceptBlock(info, &claudeResponse)
 	})
 	info.StreamStatus.RequireTerminal()
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		info.Generation.DownstreamStopped = true
+		if upstreamErr == nil && writeErr == nil {
+			if !stream.sentOutput {
+				cancelErr := types.NewOpenAIError(fmt.Errorf("client disconnected before response output"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+				markStreamFailed(c, info, cancelErr)
+				return nil, cancelErr
+			}
+			completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
+			info.StreamStatus.MarkResponseFailed()
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			return stream.Usage, nil
+		}
+	}
+	if upstreamErr == nil && writeErr == nil && info.StreamStatus != nil && info.StreamStatus.CutOff() {
+		upstreamErr = helper.UpstreamStreamCutOffError()
+		info.StreamStatus.RecordError(upstreamErr.Error())
+		markStreamFailed(c, info, upstreamErr)
+	}
 	if stream.sentOutput || upstreamErr == nil && writeErr == nil {
 		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
 	}
@@ -77,23 +98,30 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		state.SetUsage(&usage)
 		results, err := service.FinalizeStreamResponse(c, info, state)
 		if err == nil {
-			writeErr = stream.sendResponsesResults(c, results)
+			writeErr = stream.sendResponsesResults(c, info, results)
 		} else {
 			upstreamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			info.StreamStatus.MarkFailed(string(upstreamErr.GetErrorCode()), "", upstreamErr.StatusCode)
+			markStreamFailed(c, info, upstreamErr)
 		}
 	}
 
 	if upstreamErr != nil {
-		if !stream.started {
-			return nil, upstreamErr
+		markStreamFailed(c, info, upstreamErr)
+		if !stream.started || info.Generation.DownstreamStopped {
+			if info.Generation.DownstreamStopped {
+				types.ErrOptionWithSkipRetry()(upstreamErr)
+			}
+			if !stream.sentOutput {
+				return nil, upstreamErr
+			}
+			return stream.Usage, nil
 		}
 		types.ErrOptionWithSkipRetry()(upstreamErr)
 		results, handled := service.FailResponsesStream(c, state, upstreamErr)
 		if !handled {
 			return nil, upstreamErr
 		}
-		writeErr = stream.sendResponsesResults(c, results)
+		writeErr = stream.sendResponsesResults(c, info, results)
 		if writeErr == nil {
 			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		}
@@ -105,7 +133,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 	if writeErr != nil {
 		// A failed terminal write cannot undo output delivered earlier.
-		info.StreamStatus.MarkFailed(string(writeErr.GetErrorCode()), "", writeErr.StatusCode)
+		markStreamFailed(c, info, writeErr)
 		if !stream.sentOutput {
 			return nil, writeErr
 		}
@@ -114,26 +142,35 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	return stream.Usage, nil
 }
 
-func (s *Stream) sendResponsesResults(c *gin.Context, results []relayconvert.ResponseResult) *types.NewAPIError {
+func (s *Stream) sendResponsesResults(c *gin.Context, info *relaycommon.RelayInfo, results []relayconvert.ResponseResult) *types.NewAPIError {
 	for _, result := range results {
 		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 		if !ok {
 			return types.NewOpenAIError(fmt.Errorf("expected OpenAI Responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 		}
-		if err := s.sendResponsesEvent(c, event); err != nil {
+		if err := s.sendResponsesEvent(c, info, event); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Stream) sendResponsesEvent(c *gin.Context, event relayconvert.ChatToResponsesStreamEvent) *types.NewAPIError {
+func (s *Stream) sendResponsesEvent(c *gin.Context, info *relaycommon.RelayInfo, event relayconvert.ChatToResponsesStreamEvent) *types.NewAPIError {
 	event.Payload.Type = event.Type
 	data, err := common.Marshal(event.Payload)
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeJsonMarshalFailed, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
 	if err := helper.ResponseChunkData(c, event.Payload, string(data)); err != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			if info != nil && info.StreamStatus != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+			}
+			if info != nil {
+				info.Generation.DownstreamStopped = true
+			}
+			return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		return types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
 	}
 	s.started = true

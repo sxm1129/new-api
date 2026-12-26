@@ -17,96 +17,92 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Minus, Plus } from 'lucide-react'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
-import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
+
+import { ROUTING_LIMITS, isManualRoutingValue } from '../constants'
 
 interface NumericSpinnerInputProps {
   value: number | null | undefined
   onChange: (value: number) => void
   onCommit?: () => void
-  min?: number
-  max?: number
+  field: keyof typeof ROUTING_LIMITS
   step?: number
   disabled?: boolean
   className?: string
-  label?: string
+  fieldLabel: string
 }
 
 export function NumericSpinnerInput({
   value,
   onChange,
   onCommit,
-  min = 0,
-  max,
+  field,
   step = 1,
   disabled = false,
   className,
-  label,
+  fieldLabel,
 }: NumericSpinnerInputProps) {
-  const [localValue, setLocalValue] = useState(String(value ?? 0))
-  const [editing, setEditing] = useState(false)
+  const { t } = useTranslation()
+  // null closes the editor. Until the user types, show the latest value
+  // supplied by the row, including a refresh or a failed save rollback.
+  const [draft, setDraft] = useState<{ text?: string } | null>(null)
+  const editing = draft !== null
+  const localValue = draft?.text ?? String(value ?? 0)
+  // A missing value (including a mixed tag) is distinct from an explicit zero.
+  const displayValue = value == null ? '–' : String(value)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
-    if (!editing) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setLocalValue(String(value ?? 0))
-    }
-  }, [value, editing])
-
-  const clamp = (v: number) => {
-    let result = v
-    if (min !== undefined) result = Math.max(min, result)
-    if (max !== undefined) result = Math.min(max, result)
-    return result
+  const limits = ROUTING_LIMITS[field]
+  const number = Number(localValue)
+  const valid =
+    /^-?\d+$/.test(localValue) && isManualRoutingValue(field, number)
+  const hint = [t(limits.message)]
+  if (
+    field === 'priority' &&
+    value != null &&
+    !isManualRoutingValue(field, value)
+  ) {
+    hint.push(
+      t('Legacy or sort-generated priority. Leave unchanged to preserve it.')
+    )
   }
-
-  const handleIncrement = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    if (disabled) return
-    const next = clamp((Number(localValue) || 0) + step)
-    setLocalValue(String(next))
-    onChange(next)
+  if (
+    field === 'weight' &&
+    number === 0 &&
+    (value != null || draft?.text !== undefined)
+  ) {
+    hint.push(t('Channels with zero weight can still receive requests.'))
   }
-
-  const handleDecrement = (e: React.MouseEvent) => {
-    e.stopPropagation()
-    if (disabled) return
-    const next = clamp((Number(localValue) || 0) - step)
-    setLocalValue(String(next))
-    onChange(next)
+  const adjust = (event: React.MouseEvent, delta: number) => {
+    event.stopPropagation()
+    const next = number + delta
+    if (!disabled && valid && isManualRoutingValue(field, next)) onChange(next)
   }
 
   const handleStartEdit = () => {
     if (disabled) return
-    setEditing(true)
+    setDraft({})
     requestAnimationFrame(() => inputRef.current?.select())
   }
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value
-    if (raw === '' || raw === '-') {
-      setLocalValue(raw)
-      return
-    }
-    if (!/^-?\d+$/.test(raw)) return
-    setLocalValue(raw)
+    setDraft({ text: raw })
   }
 
   const commitValue = () => {
-    setEditing(false)
-    const num = Number(localValue)
-    if (Number.isNaN(num) || localValue === '' || localValue === '-') {
-      setLocalValue(String(value ?? 0))
+    setDraft(null)
+    if (disabled || draft?.text === undefined) return
+    if (number === value && valid) return
+    if (!valid) {
+      toast.error(t(limits.message))
       return
     }
-    const clamped = clamp(num)
-    setLocalValue(String(clamped))
-    if (clamped !== (value ?? 0)) {
-      onChange(clamped)
-    }
+    onChange(number)
   }
 
   const handleControlBlur = (e: React.FocusEvent<HTMLDivElement>) => {
@@ -127,19 +123,15 @@ export function NumericSpinnerInput({
       // so commit and onCommit each fire exactly once.
       inputRef.current?.blur()
     } else if (e.key === 'Escape') {
-      setEditing(false)
-      setLocalValue(String(value ?? 0))
+      setDraft(null)
     }
   }
 
-  const atMin = min !== undefined && Number(localValue) <= min
-  const atMax = max !== undefined && Number(localValue) >= max
+  const atMin = !valid || number - step < limits.min
+  const atMax = !valid || number + step > limits.max
 
   return (
     <div className={cn('inline-flex items-center', className)}>
-      {label && (
-        <Label className='text-muted-foreground mr-1.5 text-xs'>{label}</Label>
-      )}
       <div
         onBlur={handleControlBlur}
         className={cn(
@@ -150,12 +142,11 @@ export function NumericSpinnerInput({
       >
         <button
           type='button'
-          tabIndex={-1}
-          aria-label='Decrement'
-          onClick={handleDecrement}
+          aria-label={t('Decrement {{field}}', { field: fieldLabel })}
+          onClick={(e) => adjust(e, -step)}
           disabled={disabled || atMin}
           className={cn(
-            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-l-md transition-colors',
+            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground focus-visible:text-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-l-md transition-colors',
             !disabled &&
               !atMin &&
               'group-hover/spinner:hover:text-foreground group-hover/spinner:hover:bg-muted',
@@ -169,12 +160,15 @@ export function NumericSpinnerInput({
           <input
             data-slot='numeric-spinner-value'
             ref={inputRef}
+            aria-label={fieldLabel}
+            aria-invalid={!valid}
+            aria-description={hint.join(' ')}
             type='text'
             value={localValue}
             onChange={handleInputChange}
             onBlur={commitValue}
             onKeyDown={handleKeyDown}
-            className='h-7 w-10 bg-transparent text-center font-mono text-sm outline-none'
+            className='h-7 w-16 bg-transparent text-center font-mono text-sm outline-none'
             autoFocus
           />
         ) : (
@@ -183,24 +177,25 @@ export function NumericSpinnerInput({
             type='button'
             onClick={handleStartEdit}
             disabled={disabled}
-            title={localValue}
+            aria-label={`${fieldLabel} ${displayValue}`}
+            title={[displayValue, ...hint].join(' · ')}
+            aria-description={hint.join(' ')}
             className={cn(
               'h-7 min-w-8 max-w-16 cursor-text truncate px-1 text-center font-mono text-sm tabular-nums',
               disabled && 'cursor-default opacity-50'
             )}
           >
-            {localValue}
+            {displayValue}
           </button>
         )}
 
         <button
           type='button'
-          tabIndex={-1}
-          aria-label='Increment'
-          onClick={handleIncrement}
+          aria-label={t('Increment {{field}}', { field: fieldLabel })}
+          onClick={(e) => adjust(e, step)}
           disabled={disabled || atMax}
           className={cn(
-            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-r-md transition-colors',
+            'text-muted-foreground/0 group-hover/spinner:text-muted-foreground focus-visible:text-foreground flex h-7 w-6 shrink-0 items-center justify-center rounded-r-md transition-colors',
             !disabled &&
               !atMax &&
               'group-hover/spinner:hover:text-foreground group-hover/spinner:hover:bg-muted',

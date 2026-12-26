@@ -14,20 +14,22 @@ import (
 )
 
 func siliconflowRerankHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.CloseResponseBodyGracefully(resp)
 	var siliconflowResp SFRerankResponse
 	err = json.Unmarshal(responseBody, &siliconflowResp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	inputTokens := max(siliconflowResp.Meta.Tokens.InputTokens, 0)
+	outputTokens := max(siliconflowResp.Meta.Tokens.OutputTokens, 0)
 	usage := &dto.Usage{
-		PromptTokens:     siliconflowResp.Meta.Tokens.InputTokens,
-		CompletionTokens: siliconflowResp.Meta.Tokens.OutputTokens,
-		TotalTokens:      siliconflowResp.Meta.Tokens.InputTokens + siliconflowResp.Meta.Tokens.OutputTokens,
+		PromptTokens:     inputTokens,
+		CompletionTokens: outputTokens,
+		TotalTokens:      inputTokens + outputTokens,
 	}
 	rerankResp := &dto.RerankResponse{
 		Results: siliconflowResp.Results,

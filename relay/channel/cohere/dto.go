@@ -3,32 +3,58 @@ package cohere
 import "github.com/QuantumNous/new-api/relaykit/dto"
 
 type CohereRequest struct {
-	Model       string        `json:"model"`
-	ChatHistory []ChatHistory `json:"chat_history"`
-	Message     string        `json:"message"`
-	Stream      bool          `json:"stream"`
-	MaxTokens   uint          `json:"max_tokens"`
-	SafetyMode  string        `json:"safety_mode,omitempty"`
+	Model      string          `json:"model"`
+	Messages   []CohereMessage `json:"messages"`
+	Stream     bool            `json:"stream"`
+	MaxTokens  uint            `json:"max_tokens"`
+	SafetyMode string          `json:"safety_mode,omitempty"`
 }
 
-type ChatHistory struct {
+type CohereMessage struct {
 	Role    string `json:"role"`
-	Message string `json:"message"`
+	Content string `json:"content"`
 }
 
 type CohereResponse struct {
-	IsFinished   bool                  `json:"is_finished"`
-	EventType    string                `json:"event_type"`
-	Text         string                `json:"text,omitempty"`
+	ID           string                `json:"id"`
 	FinishReason string                `json:"finish_reason,omitempty"`
-	Response     *CohereResponseResult `json:"response"`
+	Message      CohereResponseMessage `json:"message"`
+	Usage        CohereUsage           `json:"usage"`
 }
 
-type CohereResponseResult struct {
-	ResponseId   string     `json:"response_id"`
-	FinishReason string     `json:"finish_reason,omitempty"`
-	Text         string     `json:"text"`
-	Meta         CohereMeta `json:"meta"`
+type CohereResponseMessage struct {
+	Role    string                  `json:"role"`
+	Content []CohereResponseContent `json:"content"`
+}
+
+type CohereResponseContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type CohereStreamEvent struct {
+	Type         string             `json:"type"`
+	ID           string             `json:"id,omitempty"`
+	Delta        *CohereStreamDelta `json:"delta,omitempty"`
+	Message      string             `json:"message,omitempty"`
+	FinishReason string             `json:"finish_reason,omitempty"`
+}
+
+type CohereStreamDelta struct {
+	FinishReason string                    `json:"finish_reason,omitempty"`
+	Error        string                    `json:"error,omitempty"`
+	Message      *CohereStreamDeltaMessage `json:"message,omitempty"`
+	Usage        *CohereUsage              `json:"usage,omitempty"`
+}
+
+type CohereStreamDeltaMessage struct {
+	Role    string                    `json:"role,omitempty"`
+	Content *CohereStreamDeltaContent `json:"content,omitempty"`
+}
+
+type CohereStreamDeltaContent struct {
+	Type string `json:"type,omitempty"`
+	Text string `json:"text,omitempty"`
 }
 
 type CohereRerankRequest struct {
@@ -44,8 +70,12 @@ type CohereRerankResponseResult struct {
 	Meta    CohereMeta                 `json:"meta"`
 }
 
+type CohereUsage struct {
+	BilledUnits CohereBilledUnits `json:"billed_units"`
+	Tokens      CohereTokens      `json:"tokens"`
+}
+
 type CohereMeta struct {
-	//Tokens CohereTokens `json:"tokens"`
 	BilledUnits CohereBilledUnits `json:"billed_units"`
 }
 

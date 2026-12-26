@@ -126,10 +126,14 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 			quota = reserved
 		}
 	}
+	if quota < 0 {
+		quota = 0
+	}
 	if billable || quota > 0 {
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, quota)
 		model.UpdateChannelUsedQuota(info.ChannelId, quota)
 	}
+	rememberPostedUsage(info, ctx, quota, billable || quota > 0)
 	return quota, admin
 }
 
@@ -138,11 +142,52 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 // 如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+	_, err := settleBilling(ctx, relayInfo, actualQuota)
+	return err
+}
+
+// PanicSettlementQuota is the amount to keep when a handler panics after the
+// client has received a body. A capped subscription's extra completion hold is
+// not usage the client necessarily received, so the settlement stays at the
+// original pre-consume. Other funding sources settle the full hold.
+func PanicSettlementQuota(relayInfo *relaycommon.RelayInfo) int {
+	if relayInfo == nil || relayInfo.Billing == nil {
+		return 0
+	}
+	if relayInfo.BillingSource == BillingSourceSubscription && textCompletionFormat(relayInfo.RelayFormat) {
+		if session, ok := relayInfo.Billing.(*BillingSession); ok {
+			session.mu.Lock()
+			quota := session.preConsumedQuota - session.extraReserved
+			session.mu.Unlock()
+			if quota < 0 {
+				return 0
+			}
+			return quota
+		}
+	}
+	return relayInfo.Billing.GetPreConsumedQuota()
+}
+
+func textCompletionFormat(format types.RelayFormat) bool {
+	switch format {
+	case types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini,
+		types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+		return true
+	default:
+		return false
+	}
+}
+
+// Funding and token updates commit together via SettleWalletQuota /
+// SettleSubscriptionQuota / PostConsumeSubscriptionQuota. A failure before
+// COMMIT leaves both unchanged; ErrSettlementCommitUnknown leaves the outcome
+// unknown so callers must not claim confirmation or retry the money move.
+func settleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) (fundingApplied bool, err error) {
 	if relayInfo.RealtimeCommitUnknown {
-		return model.ErrSettlementCommitUnknown
+		return false, model.ErrSettlementCommitUnknown
 	}
 	if actualQuota < 0 {
-		return errors.New("actual quota cannot be negative")
+		return false, errors.New("actual quota cannot be negative")
 	}
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
@@ -167,7 +212,7 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		}
 
 		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
-			return err
+			return false, err
 		}
 
 		// 发送额度通知（订阅计费使用订阅剩余额度）
@@ -178,13 +223,98 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 				checkAndSendQuotaNotify(relayInfo)
 			}
 		}
-		return nil
+		return true, nil
 	}
 
 	// 回退：无 BillingSession 时使用旧路径
 	quotaDelta := actualQuota - relayInfo.FinalPreConsumedQuota
 	if quotaDelta != 0 {
-		return PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true)
+		if err := PostConsumeQuota(relayInfo, quotaDelta, relayInfo.FinalPreConsumedQuota, true); err != nil {
+			return false, err
+		}
 	}
-	return nil
+	return true, nil
+}
+
+// NewTaskSubmitBilling captures the reservation after the last channel attempt
+// and any supplemental reserve. No API key or other credential is persisted.
+func NewTaskSubmitBilling(info *relaycommon.RelayInfo, target int) *model.TaskSubmitBilling {
+	submit := &model.TaskSubmitBilling{
+		State:            model.TaskSubmitPending,
+		PreConsumedQuota: info.FinalPreConsumedQuota,
+		TargetQuota:      target,
+		UpdatedAt:        common.GetTimestamp(),
+	}
+	if session, ok := info.Billing.(*BillingSession); ok {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		submit.PreConsumedQuota = session.preConsumedQuota
+		submit.ExtraReserved = session.extraReserved
+		submit.Trusted = session.trusted
+		tokenConsumed := session.tokenConsumed
+		if info.IsPlayground {
+			tokenConsumed = 0
+		}
+		submit.TokenConsumed = &tokenConsumed
+	} else if info.Billing != nil {
+		submit.PreConsumedQuota = info.Billing.GetPreConsumedQuota()
+	}
+	return submit
+}
+
+// ErrTaskSubmitBillingWrite means settlement succeeded and only the
+// publication of its confirmed result failed.
+var ErrTaskSubmitBillingWrite = errors.New("failed to persist confirmed task submission billing")
+
+// SettleTaskSubmission owns the one submission attempt. A failed write leaves
+// the pending marker for manual reconciliation; it does not retry money moves.
+func SettleTaskSubmission(ctx *gin.Context, info *relaycommon.RelayInfo, task *model.Task) error {
+	if !task.ClaimSubmitBilling() {
+		return errors.New("missing pending task submission")
+	}
+	submit := task.PrivateData.SubmitBilling
+	funded, settleErr := settleBilling(ctx, info, submit.TargetQuota)
+	// Never infer a receipt for an unrelated batch session. All paid task
+	// sessions use direct writes from reservation through settlement.
+	session, ok := info.Billing.(*BillingSession)
+	confirmed := !common.BatchUpdateEnabled || (ok && session.writes == model.DirectQuotaWrites) ||
+		(submit.PreConsumedQuota == 0 && submit.TargetQuota == 0)
+	if funded && confirmed {
+		submit.ConfirmedQuota = new(submit.TargetQuota)
+		task.Quota = submit.TargetQuota
+	}
+	switch {
+	case settleErr != nil && funded:
+		submit.State = model.TaskSubmitTokenError
+	case settleErr != nil:
+		submit.State = model.TaskSubmitFundingError
+	case !confirmed:
+		submit.State = model.TaskSubmitQueued
+	default:
+		submit.State = model.TaskSubmitSettled
+	}
+	// The original authenticated request is the only delivery path for an
+	// inline result. A confirmed charge must be accounted even if the token
+	// was removed while the upstream request was in flight.
+	inlineFunded := submit.ConfirmedQuota != nil && task.PrivateData.ResultDiscarded && task.Status == model.TaskStatusSuccess
+	if settleErr == nil || inlineFunded {
+		// The poller may adjust usage as soon as the task is published. Record
+		// the initial usage first, without retrying successful funding on error.
+		submit.AccountingErrors = LogTaskConsumption(ctx, info, task)
+	}
+	submit.UpdatedAt = common.GetTimestamp()
+	writeErr := task.UpdateSubmitBilling()
+	if settleErr != nil || writeErr != nil || len(submit.AccountingErrors) != 0 {
+		logger.LogError(ctx, common.LogText("task submission needs review (id=%d, source=%s, reserved=%d, target=%d, state=%s, accounting_errors=%v, write_failed=%t)",
+			task.ID, task.PrivateData.BillingSource, submit.PreConsumedQuota, submit.TargetQuota, submit.State, submit.AccountingErrors, writeErr != nil))
+	}
+	if settleErr == nil && writeErr != nil && submit.ConfirmedQuota != nil {
+		return fmt.Errorf("%w: %w", ErrTaskSubmitBillingWrite, writeErr)
+	}
+	if inlineFunded && submit.State == model.TaskSubmitTokenError {
+		// Keep the token error in the receipt and diagnostics. Neither a
+		// retry nor a refund is safe after the wallet has committed.
+		return nil
+	}
+	return errors.Join(settleErr, writeErr)
 }

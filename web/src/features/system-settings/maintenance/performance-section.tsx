@@ -23,19 +23,9 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -189,6 +179,9 @@ export function PerformanceSection(props: Props) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
   const [stats, setStats] = useState<PerformanceStats | null>(null)
+  const [clearCacheDialogOpen, setClearCacheDialogOpen] = useState(false)
+  const [clearingDiskCache, setClearingDiskCache] = useState(false)
+  const clearCacheInFlightRef = useRef(false)
 
   const formDefaults = useMemo(
     () => buildFormDefaults(props.defaultValues),
@@ -204,8 +197,10 @@ export function PerformanceSection(props: Props) {
   const baselineSerializedRef = useRef<string>(
     JSON.stringify(props.defaultValues)
   )
+  const isSavingRef = useRef(false)
 
   useEffect(() => {
+    if (isSavingRef.current) return
     const serialized = JSON.stringify(props.defaultValues)
     if (serialized === baselineSerializedRef.current) return
     baselineRef.current = props.defaultValues
@@ -241,20 +236,32 @@ export function PerformanceSection(props: Props) {
       return
     }
 
-    for (const key of changedKeys) {
-      await updateOption.mutateAsync({
-        key,
-        value: normalized[key],
-      })
+    isSavingRef.current = true
+    try {
+      for (const key of changedKeys) {
+        await updateOption.mutateAsync({
+          key,
+          value: normalized[key],
+        })
+        baselineRef.current = {
+          ...baselineRef.current,
+          [key]: normalized[key],
+        }
+        baselineSerializedRef.current = JSON.stringify(baselineRef.current)
+      }
+      baselineRef.current = normalized
+      baselineSerializedRef.current = JSON.stringify(normalized)
+      form.reset(buildFormDefaults(normalized))
+      fetchStats()
+    } finally {
+      isSavingRef.current = false
     }
-
-    baselineRef.current = normalized
-    baselineSerializedRef.current = JSON.stringify(normalized)
-    form.reset(buildFormDefaults(normalized))
-    fetchStats()
   }
 
   const clearDiskCache = async () => {
+    if (clearCacheInFlightRef.current || clearingDiskCache) return
+    clearCacheInFlightRef.current = true
+    setClearingDiskCache(true)
     try {
       const res = await api.delete('/api/performance/disk_cache')
       if (res.data.success) {
@@ -265,6 +272,10 @@ export function PerformanceSection(props: Props) {
       }
     } catch (error) {
       handleServerError(error, t('Cleanup failed'))
+    } finally {
+      clearCacheInFlightRef.current = false
+      setClearingDiskCache(false)
+      setClearCacheDialogOpen(false)
     }
   }
 
@@ -549,32 +560,29 @@ export function PerformanceSection(props: Props) {
           <Button variant='outline' size='sm' onClick={fetchStats}>
             {t('Refresh Stats')}
           </Button>
-          <AlertDialog>
-            <AlertDialogTrigger render={<Button variant='outline' size='sm' />}>
-              {t('Clean up inactive cache')}
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>
-                  {t('Confirm cleanup of inactive disk cache?')}
-                </AlertDialogTitle>
-                <AlertDialogDescription>
-                  {t(
-                    'This will delete temporary cache files that have not been used for more than 10 minutes'
-                  )}
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-                <AlertDialogAction
-                  variant='destructive'
-                  onClick={clearDiskCache}
-                >
-                  {t('Confirm')}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            disabled={clearingDiskCache}
+            onClick={() => setClearCacheDialogOpen(true)}
+          >
+            {t('Clean up inactive cache')}
+          </Button>
+          <ConfirmDialog
+            open={clearCacheDialogOpen}
+            onOpenChange={(open) => {
+              if (!clearingDiskCache) setClearCacheDialogOpen(open)
+            }}
+            title={t('Confirm cleanup of inactive disk cache?')}
+            desc={t(
+              'This will delete temporary cache files that have not been used for more than 10 minutes'
+            )}
+            confirmText={t('Confirm')}
+            destructive
+            isLoading={clearingDiskCache}
+            handleConfirm={clearDiskCache}
+          />
           <Button variant='outline' size='sm' onClick={resetStats}>
             {t('Reset Stats')}
           </Button>

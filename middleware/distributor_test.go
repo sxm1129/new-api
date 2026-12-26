@@ -16,10 +16,12 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -293,6 +295,9 @@ func TestTokenModelLimitAllowsLegacyAliasAndModifierVariant(t *testing.T) {
 
 	wildcard := map[string]bool{"gemini-2.5-flash-thinking-*": true}
 	assert.True(t, TokenModelLimitAllows(wildcard, "gemini-2.5-flash-thinking-8192"))
+
+	assert.True(t, TokenModelLimitAllows(map[string]bool{"gpt-4o": true}, "GPT-4o"))
+	assert.True(t, TokenModelLimitAllows(map[string]bool{"GPT-4o": true}, "gpt-4o"))
 }
 
 // /v1/tools/search and /v1/tools/fetch always route and bill by the DeepSeek
@@ -618,4 +623,225 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	require.Nil(t, SetupContextForSelectedChannel(c, channel, "task-model"))
 	assert.Equal(t, "alpha", c.GetString("task_plugin_key"), "the first bound candidate executes regardless of the earlier pin")
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
+}
+
+func TestDistributeHidesChannelSelectionDatabaseErrors(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	previousType := common.MainDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	require.NoError(t, database.Exec("ALTER TABLE abilities RENAME TO abilities_hidden").Error)
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		common.SetMainDatabaseType(previousType)
+	})
+
+	var logs bytes.Buffer
+	previousErrorWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logs
+	t.Cleanup(func() { gin.DefaultErrorWriter = previousErrorWriter })
+
+	selector, _ := gin.CreateTestContext(httptest.NewRecorder())
+	selector.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	_, _, selectErr := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+		Ctx: selector, TokenGroup: "default", ModelName: "gpt-test", Retry: common.GetPointer(0),
+	})
+	require.Error(t, selectErr)
+	assert.NotContains(t, selectErr.Error(), "no such table")
+	assert.NotContains(t, selectErr.Error(), "abilities_hidden")
+
+	router := gin.New()
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	}, Distribute())
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-test"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept-Language", "en")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.NotContains(t, response.Body.String(), "no such table")
+	assert.NotContains(t, response.Body.String(), "abilities_hidden")
+	assert.Contains(t, response.Body.String(), "database error")
+	assert.Contains(t, logs.String(), "no such table")
+}
+
+func TestDistributeRejectsType61VideoOnlyModelWithBadRequest(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+
+	registry := jsplugin.NewRegistry()
+	_, err := registry.Register(`export const meta = {
+		apiVersion: 1, key: "type61-video-only", name: "Type61 Video Only", version: "1.0.0", author: { name: "Test" },
+		models: ["seedance-video"], fetchMode: "per_task",
+		protocols: ["openai_video"],
+	};
+	export function buildSubmitRequest() { return { method: "POST", path: "/submit", body: {} }; }
+	export function parseSubmitResponse() { return { taskId: "t1", taskData: {} }; }
+	export function buildQueryRequest() { return { method: "GET", path: "/query" }; }
+	export function parseTaskResult() { return { status: "IN_PROGRESS", taskData: {} }; }
+	export function listArtifacts() { return []; }
+	export function buildContentRequest() { return { method: "GET", path: "/content" }; }
+	export const protocols = {
+		openai_video: {
+			decodeRequest() { return { model: "seedance-video", prompt: "p" }; },
+			render() { return { id: "t1", status: "in_progress" }; },
+		},
+	};`, jsplugin.Options{})
+	require.NoError(t, err)
+
+	previousRegistry := jsplugin.DefaultRegistry
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	previousType := common.MainDatabaseType()
+	previousUsableGroups := setting.UserUsableGroups2JSONString()
+	previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+	previousMaxTokenAutoGroups := setting.GetMaxTokenAutoGroups()
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	videoSetting := `{"task_plugin_key":"type61-video-only"}`
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 101, Type: constant.ChannelTypeTaskPlugin, Key: "sk-video", Status: common.ChannelStatusEnabled,
+		Name: "type61-video", Group: "video", Models: "seedance-video", Setting: &videoSetting,
+	}).Error)
+	require.NoError(t, database.Create(&model.Ability{
+		Group: "video", Model: "seedance-video", ChannelId: 101, Enabled: true,
+	}).Error)
+	require.NoError(t, database.Create(&model.Channel{
+		Id: 102, Type: constant.ChannelTypeOpenAI, Key: "sk-chat", Status: common.ChannelStatusEnabled,
+		Name: "openai-chat", Group: "chat", Models: "seedance-video",
+	}).Error)
+	require.NoError(t, database.Create(&model.Ability{
+		Group: "chat", Model: "seedance-video", ChannelId: 102, Enabled: true,
+	}).Error)
+
+	jsplugin.DefaultRegistry = registry
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","video":"Video","chat":"Chat","empty":"Empty"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"video":1,"chat":1,"empty":1}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("2"))
+	t.Cleanup(func() {
+		jsplugin.DefaultRegistry = previousRegistry
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		common.SetMainDatabaseType(previousType)
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios))
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(fmt.Sprintf("%d", previousMaxTokenAutoGroups)))
+		if sqlDB, closeErr := database.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	run := func(path, body string, setup func(*gin.Context)) *httptest.ResponseRecorder {
+		router := gin.New()
+		router.POST(path, func(c *gin.Context) {
+			setup(c)
+		}, Distribute(), func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{
+				"channel_id": common.GetContextKeyInt(c, constant.ContextKeyChannelId),
+				"auto_group": common.GetContextKeyString(c, constant.ContextKeyAutoGroup),
+			})
+		})
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Language", "en")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("direct_video_group_chat_returns_400", func(t *testing.T) {
+		rec := run("/v1/chat/completions", `{"model":"seedance-video"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "video")
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_request")
+	})
+
+	t.Run("direct_video_group_completions_returns_400", func(t *testing.T) {
+		rec := run("/v1/completions", `{"model":"seedance-video"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "video")
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_request")
+	})
+
+	t.Run("playground_group_override_returns_400", func(t *testing.T) {
+		rec := run("/pg/chat/completions", `{"model":"seedance-video","group":"video"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_request")
+	})
+
+	t.Run("auto_group_type61_first_without_chat_returns_400", func(t *testing.T) {
+		rec := run("/v1/chat/completions", `{"model":"seedance-video"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"video", "empty"})
+		})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_request")
+	})
+
+	t.Run("auto_group_type61_first_with_chat_group_selects_chat", func(t *testing.T) {
+		rec := run("/v1/chat/completions", `{"model":"seedance-video"}`, func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"video", "chat"})
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), `"channel_id":102`)
+		assert.Contains(t, rec.Body.String(), `"auto_group":"chat"`)
+	})
+}
+
+func TestPlaygroundUsesUserGroupWhenUsingGroupMissing(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	previousDB := model.DB
+	previousCache := common.MemoryCacheEnabled
+	previousType := common.MainDatabaseType()
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, database.AutoMigrate(&model.Ability{}, &model.Channel{}))
+	model.DB = database
+	common.MemoryCacheEnabled = false
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled = previousCache
+		common.SetMainDatabaseType(previousType)
+	})
+
+	router := gin.New()
+	router.POST("/pg/chat/completions", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "staff")
+		c.Set("group", "staff")
+		c.Next()
+	}, Distribute(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup)})
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"gpt-test","group":"staff"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Language", "en")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.NotEqual(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "group access denied")
 }

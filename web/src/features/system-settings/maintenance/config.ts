@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { parseHeaderNavBoolean, toSidebarBoolean } from '@/lib/nav-modules'
+
 export type HeaderNavAccessConfig = {
   enabled: boolean
   requireAuth: boolean
@@ -50,7 +52,7 @@ export const HEADER_NAV_DEFAULT: HeaderNavModulesConfig = {
     requireAuth: false,
   },
   docs: true,
-  about: true,
+  about: false,
 }
 
 export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
@@ -85,17 +87,6 @@ export const SIDEBAR_MODULES_DEFAULT: SidebarModulesAdminConfig = {
   },
 }
 
-const toBoolean = (value: unknown, fallback: boolean): boolean => {
-  if (typeof value === 'boolean') return value
-  if (typeof value === 'number') return value === 1
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase()
-    if (normalized === 'true' || normalized === '1') return true
-    if (normalized === 'false' || normalized === '0') return false
-  }
-  return fallback
-}
-
 const cloneHeaderNavDefault = (): HeaderNavModulesConfig => ({
   ...HEADER_NAV_DEFAULT,
   pricing: { ...HEADER_NAV_DEFAULT.pricing },
@@ -112,15 +103,18 @@ const parseAccessModule = (
     typeof raw === 'number'
   ) {
     return {
-      enabled: toBoolean(raw, fallback.enabled),
+      enabled: parseHeaderNavBoolean(raw, fallback.enabled),
       requireAuth: fallback.requireAuth,
     }
   }
   if (raw && typeof raw === 'object') {
     const record = raw as Record<string, unknown>
     return {
-      enabled: toBoolean(record.enabled, fallback.enabled),
-      requireAuth: toBoolean(record.requireAuth, fallback.requireAuth),
+      enabled: parseHeaderNavBoolean(record.enabled, fallback.enabled),
+      requireAuth: parseHeaderNavBoolean(
+        record.requireAuth,
+        fallback.requireAuth
+      ),
     }
   }
   return { ...fallback }
@@ -165,7 +159,7 @@ export function parseHeaderNavModules(
         return
       }
       if (typeof raw === 'string' || typeof raw === 'number') {
-        result[key] = toBoolean(raw, Boolean(base[key]))
+        result[key] = parseHeaderNavBoolean(raw, Boolean(base[key]))
         return
       }
     })
@@ -190,32 +184,50 @@ export function parseSidebarModulesAdmin(
   if (!value || value.trim() === '') return defaults
 
   try {
-    const parsed = JSON.parse(value) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return defaults
+    }
     const result: SidebarModulesAdminConfig = {}
 
-    Object.entries(parsed).forEach(([sectionKey, raw]) => {
-      if (!raw || typeof raw !== 'object') return
+    const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
+    Object.entries(parsed as Record<string, unknown>).forEach(
+      ([sectionKey, raw]) => {
+        if (
+          forbiddenKeys.has(sectionKey) ||
+          !raw ||
+          typeof raw !== 'object' ||
+          Array.isArray(raw)
+        )
+          return
 
-      const defaultSection = defaults[sectionKey] ?? { enabled: true }
-      const sectionConfig: SidebarSectionConfig = {
-        enabled: toBoolean(
-          (raw as Record<string, unknown>).enabled,
-          defaultSection.enabled ?? true
-        ),
-      }
-
-      Object.entries(raw as Record<string, unknown>).forEach(
-        ([moduleKey, moduleValue]) => {
-          if (moduleKey === 'enabled') return
-          sectionConfig[moduleKey] = toBoolean(
-            moduleValue,
-            defaultSection[moduleKey] ?? true
-          )
+        const defaultSection = Object.prototype.hasOwnProperty.call(
+          defaults,
+          sectionKey
+        )
+          ? defaults[sectionKey]
+          : { enabled: true }
+        const sectionConfig: SidebarSectionConfig = {
+          enabled: toSidebarBoolean(
+            (raw as Record<string, unknown>).enabled,
+            defaultSection.enabled ?? true
+          ),
         }
-      )
 
-      result[sectionKey] = sectionConfig
-    })
+        Object.entries(raw as Record<string, unknown>).forEach(
+          ([moduleKey, moduleValue]) => {
+            if (moduleKey === 'enabled' || forbiddenKeys.has(moduleKey)) return
+            sectionConfig[moduleKey] = toSidebarBoolean(
+              moduleValue,
+              Object.prototype.hasOwnProperty.call(defaultSection, moduleKey)
+                ? defaultSection[moduleKey]
+                : true
+            )
+          }
+        )
+
+        result[sectionKey] = sectionConfig
+      })
 
     // Merge defaults to ensure expected sections exist
     Object.entries(defaults).forEach(([sectionKey, config]) => {

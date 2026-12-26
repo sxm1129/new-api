@@ -82,19 +82,14 @@ import { useIsMobile } from '@/hooks/use-mobile'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { updateChannel } from '../../api'
-import { CHANNEL_TYPE_TASK_PLUGIN } from '../../constants'
-import { useTaskPluginOption } from '../../hooks/use-task-plugin-option'
+import { useChannelModelTestability } from '../../hooks/use-task-plugin-option'
 import {
   channelsQueryKeys,
   formatResponseTime,
   handleTestChannel,
-  parseChannelSettings,
+  patchChannelListItem,
 } from '../../lib'
-import type {
-  Channel,
-  GetChannelsResponse,
-  SearchChannelsResponse,
-} from '../../types'
+import type { Channel } from '../../types'
 import { useChannels } from '../channels-provider'
 
 type ChannelTestDialogProps = {
@@ -110,7 +105,7 @@ type ModelRow = {
   model: string
 }
 
-type TestStatus = 'idle' | 'testing' | 'success' | 'error'
+type TestStatus = 'idle' | 'testing' | 'success' | 'error' | 'unsupported'
 
 type TestResult = {
   status: TestStatus
@@ -136,8 +131,6 @@ type LatestChannelTestCachePatch = {
   patch: ChannelTestCachePatch
   completedAt: number
 }
-
-type ChannelListCache = GetChannelsResponse | SearchChannelsResponse
 
 function createChannelTestCachePatch(
   responseTime?: number,
@@ -233,6 +226,7 @@ const STREAM_INCOMPATIBLE_ENDPOINTS = new Set([
 ])
 
 const MODEL_PRICE_ERROR_CODE = 'model_price_error'
+const TEST_NOT_SUPPORTED_ERROR_CODE = 'channel_test_not_supported'
 const FAILURE_SUMMARY_MAX_LENGTH = 96
 const BATCH_TEST_CONCURRENCY = 5
 const BATCH_TEST_DELAY_MS = 100
@@ -350,7 +344,9 @@ function ChannelTestDialogContent({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const currentChannelId = currentRow.id
+  const dialogSessionIdRef = useRef(0)
   const batchStopRequestedRef = useRef(false)
+  const batchRunIdRef = useRef(0)
   const batchProgressToastIdRef = useRef<ReturnType<
     typeof toast.loading
   > | null>(null)
@@ -377,24 +373,22 @@ function ChannelTestDialogContent({
     pageIndex: 0,
     pageSize: 30,
   })
-  const plugin = useTaskPluginOption(
-    currentRow.type === CHANNEL_TYPE_TASK_PLUGIN
-      ? parseChannelSettings(currentRow.setting)?.task_plugin_key
-      : undefined
-  )
-  const relayPaths = plugin?.relayPaths
+  const { isModelTestable, enabledRelayPaths } =
+    useChannelModelTestability(currentRow)
   const endpointSelectItems = useMemo(
     () =>
       endpointTypeOptions
         .filter(
           (option) =>
-            !relayPaths || !option.path || relayPaths.includes(option.path)
+            !enabledRelayPaths ||
+            !option.path ||
+            enabledRelayPaths.includes(option.path)
         )
         .map((option) => ({
           value: option.value,
           label: t(option.label),
         })),
-    [relayPaths, t]
+    [enabledRelayPaths, t]
   )
 
   const dismissBatchProgressToast = useCallback(() => {
@@ -405,7 +399,7 @@ function ChannelTestDialogContent({
   }, [])
 
   useEffect(() => {
-    if (!batchProgress) {
+    if (!open || !batchProgress) {
       dismissBatchProgressToast()
       return
     }
@@ -426,12 +420,22 @@ function ChannelTestDialogContent({
       id: batchProgressToastIdRef.current ?? undefined,
       description: `${completedText} · ${resultText}`,
     })
-  }, [batchProgress, dismissBatchProgressToast, isBatchStopRequested, t])
+  }, [batchProgress, dismissBatchProgressToast, isBatchStopRequested, open, t])
 
-  useEffect(() => dismissBatchProgressToast, [dismissBatchProgressToast])
+  useEffect(() => {
+    return () => {
+      dialogSessionIdRef.current += 1
+      batchRunIdRef.current += 1
+      batchStopRequestedRef.current = true
+      dismissBatchProgressToast()
+    }
+  }, [dismissBatchProgressToast])
 
   const resetState = useCallback(() => {
+    dialogSessionIdRef.current += 1
+    batchRunIdRef.current += 1
     batchStopRequestedRef.current = true
+    dismissBatchProgressToast()
     setEndpointType('auto')
     setIsStreamTest(false)
     setSearchTerm('')
@@ -446,7 +450,7 @@ function ChannelTestDialogContent({
     setIsDeletingFailed(false)
     setFailureDetails(null)
     setPagination({ pageIndex: 0, pageSize: 30 })
-  }, [])
+  }, [dismissBatchProgressToast])
 
   const streamDisabled = STREAM_INCOMPATIBLE_ENDPOINTS.has(endpointType)
   const effectiveStreamTest = !streamDisabled && isStreamTest
@@ -492,7 +496,12 @@ function ChannelTestDialogContent({
   )
 
   const failedModels = useMemo(
-    () => models.filter((model) => testResults[model]?.status === 'error'),
+    () =>
+      models.filter(
+        (model) =>
+          testResults[model]?.status === 'error' &&
+          testResults[model]?.errorCode !== TEST_NOT_SUPPORTED_ERROR_CODE
+      ),
     [models, testResults]
   )
 
@@ -501,6 +510,11 @@ function ChannelTestDialogContent({
     const keyword = searchTerm.toLowerCase()
     return models.filter((model) => model.toLowerCase().includes(keyword))
   }, [models, searchTerm])
+
+  const testableFilteredModels = useMemo(
+    () => filteredModels.filter((model) => isModelTestable(model)),
+    [filteredModels, isModelTestable]
+  )
 
   const tableData = useMemo<ModelRow[]>(
     () => filteredModels.map((model) => ({ model })),
@@ -531,35 +545,10 @@ function ChannelTestDialogContent({
     (patch?: ChannelTestCachePatch) => {
       if (!patch) return
 
-      queryClient.setQueriesData<ChannelListCache>(
-        { queryKey: channelsQueryKeys.lists() },
-        (oldData) => {
-          const data = oldData?.data
-          if (!oldData || !data?.items.length) return oldData
-
-          let changed = false
-          const nextItems = data.items.map((channel) => {
-            if (channel.id !== currentChannelId) return channel
-
-            changed = true
-            return {
-              ...channel,
-              response_time: patch.responseTime,
-              test_time: patch.testTime,
-            }
-          })
-
-          if (!changed) return oldData
-
-          return {
-            ...oldData,
-            data: {
-              ...data,
-              items: nextItems,
-            },
-          }
-        }
-      )
+      patchChannelListItem(queryClient, currentChannelId, {
+        response_time: patch.responseTime,
+        test_time: patch.testTime,
+      })
     },
     [currentChannelId, queryClient]
   )
@@ -571,6 +560,9 @@ function ChannelTestDialogContent({
         .invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         .then(() => updateChannelTestCache(patch))
         .catch(() => undefined)
+      void queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.modelRoutings(),
+      })
     },
     [queryClient, updateChannelTestCache]
   )
@@ -583,6 +575,7 @@ function ChannelTestDialogContent({
     ): Promise<TestResult | undefined> => {
       if (!currentRow) return
 
+      const sessionId = dialogSessionIdRef.current
       markModelTesting(model, true)
       updateTestResult(model, { status: 'testing' })
       let finalResult: TestResult | undefined
@@ -598,9 +591,16 @@ function ChannelTestDialogContent({
             silent,
           },
           (success, responseTime, error, errorCode) => {
+            if (dialogSessionIdRef.current !== sessionId) return
             const completedAt = Date.now()
+            let status: TestStatus = 'error'
+            if (success) {
+              status = 'success'
+            } else if (errorCode === TEST_NOT_SUPPORTED_ERROR_CODE) {
+              status = 'unsupported'
+            }
             finalResult = {
-              status: success ? 'success' : 'error',
+              status,
               responseTime,
               completedAt,
               error,
@@ -609,22 +609,25 @@ function ChannelTestDialogContent({
             updateTestResult(model, finalResult)
           }
         )
-      } catch (error: unknown) {
+      } catch {
+        if (dialogSessionIdRef.current !== sessionId) return undefined
         finalResult = {
           status: 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error: t('Test failed'),
         }
         updateTestResult(model, finalResult)
       } finally {
-        markModelTesting(model, false)
-        if (refreshList) {
-          refreshChannelLists(
-            createChannelTestCachePatch(
-              finalResult?.responseTime,
-              finalResult?.completedAt
+        if (dialogSessionIdRef.current === sessionId) {
+          markModelTesting(model, false)
+          if (refreshList) {
+            refreshChannelLists(
+              createChannelTestCachePatch(
+                finalResult?.responseTime,
+                finalResult?.completedAt
+              )
             )
-          )
+          }
         }
       }
       return finalResult
@@ -650,10 +653,15 @@ function ChannelTestDialogContent({
   const handleBatchTest = useCallback(
     async (modelsToTest: string[]) => {
       const uniqueModels = [
-        ...new Set(modelsToTest.map((model) => model.trim()).filter(Boolean)),
+        ...new Set(
+          modelsToTest
+            .map((model) => model.trim())
+            .filter((model) => Boolean(model) && isModelTestable(model))
+        ),
       ]
       if (!uniqueModels.length) return
 
+      const runId = ++batchRunIdRef.current
       batchStopRequestedRef.current = false
       setIsBatchTesting(true)
       setIsBatchStopRequested(false)
@@ -669,21 +677,26 @@ function ChannelTestDialogContent({
       let completedCount = 0
       let successCount = 0
       let failedCount = 0
+      let unsupportedCount = 0
 
       try {
-        const createFallbackResult = (error?: unknown): TestResult => ({
+        const createFallbackResult = (): TestResult => ({
           status: 'error',
           completedAt: Date.now(),
-          error: error instanceof Error ? error.message : t('Test failed'),
+          error: t('Test failed'),
         })
 
         const recordBatchResult = (result: TestResult) => {
+          if (batchRunIdRef.current !== runId) return
           results.push(result)
           completedCount += 1
           if (result.status === 'success') {
             successCount += 1
+          } else if (result.status === 'unsupported') {
+            unsupportedCount += 1
+          } else if (result.status === 'error') {
+            failedCount += 1
           }
-          failedCount = completedCount - successCount
 
           setBatchProgress({
             total: uniqueModels.length,
@@ -698,7 +711,7 @@ function ChannelTestDialogContent({
           startIndex < uniqueModels.length;
           startIndex += BATCH_TEST_CONCURRENCY
         ) {
-          if (batchStopRequestedRef.current) {
+          if (batchStopRequestedRef.current || batchRunIdRef.current !== runId) {
             break
           }
 
@@ -709,14 +722,16 @@ function ChannelTestDialogContent({
           const batchPromises = batch.map(async (modelName) => {
             try {
               const result = await testSingleModel(modelName, true, false)
+              if (batchRunIdRef.current !== runId) return undefined
               const finalResult = result ?? createFallbackResult()
               if (!result) {
                 updateTestResult(modelName, finalResult)
               }
               recordBatchResult(finalResult)
               return finalResult
-            } catch (error: unknown) {
-              const fallbackResult = createFallbackResult(error)
+            } catch {
+              if (batchRunIdRef.current !== runId) return undefined
+              const fallbackResult = createFallbackResult()
               updateTestResult(modelName, fallbackResult)
               recordBatchResult(fallbackResult)
               return fallbackResult
@@ -727,12 +742,17 @@ function ChannelTestDialogContent({
 
           if (
             batchStopRequestedRef.current ||
+            batchRunIdRef.current !== runId ||
             startIndex + BATCH_TEST_CONCURRENCY >= uniqueModels.length
           ) {
             break
           }
 
           await sleep(BATCH_TEST_DELAY_MS)
+        }
+
+        if (batchRunIdRef.current !== runId) {
+          return
         }
 
         resultPatch = getLatestChannelTestCachePatch(results)
@@ -762,6 +782,8 @@ function ChannelTestDialogContent({
               }
             )
           )
+        } else if (successCount === 0 && unsupportedCount > 0) {
+          toast.info(t('Channel test is not supported'))
         } else {
           toast.success(
             t('Batch test completed: {{count}} succeeded', {
@@ -770,16 +792,19 @@ function ChannelTestDialogContent({
           )
         }
       } finally {
-        batchStopRequestedRef.current = false
-        setIsBatchTesting(false)
-        setIsBatchStopRequested(false)
-        setBatchProgress(null)
-        setRowSelection({})
-        refreshChannelLists(resultPatch)
+        if (batchRunIdRef.current === runId) {
+          batchStopRequestedRef.current = false
+          setIsBatchTesting(false)
+          setIsBatchStopRequested(false)
+          setBatchProgress(null)
+          setRowSelection({})
+          refreshChannelLists(resultPatch)
+        }
       }
     },
     [
       dismissBatchProgressToast,
+      isModelTestable,
       refreshChannelLists,
       t,
       testSingleModel,
@@ -799,7 +824,9 @@ function ChannelTestDialogContent({
 
   const handleDeleteFailedModels = useCallback(async () => {
     const failed = models.filter(
-      (model) => testResults[model]?.status === 'error'
+      (model) =>
+        testResults[model]?.status === 'error' &&
+        testResults[model]?.errorCode !== TEST_NOT_SUPPORTED_ERROR_CODE
     )
     if (!failed.length) {
       setIsDeleteFailedDialogOpen(false)
@@ -862,8 +889,10 @@ function ChannelTestDialogContent({
   const isAnyTesting = testingModels.size > 0 || isBatchTesting
   const isFilteringModels = searchTerm.trim().length > 0
   const testAllButtonLabel = isFilteringModels
-    ? t('Test {{count}} matching models', { count: filteredModels.length })
-    : t('Test all {{count}} models', { count: filteredModels.length })
+    ? t('Test {{count}} matching models', {
+        count: testableFilteredModels.length,
+      })
+    : t('Test all {{count}} models', { count: testableFilteredModels.length })
 
   const columns = useMemo<ColumnDef<ModelRow>[]>(
     () => [
@@ -922,7 +951,12 @@ function ChannelTestDialogContent({
         cell: ({ row }) => {
           const model = row.original.model
           const result = testResults[model]
-          return <TestStatusCell result={result} />
+          return (
+            <TestStatusCell
+              result={result}
+              supported={isModelTestable(model)}
+            />
+          )
         },
         enableSorting: false,
         size: 112,
@@ -936,6 +970,7 @@ function ChannelTestDialogContent({
           return (
             <TestResultCell
               result={result}
+              supported={isModelTestable(model)}
               model={model}
               onOpenDetails={setFailureDetails}
             />
@@ -950,27 +985,35 @@ function ChannelTestDialogContent({
         cell: ({ row }) => {
           const model = row.original.model
           const isTestingModel = testingModels.has(model)
+          const modelTestable = isModelTestable(model)
 
           return (
             <Tooltip>
               <TooltipTrigger
-                render={
-                  <Button
-                    variant='ghost'
-                    size='icon-sm'
-                    onClick={() => testSingleModel(model)}
-                    disabled={isTestingModel || isBatchTesting}
-                    aria-label={t('Test Connection')}
-                  />
-                }
+                render={<span className='inline-flex shrink-0' />}
               >
-                {isTestingModel ? (
-                  <Loader2 className='size-4 animate-spin' />
-                ) : (
-                  <Gauge className='size-4' />
-                )}
+                <Button
+                  variant='ghost'
+                  size='icon-sm'
+                  onClick={() => {
+                    if (!modelTestable) return
+                    void testSingleModel(model)
+                  }}
+                  disabled={isTestingModel || isBatchTesting || !modelTestable}
+                  aria-label={t('Test Connection')}
+                >
+                  {isTestingModel ? (
+                    <Loader2 className='size-4 animate-spin' />
+                  ) : (
+                    <Gauge className='size-4' />
+                  )}
+                </Button>
               </TooltipTrigger>
-              <TooltipContent>{t('Test Connection')}</TooltipContent>
+              <TooltipContent>
+                {modelTestable
+                  ? t('Test Connection')
+                  : t('This model does not support connection testing')}
+              </TooltipContent>
             </Tooltip>
           )
         },
@@ -980,6 +1023,7 @@ function ChannelTestDialogContent({
     [
       defaultTestModel,
       isBatchTesting,
+      isModelTestable,
       t,
       testResults,
       testingModels,
@@ -1081,8 +1125,10 @@ function ChannelTestDialogContent({
                     <>
                       <Button
                         size='sm'
-                        onClick={() => handleBatchTest(filteredModels)}
-                        disabled={isAnyTesting || filteredModels.length === 0}
+                        onClick={() => handleBatchTest(testableFilteredModels)}
+                        disabled={
+                          isAnyTesting || testableFilteredModels.length === 0
+                        }
                       >
                         {testAllButtonLabel}
                       </Button>
@@ -1193,16 +1239,26 @@ function ChannelTestDialogContent({
   )
 }
 
-function TestStatusCell({ result }: { result?: TestResult }) {
+function TestStatusCell(props: { result?: TestResult; supported: boolean }) {
   const { t } = useTranslation()
 
-  if (!result || result.status === 'idle') {
+  if (!props.supported || props.result?.status === 'unsupported') {
+    return (
+      <StatusBadge
+        label={t('Not supported')}
+        variant='neutral'
+        copyable={false}
+      />
+    )
+  }
+
+  if (!props.result || props.result.status === 'idle') {
     return (
       <StatusBadge label={t('Not tested')} variant='neutral' copyable={false} />
     )
   }
 
-  if (result.status === 'testing') {
+  if (props.result.status === 'testing') {
     return (
       <StatusBadge variant='info' copyable={false}>
         <Loader2 className='size-3.5 shrink-0 animate-spin' />
@@ -1213,7 +1269,7 @@ function TestStatusCell({ result }: { result?: TestResult }) {
     )
   }
 
-  if (result.status === 'success') {
+  if (props.result.status === 'success') {
     return (
       <StatusBadge label={t('Success')} variant='success' copyable={false} />
     )
@@ -1222,22 +1278,27 @@ function TestStatusCell({ result }: { result?: TestResult }) {
   return <StatusBadge label={t('Failed')} variant='danger' copyable={false} />
 }
 
-function TestResultCell({
-  result,
-  model,
-  onOpenDetails,
-}: {
+function TestResultCell(props: {
   result?: TestResult
+  supported: boolean
   model: string
   onOpenDetails: (details: FailureDetailsState) => void
 }) {
   const { t } = useTranslation()
 
-  if (!result || result.status === 'idle') {
+  if (!props.supported || props.result?.status === 'unsupported') {
+    return (
+      <span className='text-muted-foreground text-xs'>
+        {t('This model does not support connection testing')}
+      </span>
+    )
+  }
+
+  if (!props.result || props.result.status === 'idle') {
     return <span className='text-muted-foreground text-sm'>-</span>
   }
 
-  if (result.status === 'testing') {
+  if (props.result.status === 'testing') {
     return (
       <div className='text-muted-foreground flex min-w-0 items-center gap-2 text-sm'>
         <Loader2 className='size-4 shrink-0 animate-spin' />
@@ -1246,10 +1307,10 @@ function TestResultCell({
     )
   }
 
-  if (result.status === 'success') {
-    return typeof result.responseTime === 'number' ? (
+  if (props.result.status === 'success') {
+    return typeof props.result.responseTime === 'number' ? (
       <span className='text-muted-foreground text-sm'>
-        {formatResponseTime(result.responseTime, t)}
+        {formatResponseTime(props.result.responseTime, t)}
       </span>
     ) : (
       <span className='text-muted-foreground text-sm'>-</span>
@@ -1258,9 +1319,9 @@ function TestResultCell({
 
   return (
     <FailureResultContent
-      result={result}
-      model={model}
-      onOpenDetails={onOpenDetails}
+      result={props.result}
+      model={props.model}
+      onOpenDetails={props.onOpenDetails}
     />
   )
 }

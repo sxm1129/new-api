@@ -26,7 +26,7 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 
 func (a *Adaptor) ConvertClaudeRequest(*gin.Context, *relaycommon.RelayInfo, *dto.ClaudeRequest) (any, error) {
 	//TODO implement me
-	panic("implement me")
+	return nil, errors.New("not implemented")
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
@@ -46,51 +46,52 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	// https://cloud.baidu.com/doc/WENXINWORKSHOP/s/clntwmv7t
 	suffix := "chat/"
-	if strings.HasPrefix(info.UpstreamModelName, "Embedding") {
+	upstreamModel := strings.ToLower(info.UpstreamModelName)
+	if strings.HasPrefix(upstreamModel, "embedding") {
 		suffix = "embeddings/"
 	}
-	if strings.HasPrefix(info.UpstreamModelName, "bge-large") {
+	if strings.HasPrefix(upstreamModel, "bge-large") {
 		suffix = "embeddings/"
 	}
-	if strings.HasPrefix(info.UpstreamModelName, "tao-8k") {
+	if strings.HasPrefix(upstreamModel, "tao-8k") {
 		suffix = "embeddings/"
 	}
-	switch info.UpstreamModelName {
-	case "ERNIE-4.0":
+	switch upstreamModel {
+	case "ernie-4.0":
 		suffix += "completions_pro"
-	case "ERNIE-Bot-4":
+	case "ernie-bot-4":
 		suffix += "completions_pro"
-	case "ERNIE-Bot":
+	case "ernie-bot":
 		suffix += "completions"
-	case "ERNIE-Bot-turbo":
+	case "ernie-bot-turbo":
 		suffix += "eb-instant"
-	case "ERNIE-Speed":
+	case "ernie-speed":
 		suffix += "ernie_speed"
-	case "ERNIE-4.0-8K":
+	case "ernie-4.0-8k":
 		suffix += "completions_pro"
-	case "ERNIE-3.5-8K":
+	case "ernie-3.5-8k":
 		suffix += "completions"
-	case "ERNIE-3.5-8K-0205":
+	case "ernie-3.5-8k-0205":
 		suffix += "ernie-3.5-8k-0205"
-	case "ERNIE-3.5-8K-1222":
+	case "ernie-3.5-8k-1222":
 		suffix += "ernie-3.5-8k-1222"
-	case "ERNIE-Bot-8K":
+	case "ernie-bot-8k":
 		suffix += "ernie_bot_8k"
-	case "ERNIE-3.5-4K-0205":
+	case "ernie-3.5-4k-0205":
 		suffix += "ernie-3.5-4k-0205"
-	case "ERNIE-Speed-8K":
+	case "ernie-speed-8k":
 		suffix += "ernie_speed"
-	case "ERNIE-Speed-128K":
+	case "ernie-speed-128k":
 		suffix += "ernie-speed-128k"
-	case "ERNIE-Lite-8K-0922":
+	case "ernie-lite-8k-0922":
 		suffix += "eb-instant"
-	case "ERNIE-Lite-8K-0308":
+	case "ernie-lite-8k-0308":
 		suffix += "ernie-lite-8k"
-	case "ERNIE-Tiny-8K":
+	case "ernie-tiny-8k":
 		suffix += "ernie-tiny-8k"
-	case "BLOOMZ-7B":
+	case "bloomz-7b":
 		suffix += "bloomz_7b1"
-	case "Embedding-V1":
+	case "embedding-v1":
 		suffix += "embedding-v1"
 	case "bge-large-zh":
 		suffix += "bge_large_zh"
@@ -99,7 +100,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	case "tao-8k":
 		suffix += "tao_8k"
 	default:
-		suffix += strings.ToLower(info.UpstreamModelName)
+		suffix += upstreamModel
 	}
 	fullRequestURL := fmt.Sprintf("%s/rpc/2.0/ai_custom/v1/wenxinworkshop/%s", info.ChannelBaseUrl, suffix)
 	var accessToken string

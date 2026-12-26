@@ -22,6 +22,9 @@ import (
 
 func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if newAPIError = ReserveSelectedGroupCompletion(c, info); newAPIError != nil {
+		return newAPIError
+	}
 
 	geminiReq, ok := info.Request.(*dto.GeminiChatRequest)
 	if !ok {
@@ -139,6 +142,10 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		defer closer.Close()
 		jsonData = nil
 		requestBody = body
+	}
+
+	if requestBody, newAPIError = validateRelayOutboundVolcAssets(c, info, requestBody); newAPIError != nil {
+		return newAPIError
 	}
 
 	usage, apiErr := doTextRequest(c, info, adaptor, requestBody)
@@ -306,6 +313,10 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 	defer closer.Close()
 	jsonData = nil
 	requestBody = body
+
+	if requestBody, newAPIError = validateRelayOutboundVolcAssets(c, info, requestBody); newAPIError != nil {
+		return newAPIError
+	}
 
 	resp, err := adaptor.DoRequest(c, info, requestBody)
 	if err != nil {

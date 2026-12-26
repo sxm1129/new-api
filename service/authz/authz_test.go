@@ -158,6 +158,16 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionBind: false,
 		},
 		ResourceAudit: {ActionRead: false},
+		ResourceMaaSCatalog: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
+		ResourceMaaSBilling: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
 	}, ExplicitUserPermissions(42))
 	assert.Equal(t, PermissionsMap{
 		ResourceChannel: {
@@ -190,6 +200,16 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionBind: false,
 		},
 		ResourceAudit: {ActionRead: false},
+		ResourceMaaSCatalog: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
+		ResourceMaaSBilling: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
 	}, ExplicitUserPermissions(42))
 	assert.Empty(t, ExplicitUserOverrides(42))
 }
@@ -319,4 +339,75 @@ func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {
 	_, err = enforcer.RemovePolicy(RoleSubject(BuiltInRoleAdmin), ResourceTaskPlugin, ActionBind, EffectAllow)
 	require.NoError(t, err)
 	assert.False(t, Can(2, common.RoleAdminUser, TaskPluginBind))
+}
+
+func TestMaaSCatalogGrantAndRevokeForNonRootUser(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+
+	assert.True(t, Can(1, common.RoleRootUser, MaaSCatalogRead))
+	assert.True(t, Can(1, common.RoleRootUser, MaaSCatalogWrite))
+	assert.True(t, Can(1, common.RoleRootUser, MaaSCatalogPublish))
+
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogRead))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogPublish))
+
+	require.NoError(t, SetUserPermissions(2, PermissionsMap{
+		ResourceMaaSCatalog: {
+			ActionRead:    true,
+			ActionPublish: true,
+		},
+	}))
+	assert.True(t, Can(2, common.RoleAdminUser, MaaSCatalogRead))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogWrite))
+	assert.True(t, Can(2, common.RoleAdminUser, MaaSCatalogPublish))
+
+	require.NoError(t, SetUserPermissions(2, PermissionsMap{
+		ResourceMaaSCatalog: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
+		ResourceMaaSBilling: {
+			ActionRead:    false,
+			ActionWrite:   false,
+			ActionPublish: false,
+		},
+	}))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogRead))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSCatalogPublish))
+	assert.Empty(t, ExplicitUserOverrides(2))
+
+	// MaaS billing permissions are strictly separated from catalog permissions.
+	assert.True(t, Can(1, common.RoleRootUser, MaaSBillingRead))
+	assert.True(t, Can(1, common.RoleRootUser, MaaSBillingWrite))
+	assert.True(t, Can(1, common.RoleRootUser, MaaSBillingPublish))
+
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingRead))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingPublish))
+
+	require.NoError(t, SetUserPermissions(2, PermissionsMap{
+		ResourceMaaSCatalog: {
+			ActionRead:    true,
+			ActionWrite:   true,
+			ActionPublish: true,
+		},
+	}))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingRead))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingPublish))
+
+	require.NoError(t, SetUserPermissions(2, PermissionsMap{
+		ResourceMaaSBilling: {
+			ActionRead:    true,
+			ActionWrite:   true,
+			ActionPublish: false,
+		},
+	}))
+	assert.True(t, Can(2, common.RoleAdminUser, MaaSBillingRead))
+	assert.True(t, Can(2, common.RoleAdminUser, MaaSBillingWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, MaaSBillingPublish))
 }

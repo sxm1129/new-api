@@ -102,18 +102,25 @@ func settlementTransaction(apply func(*gorm.DB) error) error {
 
 // SettleWalletQuota charges the full difference, including wallet arrears.
 func SettleWalletQuota(userID, delta int, token *SettlementToken) error {
+	return DefaultQuotaWrites.SettleWalletQuota(userID, delta, token)
+}
+
+// SettleWalletQuota applies the wallet and token settlement using the caller's
+// write mode. DirectQuotaWrites commits synchronously in SQL even when ordinary
+// usage writes are batched.
+func (mode QuotaWriteMode) SettleWalletQuota(userID, delta int, token *SettlementToken) error {
 	if delta == 0 {
 		return nil
 	}
 	if delta < -common.MaxWalletQuota {
 		return ErrWalletQuotaLimitExceeded
 	}
-	return settleQuota(int64(delta), token, userID, nil)
+	return settleQuota(mode, int64(delta), token, userID, nil)
 }
 
 // settleQuota applies the funding adjustment (a wallet or a subscription)
 // and the token adjustment together. A positive delta is a charge.
-func settleQuota(delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
+func settleQuota(mode QuotaWriteMode, delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
 	if token != nil && (token.ID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota) {
 		return errors.New("invalid token settlement")
 	}
@@ -122,7 +129,7 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	}
 	// Keep batch mode on the existing queues. An instance owns only its
 	// own queue and must never reconstruct a Redis balance from that queue.
-	if common.BatchUpdateEnabled {
+	if mode.batched() {
 		if subscription == nil {
 			addNewRecord(BatchUpdateTypeUserQuota, walletID, -int(delta))
 			if err := cacheDecrUserQuota(walletID, delta); err != nil {
@@ -134,7 +141,7 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 		if token != nil {
 			addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -int(delta))
 			if common.RedisEnabled {
-				if _, err := cacheApplyTokenQuotaDelta(token.ID, token.Key, -delta); err != nil {
+				if _, err := cacheApplyTokenBatchQuotaDelta(token.ID, token.Key, -delta); err != nil {
 					common.SysError(common.LogText("failed to sync settlement for token %d: %s", token.ID, err))
 				}
 			}

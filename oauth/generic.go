@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -140,10 +141,19 @@ func (p *GenericOAuthProvider) ExchangeToken(ctx context.Context, code string, c
 
 	logger.LogDebug(ctx, "[OAuth-Generic-%s] ExchangeToken response status: %d", p.config.Slug, res.StatusCode)
 
-	body, err := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken failed: status=%d", p.config.Slug, res.StatusCode))
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": p.config.Name}))
+	}
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken read body error: %s", p.config.Slug, err.Error()))
 		return nil, err
+	}
+	if len(body) > 1<<20 {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] ExchangeToken failed: response body exceeds 1 MiB", p.config.Slug))
+		return nil, NewOAuthError(common.NewMessage(msgTokenFailed, map[string]any{"provider": p.config.Name}))
 	}
 
 	bodyStr := string(body)
@@ -225,10 +235,14 @@ func (p *GenericOAuthProvider) GetUserInfo(ctx context.Context, token *OAuthToke
 		return nil, NewOAuthError(common.NewMessage(msgGetUserFailed))
 	}
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] GetUserInfo read body error: %s", p.config.Slug, err.Error()))
 		return nil, err
+	}
+	if len(body) > 1<<20 || !gjson.ValidBytes(body) {
+		logger.LogError(ctx, common.LogText("[OAuth-Generic-%s] GetUserInfo failed: invalid or oversized response body", p.config.Slug))
+		return nil, NewOAuthError(common.NewMessage(msgGetUserFailed))
 	}
 
 	bodyStr := string(body)
@@ -469,24 +483,46 @@ func evaluateAccessCondition(body string, cond accessCondition) (bool, *accessPo
 	case "not_exists":
 		return !result.Exists(), failure
 	case "eq":
-		return compareAny(current, cond.Value) == 0, failure
+		if current == nil || cond.Value == nil {
+			return current == nil && cond.Value == nil, failure
+		}
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp == 0, failure
 	case "ne":
-		return compareAny(current, cond.Value) != 0, failure
+		if current == nil || cond.Value == nil {
+			return (current == nil) != (cond.Value == nil), failure
+		}
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp != 0, failure
 	case "gt":
-		return compareAny(current, cond.Value) > 0, failure
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp > 0, failure
 	case "gte":
-		return compareAny(current, cond.Value) >= 0, failure
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp >= 0, failure
 	case "lt":
-		return compareAny(current, cond.Value) < 0, failure
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp < 0, failure
 	case "lte":
-		return compareAny(current, cond.Value) <= 0, failure
+		cmp, ok := compareAny(current, cond.Value)
+		return ok && cmp <= 0, failure
 	case "in":
 		return valueInSlice(current, cond.Value), failure
 	case "not_in":
+		if isNonFiniteFloat(current) {
+			return false, failure
+		}
 		return !valueInSlice(current, cond.Value), failure
 	case "contains":
 		return containsValue(current, cond.Value), failure
 	case "not_contains":
+		if list, ok := current.([]any); ok {
+			for _, item := range list {
+				if isNonFiniteFloat(item) {
+					return false, failure
+				}
+			}
+		}
 		return !containsValue(current, cond.Value), failure
 	default:
 		return false, failure
@@ -531,16 +567,36 @@ func gjsonResultToValue(result gjson.Result) any {
 	}
 }
 
-func compareAny(left any, right any) int {
+func isNonFiniteFloat(v any) bool {
+	switch value := v.(type) {
+	case float64:
+		return math.IsNaN(value) || math.IsInf(value, 0)
+	case float32:
+		f := float64(value)
+		return math.IsNaN(f) || math.IsInf(f, 0)
+	case stdjson.Number:
+		n, err := value.Float64()
+		return (err == nil || errors.Is(err, strconv.ErrRange)) && (math.IsNaN(n) || math.IsInf(n, 0))
+	case string:
+		n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		return (err == nil || errors.Is(err, strconv.ErrRange)) && (math.IsNaN(n) || math.IsInf(n, 0))
+	}
+	return false
+}
+
+func compareAny(left any, right any) (int, bool) {
+	if left == nil || right == nil || isNonFiniteFloat(left) || isNonFiniteFloat(right) {
+		return 0, false
+	}
 	if lf, ok := toFloat(left); ok {
 		if rf, ok2 := toFloat(right); ok2 {
 			switch {
 			case lf < rf:
-				return -1
+				return -1, true
 			case lf > rf:
-				return 1
+				return 1, true
 			default:
-				return 0
+				return 0, true
 			}
 		}
 	}
@@ -549,11 +605,11 @@ func compareAny(left any, right any) int {
 	rs := strings.TrimSpace(fmt.Sprint(right))
 	switch {
 	case ls < rs:
-		return -1
+		return -1, true
 	case ls > rs:
-		return 1
+		return 1, true
 	default:
-		return 0
+		return 0, true
 	}
 }
 
@@ -603,7 +659,11 @@ func valueInSlice(current any, expected any) bool {
 		return false
 	}
 	return lo.ContainsBy(list, func(item any) bool {
-		return compareAny(current, item) == 0
+		if current == nil || item == nil {
+			return current == nil && item == nil
+		}
+		cmp, ok := compareAny(current, item)
+		return ok && cmp == 0
 	})
 }
 
@@ -614,7 +674,11 @@ func containsValue(current any, expected any) bool {
 		return strings.Contains(value, target)
 	case []any:
 		return lo.ContainsBy(value, func(item any) bool {
-			return compareAny(item, expected) == 0
+			if item == nil || expected == nil {
+				return item == nil && expected == nil
+			}
+			cmp, ok := compareAny(item, expected)
+			return ok && cmp == 0
 		})
 	}
 	return false

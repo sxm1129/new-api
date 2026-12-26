@@ -46,6 +46,8 @@ const (
 	// replyTranscriptMasked is the stop code of an answer whose audio
 	// transcript an instance masked: the audio already went out.
 	replyTranscriptMasked = "masked"
+	// maxReplyBufferBytes bounds buffered JSON responses awaiting reply checks.
+	maxReplyBufferBytes = 16 << 20
 )
 
 // replyEndpoint reports the endpoints reply checks cover: Chat Completions,
@@ -494,7 +496,7 @@ func (r *replyCheck) record() []relaycommon.RequestPluginRecord {
 func releaseReply(output jsplugin.ReplyOutput, result jsplugin.ReplyResult) (string, string, int, []jsplugin.ReplyMask) {
 	var masks []jsplugin.ReplyMask
 	for _, mask := range result.Masks {
-		if mask.Index == output.Index {
+		if mask.Index == output.Index && mask.Start >= 0 && mask.End > mask.Start {
 			masks = append(masks, mask)
 		}
 	}
@@ -525,6 +527,9 @@ func releaseReply(output jsplugin.ReplyOutput, result jsplugin.ReplyResult) (str
 		start, stop := utf16Byte(text, mask.Start, false), utf16Byte(text, mask.End, true)
 		if stop > end {
 			break
+		}
+		if start < from || stop <= start {
+			continue
 		}
 		released.WriteString(text[from:start])
 		released.WriteString(replyMask)
@@ -792,6 +797,12 @@ type replyWriter struct {
 	// chunk is the last Chat Completions chunk, for the chunks the host
 	// writes.
 	chunk gjson.Result
+	// Incremental JSON framing state for replyWhole to avoid O(N^2) rescans.
+	jsonScanPos  int
+	jsonStarted  bool
+	jsonInString bool
+	jsonEscape   bool
+	jsonDepth    int
 }
 
 // replyEvent is a stream event waiting for its text.
@@ -847,6 +858,52 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 		w.events()
 		return len(data), nil
 	case replyWhole:
+		if maxReplyBufferBytes-len(w.buffer) < len(data) {
+			var mandatory *replyTarget
+			for _, target := range w.check.targets {
+				if !target.skipped && (target.plugin == nil || !target.plugin.Meta.Optional) {
+					mandatory = target
+					break
+				}
+			}
+			if mandatory != nil {
+				mandatory.action = "fail"
+				mandatory.rejected = string(types.ErrorCodeRequestPluginFailed)
+				mandatory.errClass = "response_too_large"
+				w.check.stop = &replyStop{
+					instance: mandatory.instance.ID,
+					code:     string(types.ErrorCodeRequestPluginFailed),
+					failed:   true,
+					class:    "response_too_large",
+				}
+				w.buffer, w.mode, w.stopped = nil, replyPassing, true
+				w.status = 0
+				w.sync()
+				apiErr := w.stopError()
+				encoded, _ := common.Marshal(replyErrorBody(w.c, w.format, apiErr))
+				header := w.ResponseWriter.Header()
+				header.Set("Content-Type", "application/json; charset=utf-8")
+				header.Set("Content-Length", strconv.Itoa(len(encoded)))
+				w.ResponseWriter.WriteHeader(apiErr.StatusCode)
+				_, _ = w.ResponseWriter.Write(encoded)
+				w.cancel()
+				return len(data), nil
+			}
+			buffered := w.buffer
+			w.buffer, w.mode = nil, replyPassing
+			w.check.markUnchecked()
+			w.sync()
+			if w.status != 0 {
+				w.ResponseWriter.WriteHeader(w.status)
+				w.status = 0
+			}
+			if len(buffered) > 0 {
+				if _, err := w.ResponseWriter.Write(buffered); err != nil {
+					return 0, err
+				}
+			}
+			return w.ResponseWriter.Write(data)
+		}
 		w.buffer = append(w.buffer, data...)
 		if w.wholeComplete() {
 			w.finishWhole()
@@ -924,12 +981,58 @@ func (w *replyWriter) decide() {
 }
 
 // wholeComplete reports a non-stream answer whose bytes all arrived: its
-// Content-Length, or else a whole JSON value.
+// Content-Length, or else a balanced top-level JSON object/array validated once
+// in O(N) total time.
 func (w *replyWriter) wholeComplete() bool {
 	if length, err := strconv.Atoi(w.ResponseWriter.Header().Get("Content-Length")); err == nil && length >= 0 {
 		return len(w.buffer) >= length
 	}
-	return gjson.ValidBytes(w.buffer)
+	if w.jsonDepth < 0 {
+		return false
+	}
+	for ; w.jsonScanPos < len(w.buffer); w.jsonScanPos++ {
+		b := w.buffer[w.jsonScanPos]
+		if !w.jsonStarted {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			if b != '{' && b != '[' {
+				// Non-container JSON values complete when finish() runs.
+				return false
+			}
+			w.jsonStarted = true
+			w.jsonDepth = 1
+			continue
+		}
+		if w.jsonInString {
+			if w.jsonEscape {
+				w.jsonEscape = false
+			} else if b == '\\' {
+				w.jsonEscape = true
+			} else if b == '"' {
+				w.jsonInString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			w.jsonInString = true
+		case '{', '[':
+			w.jsonDepth++
+		case '}', ']':
+			w.jsonDepth--
+			if w.jsonDepth == 0 {
+				w.jsonScanPos++
+				if gjson.ValidBytes(w.buffer) {
+					return true
+				}
+				// Latch invalid terminal state so appended NDJSON/chunks cannot trigger O(N^2) re-scans.
+				w.jsonDepth = -1
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // finishWhole checks a non-stream answer and writes what the client gets.
@@ -1505,6 +1608,13 @@ func (w *replyWriter) sync() {
 // endStream ends the outputs of a stream: the instances read the rest of the
 // text, and every event waiting goes out.
 func (w *replyWriter) endStream() {
+	if len(bytes.TrimSpace(w.buffer)) > 0 {
+		w.buffer = append(w.buffer, "\n\n"...)
+		w.events()
+		if w.stopped {
+			return
+		}
+	}
 	var batch []*replyOutput
 	for _, index := range w.check.order {
 		output := w.check.outputs[index]

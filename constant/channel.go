@@ -71,10 +71,10 @@ const (
 var ChannelBaseURLs = []string{
 	"",                                    // 0
 	"https://api.openai.com",              // 1
-	"https://oa.api2d.net",                // 2
+	"",                                    // 2 Midjourney proxy has no public default host
 	"",                                    // 3
 	"http://localhost:11434",              // 4
-	"https://api.openai-sb.com",           // 5
+	"",                                    // 5 MidjourneyPlus proxy has no public default host
 	"https://api.openaimax.com",           // 6
 	"https://api.ohmygpt.com",             // 7
 	"",                                    // 8
@@ -91,7 +91,7 @@ var ChannelBaseURLs = []string{
 	"https://api.360.cn",                  // 19
 	"https://openrouter.ai/api",           // 20
 	"https://api.aiproxy.io",              // 21
-	"https://fastgpt.run/api/openapi",     // 22
+	"https://cloud.fastgpt.io/api",        // 22
 	"https://hunyuan.tencentcloudapi.com", //23
 	"https://generativelanguage.googleapis.com", //24
 	"https://api.moonshot.cn",                   //25
@@ -103,7 +103,7 @@ var ChannelBaseURLs = []string{
 	"https://api.lingyiwanwu.com",               //31
 	"",                                          //32
 	"",                                          //33
-	"https://api.cohere.ai",                     //34
+	"https://api.cohere.com",                    //34
 	"https://api.minimax.chat",                  //35
 	"",                                          //36
 	"https://api.dify.ai",                       //37
@@ -232,9 +232,21 @@ var ChannelSpecialBases = map[string]ChannelSpecialBase{
 		ClaudeBaseURL: "https://api.kimi.com/coding",
 		OpenAIBaseURL: "https://api.kimi.com/coding/v1",
 	},
+	"kimi-coding-plan-international": {
+		ClaudeBaseURL: "https://api.kimi.ai/coding",
+		OpenAIBaseURL: "https://api.kimi.ai/coding/v1",
+	},
 	"doubao-coding-plan": {
 		ClaudeBaseURL: "https://ark.cn-beijing.volces.com/api/coding",
 		OpenAIBaseURL: "https://ark.cn-beijing.volces.com/api/coding/v3",
+	},
+	"ali-coding-plan": {
+		ClaudeBaseURL: "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+		OpenAIBaseURL: "https://coding.dashscope.aliyuncs.com/v1",
+	},
+	"ali-coding-plan-international": {
+		ClaudeBaseURL: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+		OpenAIBaseURL: "https://coding-intl.dashscope.aliyuncs.com/v1",
 	},
 }
 

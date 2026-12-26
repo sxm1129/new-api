@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/gin-contrib/static"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 )
 
 const redisRateLimitNamespace = "rateLimit:v2"
@@ -35,6 +36,8 @@ if count > tonumber(ARGV[1]) then
 end
 return {1, count, ttl}
 `
+
+var redisFixedWindowLua = redis.NewScript(redisFixedWindowScript)
 
 // statusClientClosedRequest is the nginx convention for a request the client
 // abandoned before the server responded. It is never seen by the client and
@@ -89,9 +92,9 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 		return false, 0, 0, errors.New("rate limit duration must be positive")
 	}
 
-	values, err := common.RDB.Eval(
+	values, err := redisFixedWindowLua.Run(
 		ctx,
-		redisFixedWindowScript,
+		common.RDB,
 		[]string{key},
 		maxRequestNum,
 		duration,
@@ -132,8 +135,7 @@ func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark st
 			return
 		}
 		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (mark=%s): %v", mark, err))
-		c.Status(http.StatusInternalServerError)
-		c.Abort()
+		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 	if !allowed {
@@ -235,35 +237,35 @@ func UploadRateLimit() func(c *gin.Context) {
 func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
 	if common.RedisEnabled {
 		return func(c *gin.Context) {
-			userID := c.GetInt("id")
-			if userID == 0 {
+			if c.GetInt("id") == 0 {
 				c.Status(http.StatusUnauthorized)
 				c.Abort()
 				return
 			}
-			userRedisRateLimiter(c, maxRequestNum, duration, redisUserRateLimitKey(mark, userID))
+			userRedisRateLimiter(c, maxRequestNum, duration, mark)
 		}
 	}
 	// It's safe to call multi times.
 	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
-		userID := c.GetInt("id")
-		if userID == 0 {
+		if c.GetInt("id") == 0 {
 			c.Status(http.StatusUnauthorized)
 			c.Abort()
 			return
 		}
-		key := fmt.Sprintf("%s:user:%d", mark, userID)
-		if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
-			writeRateLimited(c, duration)
-			return
-		}
+		userMemoryRateLimiter(c, maxRequestNum, duration, mark)
 	}
 }
 
-// userRedisRateLimiter is like redisRateLimiter but accepts a pre-built key
-// (to support user-ID-based keys).
-func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, key string) {
+func userMemoryRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
+	key := fmt.Sprintf("%s:user:%d", mark, c.GetInt("id"))
+	if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
+		writeRateLimited(c, duration)
+	}
+}
+
+func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
+	key := redisUserRateLimitKey(mark, c.GetInt("id"))
 	allowed, _, ttlSeconds, err := redisFixedWindowTake(c.Request.Context(), key, maxRequestNum, duration)
 	if err != nil {
 		if requestCanceledByClient(c, err) {
@@ -271,8 +273,7 @@ func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, key
 			return
 		}
 		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (key=%s): %v", key, err))
-		c.Status(http.StatusInternalServerError)
-		c.Abort()
+		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 	if !allowed {

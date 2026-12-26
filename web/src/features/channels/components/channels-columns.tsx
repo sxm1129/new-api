@@ -33,7 +33,6 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { BadgeListCell } from '@/components/data-table'
-import { GroupBadge } from '@/components/group-badge'
 import { ProviderBadge } from '@/components/provider-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { TableId } from '@/components/table-id'
@@ -47,18 +46,20 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
+import { hasPermission } from '@/lib/admin-permissions'
 import {
   formatCurrencyFromUSD,
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
   translateServerText,
 } from '@/lib/server-error-message'
 import { truncateText } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -75,6 +76,7 @@ import {
   formatRelativeTime,
   formatResponseTime,
   getBalanceVariant,
+  getChannelCostMultiplier,
   getChannelTypeIcon,
   getChannelTypeLabel,
   getResponseTimeConfig,
@@ -85,7 +87,8 @@ import {
   channelsQueryKeys,
   handleUpdateChannelField,
   handleUpdateTagField,
-  createChannelFieldUpdateScheduler,
+  createChannelFieldEditor,
+  channelFieldWriter,
   isTagAggregateRow,
   type TagRow,
 } from '../lib'
@@ -96,6 +99,9 @@ import {
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
 import { ChannelBalanceDetails } from './channel-balance-details'
+import { ChannelCostBadge } from './channel-cost-badge'
+import { ChannelGroupBadge } from './channel-group-badge'
+import { ChannelModelsPreview } from './channel-models-preview'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
@@ -129,7 +135,7 @@ function parseIonetMeta(otherInfo: string | null | undefined): null | {
 /**
  * Upstream update tags (+N / -N) shown on channel name for model-fetchable channels
  */
-function UpstreamUpdateTags({ channel }: { channel: Channel }) {
+export function UpstreamUpdateTags({ channel }: { channel: Channel }) {
   const { upstream, setCurrentRow } = useChannels()
   const modelFetchable = useChannelModelFetchable(channel)
   if (!modelFetchable) {
@@ -191,20 +197,40 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
   )
 }
 
+type ChannelCellProps = {
+  channel: Channel
+  readOnly?: boolean
+}
+
 /**
  * Priority cell component with inline editing
  */
-function PriorityCell({ channel }: { channel: Channel }) {
+export function PriorityCell({ channel, readOnly }: ChannelCellProps) {
+  const { i18n } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  if (readOnly || !hasPermission(user, 'channel', 'write')) {
+    return channel.priority == null ? (
+      <span>–</span>
+    ) : (
+      <span className='font-mono text-xs'>
+        P
+        {formatNumber(
+          channel.priority,
+          toIntlLocale(i18n.resolvedLanguage || i18n.language)
+        )}
+      </span>
+    )
+  }
   if (isTagAggregateRow(channel)) {
     return <TagPriorityCell channel={channel} />
   }
 
   return (
     <ChannelFieldCell
+      key={channel.id}
       channelId={channel.id}
       value={channel.priority}
       field='priority'
-      min={-999}
     />
   )
 }
@@ -212,21 +238,30 @@ function PriorityCell({ channel }: { channel: Channel }) {
 function TagPriorityCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { sensitiveVisible } = useChannels()
   const priority = channel.priority
+  const [saving, setSaving] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
+  const tag = (channel.tag || '').trim()
+  const displayTag = sensitiveVisible ? tag : SENSITIVE_MASK
   const channelCount = channel.children?.length || 0
+
+  if (!tag) {
+    return <span className='text-muted-foreground text-xs'>-</span>
+  }
 
   return (
     <>
       <NumericSpinnerInput
-        value={priority ?? 0}
+        fieldLabel={t('Priority')}
+        disabled={saving}
+        value={priority}
         onChange={(value) => {
           setPendingValue(value)
           setConfirmOpen(true)
         }}
-        min={-999}
+        field='priority'
       />
       <ConfirmDialog
         open={confirmOpen}
@@ -234,14 +269,24 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         title={t('Confirm Batch Update')}
         desc={t(
           'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'priority', pendingValue, queryClient)
+        isLoading={saving}
+        handleConfirm={async () => {
+          if (pendingValue !== null && !saving) {
+            setSaving(true)
+            const saved = await handleUpdateTagField(
+              tag,
+              'priority',
+              pendingValue,
+              queryClient,
+              undefined,
+              displayTag
+            )
+            setSaving(false)
+            if (saved) setConfirmOpen(false)
           }
-          setConfirmOpen(false)
         }}
       />
     </>
@@ -252,30 +297,36 @@ function ChannelFieldCell({
   channelId,
   value,
   field,
-  min,
 }: {
   channelId: number
   value: number | null | undefined
   field: 'priority' | 'weight'
-  min: number
 }) {
+  const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const fieldUpdateScheduler = useMemo(
-    () =>
-      createChannelFieldUpdateScheduler((nextValue) => {
-        void handleUpdateChannelField(channelId, field, nextValue, queryClient)
-      }),
-    [channelId, field, queryClient]
+  const [display, setDisplay] = useState(value ?? null)
+  const [editor] = useState(() =>
+    createChannelFieldEditor(
+      value ?? null,
+      (next) => handleUpdateChannelField(channelId, field, next, queryClient),
+      setDisplay,
+      undefined,
+      channelFieldWriter(queryClient, channelId, field)
+    )
   )
-
-  useEffect(() => () => fieldUpdateScheduler.flush(), [fieldUpdateScheduler])
-
+  useEffect(() => {
+    editor.sync(value ?? null)
+  }, [editor, value])
+  // Blur/Enter explicitly commit. A discarded view or revoked permission
+  // must not send an unsaved draft during unmount.
+  useEffect(() => () => editor.cancel(), [editor])
   return (
     <NumericSpinnerInput
-      value={value ?? 0}
-      onChange={fieldUpdateScheduler.schedule}
-      onCommit={fieldUpdateScheduler.flush}
-      min={min}
+      fieldLabel={field === 'priority' ? t('Priority') : t('Weight')}
+      value={display}
+      onChange={editor.schedule}
+      onCommit={editor.flush}
+      field={field}
     />
   )
 }
@@ -283,17 +334,32 @@ function ChannelFieldCell({
 /**
  * Weight cell component with inline editing
  */
-function WeightCell({ channel }: { channel: Channel }) {
+export function WeightCell({ channel, readOnly }: ChannelCellProps) {
+  const { i18n } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  if (readOnly || !hasPermission(user, 'channel', 'write')) {
+    return channel.weight == null ? (
+      <span>–</span>
+    ) : (
+      <span className='font-mono text-xs'>
+        W
+        {formatNumber(
+          channel.weight,
+          toIntlLocale(i18n.resolvedLanguage || i18n.language)
+        )}
+      </span>
+    )
+  }
   if (isTagAggregateRow(channel)) {
     return <TagWeightCell channel={channel} />
   }
 
   return (
     <ChannelFieldCell
+      key={channel.id}
       channelId={channel.id}
       value={channel.weight}
       field='weight'
-      min={0}
     />
   )
 }
@@ -301,21 +367,30 @@ function WeightCell({ channel }: { channel: Channel }) {
 function TagWeightCell({ channel }: { channel: TagRow }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const { sensitiveVisible } = useChannels()
   const weight = channel.weight
+  const [saving, setSaving] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
+  const tag = (channel.tag || '').trim()
+  const displayTag = sensitiveVisible ? tag : SENSITIVE_MASK
   const channelCount = channel.children?.length || 0
+
+  if (!tag) {
+    return <span className='text-muted-foreground text-xs'>-</span>
+  }
 
   return (
     <>
       <NumericSpinnerInput
-        value={weight ?? 0}
+        fieldLabel={t('Weight')}
+        disabled={saving}
+        value={weight}
         onChange={(value) => {
           setPendingValue(value)
           setConfirmOpen(true)
         }}
-        min={0}
+        field='weight'
       />
       <ConfirmDialog
         open={confirmOpen}
@@ -323,14 +398,24 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         title={t('Confirm Batch Update')}
         desc={t(
           'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
+          { value: pendingValue, count: channelCount, tag: displayTag }
         )}
         confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'weight', pendingValue, queryClient)
+        isLoading={saving}
+        handleConfirm={async () => {
+          if (pendingValue !== null && !saving) {
+            setSaving(true)
+            const saved = await handleUpdateTagField(
+              tag,
+              'weight',
+              pendingValue,
+              queryClient,
+              undefined,
+              displayTag
+            )
+            setSaving(false)
+            if (saved) setConfirmOpen(false)
           }
-          setConfirmOpen(false)
         }}
       />
     </>
@@ -344,10 +429,40 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
 const MAX_INLINE_BALANCE_CHARS = 8
 const SENSITIVE_MASK = '••••'
 
+export const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
+
+export function readStoredChannelStatusFilter():
+  | 'enabled'
+  | 'disabled'
+  | undefined {
+  if (typeof window === 'undefined') return undefined
+  try {
+    const stored = window.localStorage.getItem(
+      CHANNELS_STATUS_FILTER_STORAGE_KEY
+    )
+    return stored === 'enabled' || stored === 'disabled' ? stored : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function syncChannelStatusFilterStorage(status?: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (status === 'enabled' || status === 'disabled') {
+      window.localStorage.setItem(CHANNELS_STATUS_FILTER_STORAGE_KEY, status)
+    } else {
+      window.localStorage.removeItem(CHANNELS_STATUS_FILTER_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
 /**
  * Balance cell component with click to update
  */
-export function BalanceCell({ channel }: { channel: Channel }) {
+export function BalanceCell({ channel, readOnly }: ChannelCellProps) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
   const layout = useContext(ChannelRowActionsLayoutContext)
@@ -482,7 +597,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       setOpen('inference-status')
       return
     }
-    if (isUpdating) {
+    if (!sensitiveVisible || isUpdating) {
       return
     }
 
@@ -508,11 +623,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       if (response.success && response.balance !== undefined) {
         toast.success(
           t('Balance updated: {{balance}}', {
-            balance: formatChannelBalanceSummary(
-              response.balance_detail,
-              response.balance,
-              { digitsLarge: 2, digitsSmall: 4, abbreviate: false, locale }
-            ),
+            balance: sensitiveVisible
+              ? formatChannelBalanceSummary(
+                  response.balance_detail,
+                  response.balance,
+                  { digitsLarge: 2, digitsSmall: 4, abbreviate: false, locale }
+                )
+              : SENSITIVE_MASK,
           })
         )
         void queryClient.invalidateQueries({
@@ -541,13 +658,15 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   let remainingTooltipLabel = remainingLabel
   if (!sensitiveVisible) {
     remainingTooltipLabel = maskedRemainingLabel
-  } else if (channel.type === 57) {
+  } else if (!readOnly && channel.type === 57) {
     remainingTooltipLabel = t('Click to view Codex usage')
   } else if (isInferenceChannel) {
     remainingTooltipLabel = inferenceStatusLabel
   }
   let remainingBadgeVariant: StatusBadgeProps['variant'] = variant
-  if (channel.type === 57 || isInferenceChannel) {
+  if (!sensitiveVisible) {
+    remainingBadgeVariant = 'neutral'
+  } else if (channel.type === 57 || isInferenceChannel) {
     remainingBadgeVariant = 'info'
   } else if (isUpdating || !balanceQueryable) {
     remainingBadgeVariant = 'neutral'
@@ -558,7 +677,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     if (usedPercent >= 70) remainingBadgeVariant = 'warning'
     if (usedPercent >= 90) remainingBadgeVariant = 'danger'
   }
-  const balanceClickable = !isInferenceChannel && balanceQueryable
+  const balanceClickable =
+    !readOnly && sensitiveVisible && !isInferenceChannel && balanceQueryable
   const remainingBadge = (
     <StatusBadge
       label={remainingBadgeLabel}
@@ -596,7 +716,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         <Tooltip>
           <TooltipTrigger
             render={
-              isInferenceChannel ? (
+              !readOnly && isInferenceChannel ? (
                 <Button
                   variant='ghost'
                   size='sm'
@@ -625,7 +745,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       </div>
 
       <CodexUsageDialog
-        open={codexUsageOpen}
+        open={!readOnly && codexUsageOpen}
         onOpenChange={setCodexUsageOpen}
         channelName={channel.name}
         channelId={channel.id}
@@ -651,7 +771,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         }}
         isRefreshing={isUpdating}
       />
-      {rawBalanceResponse !== null && (
+      {!readOnly && rawBalanceResponse !== null && (
         <BalanceQueryDialog
           initialRawResponse={rawBalanceResponse}
           open
@@ -672,11 +792,15 @@ export function BalanceCell({ channel }: { channel: Channel }) {
 export function useChannelsColumns(
   options: {
     enableSelection?: boolean
+    readOnly?: boolean
+    onModelClick?: (modelName: string) => void
   } = {}
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
   const enableSelection = options.enableSelection ?? true
+  const readOnly = options.readOnly
+  const onModelClick = options.onModelClick
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
   // locale, and sensitive-data visibility. Memoizing keeps the array (and every
@@ -746,7 +870,11 @@ export function useChannelsColumns(
 
           // Tag row with expand/collapse
           if (isTagRow) {
-            const tag = (row.original as TagRow).tag || name
+            const rawTag = ((row.original as TagRow).tag || '').trim()
+            let displayTag = t('Untagged Channels')
+            if (rawTag) {
+              displayTag = sensitiveVisible ? rawTag : SENSITIVE_MASK
+            }
             const childrenCount = (row.original as TagRow).children?.length || 0
 
             return (
@@ -756,6 +884,7 @@ export function useChannelsColumns(
                   size='sm'
                   className='h-6 w-6 p-0'
                   onClick={row.getToggleExpandedHandler()}
+                  aria-label={row.getIsExpanded() ? t('Collapse') : t('Expand')}
                 >
                   {row.getIsExpanded() ? (
                     <ChevronDown className='h-4 w-4' />
@@ -764,12 +893,13 @@ export function useChannelsColumns(
                   )}
                 </Button>
                 <div className='flex items-center gap-1.5'>
-                  <span className='font-semibold'>Tag：{tag}</span>
+                  <span className='font-semibold'>{displayTag}</span>
                   <StatusBadge
-                    label={`${childrenCount} channels`}
+                    label={t('{{count}} channels', { count: childrenCount })}
                     variant='blue'
                     size='sm'
                     copyable={false}
+                    showDot={false}
                   />
                 </div>
               </div>
@@ -825,24 +955,29 @@ export function useChannelsColumns(
                       </Tooltip>
                     </TooltipProvider>
                   )}
-                  <UpstreamUpdateTags channel={channel} />
+                  {!readOnly && <UpstreamUpdateTags channel={channel} />}
                 </div>
-                {channel.remark && (
-                  <TooltipProvider delay={200}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className='text-muted-foreground text-xs' />
-                        }
-                      >
-                        {truncateText(channel.remark, 40)}
-                      </TooltipTrigger>
-                      <TooltipContent side='bottom' className='max-w-xs'>
-                        {channel.remark}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
+                {channel.remark &&
+                  (sensitiveVisible ? (
+                    <TooltipProvider delay={200}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <span className='text-muted-foreground text-xs' />
+                          }
+                        >
+                          {truncateText(channel.remark, 40)}
+                        </TooltipTrigger>
+                        <TooltipContent side='bottom' className='max-w-xs'>
+                          {channel.remark}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  ) : (
+                    <span className='text-muted-foreground text-xs'>
+                      {SENSITIVE_MASK}
+                    </span>
+                  ))}
               </div>
             </div>
           )
@@ -1006,30 +1141,22 @@ export function useChannelsColumns(
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
+            const children = (row.original as TagRow).children || []
+            const enabledCount = children.filter((c) => c.status === 1).length
+            const hasEnabled = enabledCount > 0
 
-            if (hasEnabled) {
-              return (
-                <StatusBadge
-                  label={`Active (${childrenCount})`}
-                  variant='success'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            } else {
-              return (
-                <StatusBadge
-                  label={`Inactive (${childrenCount})`}
-                  variant='neutral'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            }
+            return (
+              <StatusBadge
+                label={t('{{enabled}}/{{total}} active', {
+                  enabled: enabledCount,
+                  total: children.length,
+                })}
+                variant={hasEnabled ? 'success' : 'neutral'}
+                size='sm'
+                copyable={false}
+                className='-ml-1.5'
+              />
+            )
           }
 
           // Regular channel row
@@ -1126,6 +1253,25 @@ export function useChannelsColumns(
         enableSorting: false,
       },
 
+      // Cost multiplier column
+      {
+        id: 'cost',
+        header: t('Cost'),
+        meta: { mobileHidden: true },
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) {
+            return <span className='text-muted-foreground text-xs'>-</span>
+          }
+          return (
+            <ChannelCostBadge
+              multiplier={getChannelCostMultiplier(row.original)}
+            />
+          )
+        },
+        size: 96,
+        enableSorting: false,
+      },
+
       // Models column
       {
         accessorKey: 'models',
@@ -1135,20 +1281,15 @@ export function useChannelsColumns(
           const models = row.getValue('models') as string
           const modelArray = parseModelsList(models)
           return (
-            <BadgeListCell
-              items={modelArray.map((model) => (
-                <StatusBadge
-                  key={model}
-                  label={model}
-                  autoColor={model}
-                  size='sm'
-                  className='font-mono'
-                />
-              ))}
+            <ChannelModelsPreview
+              models={modelArray}
+              modelMapping={row.original.model_mapping}
+              maxVisible={3}
+              onModelClick={onModelClick}
             />
           )
         },
-        size: 200,
+        size: 280,
         enableSorting: false,
       },
 
@@ -1163,10 +1304,10 @@ export function useChannelsColumns(
           return (
             <BadgeListCell
               items={groupArray.map((g) => (
-                <GroupBadge
+                <ChannelGroupBadge
                   key={g}
                   group={g}
-                  label={sensitiveVisible ? undefined : SENSITIVE_MASK}
+                  sensitiveVisible={sensitiveVisible}
                   size='sm'
                 />
               ))}
@@ -1181,19 +1322,36 @@ export function useChannelsColumns(
           const groupArray = parseGroupsList(group)
           return groupArray.some((g) => value.includes(g))
         },
-        size: 150,
+        size: 160,
         enableSorting: false,
       },
 
-      // Tag column
+      // Supplier / Tag column
       {
         accessorKey: 'tag',
-        header: t('Tag'),
+        header: t('Supplier'),
         meta: { mobileHidden: true },
         cell: ({ row }) => {
-          const tag = row.getValue('tag') as string | null
+          const tag = (row.getValue('tag') as string | null)?.trim()
           if (!tag) {
-            return <span className='text-muted-foreground text-xs'>-</span>
+            return (
+              <span className='text-muted-foreground text-xs'>
+                {t('Untagged')}
+              </span>
+            )
+          }
+
+          if (!sensitiveVisible) {
+            return (
+              <StatusBadge
+                label={SENSITIVE_MASK}
+                variant='neutral'
+                size='sm'
+                copyable={false}
+                showDot={false}
+                className='-ml-1.5'
+              />
+            )
           }
 
           return (
@@ -1201,11 +1359,12 @@ export function useChannelsColumns(
               label={tag}
               autoColor={tag}
               size='sm'
+              showDot={false}
               className='-ml-1.5'
             />
           )
         },
-        size: 120,
+        size: 130,
         enableSorting: false,
       },
 
@@ -1214,7 +1373,9 @@ export function useChannelsColumns(
         accessorKey: 'priority',
         header: t('Priority'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <PriorityCell channel={row.original} />,
+        cell: ({ row }) => (
+          <PriorityCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 100,
       },
 
@@ -1223,7 +1384,9 @@ export function useChannelsColumns(
         accessorKey: 'weight',
         header: t('Weight'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <WeightCell channel={row.original} />,
+        cell: ({ row }) => (
+          <WeightCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 90,
         enableSorting: false,
       },
@@ -1232,7 +1395,9 @@ export function useChannelsColumns(
       {
         accessorKey: 'balance',
         header: t('Used / Remaining'),
-        cell: ({ row }) => <BalanceCell channel={row.original} />,
+        cell: ({ row }) => (
+          <BalanceCell channel={row.original} readOnly={readOnly} />
+        ),
         size: 180,
       },
 
@@ -1305,10 +1470,8 @@ export function useChannelsColumns(
         id: 'actions',
         header: () => t('Actions'),
         cell: ({ row }) => {
-          // Check if this is a tag row (has children)
-          const isTagRow = isTagAggregateRow(row.original)
-
-          if (isTagRow) {
+          if (readOnly) return null
+          if (isTagAggregateRow(row.original)) {
             return (
               <DataTableTagRowActions
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1324,6 +1487,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [enableSelection, readOnly, onModelClick, t, locale, sensitiveVisible]
   )
 }

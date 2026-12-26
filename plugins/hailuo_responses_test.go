@@ -64,7 +64,7 @@ func TestHailuoUsageProfilesPerModel(t *testing.T) {
 			resolutions: []string{"768P", "2K"},
 		},
 		{
-			models:      []string{"MiniMax-H3-Max"},
+			models:      []string{"MiniMax-H3-Highspeed", "MiniMax-H3-Lite", "MiniMax-H3-Max"},
 			fields:      []string{"input_images", "input_video_seconds", "resolution", "seconds"},
 			resolutions: []string{"480P", "768P"},
 		},
@@ -96,6 +96,12 @@ func TestHailuoUsageProfilesPerModel(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, plugin.Meta.Models, profiled, "every declared model must select a usage profile")
+	assert.Contains(t, plugin.Meta.UsageSchema["resolution"].Enum, "480P")
+	v2Index := slices.IndexFunc(plugin.Meta.Routes, func(route jsplugin.Route) bool {
+		return route.Path == "/v2/video_generation"
+	})
+	require.GreaterOrEqual(t, v2Index, 0)
+	assert.ElementsMatch(t, []string{"MiniMax-H3", "MiniMax-H3-Highspeed", "MiniMax-H3-Lite", "MiniMax-H3-Max"}, plugin.Meta.Routes[v2Index].Models)
 
 	t.Run("submission keeps facts outside the selected profile billable", func(t *testing.T) {
 		info := &relaycommon.RelayInfo{
@@ -307,6 +313,18 @@ func TestHailuoH3BuildSubmitRequest(t *testing.T) {
 			wantAction: "text_to_video",
 		},
 		{
+			name:       "720P and 1280x720 normalize to 768P on MiniMax-H3",
+			request:    map[string]any{"prompt": "p", "size": "1280x720"},
+			wantBody:   `{"model":"MiniMax-H3","content":[{"type":"text","text":"p"}],"resolution":"768P","duration":5,"ratio":"16:9"}`,
+			wantAction: "text_to_video",
+		},
+		{
+			name:       "1080P and 1920x1080 normalize to 2K on MiniMax-H3",
+			request:    map[string]any{"prompt": "p", "size": "1920x1080"},
+			wantBody:   `{"model":"MiniMax-H3","content":[{"type":"text","text":"p"}],"resolution":"2K","duration":5,"ratio":"16:9"}`,
+			wantAction: "text_to_video",
+		},
+		{
 			name: "a middle frame",
 			request: map[string]any{"prompt": "p", "metadata": map[string]any{"content": []any{
 				map[string]any{"type": "image_url", "role": "middle_frame", "image_url": map[string]any{"url": "u"}},
@@ -349,7 +367,7 @@ func TestHailuoH3RejectsOutOfContractRequests(t *testing.T) {
 		{"duration below the minimum", map[string]any{"prompt": "p", "duration": 3}, "duration must be an integer between 4 and 15"},
 		{"duration above the maximum", map[string]any{"prompt": "p", "duration": 16}, "duration must be an integer between 4 and 15"},
 		{"fractional duration", map[string]any{"prompt": "p", "duration": 5.5}, "duration must be an integer between 4 and 15"},
-		{"unsupported resolution", map[string]any{"prompt": "p", "size": "1080P"}, "resolution must be 768P or 2K"},
+		{"unsupported resolution", map[string]any{"prompt": "p", "size": "480P"}, "resolution must be 768P or 2K"},
 		{"too many frame images", map[string]any{"prompt": "p", "images": []any{"a.png", "b.png", "c.png"}}, "at most 2 frame images"},
 		{"media without text", map[string]any{"images": []any{"a.png"}}, "requires a non-empty text item"},
 		{"content is not an array", map[string]any{"prompt": "p", "metadata": map[string]any{"content": "nope"}}, "metadata.content must be an array"},
@@ -490,10 +508,12 @@ func TestHailuoParseTaskResult(t *testing.T) {
 		{"H3 queued", `{"task":{"id":"1","status":"queued"}}`, "QUEUED", "", ""},
 		{"H3 running", `{"task":{"id":"1","status":"running"}}`, "IN_PROGRESS", "", ""},
 		{"H3 succeeded", `{"task":{"id":"1","status":"succeeded","content":{"url":"https://cdn.example/h3.mp4"}}}`, "SUCCESS", "https://cdn.example/h3.mp4", ""},
+		{"H3 succeeded without url", `{"task":{"id":"1","status":"succeeded"}}`, "UNKNOWN", "", "upstream reported success without output url"},
 		{"H3 failed", `{"task":{"id":"1","status":"failed","error":{"code":"1026","message":"sensitive content"}}}`, "FAILURE", "", "sensitive content"},
 		{"H3 cancelled", `{"task":{"id":"1","status":"cancelled"}}`, "FAILURE", "", "task cancelled"},
 		{"H3 permanent query error", `{"type":"error","error":{"type":"authorized_error","message":"login failed","http_code":"401"}}`, "FAILURE", "", "login failed"},
 		{"legacy success", `{"task_id":"1","status":"Success","file_id":"f1","base_resp":{"status_code":0}}`, "SUCCESS", "", ""},
+		{"legacy success without file", `{"task_id":"1","status":"Success","base_resp":{"status_code":0}}`, "UNKNOWN", "", "upstream reported success without output url"},
 		{"legacy processing", `{"task_id":"1","status":"Processing","base_resp":{"status_code":0}}`, "IN_PROGRESS", "", ""},
 		{"H3 unrecognized", `{"task":{"id":"1","status":"weird"}}`, "UNKNOWN", "", "unrecognized status: weird"},
 		{"legacy unrecognized", `{"task_id":"1","status":"Weird","base_resp":{"status_code":0}}`, "UNKNOWN", "", "unrecognized status: Weird"},
@@ -623,6 +643,143 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 		assert.Equal(t, map[string]any{
 			"seconds": float64(5), "resolution": "2K", "input_images": float64(6), "input_video_seconds": float64(7.5),
 		}, result.UsageFacts)
+	})
+
+	t.Run("H3 variants enforce per-model resolutions, duration bounds, native fallback and settlement", func(t *testing.T) {
+		for _, tc := range []struct {
+			model       string
+			minDuration int
+		}{
+			{"MiniMax-H3-Highspeed", 4},
+			{"MiniMax-H3-Lite", 4},
+			{"MiniMax-H3-Max", 5},
+		} {
+			t.Run(tc.model, func(t *testing.T) {
+				// Accepted resolutions: 480P, 768P, and default 768P.
+				for _, resCase := range []struct {
+					size string
+					want string
+				}{
+					{"480P", "480P"},
+					{"768P", "768P"},
+					{"", "768P"},
+				} {
+					req := map[string]any{"model": tc.model, "prompt": "p", "duration": tc.minDuration}
+					if resCase.size != "" {
+						req["size"] = resCase.size
+					}
+					ctx := map[string]any{"requestBody": req, "model": tc.model, "upstreamModel": tc.model, "baseUrl": "https://api.minimax.example", "apiKey": "test-ak"}
+					sent := callHailuoHook(t, plugin, "buildSubmitRequest", ctx)
+					assert.Equal(t, "https://api.minimax.example/v2/video_generation", sent["url"])
+					assert.Equal(t, resCase.want, sent["body"].(map[string]any)["resolution"])
+					assert.Equal(t, float64(tc.minDuration), sent["body"].(map[string]any)["duration"])
+					facts := callHailuoHook(t, plugin, "extractUsage", ctx)
+					assert.Equal(t, map[string]any{
+						"seconds": float64(tc.minDuration), "resolution": resCase.want, "input_images": float64(0), "input_video_seconds": float64(0),
+					}, facts)
+				}
+
+				// 2K is rejected before billing; below minDuration is rejected.
+				for _, bad := range []struct {
+					req     map[string]any
+					wantErr string
+				}{
+					{map[string]any{"model": tc.model, "prompt": "p", "size": "2K"}, tc.model + " resolution must be 480P or 768P"},
+					{map[string]any{"model": tc.model, "prompt": "p", "duration": tc.minDuration - 1}, tc.model + " duration must be an integer between"},
+					{map[string]any{"model": tc.model, "prompt": "p", "duration": 16}, tc.model + " duration must be an integer between"},
+				} {
+					_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+						"requestBody": bad.req, "model": tc.model, "upstreamModel": tc.model, "baseUrl": "https://api.minimax.example", "apiKey": "test-ak",
+					})
+					require.ErrorContains(t, err, bad.wantErr)
+				}
+
+				// Native /v2 request omitting resolution reserves 768P (never hardcoded 2K).
+				text := []any{map[string]any{"type": "text", "text": "p"}}
+				intentValue, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createH3Task"}, map[string]any{
+					"body": map[string]any{"kind": "json", "value": map[string]any{"model": tc.model, "content": text}},
+				})
+				require.NoError(t, err)
+				intent := decodePluginValue(t, intentValue)
+				driver := map[string]any{"requestBody": intent["requestBody"], "model": tc.model, "upstreamModel": tc.model, "baseUrl": "https://api.minimax.example", "apiKey": "test-ak"}
+				assert.Equal(t, map[string]any{
+					"seconds": float64(15), "resolution": "768P", "input_images": float64(0), "input_video_seconds": float64(0),
+				}, callHailuoHook(t, plugin, "extractUsage", driver))
+
+				// Query and submit parsing stay on /v2.
+				query := callHailuoHook(t, plugin, "buildQueryRequest", map[string]any{"taskId": "t1", "model": tc.model, "upstreamModel": tc.model, "baseUrl": "https://api.minimax.example", "apiKey": "test-ak"})
+				assert.Equal(t, "https://api.minimax.example/v2/query/video_generation/t1", query["url"])
+				parsed := callHailuoHook(t, plugin, "parseSubmitResponse", map[string]any{"model": tc.model, "upstreamModel": tc.model}, map[string]any{"body": map[string]any{"task_id": "h3v-1"}})
+				assert.Equal(t, "h3v-1", parsed["taskId"])
+
+				// Settlement accepts 480P/768P and omits out-of-contract 2K or below-min output_seconds.
+				adaptor := taskplugin.New(plugin)
+				task := &model.Task{Properties: model.Properties{OriginModelName: tc.model, UpstreamModelName: tc.model}}
+				settled, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
+					`{"task":{"id":"1","status":"succeeded","resolution":"480P","usage":{"output_seconds":6,"input_seconds":3.5,"input_image_count":2}}}`,
+				))
+				require.NoError(t, err)
+				assert.Equal(t, map[string]any{
+					"seconds": float64(6), "resolution": "480P", "input_images": float64(2), "input_video_seconds": float64(3.5),
+				}, settled.UsageFacts)
+
+				outOfContract, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
+					`{"task":{"id":"1","status":"succeeded","resolution":"2K","usage":{"output_seconds":3,"input_seconds":0,"input_image_count":1}}}`,
+				))
+				require.NoError(t, err)
+				assert.Equal(t, map[string]any{"input_images": float64(1), "input_video_seconds": float64(0)}, outOfContract.UsageFacts)
+			})
+		}
+
+		// MiniMax-H3-Max specifically rejects 4s on both native createH3Task (direct and via channel alias) and completion settlement.
+		text := []any{map[string]any{"type": "text", "text": "p"}}
+		_, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createH3Task"}, map[string]any{
+			"body": map[string]any{"kind": "json", "value": map[string]any{"model": "MiniMax-H3-Max", "content": text, "duration": 4}},
+		})
+		require.ErrorContains(t, err, "MiniMax-H3-Max duration must be an integer between 5 and 15 seconds")
+
+		aliasIntent, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createH3Task"}, map[string]any{
+			"body": map[string]any{"kind": "json", "value": map[string]any{"model": "my-h3-alias", "content": text, "duration": 4}},
+		})
+		require.NoError(t, err, "initial candidate decode accepts shared H3 bounds before channel mapping")
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"requestBody": decodePluginValue(t, aliasIntent)["requestBody"], "model": "my-h3-alias", "upstreamModel": "MiniMax-H3-Max",
+			"baseUrl": "https://api.minimax.example", "apiKey": "test-ak",
+		})
+		require.ErrorContains(t, err, "MiniMax-H3-Max duration must be an integer between 5 and 15 seconds")
+
+		adaptor := taskplugin.New(plugin)
+		maxTask := &model.Task{Properties: model.Properties{OriginModelName: "MiniMax-H3-Max", UpstreamModelName: "MiniMax-H3-Max"}}
+		settledMax, err := adaptor.ParseTaskResult(maxTask, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
+			`{"task":{"id":"1","status":"succeeded","resolution":"768P","usage":{"output_seconds":4,"input_seconds":0,"input_image_count":0}}}`,
+		))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"resolution": "768P", "input_images": float64(0), "input_video_seconds": float64(0)}, settledMax.UsageFacts)
+
+		// MiniMax-H3 itself still rejects 480P.
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", hailuoH3SubmitContext(map[string]any{"prompt": "p", "size": "480P"}))
+		require.ErrorContains(t, err, "MiniMax-H3 resolution must be 768P or 2K")
+
+		// MiniMax-H3-Max normalizes 720P/1280x720 to 768P and still rejects 1080P/1920x1080/2K.
+		h3MaxCtx := func(size string) map[string]any {
+			return map[string]any{
+				"baseUrl":       "https://api.minimax.example",
+				"apiKey":        "key",
+				"model":         "MiniMax-H3-Max",
+				"upstreamModel": "MiniMax-H3-Max",
+				"requestBody":   map[string]any{"model": "MiniMax-H3-Max", "prompt": "p", "duration": 5, "size": size},
+			}
+		}
+		for _, alias := range []string{"720P", "1280x720"} {
+			desc := callHailuoHook(t, plugin, "buildSubmitRequest", h3MaxCtx(alias))
+			assert.Equal(t, "768P", desc["body"].(map[string]any)["resolution"], alias)
+			facts := callHailuoHook(t, plugin, "extractUsage", h3MaxCtx(alias))
+			assert.Equal(t, "768P", facts["resolution"], alias)
+		}
+		for _, disallowed := range []string{"1080P", "1920x1080", "2K"} {
+			_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", h3MaxCtx(disallowed))
+			require.ErrorContains(t, err, "MiniMax-H3-Max resolution must be 480P or 768P", disallowed)
+		}
 	})
 }
 
@@ -1049,4 +1206,38 @@ func TestHailuoNativeFileIDIsTheTaskAndRetrieveReturnsTheGatewayDownload(t *test
 	h3Status, err := call("h3TaskStatus", map[string]any{}, h3)
 	require.NoError(t, err)
 	assert.NotContains(t, h3Status, "file_id")
+}
+
+func TestHailuoRejectsInvalidDurationAndComboOnV1Submit(t *testing.T) {
+	plugin := loadHailuoPlugin(t)
+	for _, tc := range []struct {
+		name     string
+		model    string
+		duration any
+		res      string
+		wantErr  string
+	}{
+		{"bool_duration", "MiniMax-Hailuo-2.3", true, "768P", "duration must be a positive integer"},
+		{"array_duration", "MiniMax-Hailuo-2.3", []any{6}, "768P", "duration must be a positive integer"},
+		{"hex_duration", "MiniMax-Hailuo-2.3", "0x6", "768P", "duration must be a positive integer"},
+		{"fractional_duration", "MiniMax-Hailuo-2.3", 6.5, "768P", "duration must be a positive integer"},
+		{"oversized_duration", "MiniMax-Hailuo-2.3", 999, "768P", "duration must be a positive integer"},
+		{"invalid_v1_combo_10s_1080p", "MiniMax-Hailuo-2.3", 10, "1080P", "duration 10 only allows resolution 768P"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model":         tc.model,
+				"upstreamModel": tc.model,
+				"apiKey":        "k",
+				"baseUrl":       "https://api.minimax.io",
+				"requestBody": map[string]any{
+					"model":      tc.model,
+					"prompt":     "ocean wave",
+					"duration":   tc.duration,
+					"resolution": tc.res,
+				},
+			})
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

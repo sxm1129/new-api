@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -21,10 +22,14 @@ import (
 // MaxBalanceResponseBytes bounds a reply parseBalance reads.
 const MaxBalanceResponseBytes = 1 << 20
 
-// ManagementClient sends the channel management requests of a plugin, the
+// ManagementClient configures the channel management requests of a plugin, the
 // model list fetch and the balance query. Override applies the channel's
-// header overrides with the value {api_key} stands for; Send sends a request
-// through the channel proxy and TLS setting.
+// header overrides with the value {api_key} stands for.
+//
+// Send overrides the HTTP transport for same-origin requests only (for test
+// doubles and custom transports); production callers MUST leave Send nil so
+// requests use the redirect- and SSRF-enforcing client built from
+// info.ChannelSetting.
 type ManagementClient struct {
 	Override func(header http.Header, apiKey string) error
 	Send     func(request *http.Request) (*http.Response, error)
@@ -33,8 +38,9 @@ type ManagementClient struct {
 // managementAdaptor is an adaptor for the management requests of the
 // channel described by info, outside any relay request.
 func managementAdaptor(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *relaycommon.RelayInfo) (*Adaptor, error) {
-	a := &Adaptor{plugin: plugin}
+	a := &Adaptor{}
 	a.Init(info)
+	a.plugin = plugin
 	if a.credential != nil && a.credential.Plugin != plugin.Meta.Key {
 		return nil, fmt.Errorf("channel credential belongs to plugin %s", a.credential.Plugin)
 	}
@@ -97,9 +103,13 @@ func FetchModelList(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *re
 		a.useTarget(step.Path, step.URL)
 		requestURL, header, err := a.Adaptor.BuildModelListRequest(info)
 		if err != nil {
+			return nil, sanitizeManagementError(err)
+		}
+		crossOrigin, allowCredentials, err := a.validateManagementTarget("model list", requestURL, info.ChannelBaseUrl)
+		if err != nil {
 			return nil, err
 		}
-		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client)
+		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client, crossOrigin, allowCredentials)
 		if err != nil {
 			return nil, err
 		}
@@ -162,13 +172,17 @@ func ReadResource(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *rela
 	if err != nil {
 		return 0, nil, err
 	}
+	crossOrigin, allowCredentials, err := a.validateManagementTarget("read", requestURL, info.ChannelBaseUrl)
+	if err != nil {
+		return 0, nil, err
+	}
 	renewed := false
 	for {
 		header := http.Header{}
 		if a.credential == nil && info.ApiKey != "" && !plugin.HasProviderHook("signRequest") && !plugin.HasProviderHook("exchangeKey") {
 			header.Set("Authorization", "Bearer "+info.ApiKey)
 		}
-		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client)
+		resp, err := a.sendManagement(ctx, info, requestURL, header, step, client, crossOrigin, allowCredentials)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -216,12 +230,13 @@ func QueryBalance(ctx context.Context, plugin *jsplugin.LoadedPlugin, info *rela
 	for followUps := 0; ; {
 		requestURL, err := managementURL(info.ChannelBaseUrl, step)
 		if err != nil {
+			return jsplugin.BalanceResult{}, sanitizeManagementError(err)
+		}
+		crossOrigin, allowCredentials, err := a.validateManagementTarget("balance", requestURL, info.ChannelBaseUrl)
+		if err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
-		if err = jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, plugin.Meta.AllowedHosts); err != nil {
-			return jsplugin.BalanceResult{}, err
-		}
-		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client)
+		resp, err := a.sendManagement(ctx, info, requestURL, http.Header{}, step, client, crossOrigin, allowCredentials)
 		if err != nil {
 			return jsplugin.BalanceResult{}, err
 		}
@@ -280,10 +295,77 @@ func managementURL(baseURL string, step jsplugin.ConvertedRequest) (string, erro
 	return base.String(), nil
 }
 
+func redactURLOrigin(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "[invalid-url]"
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + parsed.Host
+}
+
+func sanitizeManagementError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		sanitized := *urlErr
+		sanitized.URL = redactURLOrigin(urlErr.URL)
+		return &sanitized
+	}
+	return err
+}
+
+func (a *Adaptor) validateManagementTarget(kind, requestURL, baseURL string) (crossOrigin bool, allowCredentials bool, err error) {
+	if err := jsplugin.ValidateRequestURL(requestURL, baseURL, a.plugin.Meta.AllowedHosts); err != nil {
+		return false, false, err
+	}
+	reqParsed, err := url.Parse(strings.TrimSpace(requestURL))
+	if err != nil || reqParsed.Scheme == "" || reqParsed.Host == "" {
+		return false, false, errors.New("plugin request URL must be absolute")
+	}
+	if !strings.EqualFold(reqParsed.Scheme, "http") && !strings.EqualFold(reqParsed.Scheme, "https") {
+		return false, false, fmt.Errorf("plugin %s request scheme %q is not allowed", kind, reqParsed.Scheme)
+	}
+	if reqParsed.User != nil {
+		return false, false, fmt.Errorf("plugin %s request URL must not contain userinfo", kind)
+	}
+	baseParsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || baseParsed.Scheme == "" || baseParsed.Host == "" {
+		return false, false, errors.New("channel base URL is invalid")
+	}
+	if strings.EqualFold(baseParsed.Scheme, "https") &&
+		strings.EqualFold(reqParsed.Scheme, "http") &&
+		strings.EqualFold(reqParsed.Hostname(), baseParsed.Hostname()) {
+		return false, false, fmt.Errorf("plugin %s request scheme downgrade from https to http for host %q is not allowed", kind, reqParsed.Host)
+	}
+	crossOrigin = !jsplugin.SameHTTPOrigin(requestURL, baseURL)
+	allowCredentials = !crossOrigin || a.isCredentialTargetAllowed(requestURL, baseURL)
+	if crossOrigin {
+		if !allowCredentials {
+			return false, false, fmt.Errorf("plugin %s request origin %q is not same-origin or in allowedHosts", kind, redactURLOrigin(requestURL))
+		}
+		if err := service.ValidateSSRFProtectedFetchURL(redactURLOrigin(requestURL)); err != nil {
+			return false, false, fmt.Errorf("plugin %s cross-origin request blocked: %w", kind, err)
+		}
+	}
+	return crossOrigin, allowCredentials, nil
+}
+
 // sendManagement sends one management request built on header: the step's
 // method, headers and body, the credential's headers and query, the channel's
 // header overrides and signRequest.
-func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient) (*http.Response, error) {
+func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient, crossOrigin bool, allowCredentials bool) (*http.Response, error) {
+	if crossOrigin || step.URL != "" {
+		if !strings.HasPrefix(strings.ToLower(requestURL), "https://") || info.ChannelSetting.TLSInsecureSkipVerify || common.TLSInsecureSkipVerify {
+			return nil, errors.New("plugin management target blocked: verified TLS required")
+		}
+		if crossOrigin {
+			if err := service.ValidatePluginCrossOriginURL(requestURL, info.ChannelSetting.Proxy); err != nil {
+				return nil, err
+			}
+		}
+	}
 	body, contentType, err := nextRequestBody(step, nil)
 	if err != nil {
 		return nil, err
@@ -295,36 +377,46 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 			method = http.MethodPost
 		}
 	}
+	if !allowCredentials {
+		header = http.Header{}
+		if step.URL != "" {
+			requestURL = step.URL
+		}
+	}
 	if body != nil {
 		header.Set("Content-Type", cmp.Or(contentType, "application/json"))
 	}
 	if err = a.applyStepHeaders(header, step.Headers); err != nil {
 		return nil, err
 	}
-	apiKey := info.ApiKey
-	if a.credential != nil {
-		apiKey = ""
-		for name, value := range a.credential.Headers {
-			header.Set(name, value)
-		}
-	}
-	if err = client.Override(header, apiKey); err != nil {
-		return nil, err
-	}
 	target, err := url.Parse(requestURL)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("plugin management request URL is invalid")
 	}
-	if a.credential != nil && len(a.credential.Query) > 0 {
-		query := target.Query()
-		for name, value := range a.credential.Query {
-			query.Set(name, value)
+	if allowCredentials {
+		apiKey := info.ApiKey
+		if a.credential != nil {
+			apiKey = ""
+			for name, value := range a.credential.Headers {
+				header.Set(name, value)
+			}
 		}
-		target.RawQuery = query.Encode()
-	}
-	a.bodySHA256 = bodyHash(body)
-	if err = a.sign(ctx, info, method, target, header); err != nil {
-		return nil, err
+		if client.Override != nil {
+			if err = client.Override(header, apiKey); err != nil {
+				return nil, err
+			}
+		}
+		if a.credential != nil && len(a.credential.Query) > 0 {
+			query := target.Query()
+			for name, value := range a.credential.Query {
+				query.Set(name, value)
+			}
+			target.RawQuery = query.Encode()
+		}
+		a.bodySHA256 = bodyHash(body)
+		if err = a.sign(ctx, info, method, target, header); err != nil {
+			return nil, err
+		}
 	}
 	var reader io.Reader
 	if body != nil {
@@ -332,7 +424,7 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target.String(), reader)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("build plugin management request failed")
 	}
 	for name, values := range header {
 		for _, value := range values {
@@ -342,7 +434,59 @@ func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInf
 			request.Host = header.Get(name)
 		}
 	}
-	return client.Send(request)
+	if client.Send != nil && !crossOrigin {
+		resp, doErr := client.Send(request)
+		return resp, sanitizeManagementError(doErr)
+	}
+	if crossOrigin {
+		resp, doErr := a.doCrossOriginStepRequest(nil, request, info)
+		return resp, sanitizeManagementError(doErr)
+	}
+	var setting dto.ChannelSettings
+	if info != nil && info.ChannelMeta != nil {
+		setting = info.ChannelSetting
+	}
+	httpClient, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	if err != nil {
+		return nil, err
+	}
+	managedClient := *httpClient
+	// Allow only same-origin non-downgrading redirects (blocking cross-origin
+	// redirects so credentials never leak to another host or over plaintext HTTP).
+	managedClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if next == nil || next.URL == nil || next.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 && via[0].URL != nil &&
+			strings.EqualFold(via[0].URL.Scheme, "https") &&
+			strings.EqualFold(next.URL.Scheme, "http") {
+			return http.ErrUseLastResponse
+		}
+		if !jsplugin.SameHTTPOrigin(next.URL.String(), info.ChannelBaseUrl) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 {
+			for name, values := range via[0].Header {
+				if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding") {
+					continue
+				}
+				if (next.Method == http.MethodGet || next.Method == http.MethodHead) && strings.EqualFold(name, "Content-Type") {
+					continue
+				}
+				if len(next.Header.Values(name)) == 0 {
+					for _, value := range values {
+						next.Header.Add(name, value)
+					}
+				}
+			}
+		}
+		return nil
+	}
+	resp, doErr := managedClient.Do(request)
+	return resp, sanitizeManagementError(doErr)
 }
 
 func readLimited(resp *http.Response, limit int64) ([]byte, error) {

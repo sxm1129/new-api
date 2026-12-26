@@ -23,14 +23,15 @@ import {
   MoreHorizontal,
   Settings2,
   Trash2,
-  Tags,
   TestTube,
   DollarSign,
   ListChecks,
   RefreshCw,
   ArrowUpFromLine,
+  Building2,
+  GitBranch,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -45,8 +46,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Label } from '@/components/ui/label'
-import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
   Tooltip,
   TooltipContent,
@@ -68,18 +69,35 @@ import {
 } from '../lib'
 import type { ChannelSortBy } from '../types'
 import { ChannelSortControl } from './channel-priority-controls'
+import {
+  readStoredChannelStatusFilter,
+  syncChannelStatusFilterStorage,
+} from './channels-columns'
 import { useChannels } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
 
 export function ChannelsPrimaryButtons() {
   const { t } = useTranslation()
+  const search = route.useSearch()
   const navigate = route.useNavigate()
+  const activeView = search.view ?? 'provider'
+  const providerFilters = useRef<
+    Pick<typeof search, 'model' | 'group' | 'type' | 'status'> | undefined
+  >(undefined)
+  useEffect(() => {
+    if (activeView !== 'provider') return
+    const stored = readStoredChannelStatusFilter()
+    providerFilters.current = {
+      model: search.model,
+      group: search.group,
+      type: search.type,
+      status: search.status ?? (stored ? [stored] : undefined),
+    }
+  }, [activeView, search.model, search.group, search.type, search.status])
   const {
     setOpen,
     setCurrentRow,
-    enableTagMode,
-    setEnableTagMode,
     sorting,
     setSorting,
     batchMode,
@@ -90,74 +108,122 @@ export function ChannelsPrimaryButtons() {
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
+  const [showApplyAllDialog, setShowApplyAllDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
-
-  const handleTagModeToggle = (checked: boolean) => {
-    localStorage.setItem('enable-tag-mode', String(checked))
-    setEnableTagMode(checked)
-  }
+  const canBatchMutate = canOperate || canWrite || canEditSensitive
 
   const handleBatchModeToggle = (checked: boolean) => {
     setBatchMode(checked)
+  }
+
+  const handleViewChange = (values: string[]) => {
+    const nextView = values[0]
+    if (
+      nextView === activeView ||
+      (nextView !== 'provider' && nextView !== 'model-routing')
+    ) {
+      return
+    }
+    const restore =
+      nextView === 'provider' ? providerFilters.current : undefined
+    if (restore) syncChannelStatusFilterStorage(restore.status?.[0])
+    void navigate({
+      search: (previous) => ({
+        ...previous,
+        view: nextView,
+        singlePointOnly: undefined,
+        disabledOnly: undefined,
+        model: undefined,
+        ...restore,
+        page: undefined,
+      }),
+    })
   }
 
   return (
     <>
       <div className='flex flex-wrap items-center gap-2'>
         <NodeSyncIndicator topics={['channels']} />
-        <div ref={setPriorityActionContainer} className='empty:hidden' />
-        {/* Desktop: Toggle switches visible */}
-        <div className='bg-muted/40 hidden h-8 shrink-0 items-center gap-2.5 rounded-lg border px-2.5 sm:flex'>
-          <div className='text-muted-foreground has-data-checked:text-foreground flex items-center gap-2'>
-            <Label
-              htmlFor='channel-batch-mode'
-              className='cursor-pointer gap-1.5 text-xs whitespace-nowrap'
-            >
-              <ListChecks className='size-3.5' aria-hidden />
-              {t('Batch Operations')}
-            </Label>
-            <Switch
-              id='channel-batch-mode'
-              size='sm'
-              checked={batchMode}
-              onCheckedChange={handleBatchModeToggle}
-            />
-          </div>
-          <Separator orientation='vertical' className='my-2' />
-          <div className='text-muted-foreground has-data-checked:text-foreground flex items-center gap-2'>
-            <Label
-              htmlFor='tag-mode'
-              className='cursor-pointer gap-1.5 text-xs whitespace-nowrap'
-            >
-              <Tags className='size-3.5' aria-hidden />
-              {t('Tag Mode')}
-            </Label>
-            <Switch
-              id='tag-mode'
-              size='sm'
-              checked={enableTagMode}
-              onCheckedChange={handleTagModeToggle}
-            />
-          </div>
-        </div>
 
-        <ChannelSortControl
-          field={(sorting[0]?.id ?? 'priority') as ChannelSortBy}
-          desc={sorting[0]?.desc ?? true}
-          onChange={(field, desc) => {
-            setSorting([{ id: field, desc }])
-            void navigate({
-              search: (previous) => ({ ...previous, page: 1 }),
-              replace: true,
-            })
-          }}
-        />
+        {/* Dual-perspective switcher: By Supplier vs By Model Routing */}
+        <ToggleGroup
+          value={[activeView]}
+          onValueChange={handleViewChange}
+          variant='outline'
+          size='sm'
+          aria-label={t('Channel View')}
+        >
+          <ToggleGroupItem
+            value='provider'
+            className='h-8 gap-1.5 px-2.5 text-xs'
+          >
+            <Building2 className='size-3.5' aria-hidden='true' />
+            <span>{t('By Supplier')}</span>
+          </ToggleGroupItem>
+          <ToggleGroupItem
+            value='model-routing'
+            className='h-8 gap-1.5 px-2.5 text-xs'
+          >
+            <GitBranch className='size-3.5' aria-hidden='true' />
+            <span>{t('By Model Routing')}</span>
+          </ToggleGroupItem>
+        </ToggleGroup>
+
+        {activeView === 'provider' && (
+          <div ref={setPriorityActionContainer} className='empty:hidden' />
+        )}
+
+        {/* Desktop: Batch toggle & sort controls (provider view only) */}
+        {activeView === 'provider' && (
+          <>
+            <div className='bg-muted/40 hidden h-8 shrink-0 items-center gap-2.5 rounded-lg border px-2.5 sm:flex'>
+              <div className='text-muted-foreground has-data-checked:text-foreground flex items-center gap-2'>
+                <Label
+                  htmlFor='channel-batch-mode'
+                  className='cursor-pointer gap-1.5 text-xs whitespace-nowrap'
+                >
+                  <ListChecks className='size-3.5' aria-hidden />
+                  {t('Batch Operations')}
+                </Label>
+                <Switch
+                  id='channel-batch-mode'
+                  size='sm'
+                  checked={batchMode}
+                  disabled={!canBatchMutate}
+                  onCheckedChange={handleBatchModeToggle}
+                />
+              </div>
+            </div>
+
+            <ChannelSortControl
+              field={(sorting[0]?.id ?? 'priority') as ChannelSortBy}
+              desc={sorting[0]?.desc ?? true}
+              onChange={(field, desc) => {
+                setSorting([{ id: field, desc }])
+                void navigate({
+                  search: (previous) => ({ ...previous, page: 1 }),
+                  replace: true,
+                })
+              }}
+            />
+          </>
+        )}
 
         {/* Create Channel */}
         <Tooltip>
@@ -191,31 +257,27 @@ export function ChannelsPrimaryButtons() {
             <MoreHorizontal className='size-4' aria-hidden />
           </DropdownMenuTrigger>
           <DropdownMenuContent align='end' className='w-56'>
-            {/* Mobile-only: toggle switches */}
-            <DropdownMenuCheckboxItem
-              className='sm:hidden'
-              checked={batchMode}
-              onCheckedChange={handleBatchModeToggle}
-            >
-              <ListChecks className='mr-2 h-4 w-4' />
-              {t('Batch Operations')}
-            </DropdownMenuCheckboxItem>
-
-            <DropdownMenuCheckboxItem
-              className='sm:hidden'
-              checked={enableTagMode}
-              onCheckedChange={handleTagModeToggle}
-            >
-              <Tags className='mr-2 h-4 w-4' />
-              {t('Tag Mode')}
-            </DropdownMenuCheckboxItem>
-
-            <DropdownMenuSeparator className='sm:hidden' />
+            {activeView === 'provider' && (
+              <>
+                <DropdownMenuCheckboxItem
+                  className='sm:hidden'
+                  checked={batchMode}
+                  disabled={!canBatchMutate}
+                  onCheckedChange={handleBatchModeToggle}
+                >
+                  <ListChecks className='mr-2 h-4 w-4' />
+                  {t('Batch Operations')}
+                </DropdownMenuCheckboxItem>
+                <DropdownMenuSeparator className='sm:hidden' />
+              </>
+            )}
 
             <DropdownMenuItem
               onClick={() => {
+                if (!canOperate) return
                 handleTestAllChannels(queryClient)
               }}
+              disabled={!canOperate}
             >
               {t('Test All Channels')}
               <DropdownMenuShortcut>
@@ -225,8 +287,10 @@ export function ChannelsPrimaryButtons() {
 
             <DropdownMenuItem
               onClick={() => {
+                if (!canOperate) return
                 handleUpdateAllBalances(queryClient)
               }}
+              disabled={!canOperate}
             >
               {t('Update All Balances')}
               <DropdownMenuShortcut>
@@ -237,8 +301,11 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuSeparator />
 
             <DropdownMenuItem
-              onClick={() => upstream.detectAllUpdates()}
-              disabled={upstream.detectAllLoading}
+              onClick={() => {
+                if (!canOperate) return
+                void upstream.detectAllUpdates()
+              }}
+              disabled={!canOperate || upstream.detectAllLoading}
             >
               {t('Detect All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -247,8 +314,12 @@ export function ChannelsPrimaryButtons() {
             </DropdownMenuItem>
 
             <DropdownMenuItem
-              onClick={() => upstream.applyAllUpdates()}
-              disabled={upstream.applyAllLoading}
+              onSelect={(e) => {
+                e.preventDefault()
+                if (!canWrite) return
+                setShowApplyAllDialog(true)
+              }}
+              disabled={!canWrite || upstream.applyAllLoading}
             >
               {t('Apply All Upstream Updates')}
               <DropdownMenuShortcut>
@@ -261,8 +332,10 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuItem
               onSelect={(e) => {
                 e.preventDefault()
+                if (!canOperate) return
                 setShowConsistencyDialog(true)
               }}
+              disabled={!canOperate}
             >
               {t('Repair Channel Consistency')}
               <DropdownMenuShortcut>
@@ -300,11 +373,24 @@ export function ChannelsPrimaryButtons() {
         destructive
         handleConfirm={() => {
           if (!canEditSensitive) return
-          handleDeleteAllDisabled(queryClient, (_count) => {
-            // eslint-disable-next-line no-console
-            console.log(`Deleted ${_count} channels`)
-          })
+          handleDeleteAllDisabled(queryClient, () => {})
           setShowDeleteDialog(false)
+        }}
+      />
+
+      <ConfirmDialog
+        open={showApplyAllDialog}
+        onOpenChange={setShowApplyAllDialog}
+        title={t('Apply All Upstream Updates')}
+        desc={t(
+          'This will apply detected upstream model additions and removals across all channels. Continue?'
+        )}
+        confirmText={t('Apply')}
+        isLoading={upstream.applyAllLoading}
+        handleConfirm={async () => {
+          if (!canWrite) return
+          await upstream.applyAllUpdates()
+          setShowApplyAllDialog(false)
         }}
       />
 
@@ -320,10 +406,7 @@ export function ChannelsPrimaryButtons() {
         handleConfirm={async () => {
           setIsRepairingConsistency(true)
           try {
-            await handleFixAbilities(queryClient, (_result) => {
-              // eslint-disable-next-line no-console
-              console.log('Repair channel consistency result:', _result)
-            })
+            await handleFixAbilities(queryClient, () => {})
             setShowConsistencyDialog(false)
           } finally {
             setIsRepairingConsistency(false)

@@ -272,8 +272,19 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		a.info.ObserveResponseModel(event.Response.Model)
 		// Usage snapshots are cumulative. Some providers report the
 		// prompt before a terminal event that omits usage or never arrives.
+		// Clone src so downstream converters mutating event.Response.Usage
+		// cannot corrupt the recorded snapshot (TestResponsesUsageBeforeConversion).
 		if src := event.Response.Usage; src != nil {
-			ApplyResponsesUsage(a.usage, src)
+			snapshot := *src
+			if src.InputTokensDetails != nil {
+				d := src.InputTokensDetails.Clone()
+				snapshot.InputTokensDetails = &d
+			}
+			if src.OutputTokensDetails != nil {
+				d := *src.OutputTokensDetails
+				snapshot.OutputTokensDetails = &d
+			}
+			ApplyResponsesUsage(a.usage, &snapshot)
 			observeOpenAIUsageFields(&a.info.Generation.OpenAIFields, a.usage, ojson.GetBytes(raw, "response.usage"))
 		}
 	}
@@ -328,6 +339,33 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 				a.usage.BillingUsage = native.BillingUsage
 			}
 		}
+	}
+	hasCompletedTool := false
+	if a.info != nil && a.info.ResponsesUsageInfo != nil {
+		for _, tool := range a.info.ResponsesUsageInfo.BuiltInTools {
+			if tool != nil && tool.CallCount > 0 {
+				hasCompletedTool = true
+				break
+			}
+		}
+	}
+	hasDeliveredOutput := a.usage.CompletionTokens > 0 || a.usage.OutputTokens > 0 || a.usage.CompletionTokenDetails.ReasoningTokens > 0 || a.outputText.Len() > 0 || hasCompletedTool
+	if !hasDeliveredOutput && a.usage.BillingUsage != nil {
+		if canonical, ok := a.usage.BillingUsage.CanonicalUsage(); ok {
+			hasDeliveredOutput = canonical.CompletionTokens > 0 || canonical.OutputTokens > 0 || canonical.CompletionTokenDetails.ReasoningTokens > 0
+		}
+	}
+	if !hasDeliveredOutput && a.info != nil && a.info.StreamStatus != nil && a.info.StreamStatus.ExpectsTerminal() &&
+		(!a.info.StreamStatus.IsNormalEnd() || a.info.StreamStatus.HasErrors() || a.info.StreamStatus.MissingTerminal()) {
+		a.info.StreamStatus.MarkResponseFailed()
+	}
+	// Preserve upstream prompt/cache usage snapshots (TestResponsesUsageBeforeConversion)
+	// so failed-generation settlement can inspect them when NoChargeEmptyFailure is off;
+	// only clear usage when no upstream usage was reported and the response failed.
+	hasUpstreamPrompt := a.usage.PromptTokens > 0 || a.usage.InputTokens > 0
+	if !hasDeliveredOutput && !hasUpstreamPrompt && a.info != nil && a.info.StreamStatus.ResponseFailed() {
+		a.usage = &dto.Usage{}
+		return a.usage
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
 	// that produced any event but no usage still owes its input tokens unless

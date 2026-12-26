@@ -117,6 +117,24 @@ func (s *StreamStatus) RequireTerminal() {
 	s.expectsTerminal = true
 }
 
+func (s *StreamStatus) ExpectsTerminal() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expectsTerminal
+}
+
+func (s *StreamStatus) MissingTerminal() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.expectsTerminal && s.response == ResponseOutcomeUnknown
+}
+
 // MarkCompleted, MarkIncomplete and MarkCancelled keep the first terminal seen;
 // MarkFailed always wins because an error after completion is still a failure.
 func (s *StreamStatus) MarkCompleted() {
@@ -253,6 +271,26 @@ func (s *StreamStatus) ResponseOutcome() string {
 
 func (s *StreamStatus) ResponseFailed() bool {
 	return s.ResponseOutcome() == string(ResponseOutcomeFailed)
+}
+
+// CutOff reports a transport end that never reached a protocol terminal and
+// was not an upstream error event the handler already recorded.
+func (s *StreamStatus) CutOff() bool {
+	if s == nil || s.ResponseFailed() {
+		return false
+	}
+	switch s.ResponseOutcome() {
+	case string(ResponseOutcomeCompleted), string(ResponseOutcomeIncomplete), string(ResponseOutcomeCancelled):
+		return false
+	}
+	switch s.EndReason {
+	case StreamEndReasonScannerErr, StreamEndReasonTimeout, StreamEndReasonPanic, StreamEndReasonPingFail:
+		return true
+	case StreamEndReasonEOF, StreamEndReasonNone:
+		return s.MissingTerminal()
+	default:
+		return false
+	}
 }
 
 func (s *StreamStatus) OutcomeSnapshot() StreamOutcome {

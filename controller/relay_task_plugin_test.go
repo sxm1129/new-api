@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,16 +16,21 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -34,15 +40,21 @@ import (
 )
 
 type taskSubmissionTestBilling struct {
-	events     *[]string
-	settleErr  error
-	reserveErr error
-	onSettle   func()
-	refunds    int
+	events         *[]string
+	settleErr      error
+	reserveErr     error
+	onSettle       func()
+	refunds        int
+	preConsumed    int
+	settledQuota   int
+	settled        bool
+	panicOnReserve bool
 }
 
-func (b *taskSubmissionTestBilling) Settle(int) error {
+func (b *taskSubmissionTestBilling) Settle(quota int) error {
 	*b.events = append(*b.events, "settle")
+	b.settledQuota = quota
+	b.settled = true
 	if b.onSettle != nil {
 		b.onSettle()
 	}
@@ -54,9 +66,12 @@ func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
 	b.refunds++
 }
 
-func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
-func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return 0 }
+func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return !b.settled && b.refunds == 0 }
+func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return b.preConsumed }
 func (b *taskSubmissionTestBilling) Reserve(int) error {
+	if b.panicOnReserve {
+		panic("task stream panic")
+	}
 	*b.events = append(*b.events, "reserve")
 	return b.reserveErr
 }
@@ -167,26 +182,32 @@ func TestPresentTaskSubmissionUsesHostOpenAIVideoCreateReceipt(t *testing.T) {
 }
 
 func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
-	events := make([]string, 0, 3)
-	database := setupTaskSubmissionDatabase(t, false, &events)
-	_ = database
-	billing := &taskSubmissionTestBilling{events: &events}
-	c := taskSubmissionTestContext()
-	info := taskSubmissionRelayInfo(billing)
+	for _, failure := range []string{"missing table", "zero rows"} {
+		t.Run(failure, func(t *testing.T) {
+			var events []string
+			db := setupTaskSubmissionDatabase(t, failure == "zero rows", &events)
+			if failure == "zero rows" {
+				require.NoError(t, db.Callback().Create().Replace("gorm:create", func(*gorm.DB) {}))
+			}
+			billing := &taskSubmissionTestBilling{events: &events}
+			c := taskSubmissionTestContext()
+			info := taskSubmissionRelayInfo(billing)
 
-	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
-		return &relay.TaskSubmitResult{
-			UpstreamTaskID: "upstream_private",
-			Platform:       constant.TaskPlatform("plugin"),
-		}, nil
-	})
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{
+					UpstreamTaskID: "upstream_private",
+					Platform:       constant.TaskPlatform("plugin"),
+				}, nil
+			})
 
-	assert.Nil(t, outcome)
-	require.NotNil(t, taskErr)
-	assert.Equal(t, "task_insert_failed", taskErr.Code)
-	assert.Equal(t, []string{"reserve", "insert", "refund"}, events)
-	assert.Equal(t, 1, billing.refunds)
-	assert.False(t, c.Writer.Written())
+			assert.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, "task_insert_failed", taskErr.Code)
+			assert.Equal(t, []string{"reserve", "insert", "refund"}, events)
+			assert.Equal(t, 1, billing.refunds)
+			assert.False(t, c.Writer.Written())
+		})
+	}
 }
 
 func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
@@ -208,9 +229,14 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 	assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
 	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
 	assert.Zero(t, billing.refunds)
-	var count int64
-	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
-	assert.Equal(t, int64(1), count)
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.True(t, stored.SubmitBillingPending())
+	assert.Empty(t, model.GetAllUnFinishSyncTasks(1))
+	assert.False(t, model.HasUnfinishedSyncTasks())
+	imageErr := waitTaskPluginImageTask(c, &stored, pluginProtocolBridgeDeps{})
+	require.NotNil(t, imageErr)
+	assert.Equal(t, "task_billing_settlement_failed", imageErr.Code)
 	assert.False(t, c.Writer.Written())
 }
 
@@ -280,7 +306,7 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 		immediate     *relaycommon.TaskInfo
 		wantDiscarded bool
 	}{
-		{"immediate success is discarded", &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "100%"}, true},
+		{"immediate success is discarded", &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Progress: "100%", Url: "https://cdn.example/a.png"}, true},
 		{"immediate failure is discarded", &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "rejected"}, true},
 		{"asynchronous result is retained", nil, false},
 	} {
@@ -323,6 +349,8 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 			require.NoError(t, database.Model(&model.Task{}).Where("task_id = ? AND data IS NULL", "task_public").Count(&nullCount).Error)
 			if tc.wantDiscarded {
 				assert.Equal(t, int64(1), nullCount, "snapshot column must stay NULL")
+				assert.Equal(t, tc.immediate.Url, outcome.Task.PrivateData.ResultURL, "retain the inline URL for presentation")
+				assert.Empty(t, stored.PrivateData.ResultURL)
 				artifacts, err := projectTaskArtifacts(&stored)
 				require.NoError(t, err)
 				assert.Empty(t, artifacts)
@@ -435,11 +463,31 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 	common.LogConsumeEnabled = false
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	c := taskSubmissionTestContext()
+	c.Set(pluginruntime.ContextKeyProtocolRequest, pluginruntime.ProtocolRequestContext{
+		Protocol: "openai_responses",
+		RouteRequestContext: pluginruntime.RouteRequestContext{
+			Body: map[string]any{"kind": "json", "value": map[string]any{"background": true}},
+		},
+	})
 	requestContext, cancel := context.WithCancel(c.Request.Context())
 	c.Request = c.Request.WithContext(requestContext)
 	billing := &taskSubmissionTestBilling{
-		events:   &events,
-		onSettle: cancel,
+		events: &events,
+		onSettle: func() {
+			var stored model.Task
+			require.NoError(t, database.First(&stored).Error)
+			assert.True(t, stored.PrivateData.ResponsesBackground)
+			assert.True(t, stored.SubmitBillingPending())
+			assert.Empty(t, model.GetAllUnFinishSyncTasks(1))
+			replayEvents := []string{}
+			replay := taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &replayEvents})
+			require.Error(t, service.SettleTaskSubmission(c, replay, &stored))
+			assert.Empty(t, replayEvents, "a reloaded pending row must not authorize settlement")
+			// A same-status metadata update must survive settlement.
+			stored.PrivateData.ResultURL = "https://example.invalid/asset"
+			require.NoError(t, database.Model(&stored).Update("private_data", stored.PrivateData).Error)
+			cancel()
+		},
 	}
 	info := taskSubmissionRelayInfo(billing)
 
@@ -455,9 +503,15 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 	assert.Equal(t, "task_public", outcome.Task.TaskID)
 	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
 	assert.Zero(t, billing.refunds)
-	var count int64
-	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
-	assert.Equal(t, int64(1), count)
+	ready := model.GetAllUnFinishSyncTasks(1)
+	require.Len(t, ready, 1)
+	assert.False(t, ready[0].SubmitBillingPending())
+	assert.Equal(t, outcome.Task.ID, ready[0].ID)
+	assert.True(t, ready[0].PrivateData.ResponsesBackground)
+	assert.Equal(t, "https://example.invalid/asset", ready[0].PrivateData.ResultURL)
+	assert.Error(t, outcome.Task.UpdateSubmitBilling(), "the same status and quota cannot republish a settled submission")
+	assert.Error(t, service.SettleTaskSubmission(c, info, outcome.Task))
+	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
 	assert.False(t, c.Writer.Written())
 }
 
@@ -468,7 +522,7 @@ func TestExecuteTaskSubmissionDisconnectAfterDurableInsertDoesNotRefund(t *testi
 func setupTaskSubmissionDatabase(t *testing.T, migrate bool, events *[]string) *gorm.DB {
 	t.Helper()
 	previousDB := model.DB
-	var models []any
+	models := []any{&model.Channel{}}
 	if migrate {
 		models = append(models, &model.Task{})
 	}
@@ -528,6 +582,9 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	default:
 		t.Fatalf("unsupported test dialect %q", dialect)
 	}
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(dialect, dialect)
+	t.Cleanup(func() { common.SetDatabaseTypes(oldMain, oldLog) })
 	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("tsubmit_%d_", time.Now().UnixNano())}})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
@@ -549,37 +606,34 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	return db, dialect
 }
 
-func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
+func setupTaskSettlementDatabase(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, dialect := openTaskDialectDatabase(
+	db, _ := openTaskDialectDatabase(
 		t,
 		&model.User{},
 		&model.Channel{},
 		&model.Task{},
 		&model.Log{},
+		&model.VolcAssetCredential{},
 		&model.Token{},
 		&model.SubscriptionPlan{},
 		&model.UserSubscription{},
 		&model.SubscriptionPreConsumeRecord{},
 	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
-	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
 	model.DB, model.LOG_DB = db, db
-	common.SetDatabaseTypes(dialect, dialect)
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
-		common.SetDatabaseTypes(oldMain, oldLog)
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = oldRedis, oldMemory, oldBatch, oldConsume, oldExport
 		_ = model.PurgeSubscriptionPlanCache()
 	})
-
 	return db
 }
 
 func TestImmediateTaskSettlementDatabase(t *testing.T) {
-	db := setupTaskBillingDatabase(t)
+	db := setupTaskSettlementDatabase(t)
 	const expression = `u("units") == 7 ? tier("missing", u("missing") * 1.0) : u("units") == 8 ? tier("invalid", -1.0) : u("units") > 3 ? tier("bulk", u("units") * 0.01) : tier("small", u("units") * 0.01)`
 	withTieredBillingConfig(t, map[string]string{"document-model": "tiered_expr"}, map[string]string{"document-model": expression})
 	const source = `
@@ -647,6 +701,20 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			var stored model.Task
 			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
 			assert.Equal(t, want, stored.Quota)
+			require.NotNil(t, stored.PrivateData.BillingContext)
+			assert.Equal(t, 1, stored.PrivateData.BillingContext.RatioSnapshotVersion)
+			submit := stored.PrivateData.SubmitBilling
+			require.NotNil(t, submit)
+			assert.Equal(t, model.TaskSubmitSettled, submit.State)
+			assert.Empty(t, submit.AccountingErrors)
+			assert.Equal(t, want, submit.TargetQuota)
+			require.NotNil(t, submit.ConfirmedQuota)
+			assert.Equal(t, want, *submit.ConfirmedQuota)
+			require.NotNil(t, submit.TokenConsumed)
+			assert.Zero(t, *submit.TokenConsumed, "playground skips token accounting")
+			reservation := common.QuotaRound(0.04 * common.QuotaPerUnit)
+			assert.Equal(t, max(reservation, want), submit.PreConsumedQuota)
+			assert.Equal(t, max(want-reservation, 0), submit.ExtraReserved)
 			assert.Equal(t, model.TaskStatus(tc.status), stored.Status)
 			assert.Positive(t, stored.FinishTime)
 			assert.Equal(t, float64(4), info.TieredBillingSnapshot.EstimatedQuotaBeforeGroup/(0.01*common.QuotaPerUnit))
@@ -675,11 +743,611 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 	}
 }
 
+func reservedTaskSubmission(t *testing.T, db *gorm.DB, name string) (*gin.Context, *relaycommon.RelayInfo) {
+	t.Helper()
+	user := model.User{Username: name, AffCode: name, Quota: 1000}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "test-" + name, RemainQuota: 1000}
+	require.NoError(t, db.Create(&token).Error)
+	ch := model.Channel{Name: "test provider", Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&ch).Error)
+	if common.RedisEnabled {
+		// The optional external Redis instance is reserved for this suite.
+		keys := []string{fmt.Sprintf("user:%d", user.Id), "token:" + common.GenerateHMAC(token.Key)}
+		count, err := common.RDB.Exists(t.Context(), keys...).Result()
+		require.NoError(t, err)
+		require.Zero(t, count, "expected isolated task cache keys")
+		t.Cleanup(func() { require.NoError(t, common.RDB.Del(context.Background(), keys...).Err()) })
+	}
+	c := taskSubmissionTestContext()
+	info := taskSubmissionRelayInfo(nil)
+	info.UserId, info.TokenId, info.TokenKey = user.Id, token.Id, token.Key
+	info.ForcePreConsume = true
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.UserSetting.QuotaWarningEnabled = new(false)
+	info.PublicTaskID = model.GenerateTaskID()
+	info.LockedChannel = &ch
+	info.ChannelId = ch.Id
+	require.Nil(t, service.PreConsumeBilling(c, 100, info))
+	return c, info
+}
+
+func TestExecuteTaskSubmissionImmediateFailure(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	for index, tc := range []struct {
+		failModel string
+		state     string
+		taskQuota int
+		balance   int
+		token     int
+		logs      int64
+		settled   bool
+	}{
+		{"User", model.TaskSubmitFundingError, 100, 900, 900, 0, false},
+		// settleQuota updates funding and token in one SQL transaction, so a
+		// token update error rolls back the wallet refund as well.
+		{"Token", model.TaskSubmitFundingError, 100, 900, 900, 0, false},
+		// Soft-deleting a token during an in-flight task must not block its
+		// atomic settlement/refund via tx.Unscoped().
+		{"deleted token", model.TaskSubmitSettled, 0, 1000, 1000, 1, true},
+		{"Task", model.TaskSubmitPending, 100, 1000, 1000, 1, false},
+	} {
+		t.Run("failure at "+tc.failModel, func(t *testing.T) {
+			c, info := reservedTaskSubmission(t, db, fmt.Sprintf("fail_%d", index))
+			if tc.failModel == "deleted token" {
+				require.NoError(t, db.Delete(&model.Token{}, info.TokenId).Error)
+			} else {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-settlement", func(tx *gorm.DB) {
+					if tx.Statement.Schema != nil && tx.Statement.Schema.Name == tc.failModel {
+						tx.AddError(errors.New("injected settlement error"))
+					}
+				}))
+				t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove("test:fail-settlement")) })
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{Platform: "plugin", Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusFailure}}, nil
+			})
+			if tc.settled {
+				require.NotNil(t, outcome)
+				require.Nil(t, taskErr)
+			} else {
+				require.Nil(t, outcome)
+				require.NotNil(t, taskErr)
+				assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+			}
+			var stored model.Task
+			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
+			assert.Equal(t, model.TaskStatus(model.TaskStatusFailure), stored.Status)
+			assert.Equal(t, tc.taskQuota, stored.Quota)
+			assert.Equal(t, !tc.settled, stored.SubmitBillingPending())
+			submit := stored.PrivateData.SubmitBilling
+			require.NotNil(t, submit)
+			assert.Equal(t, tc.state, submit.State)
+			assert.Equal(t, 100, submit.PreConsumedQuota)
+			assert.Zero(t, submit.TargetQuota)
+			require.NotNil(t, submit.TokenConsumed)
+			assert.Equal(t, 100, *submit.TokenConsumed)
+			if tc.settled {
+				require.NotNil(t, submit.ConfirmedQuota)
+				assert.Zero(t, *submit.ConfirmedQuota)
+			} else {
+				assert.Nil(t, submit.ConfirmedQuota)
+			}
+			var updated model.User
+			require.NoError(t, db.First(&updated, info.UserId).Error)
+			assert.Equal(t, tc.balance, updated.Quota)
+			assert.Zero(t, updated.UsedQuota)
+			assert.EqualValues(t, tc.logs, updated.RequestCount)
+			var updatedToken model.Token
+			require.NoError(t, db.Unscoped().First(&updatedToken, info.TokenId).Error)
+			assert.Equal(t, tc.token, updatedToken.RemainQuota)
+			var count int64
+			require.NoError(t, db.Model(&model.Log{}).Where("user_id = ?", info.UserId).Count(&count).Error)
+			assert.Equal(t, tc.logs, count)
+		})
+	}
+}
+
+func TestExecuteTaskSubmissionAccountingFailuresKeepTaskPollable(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	c, info := reservedTaskSubmission(t, db, "usage")
+	// Inject a failed external log sink and a zero-row usage update. The
+	// channel update must still run, and neither error can trigger a refund.
+	previousSink := model.LogSink
+	model.LogSink = func(*model.Log) error {
+		assert.False(t, model.HasUnfinishedSyncTasks(), "do not publish before initial accounting finishes")
+		return errors.New("injected log sink error")
+	}
+	t.Cleanup(func() { model.LogSink = previousSink })
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:missing-user", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "User" {
+			tx.Where("1 = 0")
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove("test:missing-user")) })
+	info.PriceData.Quota = 100
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{Platform: "plugin", Quota: 100, UpstreamTaskID: "queued"}, nil
+	})
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
+	ready := model.GetAllUnFinishSyncTasks(1)
+	require.Len(t, ready, 1)
+	assert.Equal(t, outcome.Task.ID, ready[0].ID)
+	submit := ready[0].PrivateData.SubmitBilling
+	require.NotNil(t, submit)
+	require.NotNil(t, submit.ConfirmedQuota)
+	assert.Equal(t, 100, *submit.ConfirmedQuota)
+	assert.Equal(t, []string{"log", "user_usage"}, submit.AccountingErrors)
+	var user model.User
+	require.NoError(t, db.First(&user, info.UserId).Error)
+	assert.Equal(t, 900, user.Quota)
+	assert.Zero(t, user.RequestCount)
+	var channel model.Channel
+	require.NoError(t, db.First(&channel, info.ChannelId).Error)
+	assert.EqualValues(t, 100, channel.UsedQuota)
+}
+
+func TestExecuteTaskSubmissionBatchAccounting(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	common.BatchUpdateEnabled = true
+	for _, tc := range []struct {
+		name      string
+		target    int
+		immediate *relaycommon.TaskInfo
+	}{
+		{"extra", 130, nil},
+		{"partial", 60, nil},
+		{"failed", 0, &relaycommon.TaskInfo{Status: model.TaskStatusFailure}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, info := reservedTaskSubmission(t, db, tc.name)
+			info.PriceData.Quota = tc.target
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{Platform: "plugin", Quota: tc.target, UpstreamTaskID: "queued", Immediate: tc.immediate}, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			var stored model.Task
+			require.NoError(t, db.First(&stored, outcome.Task.ID).Error)
+			assert.Equal(t, tc.target, stored.Quota)
+			submit := stored.PrivateData.SubmitBilling
+			require.NotNil(t, submit)
+			assert.Equal(t, model.TaskSubmitSettled, submit.State)
+			assert.Equal(t, max(tc.target, 100), submit.PreConsumedQuota)
+			assert.Equal(t, new(tc.target), submit.ConfirmedQuota)
+			assertTaskBalances(t, db, info, tc.target)
+			model.FlushBatchUpdate()
+			assertTaskBalances(t, db, info, tc.target)
+		})
+	}
+}
+
+func assertTaskBalances(t *testing.T, db *gorm.DB, info *relaycommon.RelayInfo, charged int) {
+	t.Helper()
+	var user model.User
+	require.NoError(t, db.First(&user, info.UserId).Error)
+	assert.Equal(t, 1000-charged, user.Quota)
+	assert.Equal(t, charged, user.UsedQuota)
+	assert.Equal(t, 1, user.RequestCount)
+	var token model.Token
+	require.NoError(t, db.First(&token, info.TokenId).Error)
+	assert.Equal(t, 1000-charged, token.RemainQuota)
+	assert.Equal(t, charged, token.UsedQuota)
+	var channel model.Channel
+	require.NoError(t, db.First(&channel, info.ChannelId).Error)
+	assert.EqualValues(t, charged, channel.UsedQuota)
+	if common.RedisEnabled {
+		cached, err := model.GetUserQuota(info.UserId, false)
+		require.NoError(t, err)
+		assert.Equal(t, user.Quota, cached)
+		cachedToken, err := model.GetTokenByKey(info.TokenKey, false)
+		require.NoError(t, err)
+		assert.Equal(t, token.RemainQuota, cachedToken.RemainQuota)
+		assert.Equal(t, token.UsedQuota, cachedToken.UsedQuota)
+	}
+}
+
+type taskUsagePoll struct {
+	terminalSettlementPollingAdaptor
+	result relaycommon.TaskInfo
+}
+
+func (p *taskUsagePoll) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
+	return &p.result, nil
+}
+
+func useTaskRedis(t *testing.T) {
+	t.Helper()
+	options := &redis.Options{Addr: os.Getenv("TEST_TASK_REDIS_ADDR")}
+	if options.Addr == "" {
+		options.Addr = miniredis.RunT(t).Addr()
+	} else if strings.HasPrefix(options.Addr, "/") {
+		options.Network = "unix"
+	}
+	oldRDB, enabled := common.RDB, common.RedisEnabled
+	client := redis.NewClient(options)
+	common.RDB, common.RedisEnabled = client, true
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled = oldRDB, enabled
+		require.NoError(t, client.Close())
+	})
+}
+
+func TestExecuteTaskSubmissionRedisBatchSettlement(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	useTaskRedis(t)
+	common.BatchUpdateEnabled = true
+	oldAdaptor := service.GetTaskAdaptorFunc
+	t.Cleanup(func() { service.GetTaskAdaptorFunc = oldAdaptor })
+	t.Run("mixed batch and failed retry reserve", func(t *testing.T) {
+		c, info := reservedTaskSubmission(t, db, "mixed")
+		// An ordinary relay and a task must share the same spendable balance.
+		reserved, err := model.TryReserveUserQuota(info.UserId, 40)
+		require.NoError(t, err)
+		require.True(t, reserved)
+		t.Cleanup(model.FlushBatchUpdate)
+		require.NotNil(t, service.PreConsumeBilling(c, 970, info), "the stale DB balance must not authorize another 870")
+
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:retry-token", func(tx *gorm.DB) {
+			if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "Token" {
+				tx.AddError(errors.New("token reservation failed"))
+			}
+		}))
+		require.NotNil(t, service.PreConsumeBilling(c, 120, info))
+		require.NoError(t, db.Callback().Update().Remove("test:retry-token"))
+		assert.Equal(t, 100, info.Billing.GetPreConsumedQuota())
+		cached, err := model.GetUserQuota(info.UserId, false)
+		require.NoError(t, err)
+		assert.Equal(t, 860, cached)
+		token, err := model.GetTokenByKey(info.TokenKey, false)
+		require.NoError(t, err)
+		assert.Equal(t, 900, token.RemainQuota)
+		stored, err := model.GetUserQuota(info.UserId, true)
+		require.NoError(t, err)
+		assert.Equal(t, 860, stored, "reservations must survive a lost cache before the next batch")
+		model.FlushBatchUpdate()
+		stored, err = model.GetUserQuota(info.UserId, true)
+		require.NoError(t, err)
+		assert.Equal(t, 860, stored)
+	})
+	const expr = `tier("usage", u("seconds"))`
+	for _, tc := range []struct {
+		name, status     string
+		submitted, final int
+	}{
+		{"supplement", model.TaskStatusSuccess, 100, 140},
+		{"reduction", model.TaskStatusSuccess, 130, 70},
+		{"zero_delta", model.TaskStatusSuccess, 60, 60},
+		{"refund", model.TaskStatusFailure, 100, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, info := reservedTaskSubmission(t, db, tc.name)
+			info.PriceData.Quota = tc.submitted
+			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+				ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), ExprVersion: 1,
+				GroupRatio: 1, QuotaPerUnit: 1, TaskUsageBilling: true, UsageFacts: map[string]any{"seconds": float64(tc.submitted)},
+			}
+			outcome, taskErr := executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				return &relay.TaskSubmitResult{Platform: "plugin", Quota: tc.submitted, UpstreamTaskID: "job"}, nil
+			})
+			require.Nil(t, taskErr)
+			require.NotNil(t, outcome)
+			var submitted model.Task
+			require.NoError(t, db.First(&submitted, outcome.Task.ID).Error)
+			require.NotNil(t, submitted.PrivateData.SubmitBilling)
+			assert.Equal(t, new(tc.submitted), submitted.PrivateData.SubmitBilling.ConfirmedQuota)
+			assert.Equal(t, model.TaskSubmitSettled, submitted.PrivateData.SubmitBilling.State)
+			assertTaskBalances(t, db, info, tc.submitted)
+			model.FlushBatchUpdate()
+			service.GetTaskAdaptorFunc = func(constant.TaskPlatform) service.TaskPollingAdaptor {
+				return &taskUsagePoll{result: relaycommon.TaskInfo{
+					Status: tc.status, Reason: "failed", UsageFacts: map[string]any{"seconds": float64(tc.final)},
+				}}
+			}
+			var stale model.Task
+			require.NoError(t, db.First(&stale, submitted.ID).Error)
+			for _, task := range []*model.Task{&submitted, &stale} {
+				require.NoError(t, service.UpdateVideoTasks(t.Context(), task.Platform, map[int][]string{task.ChannelId: {"job"}}, map[string]*model.Task{"job": task}))
+			}
+			var settled model.Task
+			require.NoError(t, db.First(&settled, submitted.ID).Error)
+			assert.EqualValues(t, tc.status, settled.Status)
+			assert.Equal(t, tc.final, settled.Quota)
+			require.NotNil(t, settled.PrivateData.FinalBilling)
+			assert.Equal(t, "settled", settled.PrivateData.FinalBilling.State)
+			if tc.status == model.TaskStatusSuccess {
+				assert.Equal(t, "usage", settled.PrivateData.BillingContext.TieredSnapshot.EstimatedTier)
+			}
+			assertTaskBalances(t, db, info, tc.final)
+			model.FlushBatchUpdate()
+			assertTaskBalances(t, db, info, tc.final)
+			var logs []model.Log
+			require.NoError(t, db.Where("user_id = ?", info.UserId).Order("id").Find(&logs).Error)
+			if tc.submitted == tc.final {
+				require.Len(t, logs, 1)
+			} else {
+				require.Len(t, logs, 2)
+				if tc.final > tc.submitted {
+					assert.Equal(t, model.LogTypeConsume, logs[1].Type)
+					assert.Equal(t, tc.final-tc.submitted, logs[1].Quota)
+				} else {
+					assert.Equal(t, model.LogTypeRefund, logs[1].Type)
+					assert.Equal(t, tc.submitted-tc.final, logs[1].Quota)
+				}
+			}
+		})
+	}
+}
+
+type taskRefillConnPool struct {
+	*sql.DB
+	afterCommit func() error
+}
+
+func (p *taskRefillConnPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &taskRefillTx{Tx: tx, afterCommit: p.afterCommit}, nil
+}
+
+type taskRefillTx struct {
+	*sql.Tx
+	afterCommit func() error
+}
+
+func (tx *taskRefillTx) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	if tx.afterCommit != nil {
+		return tx.afterCommit()
+	}
+	return nil
+}
+
+func TestStaleTokenCannotGrantTrustAfterTaskReserve(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db := setupTaskSettlementDatabase(t)
+	useTaskRedis(t)
+	c, info := reservedTaskSubmission(t, db, "trust")
+	settings := operation_setting.GetQuotaSetting()
+	previous := settings.TrustQuotaUSD
+	settings.TrustQuotaUSD = 500 / common.QuotaPerUnit
+	t.Cleanup(func() { settings.TrustQuotaUSD = previous })
+
+	token, err := model.GetTokenByKey(info.TokenKey, false)
+	require.NoError(t, err)
+	require.Equal(t, 900, token.RemainQuota)
+	c.Set("token_quota", token.RemainQuota)
+	// After authentication the token limit changed. An ordinary relay
+	// must not bypass prepayment using the balance from the old session.
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", info.TokenId).
+		Updates(map[string]any{"remain_quota": 50, "used_quota": 950}).Error)
+	info.Billing = nil
+	info.ForcePreConsume = false
+	info.PublicTaskID = ""
+	apiErr := service.PreConsumeBilling(c, 100, info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, "pre_consume_token_quota_failed", string(apiErr.GetErrorCode()))
+	wallet, err := model.GetUserQuota(info.UserId, true)
+	require.NoError(t, err)
+	assert.Equal(t, 900, wallet)
+	token, err = model.GetTokenById(info.TokenId)
+	require.NoError(t, err)
+	assert.Equal(t, 50, token.RemainQuota)
+}
+
+func TestTaskReserveAfterCacheLoss(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, scenario := range []string{"refund during refill", "mixed reservations", "redis recovery", "offline refund"} {
+		t.Run(scenario, func(t *testing.T) {
+			db := setupTaskSettlementDatabase(t)
+			useTaskRedis(t)
+			common.BatchUpdateEnabled = scenario != "redis recovery"
+			t.Cleanup(model.FlushBatchUpdate)
+			c, info := reservedTaskSubmission(t, db, "review")
+			keys := []string{fmt.Sprintf("user:%d", info.UserId), "token:" + common.GenerateHMAC(info.TokenKey)}
+			if scenario == "offline refund" {
+				require.Nil(t, service.PreConsumeBilling(c, 1000, info))
+			}
+			// Prime both caches even if an implementation evicts on reserve.
+			_, err := model.GetUserQuota(info.UserId, false)
+			require.NoError(t, err)
+			_, err = model.GetTokenByKey(info.TokenKey, false)
+			require.NoError(t, err)
+			var balance, next int
+			switch scenario {
+			case "refund during refill":
+				model.FlushBatchUpdate()
+				require.NoError(t, common.RDB.Del(t.Context(), keys...).Err())
+				// A reader fills each cold hash between transaction commit and cache publication.
+				// Hook Commit instead of gorm:commit_or_rollback_transaction so SQLite's single
+				// connection is released before the refill queries run.
+				sqlDB, err := db.DB()
+				require.NoError(t, err)
+				originalPool := db.Statement.ConnPool
+				db.Statement.ConnPool = &taskRefillConnPool{DB: sqlDB, afterCommit: func() error {
+					amount, err := model.GetUserQuota(info.UserId, false)
+					require.NoError(t, err)
+					assert.Equal(t, 1000, amount)
+					token, err := model.GetTokenByKey(info.TokenKey, false)
+					require.NoError(t, err)
+					assert.Equal(t, 1000, token.RemainQuota)
+					return nil
+				}}
+				err = info.Billing.Settle(0)
+				db.Statement.ConnPool = originalPool
+				require.NoError(t, err)
+				wallet, err := model.GetUserQuota(info.UserId, false)
+				require.NoError(t, err)
+				assert.Equal(t, 1000, wallet)
+				token, err := model.GetTokenByKey(info.TokenKey, false)
+				require.NoError(t, err)
+				assert.Equal(t, 1000, token.RemainQuota)
+				assert.Zero(t, token.UsedQuota)
+				balance, next = 1000, 1050
+			case "mixed reservations":
+				ok, err := model.TryReserveUserQuota(info.UserId, 40)
+				require.NoError(t, err)
+				require.True(t, ok)
+				ok, err = model.TryReserveTokenQuota(info.TokenId, info.TokenKey, 40, false)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.NoError(t, common.RDB.Del(t.Context(), keys...).Err())
+				// Cover the first retry on this session as well as a new one.
+				require.NotNil(t, service.PreConsumeBilling(c, 970, info))
+				require.NoError(t, common.RDB.Del(t.Context(), keys...).Err())
+				balance, next = 860, 870
+			case "redis recovery", "offline refund":
+				if scenario == "offline refund" {
+					_, err = model.ValidateUserToken(info.TokenKey)
+					require.ErrorIs(t, err, model.ErrTokenInvalid)
+				}
+				// Keep the original cache intact while a different client is offline.
+				live := common.RDB
+				unavailable := redis.NewClient(&redis.Options{Addr: "localhost:0"})
+				require.NoError(t, unavailable.Close())
+				common.RDB = unavailable
+				if scenario == "offline refund" {
+					refundErr := info.Billing.Settle(0)
+					common.RDB = live
+					require.NoError(t, refundErr)
+					token, err := model.ValidateUserToken(info.TokenKey)
+					require.NoError(t, err)
+					assert.Equal(t, 1000, token.RemainQuota)
+					balance, next = 900, 901
+				} else {
+					reserveErr := service.PreConsumeBilling(c, 800, info)
+					common.RDB = live
+					require.Nil(t, reserveErr)
+					balance, next = 100, 101
+				}
+				// A legitimate spend must heal the stale snapshot even before
+				// a later overspend attempt forces another balance check.
+				info.Billing = nil
+				info.PublicTaskID = model.GenerateTaskID()
+				require.Nil(t, service.PreConsumeBilling(taskSubmissionTestContext(), 100, info))
+				wallet, err := model.GetUserQuota(info.UserId, false)
+				require.NoError(t, err)
+				assert.Equal(t, balance, wallet)
+				token, err := model.GetTokenByKey(info.TokenKey, false)
+				require.NoError(t, err)
+				assert.Equal(t, balance, token.RemainQuota)
+				assert.Equal(t, 1000-balance, token.UsedQuota)
+			}
+
+			info.Billing = nil
+			info.PublicTaskID = model.GenerateTaskID()
+			assert.NotNil(t, service.PreConsumeBilling(taskSubmissionTestContext(), next, info))
+			// Also exercise both guards independently of the wallet preflight.
+			ok, err := model.TryReserveUserQuota(info.UserId, next)
+			require.NoError(t, err)
+			assert.False(t, ok)
+			ok, err = model.TryReserveTokenQuota(info.TokenId, info.TokenKey, next, false)
+			require.NoError(t, err)
+			assert.False(t, ok)
+			model.FlushBatchUpdate()
+			for _, forceDB := range []bool{false, true} {
+				wallet, err := model.GetUserQuota(info.UserId, forceDB)
+				require.NoError(t, err)
+				token, err := model.GetTokenByKey(info.TokenKey, forceDB)
+				require.NoError(t, err)
+				assert.Equal(t, balance, wallet)
+				assert.Equal(t, balance, token.RemainQuota)
+				assert.Equal(t, 1000-balance, token.UsedQuota)
+			}
+		})
+	}
+}
+
+func TestExecuteTaskSubmissionInlineResultAfterWriteFailure(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	common.BatchUpdateEnabled = true
+	for _, tc := range []struct {
+		name, alsoFail string
+		wallet         int
+	}{
+		{"write only", "", 940},
+		{"funding failed", "User", 900},
+		{"token and receipt failed", "Token", 900},
+		{"deleted token", "deleted", 940},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, info := reservedTaskSubmission(t, db, tc.name)
+			info.PriceData.Quota = 60
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:submission-write", func(tx *gorm.DB) {
+				if tc.alsoFail != "deleted" && tx.Statement.Schema != nil && (tx.Statement.Schema.Name == "Task" || tx.Statement.Schema.Name == tc.alsoFail) {
+					tx.AddError(errors.New("submission write failed"))
+				}
+			}))
+			t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove("test:submission-write")) })
+			pinned := imageProtocolTestEndpoint(t)
+			c, recorder := newImageProtocolTestContext("")
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, pinned)
+			deps := pluginProtocolTestDeps()
+			deps.submit = func(c *gin.Context, _ *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
+				return executeTaskSubmissionWith(c, info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+					if tc.alsoFail == "deleted" {
+						require.NoError(t, db.Delete(&model.Token{}, info.TokenId).Error)
+					}
+					return &relay.TaskSubmitResult{
+						Platform: "image-bridge", Quota: 60, TaskData: []byte(`{"images":["https://cdn.example/inline.png"]}`),
+						Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusSuccess},
+					}, nil
+				})
+			}
+			serveTaskPluginImageProtocol(c, pinned, deps)
+			var stored model.Task
+			require.NoError(t, db.Where("task_id = ?", info.PublicTaskID).First(&stored).Error)
+			assert.True(t, stored.PrivateData.ResultDiscarded)
+			assert.Empty(t, stored.Data)
+			require.NotNil(t, stored.PrivateData.SubmitBilling)
+			switch tc.alsoFail {
+			case "deleted":
+				// tx.Unscoped() settles the soft-deleted token atomically with the wallet.
+				assert.Equal(t, model.TaskSubmitSettled, stored.PrivateData.SubmitBilling.State)
+				assert.Equal(t, new(60), stored.PrivateData.SubmitBilling.ConfirmedQuota)
+			default:
+				// When the Task receipt write also fails, the stored marker stays pending;
+				// for "Token", atomic settlement still rolls back the wallet refund (checked below).
+				assert.Equal(t, model.TaskSubmitPending, stored.PrivateData.SubmitBilling.State)
+			}
+			assert.Error(t, service.SettleTaskSubmission(c, info, &stored))
+			if tc.alsoFail != "User" && tc.alsoFail != "Token" {
+				assert.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), "https://cdn.example/inline.png")
+				if tc.alsoFail == "" {
+					assertTaskBalances(t, db, info, 60)
+				}
+				var user model.User
+				require.NoError(t, db.First(&user, info.UserId).Error)
+				assert.Equal(t, 940, user.Quota)
+				assert.Equal(t, 60, user.UsedQuota)
+				assert.Equal(t, 1, user.RequestCount)
+				var logs []model.Log
+				require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+				require.Len(t, logs, 1)
+				assert.Equal(t, 60, logs[0].Quota)
+				return
+			}
+			assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), "task_billing_settlement_failed")
+			assert.NotContains(t, recorder.Body.String(), "inline.png")
+			wallet, err := model.GetUserQuota(info.UserId, true)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wallet, wallet)
+		})
+	}
+}
+
 // Exercise real route preparation, channel re-pinning and wallet/token/
 // subscription accounting. Only selection of the second channel is
 // deterministic here.
 func TestStructuredTaskRetryDatabase(t *testing.T) {
-	db := setupTaskBillingDatabase(t)
+	db := setupTaskSettlementDatabase(t)
 	previousRetries, previousDisable, previousLog := common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled
 	common.RetryTimes, common.AutomaticDisableChannelEnabled, constant.ErrorLogEnabled = 1, false, false
 	t.Cleanup(func() {
@@ -880,6 +1548,71 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 	}
 }
 
+func TestExecuteTaskSubmissionChargesDeliveredStreamOnInsertError(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	c, info := reservedTaskSubmission(t, db, "stream")
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail-insert", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "Task" {
+			tx.AddError(errors.New("injected task insert error"))
+		}
+	}))
+	info.PriceData.Quota = 60
+	outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		c.SSEvent("result", "ready")
+		return &relay.TaskSubmitResult{Platform: "plugin", Quota: 60}, nil
+	})
+	require.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "task_insert_failed", taskErr.Code)
+	assert.True(t, c.Writer.Written())
+	var user model.User
+	require.NoError(t, db.First(&user, info.UserId).Error)
+	assert.Equal(t, 940, user.Quota)
+	assert.Equal(t, 60, user.UsedQuota)
+	assert.Equal(t, 1, user.RequestCount)
+	var logs []model.Log
+	require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, 60, logs[0].Quota)
+}
+
+// A panic after the vendor stream is written settles that result once.
+// The hold is not refunded, and the panic text is not appended to the body.
+func TestExecuteTaskSubmissionPanicAfterWriteSettlesWithoutRefund(t *testing.T) {
+	events := make([]string, 0)
+	setupTaskSubmissionDatabase(t, true, &events)
+	billing := &taskSubmissionTestBilling{events: &events, preConsumed: 40, panicOnReserve: true}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/plugin/submit", strings.NewReader(`{}`))
+	info := taskSubmissionRelayInfo(billing)
+
+	var outcome *taskSubmissionOutcome
+	var taskErr *dto.TaskError
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		outcome, taskErr = executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			_, err := c.Writer.WriteString("data: delivered\n\n")
+			require.NoError(t, err)
+			return &relay.TaskSubmitResult{Platform: "plugin", Quota: 60}, nil
+		})
+	}()
+
+	require.Equal(t, []string{"settle"}, events)
+	assert.Equal(t, 60, billing.settledQuota)
+	assert.Zero(t, billing.refunds)
+	assert.False(t, panicked)
+	assert.Nil(t, outcome)
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "data: delivered\n\n", recorder.Body.String())
+	assert.NotContains(t, recorder.Body.String(), "task stream panic")
+}
+
 func TestStructuredSubmitPreservesRetryPolicy(t *testing.T) {
 	c := taskSubmissionTestContext()
 	c.Set(pluginruntime.ContextKeyPinnedRoute, pluginruntime.PinnedRoute{
@@ -935,4 +1668,58 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, []string{"reserve", "refund"}, events)
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
+}
+
+func TestExecuteTaskSubmissionDeliveredStreamDisconnectStillPersistsAndLogs(t *testing.T) {
+	t.Run("disconnect after full stream persists task and logs consumption", func(t *testing.T) {
+		db := setupTaskSettlementDatabase(t)
+		c, info := reservedTaskSubmission(t, db, "stream-disconnect-ok")
+		reqCtx, cancel := context.WithCancel(c.Request.Context())
+		c.Request = c.Request.WithContext(reqCtx)
+		info.PriceData.Quota = 60
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			c.SSEvent("result", "ready")
+			cancel()
+			return &relay.TaskSubmitResult{
+				Platform:       "plugin",
+				Quota:          60,
+				UpstreamTaskID: "up-stream-1",
+				Immediate:      &relaycommon.TaskInfo{Status: model.TaskStatusSuccess},
+			}, nil
+		})
+		require.Nil(t, taskErr)
+		require.NotNil(t, outcome)
+		var user model.User
+		require.NoError(t, db.First(&user, info.UserId).Error)
+		assert.Equal(t, 940, user.Quota)
+		assert.Equal(t, 60, user.UsedQuota)
+		assert.Equal(t, 1, user.RequestCount)
+		var logs []model.Log
+		require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, 60, logs[0].Quota)
+	})
+
+	t.Run("error after partial stream settles and records consumption log in defer", func(t *testing.T) {
+		db := setupTaskSettlementDatabase(t)
+		c, info := reservedTaskSubmission(t, db, "stream-disconnect-partial")
+		info.PriceData.Quota = 60
+
+		outcome, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+			c.SSEvent("chunk", "partial")
+			return nil, service.TaskErrorWrapperLocal(errors.New("client closed"), "stream_aborted", http.StatusBadGateway)
+		})
+		require.Nil(t, outcome)
+		require.NotNil(t, taskErr)
+		var user model.User
+		require.NoError(t, db.First(&user, info.UserId).Error)
+		assert.Equal(t, 900, user.Quota)
+		assert.Equal(t, 100, user.UsedQuota)
+		assert.Equal(t, 1, user.RequestCount)
+		var logs []model.Log
+		require.NoError(t, db.Where("user_id = ?", info.UserId).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, 100, logs[0].Quota)
+	})
 }

@@ -42,6 +42,9 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
+	// CostMultiplier is a relative cost factor used by the cost_first smart
+	// routing strategy. Values <= 0 default to 1.0.
+	CostMultiplier float64 `json:"cost_multiplier,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,
@@ -150,6 +153,9 @@ type ChannelOtherSettings struct {
 	// PluginConfig is the config a type-61 channel gives its plugin, checked
 	// against the plugin's meta.channelConfig when the channel is saved.
 	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
+	// SkipBalanceSync skips scheduled/batch balance queries for secondary
+	// split-tier channels that share a physical upstream account.
+	SkipBalanceSync bool `json:"skip_balance_sync,omitempty"`
 	// PluginRoutes switches relay routes of a type-61 channel's plugin on or
 	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
 	// differ from the route's default are kept.
@@ -407,11 +413,34 @@ func matchAdvancedCustomRouteModel(models []string, model string) bool {
 			continue
 		}
 		hasRules = true
-		if match.ModelRule.Match(model, rule) {
+		if match.IsModelRegex(rule) {
+			if match.ModelRule.Match(model, rule) {
+				return true
+			}
+			continue
+		}
+		if asciiFoldModelName(rule) == asciiFoldModelName(model) {
 			return true
 		}
 	}
 	return !hasRules
+}
+
+func asciiFoldModelName(s string) string {
+	var buf []byte
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if buf == nil {
+				buf = []byte(s)
+			}
+			buf[i] = c + ('a' - 'A')
+		}
+	}
+	if buf == nil {
+		return s
+	}
+	return string(buf)
 }
 
 func matchAdvancedCustomIncomingPath(configuredPath string, requestPath string) bool {
@@ -439,7 +468,15 @@ func matchAdvancedCustomIncomingPathTemplate(configuredPath string, requestPath 
 	}
 
 	model := strings.TrimSuffix(strings.TrimPrefix(requestPath, parts[0]), parts[1])
-	return model != "" && !strings.Contains(model, "/")
+	if model == "" || strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || strings.Contains(model, "//") {
+		return false
+	}
+	for segment := range strings.SplitSeq(model, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func IsAdvancedCustomConverterAllowed(converter string) bool {

@@ -3,6 +3,7 @@ package router
 import (
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
@@ -20,20 +21,26 @@ func SetRelayRouter(router *gin.Engine) {
 	// https://platform.openai.com/docs/api-reference/introduction
 	modelsRouter := router.Group("/v1/models")
 	modelsRouter.Use(middleware.RouteTag("relay"))
+	modelsRouter.Use(globalAPIRateLimit())
 	modelsRouter.Use(middleware.TokenAuth())
 	{
-		modelsRouter.GET("", func(c *gin.Context) {
+		listModels := func(c *gin.Context) {
 			switch {
 			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
 				controller.ListModels(c, constant.ChannelTypeAnthropic)
-			case c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "": // 单独的适配
+			case c.GetHeader("x-goog-api-key") != "" || c.Query("key") != "" || common.GetContextKeyBool(c, constant.ContextKeyGeminiQueryKeyAuth): // 单独的适配
 				controller.ListModels(c, constant.ChannelTypeGemini)
 			default:
 				controller.ListModels(c, constant.ChannelTypeOpenAI)
 			}
-		})
+		}
+		modelsRouter.GET("", listModels)
 
-		modelsRouter.GET("/:model", func(c *gin.Context) {
+		modelsRouter.GET("/*model", func(c *gin.Context) {
+			if strings.TrimPrefix(c.Param("model"), "/") == "" {
+				listModels(c)
+				return
+			}
 			switch {
 			case c.GetHeader("x-api-key") != "" && c.GetHeader("anthropic-version") != "":
 				controller.RetrieveModel(c, constant.ChannelTypeAnthropic)
@@ -45,6 +52,7 @@ func SetRelayRouter(router *gin.Engine) {
 
 	geminiRouter := router.Group("/v1beta/models")
 	geminiRouter.Use(middleware.RouteTag("relay"))
+	geminiRouter.Use(globalAPIRateLimit())
 	geminiRouter.Use(middleware.TokenAuth())
 	{
 		geminiRouter.GET("", func(c *gin.Context) {
@@ -54,6 +62,7 @@ func SetRelayRouter(router *gin.Engine) {
 
 	geminiCompatibleRouter := router.Group("/v1beta/openai/models")
 	geminiCompatibleRouter.Use(middleware.RouteTag("relay"))
+	geminiCompatibleRouter.Use(globalAPIRateLimit())
 	geminiCompatibleRouter.Use(middleware.TokenAuth())
 	{
 		geminiCompatibleRouter.GET("", func(c *gin.Context) {
@@ -64,9 +73,12 @@ func SetRelayRouter(router *gin.Engine) {
 	playgroundRouter := router.Group("/pg")
 	playgroundRouter.Use(middleware.RouteTag("relay"))
 	playgroundRouter.Use(middleware.SystemPerformanceCheck())
-	playgroundRouter.Use(middleware.UserAuth(), middleware.Distribute())
+	playgroundRouter.Use(middleware.UserAuth())
 	{
-		playgroundRouter.POST("/chat/completions", controller.Playground)
+		playgroundRouter.GET("/capabilities", globalAPIRateLimit(), middleware.DisableCache(), controller.GetPlaygroundCapabilities)
+		playgroundWriteRouter := playgroundRouter.Group("")
+		playgroundWriteRouter.Use(middleware.PlaygroundSessionOriginGuard(), middleware.ResolveVolcAssetAffinity(), middleware.Distribute())
+		playgroundWriteRouter.POST("/chat/completions", controller.Playground)
 	}
 	relayV1Router := router.Group("/v1")
 	relayV1Router.Use(middleware.RouteTag("relay"))
@@ -75,7 +87,7 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		// Responses WebSocket route. Channel selection happens after the first
 		// response.create event; each event runs the ordinary request limiter.
-		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
+		relayV1Router.GET("/responses", middleware.ResolveVolcAssetAffinity(), controller.ResponsesWebSocket)
 	}
 	relayV1Router.Use(middleware.ModelRequestRateLimit())
 	{
@@ -89,6 +101,8 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		//http router
 		httpRouter := relayV1Router.Group("")
+		httpRouter.Use(middleware.MaaSLanguageAdmissionByPath())
+		httpRouter.Use(middleware.ResolveVolcAssetAffinity())
 		httpRouter.Use(middleware.Distribute())
 
 		// claude related routes
@@ -212,6 +226,7 @@ func SetRelayRouter(router *gin.Engine) {
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
 	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
+	relayGeminiRouter.Use(middleware.ResolveVolcAssetAffinity())
 	relayGeminiRouter.Use(middleware.Distribute())
 	{
 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
@@ -242,4 +257,16 @@ func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {
 		relayMjRouter.POST("/insight-face/swap", controller.RelayMidjourney)
 		relayMjRouter.POST("/submit/upload-discord-images", controller.RelayMidjourney)
 	}
+}
+
+// GlobalAPIRateLimit evaluates middleware.GlobalAPIRateLimit dynamically per request
+// so runtime option updates take effect immediately without eager startup capture.
+func GlobalAPIRateLimit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		middleware.GlobalAPIRateLimit()(c)
+	}
+}
+
+func globalAPIRateLimit() gin.HandlerFunc {
+	return GlobalAPIRateLimit()
 }

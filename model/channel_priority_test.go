@@ -85,13 +85,13 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{}))
+				require.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{}, &SystemTask{}))
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
 				initCol()
 				require.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -115,17 +115,24 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			}
 			initial, err := GetChannelPriorityOrder()
 			require.NoError(t, err)
-			move := ChannelPriorityMove{Revision: initial.Revision, ID: channels[3].Id, TargetID: channels[1].Id, Position: "before", Preview: true}
+			move := ChannelPriorityMove{ActorID: 7, Revision: initial.Revision, ID: channels[3].Id, TargetID: channels[1].Id, Position: "before", Preview: true}
+			revision := channelsRevision(t)
 			preview, err := ReorderChannelPriority(move)
 			require.NoError(t, err)
 			require.Len(t, preview.Changes, 2)
 			unchanged, err := GetChannelPriorityOrder()
 			require.NoError(t, err)
 			assert.Equal(t, initial, unchanged, "preview does not persist")
+			assert.Equal(t, revision, channelsRevision(t))
 			move.Preview = false
 			applied, err := ReorderChannelPriority(move)
 			require.NoError(t, err)
-			assert.Equal(t, preview, applied)
+			assert.Empty(t, preview.UndoToken)
+			require.NotEmpty(t, applied.UndoToken)
+			assert.Equal(t, preview.Items, applied.Items)
+			assert.Equal(t, preview.Revision, applied.Revision)
+			assert.Equal(t, preview.Changes, applied.Changes)
+			assert.Greater(t, channelsRevision(t), revision)
 			for _, change := range applied.Changes {
 				var abilities []Ability
 				require.NoError(t, db.Where("channel_id = ?", change.ID).Find(&abilities).Error)
@@ -141,12 +148,27 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, channels[0].Weight, saved.Weight)
 			_, err = ReorderChannelPriority(move)
 			assert.ErrorIs(t, err, ErrChannelPriorityConflict)
-			undo := ChannelPriorityMove{Revision: applied.Revision}
+			undo := ChannelPriorityMove{ActorID: 7, Revision: applied.Revision, UndoToken: applied.UndoToken}
 			for _, change := range applied.Changes {
 				undo.Restore = append(undo.Restore, ChannelPriorityChange{ID: change.ID, Previous: change.Priority, Priority: change.Previous})
 			}
+			for _, bad := range []ChannelPriorityMove{
+				{ActorID: 8, Revision: undo.Revision, Restore: undo.Restore, UndoToken: undo.UndoToken},
+				{ActorID: 7, Revision: undo.Revision, Restore: undo.Restore[:1], UndoToken: undo.UndoToken},
+				{ActorID: 7, Revision: undo.Revision, Restore: undo.Restore, UndoToken: "wrong"},
+				{ActorID: 7, Revision: undo.Revision, Restore: undo.Restore},
+			} {
+				_, err = ReorderChannelPriority(bad)
+				require.Error(t, err)
+			}
+			changed := undo
+			changed.Restore = append([]ChannelPriorityChange(nil), undo.Restore...)
+			changed.Restore[0].Priority = new(int64(1000000))
+			_, err = ReorderChannelPriority(changed)
+			require.ErrorIs(t, err, ErrChannelPriorityConflict)
 			restored, err := ReorderChannelPriority(undo)
 			require.NoError(t, err)
+			assert.Empty(t, restored.UndoToken)
 			assert.Equal(t, initial.Items, restored.Items)
 			assert.Equal(t, initial.Revision, restored.Revision)
 			if dialect != "sqlite" {
@@ -154,9 +176,17 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			}
 			start := make(chan struct{})
 			errorsCh := make(chan error, 2)
+			tokens := make(chan string, 2)
 			var workers sync.WaitGroup
 			for range 2 {
-				workers.Go(func() { <-start; _, moveErr := ReorderChannelPriority(move); errorsCh <- moveErr })
+				workers.Go(func() {
+					<-start
+					result, moveErr := ReorderChannelPriority(move)
+					if moveErr == nil {
+						tokens <- result.UndoToken
+					}
+					errorsCh <- moveErr
+				})
 			}
 			close(start)
 			workers.Wait()
@@ -172,6 +202,9 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			}
 			assert.Equal(t, 1, succeeded)
 			assert.Equal(t, 1, conflicted)
+			_, err = ReorderChannelPriority(undo)
+			require.ErrorIs(t, err, ErrChannelPriorityConflict, "a previous receipt cannot be reused after an identical move")
+			undo.UndoToken = <-tokens
 			_, err = ReorderChannelPriority(undo)
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(1)
@@ -197,13 +230,73 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			move.Revision = nullable.Revision
 			applied, err = ReorderChannelPriority(move)
 			require.NoError(t, err)
-			undo = ChannelPriorityMove{Revision: applied.Revision}
+			undo = ChannelPriorityMove{ActorID: 7, Revision: applied.Revision, UndoToken: applied.UndoToken}
 			for _, change := range applied.Changes {
 				undo.Restore = append(undo.Restore, ChannelPriorityChange{ID: change.ID, Previous: change.Priority, Priority: change.Previous})
 			}
 			restored, err = ReorderChannelPriority(undo)
 			require.NoError(t, err)
 			assert.Equal(t, nullable.Items, restored.Items)
+			var routes []Ability
+			require.NoError(t, db.Where("channel_id = ?", channels[3].Id).Find(&routes).Error)
+			require.Len(t, routes, 2)
+			for _, route := range routes {
+				assert.Nil(t, route.Priority)
+			}
+			// A client can see the revision and current values, but neither
+			// authorizes it to invent a previous priority.
+			_, err = ReorderChannelPriority(ChannelPriorityMove{ActorID: 7, Revision: restored.Revision,
+				Restore: []ChannelPriorityChange{{ID: channels[3].Id, Priority: new(int64(1000000))}}})
+			assert.Error(t, err)
+			batch := []Channel{{Name: "valid"}, {Name: "invalid", Weight: new(uint(1000000))}}
+			assert.Error(t, BatchInsertChannels(batch))
+			var count int64
+			require.NoError(t, db.Model(&Channel{}).Count(&count).Error)
+			assert.EqualValues(t, len(channels), count)
+			// Sorting is allowed to open a slot above the manual upper bound.
+			require.NoError(t, db.Model(&Channel{}).Where("id = ?", channels[0].Id).Update("priority", 999999).Error)
+			require.NoError(t, db.Model(&Channel{}).Where("id = ?", channels[3].Id).Update("priority", -1001).Error)
+			before, err := GetChannelPriorityOrder()
+			require.NoError(t, err)
+			move.Revision = before.Revision
+			move.TargetID = channels[0].Id
+			applied, err = ReorderChannelPriority(move)
+			require.NoError(t, err)
+			require.Len(t, applied.Changes, 1)
+			assert.Equal(t, int64(1000009), *applied.Changes[0].Priority)
+			undo = ChannelPriorityMove{ActorID: 7, Revision: applied.Revision, UndoToken: applied.UndoToken, Restore: []ChannelPriorityChange{{ID: move.ID, Previous: new(int64(1000009)), Priority: new(int64(-1001))}}}
+			undo.Preview = true
+			preview, err = ReorderChannelPriority(undo)
+			require.NoError(t, err)
+			assert.Equal(t, before.Items, preview.Items)
+			assert.Empty(t, preview.UndoToken)
+			undo.Preview = false
+			// Failure to publish must also roll back priorities and leave the receipt usable.
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("reject_sync", func(tx *gorm.DB) {
+				if tx.Statement.Schema.Name == "SystemTask" {
+					tx.AddError(errors.New("sync failed"))
+				}
+			}))
+			_, err = ReorderChannelPriority(undo)
+			require.ErrorContains(t, err, "sync failed")
+			require.NoError(t, db.Callback().Create().Remove("reject_sync"))
+			restored, err = ReorderChannelPriority(undo)
+			require.NoError(t, err)
+			assert.Equal(t, before.Items, restored.Items)
+			_, err = ReorderChannelPriority(undo)
+			require.ErrorIs(t, err, ErrChannelPriorityConflict)
+			// A newer sync must invalidate undo even if priorities have not changed.
+			applied, err = ReorderChannelPriority(move)
+			require.NoError(t, err)
+			undo.UndoToken = applied.UndoToken
+			BumpSyncTopic(SyncTopicChannels)
+			_, err = ReorderChannelPriority(undo)
+			require.ErrorIs(t, err, ErrChannelPriorityConflict)
+			require.NoError(t, db.Model(&Channel{}).Where("id IN ?", []int{move.ID, move.TargetID}).Update("tag", "mixed").Error)
+			err = EditChannelByTag("mixed", new("copied"), nil, nil, nil, new(int64(1000009)), new(uint(0)), nil, nil)
+			require.Error(t, err)
+			require.NoError(t, db.Model(&Channel{}).Where("tag = ? AND weight > 0", "mixed").Count(&count).Error)
+			assert.EqualValues(t, 2, count)
 		})
 	}
 }

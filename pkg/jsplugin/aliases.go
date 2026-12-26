@@ -169,6 +169,7 @@ var (
 	RedactCredentialLines       = pluginkit.RedactCredentialLines
 	RelayRouteKey               = pluginkit.RelayRouteKey
 	ResolveRouteAction          = pluginkit.ResolveRouteAction
+	SameHTTPOrigin              = pluginkit.SameHTTPOrigin
 	SetParamOverrideFunc        = pluginkit.SetParamOverrideFunc
 	SplitProviderConverter      = pluginkit.SplitProviderConverter
 	SupportsHostProtocol        = pluginkit.SupportsHostProtocol

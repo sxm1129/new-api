@@ -34,14 +34,20 @@ const userMessage: Message = {
 
 function renderEditor(options: {
   editText: string
+  isChatUnsupported?: boolean
   onCancelEdit?: (open: boolean) => void
+  onSaveEdit?: (text: string) => void
+  onSaveEditAndSubmit?: (text: string) => void
 }) {
   return render(
     <PlaygroundMessageEditor
       editText={options.editText}
+      isChatUnsupported={options.isChatUnsupported}
       message={userMessage}
       onCancelEdit={options.onCancelEdit}
       onEditTextChange={() => undefined}
+      onSaveEdit={options.onSaveEdit}
+      onSaveEditAndSubmit={options.onSaveEditAndSubmit}
       originalText='original'
     />
   )
@@ -121,5 +127,33 @@ describe('PlaygroundMessageEditor beforeunload guard', () => {
     window.dispatchEvent(event)
 
     expect(event.defaultPrevented).toBe(false)
+  })
+})
+
+describe('PlaygroundMessageEditor chat-unsupported guard', () => {
+  test('disables Save & Submit and ignores Cmd/Ctrl+Enter submit while keeping Save enabled', async () => {
+    const user = userEvent.setup()
+    const onSaveEdit = vi.fn()
+    const onSaveEditAndSubmit = vi.fn()
+
+    renderEditor({
+      editText: 'changed',
+      isChatUnsupported: true,
+      onSaveEdit,
+      onSaveEditAndSubmit,
+    })
+
+    const saveAndSubmit = screen.getByRole('button', { name: 'Save & Submit' })
+    const save = screen.getByRole('button', { name: 'Save' })
+    expect(saveAndSubmit).toBeDisabled()
+    expect(save).toBeEnabled()
+
+    const editor = screen.getByRole('textbox', { name: 'Edit' })
+    await user.click(editor)
+    await user.keyboard('{Control>}{Enter}{/Control}')
+    expect(onSaveEditAndSubmit).not.toHaveBeenCalled()
+
+    await user.click(save)
+    expect(onSaveEdit).toHaveBeenCalledWith('changed')
   })
 })

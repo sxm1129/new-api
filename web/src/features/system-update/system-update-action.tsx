@@ -28,10 +28,13 @@ import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
+import { useStatus } from '@/hooks/use-status'
+import { DEFAULT_SYSTEM_VERSION } from '@/lib/constants'
 import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { systemUpdateChecksEnabled } from './api'
 import { SystemUpdateDialog } from './system-update-dialog'
 import { useSystemUpdate } from './use-system-update'
 
@@ -46,7 +49,23 @@ export function SystemUpdateAction(props: SystemUpdateActionProps) {
     (state) => (state.auth.user?.role ?? 0) >= ROLE.ADMIN
   )
   if (!isAdmin) return null
+  if (!systemUpdateChecksEnabled()) {
+    return props.presentation === 'version' ? <StaticSystemVersion /> : null
+  }
   return <AdminSystemUpdateAction {...props} />
+}
+
+function StaticSystemVersion() {
+  const { status } = useStatus()
+  const version = status?.version?.trim() || DEFAULT_SYSTEM_VERSION
+  return (
+    <span
+      className='text-muted-foreground hidden max-w-32 truncate font-mono text-xs select-none @min-[22rem]/system-brand:inline'
+      title={version}
+    >
+      {version}
+    </span>
+  )
 }
 
 function AdminSystemUpdateAction(props: SystemUpdateActionProps) {
@@ -55,7 +74,7 @@ function AdminSystemUpdateAction(props: SystemUpdateActionProps) {
   const [open, setOpen] = useState(false)
   const compact = props.compact ?? true
   const versionPresentation = props.presentation === 'version'
-  const version = update.currentVersion?.trim() || t('Unknown version')
+  const version = update.currentVersion || t('Unknown version')
   const label = update.shouldNotify
     ? t('Update available')
     : t('Check for updates')

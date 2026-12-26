@@ -1090,6 +1090,7 @@ func TestPrepareTaskPluginEndpointRejectsModelDriftBeforeDistribution(t *testing
 }
 
 func TestPrepareTaskPluginEndpointAcceptsRegisteredVideoMultipartBody(t *testing.T) {
+	require.NoError(t, appI18n.Init())
 	const key = "endpoint-multipart-test"
 	_, err := jsplugin.DefaultRegistry.Register(taskProtocolPluginSource(
 		key,
@@ -1132,6 +1133,21 @@ func TestPrepareTaskPluginEndpointAcceptsRegisteredVideoMultipartBody(t *testing
 
 	assert.True(t, reachedDistribution)
 	assert.Equal(t, http.StatusNoContent, recorder.Code)
+	for _, tc := range []struct {
+		mime, body string
+		status     int
+	}{
+		{"application/x-www-form-urlencoded", "model=video-model&image=asset%3A%2F%2Fa&image=asset%3A%2F%2Fb", 415},
+		{"application/json", `[{"model":"video-model","image":"asset://a"}]`, 400},
+	} {
+		reachedDistribution = false
+		request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", tc.mime)
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		assert.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+		assert.False(t, reachedDistribution)
+	}
 }
 
 // The OpenAI Images edits endpoint accepts multipart uploads. Every file of a
@@ -2173,6 +2189,14 @@ func TestPinTaskPluginEndpointMalformedStreamStillFailsInPrepare(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "stream must be a boolean")
 	assert.False(t, reachedNext)
+
+	// OpenAI SDKs may serialize unset stream as JSON null; treat null as absent (false).
+	nullReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"form-gate-bool-model","stream":null}`))
+	nullReq.Header.Set("Content-Type", "application/json")
+	nullRec := httptest.NewRecorder()
+	router.ServeHTTP(nullRec, nullReq)
+	assert.Equal(t, http.StatusNoContent, nullRec.Code)
+	assert.True(t, reachedNext)
 }
 
 func TestPinTaskPluginEndpointMovesParserToSurvivingSharedCandidate(t *testing.T) {
@@ -2365,11 +2389,11 @@ func setupTaskPluginRouteDB(t *testing.T) {
 	if dialect == common.DatabaseTypeSQLite {
 		sqlDB.SetMaxOpenConns(1)
 	}
-	require.NoError(t, database.AutoMigrate(&model.Task{}))
+	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.SystemTask{}))
 	model.DB = database
 	common.SetMainDatabaseType(dialect)
 	t.Cleanup(func() {
-		_ = database.Migrator().DropTable(&model.Task{})
+		_ = database.Migrator().DropTable(&model.Task{}, &model.SystemTask{})
 		_ = sqlDB.Close()
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
@@ -2450,14 +2474,15 @@ func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
 	// Every table belongs to this run, including when a developer points
 	// a test DSN at a database shared with another test suite.
 	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
+	tables := []any{&model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}}
+	require.NoError(t, database.AutoMigrate(tables...))
 	t.Cleanup(func() {
-		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
+		for _, table := range tables {
 			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 		}
 		common.MemoryCacheEnabled = true
 		model.InitChannelCache()
-		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}))
+		require.NoError(t, database.Migrator().DropTable(tables...))
 		model.DB = previousDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.SQLitePath, common.IsMasterNode = previousPath, previousMaster
@@ -2484,6 +2509,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			database := setupChannelRoutingTestDB(t, dialect)
+			tables := []any{&model.Ability{}, &model.Channel{}, &model.Task{}, &model.SystemTask{}}
 
 			for _, memoryCache := range []bool{false, true} {
 				t.Run(fmt.Sprintf("memory_cache=%t", memoryCache), func(t *testing.T) {
@@ -2536,7 +2562,7 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 						{name: "rejected shared candidate still allows another plugin", pluginOnly: true, shared: true, decoderRejects: true, pluginPriority: 20, wantPlugin: true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
-							for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
+							for _, table := range tables {
 								require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 							}
 							key := "channel-route-test"
@@ -3150,4 +3176,260 @@ func TestNativeRouteCredentialRewritesOnlyTheVendorsOwnForm(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareTaskPluginEndpointScopesCandidatesToEligibleChannels(t *testing.T) {
+	setupTaskPluginRouteDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+
+	previousMemoryCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = previousMemoryCache
+	})
+
+	alphaSrc := taskProtocolPluginSource(
+		"scope-alpha",
+		"1.0.0",
+		`["shared-scope-image"]`,
+		"/v1/images/generations",
+		`if (ctx.requestBody && ctx.requestBody.beta_only) throw new Error("alpha rejects beta_only");
+		 return {model: ctx.model, requestBody: {decoded_by: "scope-alpha"}};`,
+	)
+	betaSrc := taskProtocolPluginSource(
+		"scope-beta",
+		"1.0.0",
+		`["shared-scope-image"]`,
+		"/v1/images/generations",
+		`if (ctx.requestBody && ctx.requestBody.invalid_all) throw new Error("beta rejects invalid_all");
+		 return {model: ctx.model, requestBody: {decoded_by: "scope-beta", beta_only: Boolean(ctx.requestBody && ctx.requestBody.beta_only)}};`,
+	)
+	for _, src := range []string{alphaSrc, betaSrc} {
+		loaded, err := jsplugin.DefaultRegistry.Register(src, jsplugin.Options{})
+		require.NoError(t, err)
+		key := loaded.Meta.Key
+		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(key) })
+	}
+
+	buildRouter := func() *gin.Engine {
+		r := gin.New()
+		r.POST("/v1/images/generations", func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			c.Next()
+		}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+			pinned := c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint)
+			keys := make([]string, 0, len(pinned.Candidates))
+			for _, cand := range pinned.Candidates {
+				keys = append(keys, cand.Plugin.Meta.Key)
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"plugin":     pinned.Plugin.Meta.Key,
+				"candidates": keys,
+				"request":    c.MustGet("task_request"),
+			})
+		})
+		return r
+	}
+
+	// 1. With NO seeded channels, eligibleCandidates is empty so original candidates stay intact and 400 validation still runs.
+	model.InitChannelCache()
+	router := buildRouter()
+	recInvalid := httptest.NewRecorder()
+	reqInvalid := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"shared-scope-image","beta_only":true,"invalid_all":true}`))
+	reqInvalid.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recInvalid, reqInvalid)
+	assert.Equal(t, http.StatusBadRequest, recInvalid.Code)
+	assert.Contains(t, recInvalid.Body.String(), "scope-alpha: alpha rejects beta_only")
+	assert.Contains(t, recInvalid.Body.String(), "scope-beta: beta rejects invalid_all")
+
+	// 2. Seed an enabled channel ONLY for scope-beta in "default" group (and a disabled channel for scope-alpha).
+	alphaChannel := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusManuallyDisabled,
+		Name:   "disabled-alpha",
+		Key:    "k-alpha",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	alphaChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-alpha"})
+	require.NoError(t, alphaChannel.Insert())
+
+	betaChannel := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "enabled-beta",
+		Key:    "k-beta",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	betaChannel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-beta"})
+	require.NoError(t, betaChannel.Insert())
+	model.InitChannelCache()
+
+	// PrepareTaskPluginEndpoint scopes candidates to [scope-beta], so scope-alpha never hijacks requestBody normalization.
+	recScoped := httptest.NewRecorder()
+	reqScoped := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"shared-scope-image"}`))
+	reqScoped.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recScoped, reqScoped)
+	require.Equal(t, http.StatusOK, recScoped.Code, recScoped.Body.String())
+	assert.JSONEq(t, `{"plugin":"scope-beta","candidates":["scope-beta"],"request":{"decoded_by":"scope-beta","beta_only":false}}`, recScoped.Body.String())
+
+	// 3. P2-5: auto group with CrossGroupRetry=false stops at the first group with any eligible channel,
+	// and uppercase model variants match case-insensitively.
+	vipUpperBeta := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "vip-upper-beta",
+		Key:    "k-vip-beta",
+		Models: "SHARED-SCOPE-IMAGE",
+		Group:  "vip",
+	}
+	vipUpperBeta.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-beta"})
+	require.NoError(t, vipUpperBeta.Insert())
+
+	defaultAlpha := model.Channel{
+		Type:   constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled,
+		Name:   "default-alpha",
+		Key:    "k-def-alpha",
+		Models: "shared-scope-image",
+		Group:  "default",
+	}
+	defaultAlpha.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-alpha"})
+	require.NoError(t, defaultAlpha.Insert())
+	model.InitChannelCache()
+
+	gen := jsplugin.DefaultRegistry.Generation()
+	alphaLoaded, ok := gen.Get("scope-alpha")
+	require.True(t, ok)
+	betaLoaded, ok := gen.Get("scope-beta")
+	require.True(t, ok)
+	allCandidates := []jsplugin.ProtocolBinding{
+		{Plugin: alphaLoaded, Protocol: jsplugin.ProtocolOpenAIImage},
+		{Plugin: betaLoaded, Protocol: jsplugin.ProtocolOpenAIImage},
+	}
+
+	cAutoNoRetry, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAutoNoRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyUsingGroup, "auto")
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyUserGroup, "vip")
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenCrossGroupRetry, false)
+	filteredNoRetry := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, filteredNoRetry, 1)
+	assert.Equal(t, "scope-beta", filteredNoRetry[0].Plugin.Meta.Key)
+
+	t.Run("database routing uses the same eligible group as preselection", func(t *testing.T) {
+		common.MemoryCacheEnabled = false
+		t.Cleanup(func() { common.MemoryCacheEnabled = true })
+		// Database routing matches the upper-case vip ability the same way as
+		// the cache, so CrossGroupRetry=false stays on vip and scope-beta.
+		scoped := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+		require.Len(t, scoped, 1)
+		assert.Equal(t, "scope-beta", scoped[0].Plugin.Meta.Key)
+		selected, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: cAutoNoRetry, TokenGroup: "auto", ModelName: "shared-scope-image", RequestPath: "/v1/images/generations"})
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, "vip", group)
+	})
+
+	cAutoRetry, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAutoRetry.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	common.SetContextKey(cAutoRetry, constant.ContextKeyUsingGroup, "auto")
+	common.SetContextKey(cAutoRetry, constant.ContextKeyUserGroup, "vip")
+	common.SetContextKey(cAutoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(cAutoRetry, constant.ContextKeyTokenCrossGroupRetry, true)
+	filteredRetry := filterEligibleTaskPluginCandidates(cAutoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, filteredRetry, 2)
+
+	// A group can serve the model and path without serving either plugin.
+	vipUpperBeta.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "scope-other"})
+	require.NoError(t, model.DB.Model(&vipUpperBeta).Update("setting", vipUpperBeta.Setting).Error)
+	model.InitChannelCache()
+	require.Equal(t, []string{"vip", "default"}, service.GetRequestAutoGroups(cAutoNoRetry, "vip"))
+	scoped := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, scoped, 2)
+	service.GetChannelConstraints(cAutoNoRetry).Filters = []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "scope-beta"}}
+	selected, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: cAutoNoRetry, TokenGroup: "auto", ModelName: "shared-scope-image", RequestPath: "/v1/images/generations"})
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, "default", group)
+	assert.Equal(t, betaChannel.Id, selected.Id)
+	common.SetContextKey(cAutoNoRetry, constant.ContextKeyTokenAutoGroups, []string{"vip"})
+	assert.Empty(t, filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates))
+	service.GetChannelConstraints(cAutoNoRetry).AddPin(dto.ChannelPin{ChannelId: defaultAlpha.Id, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+	pinned := filterEligibleTaskPluginCandidates(cAutoNoRetry, "shared-scope-image", allCandidates)
+	require.Len(t, pinned, 1)
+	assert.Equal(t, "scope-alpha", pinned[0].Plugin.Meta.Key)
+}
+
+func TestPrepareTaskPluginEndpointMultiPluginAliasPropagatesUpstreamModel(t *testing.T) {
+	setupTaskPluginRouteDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	pluginSrc := func(key, modelName string) string {
+		return fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1, key: %q, name: %q, version: "1.0.0", author: {name: "Test"},
+  models: [%q], fetchMode: "per_task",
+  protocols: [{name: "openai_image", models: [%q]}]
+};
+export const protocols = {
+  openai_image: {
+    decodeRequest(ctx) {
+      if (ctx.upstreamModel !== %q) throw new Error("unexpected upstreamModel: " + ctx.upstreamModel);
+      return {kind: "submit", model: ctx.model, requestBody: {upstream: ctx.upstreamModel}};
+    },
+    render() { return {}; }
+  }
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+`, key, key, modelName, modelName, modelName)
+	}
+	_, err := jsplugin.DefaultRegistry.Register(pluginSrc("alias-p1", "vendor-a-img"), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("alias-p1") })
+	_, err = jsplugin.DefaultRegistry.Register(pluginSrc("alias-p2", "vendor-b-img"), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("alias-p2") })
+
+	m1 := `{"lf/shared-img-alias":"vendor-a-img"}`
+	ch1 := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "c1", Key: "k1", Models: "lf/shared-img-alias", Group: "default", ModelMapping: &m1}
+	ch1.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "alias-p1"})
+	require.NoError(t, ch1.Insert())
+
+	m2 := `{"lf/shared-img-alias":"vendor-b-img"}`
+	ch2 := model.Channel{Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: "c2", Key: "k2", Models: "lf/shared-img-alias", Group: "default", ModelMapping: &m2}
+	ch2.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "alias-p2"})
+	require.NoError(t, ch2.Insert())
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/v1/images/generations", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		c.Next()
+	}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
+		pinned := c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint)
+		proto := c.MustGet(jsplugin.ContextKeyProtocolRequest).(jsplugin.ProtocolRequestContext)
+		keys := make([]string, 0, len(pinned.Candidates))
+		for _, cand := range pinned.Candidates {
+			keys = append(keys, cand.Plugin.Meta.Key)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"candidates":     keys,
+			"mapped_model":   pinned.MappedModel,
+			"upstream_model": proto.UpstreamModel,
+		})
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"lf/shared-img-alias","prompt":"cat"}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.JSONEq(t, `{"candidates":["alias-p1","alias-p2"],"mapped_model":"vendor-a-img","upstream_model":"vendor-a-img"}`, rec.Body.String())
 }

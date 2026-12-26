@@ -111,6 +111,30 @@ func TestImageTokensBoundForgedSizes(t *testing.T) {
 	assert.Equal(t, 39*39+4, ImageTokens("claude-sonnet-4-6", Image{Width: huge, Height: huge}))
 	assert.Equal(t, 69*69+3, ImageTokens("claude-opus-5-5", Image{Width: huge, Height: huge}))
 	assert.Equal(t, 13*258, ImageTokens("gemini-2.5-pro", Image{Width: huge, Height: huge}))
+	// Extreme aspect ratio must not collapse scaledW/scaledH to 1x1 or exceed r.budget.
+	assert.Greater(t, ImageTokens("gpt-5.6-sol", Image{Width: 65535, Height: 1}), 10)
+	for _, tc := range []struct {
+		model  string
+		maxTok int
+	}{
+		{"gpt-5-mini", 1844},   // ceil(1536 * 1.2)
+		{"gpt-5-nano", 2304},   // ceil(1536 * 1.5)
+		{"gpt-4.1-nano", 3779}, // ceil(1536 * 2.46)
+		{"o4-mini", 2642},      // ceil(1536 * 1.72)
+	} {
+		for _, img := range []Image{
+			{Width: 65535, Height: 1},
+			{Width: 1, Height: 65535},
+			{Width: 65535, Height: 32},
+			{Width: 32, Height: 65535},
+			{Width: 49153, Height: 1},
+			{Width: huge, Height: 1},
+		} {
+			got := ImageTokens(tc.model, img)
+			assert.Greater(t, got, 10, "%s %dx%d", tc.model, img.Width, img.Height)
+			assert.LessOrEqual(t, got, tc.maxTok, "%s %dx%d", tc.model, img.Width, img.Height)
+		}
+	}
 }
 
 func TestImageNeedsSize(t *testing.T) {

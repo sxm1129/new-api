@@ -275,7 +275,7 @@ func TestVertexAIThroughNewAPIGateway(t *testing.T) {
 			tc.task["task_id"] = "task_pub"
 			rendered := call("native", []string{"operation"}, map[string]any{"params": fetchParams}, []any{tc.task})
 			assert.Equal(t, "projects/-/locations/global/publishers/google/models/"+veo+"/operations/task_pub", rendered["name"])
-			result := call("parseTaskResult", nil, map[string]any{}, rendered)
+			result := call("parseTaskResult", nil, map[string]any{"upstream": gateway}, rendered)
 			assert.Equal(t, tc.wantStatus, result["status"])
 			assert.Equal(t, tc.wantReason, common.Interface2String(result["reason"]))
 		})
@@ -444,6 +444,15 @@ func TestVertexAIOmniQueryAndParse(t *testing.T) {
 		{"running", map[string]any{"id": "int_1", "status": "in_progress"}, map[string]any{"status": "IN_PROGRESS", "progress": "50%"}},
 		{"completed inline", inline, map[string]any{"status": "SUCCESS", "progress": "100%"}},
 		{"completed uri", stored, map[string]any{"status": "SUCCESS", "progress": "100%", "remoteUrl": "gs://b/v.mp4"}},
+		{"completed empty data and whitespace uri", map[string]any{"id": "int_1", "object": "interaction", "status": "completed", "steps": []any{
+			map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "video", "mime_type": "video/mp4", "data": "", "uri": "   "}}},
+		}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "interaction completed without a video"}},
+		{"completed empty part before valid inline video", map[string]any{"id": "int_1", "object": "interaction", "status": "completed", "steps": []any{
+			map[string]any{"type": "model_output", "content": []any{
+				map[string]any{"type": "video", "mime_type": "video/mp4", "data": "   "},
+				map[string]any{"type": "video", "mime_type": "video/mp4", "data": "AAAA"},
+			}},
+		}}, map[string]any{"status": "SUCCESS", "progress": "100%"}},
 		{"completed without video", map[string]any{"id": "int_1", "status": "completed", "steps": []any{}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "interaction completed without a video"}},
 		{"failed", map[string]any{"id": "int_1", "status": "failed"}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "failed"}},
 		{"blocked", map[string]any{"id": "int_1", "status": "failed", "errors": []any{map[string]any{"code": "content_blocked", "message": "Request blocked for an unspecified policy reason."}}}, map[string]any{"status": "FAILURE", "progress": "100%", "reason": "content_blocked: Request blocked for an unspecified policy reason."}},
@@ -500,6 +509,28 @@ func TestVertexAIOmniUsageAndVideoDecoder(t *testing.T) {
 	partial, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{"usage": map[string]any{"total_input_tokens": 12}})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"input_tokens": float64(12)}, decodePluginValue(t, partial))
+	for _, invalid := range []any{nil, "", "   ", false, true, []any{}, -1} {
+		coerced, callErr := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{
+			"usage": map[string]any{
+				"total_input_tokens":   invalid,
+				"total_thought_tokens": invalid,
+				"output_tokens_by_modality": []any{
+					map[string]any{"modality": "video", "tokens": invalid},
+				},
+			},
+		})
+		require.NoError(t, callErr)
+		assert.Empty(t, decodePluginValue(t, coerced), "invalid=%#v", invalid)
+	}
+	explicitZero, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": omni}, map[string]any{}, map[string]any{
+		"usage": map[string]any{
+			"total_input_tokens":        0,
+			"total_thought_tokens":      "0",
+			"output_tokens_by_modality": []any{map[string]any{"modality": "video", "tokens": "15"}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"input_tokens": float64(0), "output_tokens": float64(0), "video_tokens": float64(15)}, decodePluginValue(t, explicitZero))
 	veo, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", map[string]any{"upstreamModel": "veo-3.0-generate-001"}, map[string]any{}, map[string]any{"done": true})
 	require.NoError(t, err)
 	assert.Nil(t, veo)

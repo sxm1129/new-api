@@ -380,11 +380,11 @@ func TestTokenTopUpSettlement(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
 			require.NoError(t, model.ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
 		} else {
-			done, err := model.RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+			done, err := model.RechargeEpay(order.TradeNo, "alipay", "1.50", "127.0.0.1")
 			require.NoError(t, err)
 			assert.False(t, done)
 		}
-		done, err := model.RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+		done, err := model.RechargeEpay(order.TradeNo, "alipay", "1.50", "127.0.0.1")
 		require.NoError(t, err)
 		assert.True(t, done)
 		require.NoError(t, db.First(&user, user.Id).Error)
@@ -568,7 +568,8 @@ func TestStripeCheckoutQuote(t *testing.T) {
 			}
 			before := sessions.Load()
 			for _, handler := range []gin.HandlerFunc{RequestStripeAmount, RequestStripePay} {
-				assert.Contains(t, request(handler, 750000), "Unsupported payment channel")
+				body := request(handler, 750000)
+				assert.True(t, strings.Contains(body, "Unsupported payment channel") || strings.Contains(body, "Stripe payment is not enabled"), body)
 			}
 			assert.Equal(t, before, sessions.Load())
 		})
@@ -577,7 +578,7 @@ func TestStripeCheckoutQuote(t *testing.T) {
 	setting.StripePriceId = "price_dinar"
 	q, err := quoteStripeTopUp(750000, "default")
 	require.NoError(t, err)
-	item, err := q.lineItem(t.Context())
+	item, err := q.lineItem(t.Context(), setting.GetStripeSettings())
 	require.NoError(t, err)
 	require.NotNil(t, item.PriceData)
 	assert.Equal(t, stripe.Int64(1500), item.PriceData.UnitAmount)

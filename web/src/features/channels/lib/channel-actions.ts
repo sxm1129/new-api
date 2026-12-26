@@ -16,14 +16,24 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { QueryClient } from '@tanstack/react-query'
+import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { hasPermission } from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
-import { getServerMessage } from '@/lib/server-error-message'
+import {
+  getServerMessage,
+  getServerErrorStatus,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  getGroups,
+  getAllModels,
+  getChannelTypeModels,
+  getTagModels,
   copyChannel,
   deleteChannel,
   testChannel,
@@ -43,11 +53,28 @@ import {
   type ChannelBalanceTask,
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
-import type { ChannelTestResponse, CopyChannelParams } from '../types'
+import type {
+  Channel,
+  ChannelTestResponse,
+  CopyChannelParams,
+  GetChannelResponse,
+  SearchChannelsResponse,
+} from '../types'
+import {
+  channelFieldWriteGuard,
+  discardChannelFieldWrites,
+} from './channel-field-update'
 
 // ============================================================================
 // Query Keys
 // ============================================================================
+
+// ChannelRead failures clear the whole view. Other failures have an inline retry.
+export const channelSnapshotMeta = {
+  channelRead: true,
+  redirectOnServerError: false,
+  errorToast: false,
+} as const
 
 export const channelsQueryKeys = {
   all: ['channels'] as const,
@@ -56,10 +83,180 @@ export const channelsQueryKeys = {
   lists: () => [...channelsQueryKeys.all, 'list'] as const,
   list: (params: Record<string, unknown>) =>
     [...channelsQueryKeys.lists(), params] as const,
+  modelRoutings: () => [...channelsQueryKeys.all, 'model-routing'] as const,
+  modelRouting: (params: Record<string, unknown>) =>
+    [...channelsQueryKeys.modelRoutings(), params] as const,
   details: () => [...channelsQueryKeys.all, 'detail'] as const,
   detail: (id: number) => [...channelsQueryKeys.details(), id] as const,
   pluginCredentials: (id: number) =>
     [...channelsQueryKeys.detail(id), 'plugin_credentials'] as const,
+  volcAsset: (id: number) =>
+    [...channelsQueryKeys.detail(id), 'volc_asset'] as const,
+}
+
+// All observers, including closed dialogs, must share the same error policy.
+export const channelGroupOptions = queryOptions({
+  queryKey: ['groups', 'channels'],
+  queryFn: async () => requireServerSuccess(await getGroups()),
+  meta: { redirectOnServerError: false },
+})
+
+export const channelModelOptions = queryOptions({
+  queryKey: [...channelsQueryKeys.all, 'models'],
+  queryFn: async () => requireServerSuccess(await getAllModels()),
+  meta: channelSnapshotMeta,
+})
+
+export function channelTypeModelOptions(channelType: number) {
+  return queryOptions({
+    queryKey: [...channelsQueryKeys.all, 'models', channelType],
+    queryFn: async () =>
+      requireServerSuccess(await getChannelTypeModels(channelType)),
+    meta: channelSnapshotMeta,
+  })
+}
+
+export function channelTagModelOptions(tag: string) {
+  return queryOptions({
+    queryKey: [...channelsQueryKeys.all, 'tag-models', tag],
+    queryFn: async () => requireServerSuccess(await getTagModels(tag)),
+    meta: channelSnapshotMeta,
+  })
+}
+
+// Keep the guard while a channel query can finish or be reused, even if the
+// user has navigated away. Only the UI callbacks belong to a mounted page.
+const channelObservers = new WeakMap<
+  QueryClient,
+  ReturnType<typeof watchChannelAccess>
+>()
+
+function watchChannelAccess(client: QueryClient) {
+  const callbacks = new Set<() => void>()
+  const cache = client.getQueryCache()
+  const releaseIfIdle = () => {
+    if (
+      callbacks.size ||
+      cache
+        .getAll()
+        .some(
+          ({ queryKey }) =>
+            queryKey[0] === 'channels' || queryKey[0] === 'channel-ops'
+        )
+    ) {
+      return
+    }
+    stopAuth()
+    stopCache()
+    channelObservers.delete(client)
+  }
+  const stopAuth = useAuthStore.subscribe(({ auth }, previous) => {
+    if (
+      hasPermission(previous.auth.user, 'channel', 'read') &&
+      !hasPermission(auth.user, 'channel', 'read')
+    ) {
+      discardChannelFieldWrites(client)
+      for (const close of callbacks) close()
+      client.removeQueries({ queryKey: channelsQueryKeys.all })
+      client.removeQueries({ queryKey: ['channel-ops'] })
+    }
+  })
+  const stopCache = cache.subscribe((event) => {
+    if (event.type === 'removed') {
+      releaseIfIdle()
+      return
+    }
+    if (
+      event.type !== 'updated' ||
+      event.action.type !== 'error' ||
+      !event.query.meta?.channelRead
+    ) {
+      return
+    }
+    const status = getServerErrorStatus(event.action.error)
+    if (status !== 401 && status !== 403) return
+
+    discardChannelFieldWrites(client)
+    for (const close of callbacks) close()
+    // Cancel before clearing so that late responses cannot restore rows.
+    void client.cancelQueries({ queryKey: channelsQueryKeys.all })
+    void client.cancelQueries({ queryKey: ['channel-ops'] })
+    client.setQueriesData({ queryKey: channelsQueryKeys.lists() }, null)
+    client.setQueriesData({ queryKey: channelsQueryKeys.modelRoutings() }, null)
+    client.setQueriesData({ queryKey: ['channel-ops'] }, null)
+    client.removeQueries({
+      queryKey: channelsQueryKeys.all,
+      predicate: ({ queryKey }) =>
+        queryKey[1] !== 'list' && queryKey[1] !== 'model-routing',
+    })
+  })
+  return { callbacks, releaseIfIdle }
+}
+
+export function observeChannelAccess(
+  client: QueryClient,
+  onDenied: () => void
+) {
+  const observer = channelObservers.get(client) ?? watchChannelAccess(client)
+  channelObservers.set(client, observer)
+  observer.callbacks.add(onDenied)
+  return () => {
+    observer.callbacks.delete(onDenied)
+    observer.releaseIfIdle()
+  }
+}
+
+export function patchChannelListItem(
+  client: QueryClient,
+  id: number,
+  patch: Partial<
+    Pick<Channel, 'weight' | 'priority' | 'response_time' | 'test_time'>
+  >
+) {
+  client.setQueriesData<SearchChannelsResponse>(
+    {
+      queryKey: channelsQueryKeys.lists(),
+      // A cache write clears the query error and would unlock stale rows.
+      predicate: (query) => query.state.status === 'success',
+    },
+    (cached) => {
+      const data = cached?.data
+      if (!cached || !data?.items?.length) return undefined
+      const index = data.items.findIndex((item) => item.id === id)
+      if (index === -1) return undefined
+      const items = [...data.items]
+      items[index] = { ...items[index], ...patch }
+      return { ...cached, data: { ...data, items } }
+    }
+  )
+}
+
+/**
+ * Invalidate both channel list and model-routing queries after channel mutations.
+ */
+export function invalidateChannelQueries(
+  queryClient?: QueryClient,
+  saved?: { id: number; field: 'weight' | 'priority'; value: number }
+): Promise<void> {
+  if (!queryClient) {
+    return Promise.resolve()
+  }
+  // A remounted view may still be making its first read. Invalidation
+  // alone lets that in-flight request become the post-save snapshot.
+  void queryClient.cancelQueries({ queryKey: channelsQueryKeys.lists() })
+  void queryClient.cancelQueries({
+    queryKey: channelsQueryKeys.modelRoutings(),
+  })
+  // A remounted editor needs the acknowledged value while the next GET runs.
+  if (saved) {
+    patchChannelListItem(queryClient, saved.id, { [saved.field]: saved.value })
+  }
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() }),
+    queryClient.invalidateQueries({
+      queryKey: channelsQueryKeys.modelRoutings(),
+    }),
+  ]).then(() => undefined)
 }
 
 function getChannelTestResponseTime(
@@ -132,7 +329,7 @@ export async function handleEnableChannel(
     const response = await updateChannelStatus(id, CHANNEL_STATUS.ENABLED)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.ENABLED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
@@ -157,7 +354,7 @@ export async function handleDisableChannel(
     )
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.DISABLED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
@@ -195,7 +392,7 @@ export async function handleDeleteChannel(
     const response = await deleteChannel(id)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.DELETED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.DELETE_FAILED))
@@ -210,31 +407,55 @@ export async function handleDeleteChannel(
  */
 export async function handleUpdateChannelField(
   id: number,
-  fieldName: string,
+  fieldName: 'priority' | 'weight',
   value: number,
   queryClient?: QueryClient,
   onSuccess?: () => void
-): Promise<void> {
+): Promise<boolean> {
+  const isCurrent = channelFieldWriteGuard(queryClient)
   try {
     const response = await updateChannel(id, { [fieldName]: value })
+    if (!isCurrent()) return false
     if (response.success) {
+      if (queryClient) {
+        // Do not let a late detail GET undo this acknowledged field.
+        const queryKey = channelsQueryKeys.detail(id)
+        void queryClient.cancelQueries({ queryKey, exact: true })
+        queryClient.setQueryData<GetChannelResponse>(queryKey, (cached) =>
+          cached?.data
+            ? { ...cached, data: { ...cached.data, [fieldName]: value } }
+            : undefined
+        )
+        void queryClient.invalidateQueries({ queryKey, exact: true })
+      }
       // Show success toast with field name
       const fieldLabel =
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient, {
+        id,
+        field: fieldName,
+        value,
+      })
       onSuccess?.()
+      return true
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
+    if (!isCurrent()) return false
+    const status = getServerErrorStatus(error)
+    if (queryClient && (status === 401 || status === 403)) {
+      discardChannelFieldWrites(queryClient)
+    }
     handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
+  return false
 }
 
 /**
@@ -245,8 +466,9 @@ export async function handleUpdateTagField(
   fieldName: 'priority' | 'weight',
   value: number,
   queryClient?: QueryClient,
-  onSuccess?: () => void
-): Promise<void> {
+  onSuccess?: () => void,
+  displayTag?: string
+): Promise<boolean> {
   try {
     const params = { tag, [fieldName]: value }
     const response = await editTagChannels(params)
@@ -256,19 +478,21 @@ export async function handleUpdateTagField(
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}} for tag: {{tag}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
-          tag,
+          tag: displayTag ?? tag,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
+      return true
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
     }
   } catch (error) {
     handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
+  return false
 }
 
 /**
@@ -321,23 +545,47 @@ export async function handleTestChannel(
       }
       onTestComplete?.(true, responseTime)
     } else {
-      const errorMsg =
-        getServerMessage(response) || i18next.t(ERROR_MESSAGES.TEST_FAILED)
+      // Older servers may include the upstream payload in either field.
+      const code =
+        response.error_code &&
+        [
+          'channel_test_not_supported',
+          'model_price_error',
+          'do_request_failed',
+          'bad_response',
+          'bad_response_body',
+          'bad_response_status_code',
+          'channel:response_time_exceeded',
+        ].includes(response.error_code)
+          ? response.error_code
+          : undefined
+      const isNotSupported = code === 'channel_test_not_supported'
+      const errorMsg = i18next.t(
+        isNotSupported
+          ? ERROR_MESSAGES.TEST_NOT_SUPPORTED
+          : ERROR_MESSAGES.TEST_FAILED
+      )
+      const description =
+        code && !isNotSupported ? `${errorMsg} (${code})` : errorMsg
       if (!options?.silent) {
         handleServerError(response, undefined, {
           title: i18next.t('{{target}} test failed', { target }),
-          description: response.error_code
-            ? `${errorMsg} (${response.error_code})`
-            : errorMsg,
+          description,
         })
       }
-      onTestComplete?.(false, responseTime, errorMsg, response.error_code)
+      const details = [errorMsg]
+      if (code && !isNotSupported) details.push(code)
+      // Only gateway-generated IDs (UTC timestamp, prefix, random suffix).
+      if (
+        typeof response.request_id === 'string' &&
+        /^\d{23}[A-Za-z0-9]{16}$/.test(response.request_id)
+      ) {
+        details.push(`${i18next.t('Request ID')} ${response.request_id}`)
+      }
+      onTestComplete?.(false, responseTime, details.join('\n'), code)
     }
   } catch (_error: unknown) {
-    const err = _error as { response?: { data?: unknown } }
-    const errorMsg =
-      getServerMessage(err?.response?.data) ||
-      i18next.t(ERROR_MESSAGES.TEST_FAILED)
+    const errorMsg = i18next.t(ERROR_MESSAGES.TEST_FAILED)
     const target = getChannelTestLabel(options)
     if (!options?.silent) {
       handleServerError(_error, undefined, {
@@ -362,7 +610,7 @@ export async function handleCopyChannel(
     const response = await copyChannel(id, params)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.COPIED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.(response.data?.id ?? 0)
     } else {
       handleServerError(response, i18next.t('Failed to copy channel'))
@@ -397,7 +645,7 @@ export async function handleBatchDelete(
           count: response.data || ids.length,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.(response.data || ids.length)
     } else {
       handleServerError(response, i18next.t(ERROR_MESSAGES.DELETE_FAILED))
@@ -429,7 +677,7 @@ export async function handleBatchEnable(
       toast.success(
         i18next.t('{{count}} channel(s) enabled', { count: successCount })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     }
 
@@ -470,7 +718,7 @@ export async function handleBatchDisable(
       toast.success(
         i18next.t('{{count}} channel(s) disabled', { count: successCount })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     }
 
@@ -506,7 +754,7 @@ export async function handleBatchSetTag(
     const response = await batchSetChannelTag({ ids, tag })
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.TAG_SET))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t('Failed to set tag'))
@@ -526,15 +774,18 @@ export async function handleBatchSetTag(
 export async function handleEnableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  displayTag?: string
 ): Promise<void> {
   try {
     const response = await enableTagChannels(tag)
     if (response.success) {
       toast.success(
-        i18next.t('Enabled all channels with tag: {{tag}}', { tag })
+        i18next.t('Enabled all channels with tag: {{tag}}', {
+          tag: displayTag ?? tag,
+        })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t('Failed to enable tag channels'))
@@ -550,15 +801,18 @@ export async function handleEnableTagChannels(
 export async function handleDisableTagChannels(
   tag: string,
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  displayTag?: string
 ): Promise<void> {
   try {
     const response = await disableTagChannels(tag)
     if (response.success) {
       toast.success(
-        i18next.t('Disabled all channels with tag: {{tag}}', { tag })
+        i18next.t('Disabled all channels with tag: {{tag}}', {
+          tag: displayTag ?? tag,
+        })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(response, i18next.t('Failed to disable tag channels'))
@@ -587,7 +841,7 @@ export async function handleDeleteAllDisabled(
           count: response.data || 0,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.(response.data || 0)
     } else {
       handleServerError(
@@ -619,7 +873,7 @@ export async function handleFixAbilities(
           }
         )
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.(response.data)
     } else {
       handleServerError(
@@ -647,7 +901,7 @@ export async function handleTestAllChannels(
           'Testing all enabled channels started. Please refresh to see results.'
         )
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      void invalidateChannelQueries(queryClient)
       onSuccess?.()
     } else {
       handleServerError(

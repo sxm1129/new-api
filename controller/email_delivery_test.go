@@ -199,7 +199,7 @@ func TestEmailProviderCannotActivateIncompleteResend(t *testing.T) {
 func TestResendSettingsChangesKeepActiveDeliveryWorking(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.SystemTask{}))
 	previousDB, previousRedis := model.DB, common.RedisEnabled
 	model.DB, common.RedisEnabled = db, false
 	t.Cleanup(func() { model.DB, common.RedisEnabled = previousDB, previousRedis })
@@ -363,7 +363,7 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	require.Contains(t, rec.Body.String(), `"success":true`)
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
-	assert.Contains(t, rec.Body.String(), `"message_key":"Verification code is incorrect or has expired"`)
+	assert.Contains(t, rec.Body.String(), `"message_key":"Please try again later."`)
 
 	// The same request after registration must look identical, without issuing a new code.
 	code = ""

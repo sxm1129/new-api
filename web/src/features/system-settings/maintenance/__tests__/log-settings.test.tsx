@@ -212,3 +212,37 @@ test('the task retention saves whole days and rejects less than one day', async 
     value: 7,
   })
 })
+
+test('server log cleanup confirmation prevents double-submit and closes on completion', async () => {
+  const user = userEvent.setup()
+  let resolveDelete!: (value: unknown) => void
+  const deleteSpy = vi.spyOn(api, 'delete').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveDelete = resolve
+      })
+  )
+  await renderSettings()
+
+  const trigger = await screen.findByRole('button', {
+    name: 'Clean Up Log Files',
+  })
+  await user.click(trigger)
+  const confirmBtn = await screen.findByRole('button', {
+    name: 'Confirm Cleanup',
+  })
+  await user.click(confirmBtn)
+
+  await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1))
+  const busyConfirm = screen.getByRole('button', { name: 'Cleaning...' })
+  expect(busyConfirm).toBeDisabled()
+  await user.click(busyConfirm)
+  expect(deleteSpy).toHaveBeenCalledTimes(1)
+
+  resolveDelete({
+    data: { success: true, data: { deleted_count: 2, freed_bytes: 2048 } },
+  })
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+})

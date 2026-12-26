@@ -33,6 +33,7 @@ type FundingSource interface {
 var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
+	writes   model.QuotaWriteMode
 	userId   int
 	consumed int // 实际预扣的用户额度
 }
@@ -43,7 +44,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	reserved, err := model.TryReserveUserQuota(w.userId, amount)
+	reserved, err := w.writes.TryReserveUserQuota(w.userId, amount)
 	if err != nil {
 		return err
 	}
@@ -56,7 +57,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
 }
 
 func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
-	return model.SettleWalletQuota(w.userId, delta, token)
+	return w.writes.SettleWalletQuota(w.userId, delta, token)
 }
 
 func (w *WalletFunding) Refund() error {
@@ -65,7 +66,7 @@ func (w *WalletFunding) Refund() error {
 	}
 	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
-	return model.IncreaseUserQuota(w.userId, w.consumed, false)
+	return w.writes.ApplyUserQuotaDelta(w.userId, w.consumed)
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +74,7 @@ func (w *WalletFunding) Refund() error {
 // ---------------------------------------------------------------------------
 
 type SubscriptionFunding struct {
+	writes         model.QuotaWriteMode
 	requestId      string
 	userId         int
 	modelName      string
@@ -108,7 +110,7 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 }
 
 func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
-	applied, err := model.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	applied, err := s.writes.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
 	if err != nil {
 		return err
 	}

@@ -194,6 +194,7 @@ func telegramIdentityClaims(id any) jwt.MapClaims {
 func telegramOAuthCallback(state, code string, identity service.AuthIdentity) *httptest.ResponseRecorder {
 	path := "/api/oauth/telegram?" + url.Values{"state": {state}, "code": {code}}.Encode()
 	return securityEnrollmentRequest("GET", path, "", "", identity, func(c *gin.Context) {
+		c.Request.AddCookie(&http.Cookie{Name: oauthLoginStateCookie, Value: state})
 		c.Params = gin.Params{{Key: "provider", Value: "telegram"}}
 		HandleOAuth(c)
 	})

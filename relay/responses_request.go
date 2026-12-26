@@ -1,12 +1,17 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -14,9 +19,86 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
+
+func shouldValidateOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && info.HasChannelMeta() && (info.ChannelType == constant.ChannelTypeVolcEngine || info.ChannelType == constant.ChannelTypeDoubaoVideo) {
+		return true
+	}
+	return service.GetChannelConstraints(c).HasPinSource(taskdto.PinSourceVolcAsset)
+}
+
+func requiresOutboundVolcAssetValidation(c *gin.Context, info *relaycommon.RelayInfo) (bool, error) {
+	if shouldValidateOutboundVolcAssets(c, info) {
+		return true, nil
+	}
+	if info == nil || !info.HasChannelMeta() || info.ChannelId <= 0 {
+		return false, nil
+	}
+	hasCred, err := model.HasVolcAssetCredentialForChannel(info.ChannelId)
+	if err != nil {
+		return false, fmt.Errorf("failed to verify channel volc asset credential: %w", err)
+	}
+	return hasCred, nil
+}
+
+func validateRelayOutboundVolcAssets(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (io.Reader, *types.NewAPIError) {
+	if body == nil {
+		return body, nil
+	}
+	shouldValidate, credErr := requiresOutboundVolcAssetValidation(c, info)
+	if credErr != nil {
+		return body, types.NewErrorWithStatusCode(
+			credErr,
+			types.ErrorCode("volc_asset_unverified"),
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	if !shouldValidate {
+		return body, nil
+	}
+	var validateErr error
+	switch rb := body.(type) {
+	case *bytes.Buffer:
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, bytes.NewReader(rb.Bytes()))
+	case common.ReplayableBody:
+		reader, readErr := rb.NewReader()
+		if readErr != nil {
+			return body, types.NewErrorWithStatusCode(readErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, reader)
+		_ = reader.Close()
+	case io.ReadSeeker:
+		pos, seekErr := rb.Seek(0, io.SeekCurrent)
+		if seekErr != nil {
+			return body, types.NewErrorWithStatusCode(seekErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		validateErr = middleware.ValidateOutboundVolcAssetsReader(c, rb)
+		if _, resetErr := rb.Seek(pos, io.SeekStart); resetErr != nil {
+			return body, types.NewErrorWithStatusCode(resetErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+	default:
+		raw, readErr := io.ReadAll(body)
+		if readErr != nil {
+			return body, types.NewErrorWithStatusCode(readErr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		body = bytes.NewReader(raw)
+		validateErr = middleware.ValidateOutboundVolcAssets(c, raw)
+	}
+	if validateErr != nil {
+		return body, types.NewErrorWithStatusCode(
+			validateErr,
+			types.ErrorCode("volc_asset_unverified"),
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return body, nil
+}
 
 // PrepareResponsesRequest applies the same model, conversion and channel rules
 // for HTTP and WebSocket requests. The caller closes closer after the attempt;
@@ -24,6 +106,9 @@ import (
 // The returned adaptor retains route/conversion state for DoRequest/DoResponse.
 func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.OpenAIResponsesRequest) (relaychannel.Adaptor, common.ReplayableBody, io.Closer, *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if apiErr := ReserveSelectedGroupCompletion(c, info); apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
 	if info.RelayMode == relayconstant.RelayModeResponsesCompact &&
 		!common.SupportsResponsesCompact(info.ChannelType, info.ApiType) {
 		return nil, nil, nil, types.NewErrorWithStatusCode(
@@ -50,7 +135,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	passThroughEnabled := (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) &&
+		!service.HasMaaSAdmittedOperation(c)
+	if passThroughEnabled {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
@@ -59,6 +146,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 			return nil, nil, nil, apiErr
 		}
 		body := common.NewReplayableBodyReader(storage)
+		if _, apiErr := validateRelayOutboundVolcAssets(c, info, body); apiErr != nil {
+			return nil, nil, nil, apiErr
+		}
 		return adaptor, body, io.NopCloser(body), nil
 	}
 
@@ -71,7 +161,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
+	jsonData, err = relaycommon.RemoveDisabledFieldsWithPassThrough(jsonData, info.ChannelOtherSettings, passThroughEnabled)
 	if err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
@@ -93,6 +183,9 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	}
 	// egress reads the body as it is sent, after the channel finalized it.
 	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+	if _, apiErr = validateRelayOutboundVolcAssets(c, info, bytes.NewReader(jsonData)); apiErr != nil {
 		return nil, nil, nil, apiErr
 	}
 

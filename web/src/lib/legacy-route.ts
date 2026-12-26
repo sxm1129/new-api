@@ -72,6 +72,15 @@ export function resolveLegacyRoute(rawHref: string): string | null {
   }
 
   const pathname = normalizeLegacyPath(source.pathname)
+  // Scrub old search links before the auth guard can copy them to /sign-in.
+  if (
+    (pathname === '/channels' || pathname === '/console/channel') &&
+    (source.searchParams.has('filter') || source.searchParams.has('keyword'))
+  ) {
+    source.searchParams.delete('filter')
+    source.searchParams.delete('keyword')
+    return buildTargetHref('/channels', source)
+  }
   if (pathname === '/login') {
     return buildTargetHref('/sign-in', source)
   }

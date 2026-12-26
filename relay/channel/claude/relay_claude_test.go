@@ -1,6 +1,8 @@
 package claude
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,7 +102,7 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 		{name: "initial block text reaches chat", format: types.RelayFormatOpenAI, events: []string{start, textStart, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, "hello"}},
 		{name: "initial block text reaches Gemini", format: types.RelayFormatGemini, events: []string{start, textStart, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, "hello"}},
 		{name: "error after output reaches the client and bills it", format: types.RelayFormatClaude, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", `"type":"overloaded_error"`}},
-		{name: "converted chat stream gets the error and bills the output", format: types.RelayFormatOpenAI, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, `"overloaded_error"`, "data: [DONE]"}},
+		{name: "converted chat stream gets the error and bills the output", format: types.RelayFormatOpenAI, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, `"overloaded_error"`}},
 		{name: "converted responses stream bills the output before response.failed", format: types.RelayFormatOpenAIResponses, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n"}},
 		{name: "converted responses stream failing before output is free", format: types.RelayFormatOpenAIResponses, events: []string{start, overloaded}, wantErr: true, wantBody: []string{"event: response.failed\n"}},
 		{name: "malformed frame after responses output", format: types.RelayFormatOpenAIResponses, events: []string{start, textStart, "{invalid"}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n", "hello"}},
@@ -640,6 +642,449 @@ func TestClaudeResponsePassesInputTransformationsThrough(t *testing.T) {
 		transformations + `,"usage":{"input_tokens":5,"output_tokens":1}}}`
 	require.Nil(t, NewStream(c, info).HandleData(c, info, event))
 	assert.Contains(t, w.Body.String(), "data: "+event+"\n")
+}
+
+func TestClaudeStreamHandlerMidStreamErrorHandling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	const (
+		msgStartWithOutput1 = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-20250514\",\"content\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n"
+		emptyTextBlockStart = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+		realTextDelta       = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello partial streamed world from Claude\"}}\n\n"
+		upstreamErrorEvent  = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	)
+
+	tests := []struct {
+		name            string
+		format          types.RelayFormat
+		sse             string
+		wantPartialBill bool
+		wantErrFrameSub string
+	}{
+		{
+			name:            "claude format error after message_start output_tokens=1 does not false-trigger",
+			format:          types.RelayFormatClaude,
+			sse:             msgStartWithOutput1 + emptyTextBlockStart + upstreamErrorEvent,
+			wantPartialBill: false,
+		},
+		{
+			name:            "openai format error after message_start output_tokens=1 does not false-trigger",
+			format:          types.RelayFormatOpenAI,
+			sse:             msgStartWithOutput1 + emptyTextBlockStart + upstreamErrorEvent,
+			wantPartialBill: false,
+		},
+		{
+			name:            "claude format error after real text delta settles partial usage and emits error event",
+			format:          types.RelayFormatClaude,
+			sse:             msgStartWithOutput1 + emptyTextBlockStart + realTextDelta + upstreamErrorEvent,
+			wantPartialBill: true,
+			wantErrFrameSub: "event: error\n",
+		},
+		{
+			name:            "openai format error after real text delta settles partial usage without fake DONE",
+			format:          types.RelayFormatOpenAI,
+			sse:             msgStartWithOutput1 + emptyTextBlockStart + realTextDelta + upstreamErrorEvent,
+			wantPartialBill: true,
+			wantErrFrameSub: `"error":`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				IsStream:           true,
+				RelayFormat:        tc.format,
+				ShouldIncludeUsage: true,
+				ChannelMeta: &relaycommon.ChannelMeta{
+					UpstreamModelName: "claude-sonnet-4-20250514",
+				},
+			}
+			info.SetEstimatePromptTokens(120)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(tc.sse)),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+
+			require.NotNil(t, info.StreamStatus)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			ctxStatus, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+			require.True(t, ok)
+			assert.True(t, ctxStatus.ResponseFailed())
+			assert.NotContains(t, recorder.Body.String(), "[DONE]")
+
+			if !tc.wantPartialBill {
+				assert.Nil(t, usage)
+				require.NotNil(t, apiErr)
+				assert.Contains(t, apiErr.Error(), "Overloaded")
+				return
+			}
+
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 120, usage.PromptTokens)
+			assert.Greater(t, usage.CompletionTokens, 1)
+			assert.Contains(t, recorder.Body.String(), tc.wantErrFrameSub)
+			assert.Contains(t, recorder.Body.String(), "Overloaded")
+		})
+	}
+}
+
+func TestClaudeToChatCutOffDoesNotSynthesizeDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	sse := "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-20250514\",\"content\":[],\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:           true,
+		RelayFormat:        types.RelayFormatOpenAI,
+		ShouldIncludeUsage: true,
+		ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+	}
+	info.SetEstimatePromptTokens(8)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}
+
+	usage, apiErr := ClaudeStreamHandler(c, resp, info)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	got := recorder.Body.String()
+	assert.Contains(t, got, "partial")
+	assert.Contains(t, got, `"error"`)
+	assert.NotContains(t, got, "[DONE]")
+	assert.NotContains(t, got, "message_stop")
+}
+
+func TestClaudeResponsesStreamHandlerCutoffWithoutOutputDoesNotComplete(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		RelayFormat: types.RelayFormatOpenAIResponses,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+	}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+
+	usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+	require.Nil(t, usage)
+	require.NotNil(t, apiErr)
+	assert.NotContains(t, recorder.Body.String(), "response.completed")
+}
+
+func TestClaudeResponsesStreamHandlerMidStreamErrorFinalizesPartialUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	const (
+		msgStartWithOutput1 = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_resp\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-20250514\",\"content\":[],\"usage\":{\"input_tokens\":90,\"output_tokens\":1}}}\n\n"
+		emptyTextBlockStart = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+		realTextDelta       = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial streamed output tokens through OpenAI Responses\"}}\n\n"
+		upstreamErrorEvent  = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	)
+
+	t.Run("error before real output refunds reservation after response.failed", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+		}
+		info.SetEstimatePromptTokens(90)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(msgStartWithOutput1 + emptyTextBlockStart + upstreamErrorEvent)),
+		}
+
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.Nil(t, usage)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), "event: response.failed")
+		assert.NotContains(t, recorder.Body.String(), "event: response.completed")
+	})
+
+	t.Run("error after partial output finalizes streamed output tokens", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-20250514"},
+		}
+		info.SetEstimatePromptTokens(90)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(msgStartWithOutput1 + emptyTextBlockStart + realTextDelta + upstreamErrorEvent)),
+		}
+
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 90, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 1)
+		canonical, ok := usage.BillingUsage.CanonicalUsage()
+		require.True(t, ok)
+		assert.Equal(t, usage.CompletionTokens, canonical.CompletionTokens)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), "event: response.failed")
+		assert.NotContains(t, recorder.Body.String(), "event: response.completed")
+	})
+}
+
+func TestHandleClaudeResponseDataEstimatesMissingUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name           string
+		body           string
+		wantInput      int
+		wantOutputMin  int
+		wantOutputZero bool
+		wantLocalCount bool
+	}{
+		{
+			name:           "nil usage estimates input and text+tool output",
+			body:           `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hello world"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"a.go"}}],"stop_reason":"tool_use"}`,
+			wantInput:      1200,
+			wantOutputMin:  41,
+			wantLocalCount: true,
+		},
+		{
+			name:           "all-zero usage with text output estimates both and rebuilds BillingUsage",
+			body:           `{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}`,
+			wantInput:      1200,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "cache-only input with zero output estimates only output",
+			body:           `{"id":"msg_3","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"cached answer"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":5000}}`,
+			wantInput:      0,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "cache-only refusal without output keeps zeros",
+			body:           `{"id":"msg_4","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":"refusal","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":2000}}`,
+			wantInput:      0,
+			wantOutputZero: true,
+			wantLocalCount: false,
+		},
+		{
+			name:           "wire billing_usage with zero output patches BillingUsage completion",
+			body:           `{"id":"msg_5","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"wire response with text"}],"stop_reason":"end_turn","usage":{"input_tokens":80,"output_tokens":0,"billing_usage":{"source":"claude_messages","semantic":"anthropic","claude_usage":{"input_tokens":80,"output_tokens":0}}}}`,
+			wantInput:      80,
+			wantOutputMin:  1,
+			wantLocalCount: true,
+		},
+		{
+			name:           "wire openai billing_usage with zero input patches BillingUsage input",
+			body:           `{"id":"msg_6","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":12,"billing_usage":{"source":"oai_chat","semantic":"openai","openai_usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12}}}}`,
+			wantInput:      1200,
+			wantOutputMin:  12,
+			wantLocalCount: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatClaude,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(1200)
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+			apiErr := HandleClaudeResponseData(c, info, claudeInfo, nil, []byte(tc.body))
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.wantInput, claudeInfo.Usage.PromptTokens)
+			assert.Equal(t, tc.wantLocalCount, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			if tc.wantOutputZero {
+				assert.Zero(t, claudeInfo.Usage.CompletionTokens)
+			} else {
+				assert.GreaterOrEqual(t, claudeInfo.Usage.CompletionTokens, tc.wantOutputMin)
+			}
+			canonical, ok := claudeInfo.Usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantInput, canonical.PromptTokens)
+			assert.Equal(t, claudeInfo.Usage.CompletionTokens, canonical.CompletionTokens)
+		})
+	}
+}
+
+func TestHandleStreamResponseMessageStartEmptyModelPreservesUpstreamModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+	}
+	stream := NewStream(c, info)
+
+	apiErr := stream.HandleData(c, info, `{"type":"message_start","message":{"id":"msg_1","model":"","usage":{"input_tokens":10,"output_tokens":1}}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "claude-sonnet-4-6", info.UpstreamModelName)
+
+	apiErr = stream.HandleData(c, info, `{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6-20260101","usage":{"input_tokens":10,"output_tokens":1}}}`)
+	require.Nil(t, apiErr)
+	assert.Equal(t, "claude-sonnet-4-6-20260101", info.UpstreamModelName)
+}
+
+type claudeFailWriteRecorder struct {
+	*httptest.ResponseRecorder
+	needle string
+}
+
+func (w *claudeFailWriteRecorder) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.needle) {
+		return 0, errors.New("client write failed")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *claudeFailWriteRecorder) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestClaudeStreamHandlerWriteErrorsAndClientCancel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = originalTimeout })
+
+	sse := strings.Join([]string{
+		`data: {"type":"message_start","message":{"id":"msg_wf","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"UNSENT_OUTPUT"}}`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20,"server_tool_use":{"web_search_requests":2}}}`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	for _, format := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAI, types.RelayFormatGemini} {
+		t.Run(fmt.Sprintf("write error on first output stops and does not bill (%s)", format), func(t *testing.T) {
+			writer := &claudeFailWriteRecorder{ResponseRecorder: httptest.NewRecorder(), needle: "UNSENT_OUTPUT"}
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				IsStream:           true,
+				RelayFormat:        format,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(80)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+			assert.Nil(t, usage)
+			require.NotNil(t, apiErr)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.NotContains(t, writer.Body.String(), "UNSENT_OUTPUT")
+			if info.ResponsesUsageInfo != nil {
+				assert.Empty(t, info.ResponsesUsageInfo.BuiltInTools)
+			}
+		})
+
+		t.Run(fmt.Sprintf("zero-output client cancel refunds with SkipRetry (%s)", format), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx, cancel := context.WithCancel(req.Context())
+			cancel()
+			c.Request = req.WithContext(ctx)
+			info := &relaycommon.RelayInfo{
+				IsStream:           true,
+				RelayFormat:        format,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+			}
+			info.SetEstimatePromptTokens(80)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+			assert.Nil(t, usage)
+			require.NotNil(t, apiErr)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.True(t, info.StreamStatus.ResponseFailed())
+		})
+	}
+
+	t.Run("responses stream zero-output client cancel refunds with SkipRetry", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		c.Request = req.WithContext(ctx)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			RelayFormat: types.RelayFormatOpenAIResponses,
+			DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-6"},
+		}
+		info.SetEstimatePromptTokens(80)
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sse)),
+		}
+
+		usage, apiErr := ClaudeResponsesStreamHandler(c, resp, info)
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.True(t, info.StreamStatus.ResponseFailed())
+	})
 }
 
 func TestClaudeThinkingTokensMapToOpenAIReasoningTokens(t *testing.T) {

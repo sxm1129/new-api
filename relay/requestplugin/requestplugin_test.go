@@ -2394,3 +2394,85 @@ func TestMasterSwitchOffKeepsRequestProcessing(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"model":"gpt","messages":[],"patched":true}`, string(stored))
 }
+
+func TestReplyWholeOversizeFailsClosedForMandatoryPluginAndStreamsIncrementally(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	canceled := false
+	wrapCancel := func() {
+		canceled = true
+		cancel()
+	}
+	w := &replyWriter{
+		ResponseWriter: c.Writer,
+		c:              c,
+		info:           newInfo(),
+		format:         types.RelayFormatOpenAI,
+		check: &replyCheck{
+			ctx: ctx,
+			targets: []*replyTarget{{
+				instance: &request_plugin_setting.Instance{ID: "mand", Plugin: "mand-plugin"},
+				plugin:   &jsplugin.LoadedPlugin{Meta: jsplugin.Meta{Optional: false}},
+			}},
+		},
+		parent: ctx,
+		cancel: wrapCancel,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, err := w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("e", maxReplyBufferBytes) + `"}}]`))
+	require.NoError(t, err)
+	assert.True(t, w.stopped)
+	assert.True(t, canceled)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, http.StatusInternalServerError, w.Status())
+	assert.Contains(t, rec.Body.String(), string(types.ErrorCodeRequestPluginFailed))
+	require.Len(t, w.info.RequestPluginRecord, 1)
+	require.NotNil(t, w.info.RequestPluginRecord[0].Rejected)
+	assert.Equal(t, string(types.ErrorCodeRequestPluginFailed), w.info.RequestPluginRecord[0].Rejected.Code)
+
+	rec2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	inc := &replyWriter{
+		ResponseWriter: c2.Writer,
+		c:              c,
+		format:         types.RelayFormatOpenAI,
+	}
+	inc.buffer = []byte(`{"a":"hel`)
+	assert.False(t, inc.wholeComplete())
+	inc.buffer = append(inc.buffer, []byte(`lo","b":1e2`)...)
+	assert.False(t, inc.wholeComplete())
+	assert.Equal(t, len(inc.buffer), inc.jsonScanPos)
+	inc.buffer = append(inc.buffer, '}')
+	assert.True(t, inc.wholeComplete())
+
+	bad := &replyWriter{
+		ResponseWriter: c2.Writer,
+		c:              c,
+		format:         types.RelayFormatOpenAI,
+	}
+	bad.buffer = []byte(`{x}`)
+	assert.False(t, bad.wholeComplete())
+	assert.Equal(t, -1, bad.jsonDepth)
+	scanPos := bad.jsonScanPos
+	bad.buffer = append(bad.buffer, []byte(`{}{}`)...)
+	assert.False(t, bad.wholeComplete())
+	assert.Equal(t, scanPos, bad.jsonScanPos)
+
+	// Reversed/negative spans must be ignored without corrupting output or panicking.
+	out, held, consumed, applied := releaseReply(
+		jsplugin.ReplyOutput{Index: 0, Text: "hello world", Final: true},
+		jsplugin.ReplyResult{Masks: []jsplugin.ReplyMask{
+			{Index: 0, Start: 8, End: 2},
+			{Index: 0, Start: -1, End: 3},
+			{Index: 0, Start: 6, End: 11},
+		}},
+	)
+	assert.Equal(t, "hello "+replyMask, out)
+	assert.Empty(t, held)
+	assert.Equal(t, 11, consumed)
+	assert.Len(t, applied, 1)
+}

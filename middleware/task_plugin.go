@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/ext/maas/credextract"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -70,6 +71,9 @@ func NativeRouteCredential(pluginKeys ...string) gin.HandlerFunc {
 	viduToken := slices.Contains(pluginKeys, "vidu")
 	googleKey := slices.Contains(pluginKeys, "google")
 	return func(c *gin.Context) {
+		if handleMaaSProjectKeyAuth(c, credextract.EntryNativeRoute, credextract.ExtractOptions{PluginKeys: pluginKeys}) {
+			return
+		}
 		header := c.Request.Header
 		if viduToken {
 			if scheme, token, found := strings.Cut(header.Get("Authorization"), " "); found && strings.EqualFold(scheme, "Token") {
@@ -582,10 +586,14 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
 		})
+		if channel != nil {
+			defer service.ReleasePendingHalfOpenProbeForContext(c)
+		}
 		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
 			Generation: generation, Channel: channel, Model: request.Model,
 		})
 		if selectErr != nil {
+			service.ReleasePendingHalfOpenProbeForContext(c)
 			// Keep the existing plugin diagnostics and canonical-model lookup
 			// when selection cannot resolve the client's original spelling.
 			pinEndpoint(c)
@@ -608,11 +616,36 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 	lookupModel, pinModel, mappedModel := modelName, modelName, ""
 	if declared, ok := generation.CanonicalModel(modelName); ok {
 		lookupModel, pinModel = declared, declared
-	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok {
-		if target.Declared == "" {
+	} else if target, ok := model.ResolveTaskModelAlias(generation, modelName); ok && target.Declared != "" {
+		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+	} else if targets := model.ResolveTaskModelAliasTargets(generation, modelName); len(targets) > 0 {
+		// Aggregate endpoint candidates across multi-plugin or multi-target aliases
+		// (e.g. lf/seedream-5.5 mapped across doubao and qihu360-media) without dropping the alias.
+		seenPlugins := make(map[string]bool, len(targets))
+		var aggregated []pluginruntime.ProtocolBinding
+		for _, t := range targets {
+			if t.Declared == "" || t.PluginKey == "" {
+				continue
+			}
+			if pinModel == modelName && t.Alias != "" {
+				pinModel = t.Alias
+			}
+			for _, candidate := range generation.LookupEndpointCandidates(method, path, t.Declared) {
+				if candidate.Plugin.Meta.Key != t.PluginKey || seenPlugins[t.PluginKey] {
+					continue
+				}
+				seenPlugins[t.PluginKey] = true
+				aggregated = append(aggregated, candidate)
+			}
+		}
+		if len(aggregated) == 0 {
 			return pluginruntime.PinnedEndpoint{}, false
 		}
-		lookupModel, pinModel, mappedModel = target.Declared, target.Alias, target.Declared
+		binding := aggregated[0]
+		return pluginruntime.PinnedEndpoint{
+			Generation: generation, Plugin: binding.Plugin, Protocol: binding.Protocol,
+			Operation: binding.Operation, Model: pinModel, MappedModel: "", Candidates: aggregated,
+		}, true
 	}
 	candidates := generation.LookupEndpointCandidates(method, path, lookupModel)
 	if len(candidates) == 0 {
@@ -623,6 +656,71 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 		Generation: generation, Plugin: binding.Plugin, Protocol: binding.Protocol,
 		Operation: binding.Operation, Model: pinModel, MappedModel: mappedModel, Candidates: candidates,
 	}, true
+}
+
+// BuildSimulationChannelFilters mirrors the runtime request-path and task-plugin
+// channel filters applied by RouteTaskPluginEndpoint, PinTaskPluginEndpoint, and
+// Distribute for a dry-run routing simulation on POST endpoint + modelName.
+func BuildSimulationChannelFilters(endpoint, modelName string) []dto.ChannelFilter {
+	filters := []dto.ChannelFilter{
+		{
+			Kind:        dto.FilterRequestPath,
+			RequestPath: endpoint,
+		},
+	}
+	generation := pluginruntime.DefaultRegistry.Generation()
+	if generation == nil {
+		filters = append(filters, dto.ChannelFilter{
+			Kind:        dto.FilterTaskPluginIdentity,
+			RequestPath: endpoint,
+		})
+		return filters
+	}
+	pinned, found := lookupTaskPluginEndpoint(generation, http.MethodPost, endpoint, modelName)
+	if !found {
+		filters = append(filters, dto.ChannelFilter{
+			Kind:        dto.FilterTaskPluginIdentity,
+			RequestPath: endpoint,
+		})
+		return filters
+	}
+	seenKeys := make(map[string]struct{}, len(pinned.Candidates))
+	pluginKeys := make([]string, 0, len(pinned.Candidates))
+	seenTypes := make(map[int]struct{})
+	channelTypes := make([]int, 0)
+	for _, candidate := range pinned.Candidates {
+		key := candidate.Plugin.Meta.Key
+		if key != "" {
+			if _, dup := seenKeys[key]; !dup {
+				seenKeys[key] = struct{}{}
+				pluginKeys = append(pluginKeys, key)
+			}
+		}
+		for _, chType := range candidate.Plugin.Meta.ChannelTypes {
+			if _, dup := seenTypes[chType]; !dup {
+				seenTypes[chType] = struct{}{}
+				channelTypes = append(channelTypes, chType)
+			}
+		}
+	}
+	switch endpoint {
+	case "/v1/responses", "/v1/images/generations", "/v1/images/edits", "/v1/videos":
+		filters = append(filters, dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginEndpoint,
+			RequestPath:            endpoint,
+			TaskPluginKeys:         pluginKeys,
+			TaskPluginChannelTypes: channelTypes,
+		})
+	default:
+		filters = append(filters, dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginIdentity,
+			RequestPath:            endpoint,
+			TaskPluginKey:          pinned.Plugin.Meta.Key,
+			TaskPluginKeys:         pluginKeys,
+			TaskPluginChannelTypes: channelTypes,
+		})
+	}
+	return filters
 }
 
 // PinTaskPluginEndpoint decides shared-endpoint ownership without executing
@@ -862,7 +960,7 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		stream := false
 		if body, bodyOK := requestContext.Body.(map[string]any); bodyOK && body["kind"] == string(pluginruntime.BodyJSON) {
 			requestBody, _ := body["value"].(map[string]any)
-			if streamValue, present := requestBody["stream"]; present {
+			if streamValue, present := requestBody["stream"]; present && streamValue != nil {
 				stream, ok = streamValue.(bool)
 				if !ok {
 					logger.LogWarn(
@@ -889,6 +987,11 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		if len(candidates) == 0 {
 			candidates = []pluginruntime.ProtocolBinding{{Plugin: pinned.Plugin, Protocol: pinned.Protocol, Operation: pinned.Operation, Model: pinned.Model}}
 		}
+		if len(candidates) > 1 {
+			if eligibleCandidates := filterEligibleTaskPluginCandidates(c, pinned.Model, candidates); len(eligibleCandidates) > 0 {
+				candidates = eligibleCandidates
+			}
+		}
 		accepted := make([]pluginruntime.ProtocolBinding, 0, len(candidates))
 		var resolved map[string]any
 		var resolvedBodyText json.RawMessage
@@ -898,6 +1001,11 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			candidateContext := protocolContext
 			candidateContext.Protocol = candidate.Protocol
 			candidateContext.Operation = candidate.Operation.Name
+			candidateMapped := pinned.MappedModel
+			if candidateMapped == "" && candidate.Model != "" && candidate.Model != pinned.Model {
+				candidateMapped = candidate.Model
+			}
+			candidateContext.UpstreamModel = candidateMapped
 			// Parsing belongs to durable submission; disconnecting only stops
 			// the later Responses observation.
 			decoded, callErr := candidate.Plugin.CallProtocolDecode(context.WithoutCancel(c.Request.Context()), pluginruntime.DefaultCallTimeout, candidate.Protocol, candidateContext)
@@ -919,7 +1027,9 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 			} else if model, _ := result["model"].(string); strings.TrimSpace(model) == "" {
 				reason = "invalid_model"
 				detail = "decoded request is missing a model"
-			} else if model != pinned.Model || (pinned.MappedModel == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) {
+			} else if model != pinned.Model ||
+				(candidateMapped == "" && !slices.Contains(candidate.Plugin.Meta.Models, model)) ||
+				(candidateMapped != "" && !slices.Contains(candidate.Plugin.Meta.Models, candidateMapped)) {
 				reason = "resolved_model_not_owned"
 				detail = fmt.Sprintf("model %q is not served by this plugin", model)
 			}
@@ -952,6 +1062,9 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		pinned.Plugin = accepted[0].Plugin
 		pinned.Protocol = accepted[0].Protocol
 		pinned.Operation = accepted[0].Operation
+		if pinned.MappedModel == "" && accepted[0].Model != "" && accepted[0].Model != pinned.Model {
+			pinned.MappedModel = accepted[0].Model
+		}
 		c.Set(pluginruntime.ContextKeyPinnedEndpoint, pinned)
 		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: pinned.Generation, Plugin: pinned.Plugin})
 		c.Set(pluginruntime.ContextKeyProtocolRequest, protocolContext)
@@ -1015,6 +1128,122 @@ func PrepareTaskPluginEndpoint() gin.HandlerFunc {
 		)
 		c.Next()
 	}
+}
+
+func filterEligibleTaskPluginCandidates(
+	c *gin.Context,
+	modelName string,
+	candidates []pluginruntime.ProtocolBinding,
+) []pluginruntime.ProtocolBinding {
+	if c == nil || modelName == "" || len(candidates) <= 1 {
+		return candidates
+	}
+	if !common.MemoryCacheEnabled && (model.DB == nil || !model.DB.Migrator().HasTable(&model.Ability{})) {
+		return nil
+	}
+
+	constraints := service.GetChannelConstraints(c)
+	requestPath := ""
+	if c.Request != nil && c.Request.URL != nil {
+		requestPath = c.Request.URL.Path
+	}
+	hasRequestPath := false
+	baseFilters := make([]dto.ChannelFilter, 0, len(constraints.Filters)+2)
+	for _, f := range constraints.Filters {
+		if f.Kind == dto.FilterTaskPluginIdentity {
+			continue
+		}
+		if f.Kind == dto.FilterRequestPath {
+			hasRequestPath = true
+		}
+		baseFilters = append(baseFilters, f)
+	}
+	if !hasRequestPath && requestPath != "" {
+		baseFilters = append(baseFilters, dto.ChannelFilter{
+			Kind:        dto.FilterRequestPath,
+			RequestPath: requestPath,
+		})
+	}
+
+	usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if usingGroup == "" {
+		usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+
+	var pinnedChannel *model.Channel
+	pin, hasPin, _ := constraints.ResolvedPin()
+	if hasPin {
+		ch, err := model.ChannelForRelay(pin.ChannelId)
+		if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+			return nil
+		}
+		if constraints.HasPinSource(dto.PinSourceVolcAsset) {
+			if _, allowed := service.MatchPinnedChannelGroupModel(c, usingGroup, modelName, ch.Id); !allowed {
+				return nil
+			}
+		}
+		pinnedChannel = ch
+	}
+
+	hasEligibleChannelInGroup := func(g string, filters []dto.ChannelFilter) bool {
+		chans, err := model.GetCandidateChannels(g, modelName, 0, filters, nil)
+		return err == nil && len(chans) > 0
+	}
+
+	var groups []string
+	if !hasPin {
+		if usingGroup == "auto" {
+			groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+		} else if usingGroup != "" {
+			groups = []string{usingGroup}
+		}
+		if len(groups) == 0 {
+			return nil
+		}
+	}
+
+	// With retries off, only the earliest group matching a full plugin
+	// identity may decode the request. A model/path match alone is insufficient.
+	firstGroupOnly := usingGroup == "auto" && !common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry)
+	eligible := make([]pluginruntime.ProtocolBinding, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.Plugin == nil {
+			continue
+		}
+		channelTypes := make([]int, 0, len(candidate.Plugin.Meta.ChannelTypes))
+		for _, ct := range candidate.Plugin.Meta.ChannelTypes {
+			if ct == 0 || ct == constant.ChannelTypeTaskPlugin {
+				continue
+			}
+			channelTypes = append(channelTypes, ct)
+		}
+		candFilters := make([]dto.ChannelFilter, len(baseFilters)+1)
+		copy(candFilters, baseFilters)
+		candFilters[len(baseFilters)] = dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginIdentity,
+			TaskPluginKey:          candidate.Plugin.Meta.Key,
+			TaskPluginKeys:         []string{candidate.Plugin.Meta.Key},
+			TaskPluginChannelTypes: channelTypes,
+			RequestPath:            requestPath,
+		}
+		if hasPin {
+			if ok, _ := model.ChannelSatisfiesFilters(pinnedChannel, modelName, candFilters); ok {
+				eligible = append(eligible, candidate)
+			}
+			continue
+		}
+		for i, g := range groups {
+			if hasEligibleChannelInGroup(g, candFilters) {
+				if firstGroupOnly && i+1 < len(groups) {
+					groups = groups[:i+1]
+					eligible = eligible[:0]
+				}
+				eligible = append(eligible, candidate)
+				break
+			}
+		}
+	}
+	return eligible
 }
 
 // RefreshTaskPluginRequest decodes a task submission again after a request
@@ -1432,7 +1661,7 @@ func applyOriginTaskIntent(c *gin.Context, intent map[string]any, meta pluginrun
 		tasks = append(tasks, task)
 	}
 
-	channel, err := model.CacheGetChannel(channelID)
+	channel, err := model.ChannelForRelay(channelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
 		return &originTaskIntentError{Code: "origin_task_channel_disabled", Message: "origin task channel is disabled", StatusCode: http.StatusBadRequest}
 	}

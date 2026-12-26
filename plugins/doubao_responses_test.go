@@ -197,7 +197,7 @@ func TestDoubaoImageSubmission(t *testing.T) {
 			map[string]any{"prompt": "a cat", "size": "2K", "watermark": false, "response_format": "url", "stream": false, "seed": 42, "guidance_scale": 2.5},
 			"text_to_image", nil, facts(map[string]any{"images_above_1_5k": float64(1)})},
 		{"1K reserves the lower pricing tier", "doubao-seedream-4-0-250828",
-			map[string]any{"prompt": "a cat", "size": "1K", "optimize_prompt_options": nil},
+			map[string]any{"prompt": "a cat", "size": "1K", "optimize_prompt_options": nil, "stream": nil},
 			"text_to_image", nil, facts(map[string]any{"images_up_to_1_5k": float64(1)})},
 		{"lowercase presets are normalized", "doubao-seedream-4-0-250828",
 			map[string]any{"prompt": "a cat", "size": "2k"},
@@ -312,12 +312,18 @@ func TestDoubaoImageSubmission(t *testing.T) {
 		oneTier := []string{"images_above_1_5k", "input_images"}
 		for name, usageKeys := range map[string][]string{
 			"doubao-seedream-5-5-261028":       layered,
+			"doubao-seedream-5.5":              layered,
 			"doubao-seedream-5-0-pro-260628":   layered,
+			"doubao-seedream-5.0-pro":          layered,
 			"doubao-seedream-5-0-flash-260915": layered,
+			"doubao-seedream-5.0-flash":        layered,
 			"doubao-seedream-5-0-lite-260128":  oneTier,
 			"doubao-seedream-5-0-260128":       oneTier,
+			"doubao-seedream-5.0":              oneTier,
 			"doubao-seedream-4-5-251128":       oneTier,
+			"doubao-seedream-4.5":              oneTier,
 			"doubao-seedream-4-0-250828":       {"images_up_to_1_5k", "images_above_1_5k", "input_images"},
+			"doubao-seedream-4.0":              {"images_up_to_1_5k", "images_above_1_5k", "input_images"},
 		} {
 			_, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/responses", name)
 			assert.True(t, found, name)
@@ -363,11 +369,11 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		resolutions []string
 		fields      []string
 	}{
-		{[]string{pro10, "doubao-seedance-1-0-lite-t2v", "doubao-seedance-1-0-lite-i2v"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens"}},
+		{[]string{pro10, "doubao-seedance-1.0-pro", "doubao-seedance-1.0-pro-fast", "doubao-seedance-1-0-lite-t2v", "doubao-seedance-1-0-lite-i2v"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens"}},
 		{[]string{pro15}, []string{"480p", "720p", "1080p"}, []string{"generate_audio", "resolution", "tokens"}},
-		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
-		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v20, "doubao-seedance-2.0"}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{fast20, "doubao-seedance-2.0-fast", mini20, "doubao-seedance-2.0-mini", "doubao-seedance-2.5-flash", "doubao-seedance-2-5-flash-261115"}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v25, "doubao-seedance-2-5", "doubao-seedance-2.5"}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
@@ -535,6 +541,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			{mini20, "1080p", map[string]any{"tokens": float64(90000)}},
 			{v25, "4k", map[string]any{"tokens": float64(90000)}},
 			{v20, "4k", map[string]any{"tokens": float64(90000), "resolution": "4k"}},
+			{"doubao-seedance-2.5-flash", "1080p", map[string]any{"tokens": float64(90000)}},
 		} {
 			queryContext := map[string]any{"model": tc.model, "upstreamModel": tc.model, "action": "text_to_video"}
 			body := map[string]any{
@@ -545,6 +552,156 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 			value, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", queryContext, map[string]any{"status": "SUCCESS"}, body)
 			require.NoError(t, err, tc.model)
 			assert.Equal(t, tc.want, alibabaObject(t, value), tc.model)
+		}
+	})
+
+	t.Run("canonical models keep slashes out of meta and forward mapped upstream IDs", func(t *testing.T) {
+		for _, name := range plugin.Meta.Models {
+			assert.NotContains(t, name, "/", "meta.models must not declare slash-prefixed upstream IDs")
+		}
+
+		// Channel mapping sends canonical `doubao-seedance-2.0` to `doubao-seedance-2-0/mno`
+		// while capability checks, usage profile, and billing ratios stay on the declared model.
+		info := &relaycommon.RelayInfo{
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: "doubao-seedance-2-0/mno"},
+			OriginModelName: "doubao-seedance-2.0",
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public", Action: "text_to_video"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set("task_request", map[string]any{
+			"model":   "doubao-seedance-2.0",
+			"prompt":  "a running fox",
+			"seconds": float64(-1),
+			"metadata": map[string]any{
+				"resolution": "4k",
+				"content":    []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}}},
+			},
+		})
+		require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+		reader, err := adaptor.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(encoded, &body))
+		assert.Equal(t, "doubao-seedance-2-0/mno", body["model"])
+		assert.Equal(t, float64(-1), body["duration"])
+
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"tokens":      15 * 3840 * 2160 * 24 / 1024.0,
+			"resolution":  "4k",
+			"video_input": "video",
+		}, alibabaObject(t, facts))
+
+		ratiosValue, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": "doubao-seedance-2.0", "upstreamModel": "doubao-seedance-2-0/mno", "usagePurpose": "billing_ratios",
+			"requestBody": map[string]any{
+				"model": "doubao-seedance-2.0",
+				"metadata": map[string]any{
+					"resolution": "4k",
+					"content":    []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}}},
+				},
+			},
+		})
+		require.NoError(t, err)
+		assert.InDelta(t, 16.0/46.0, alibabaObject(t, ratiosValue)["video_input_ratio"], 1e-9)
+
+		// doubao-seedance-2.5-flash / 2-5-flash-261115: 480p/720p only, 30s max duration, 28/46 video ratio.
+		for _, flashModel := range []string{"doubao-seedance-2.5-flash", "doubao-seedance-2-5-flash-261115"} {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model": flashModel, "upstreamModel": flashModel, "baseUrl": doubaoBaseURL, "apiKey": "k",
+				"requestBody": map[string]any{"model": flashModel, "prompt": "a cat", "metadata": map[string]any{"resolution": "1080p"}},
+			})
+			require.ErrorContains(t, err, flashModel+" resolution must be one of 480p, 720p")
+
+			flashFacts, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+				"model": flashModel, "upstreamModel": flashModel, "usagePurpose": "facts",
+				"requestBody": map[string]any{"model": flashModel, "prompt": "a cat", "seconds": float64(-1)},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]any{"tokens": float64(30 * 21600), "resolution": "720p", "video_input": "none"}, alibabaObject(t, flashFacts))
+
+			flashRatio, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+				"model": flashModel, "upstreamModel": flashModel, "usagePurpose": "billing_ratios",
+				"requestBody": map[string]any{"model": flashModel, "metadata": map[string]any{
+					"resolution": "720p",
+					"content":    []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}}},
+				}},
+			})
+			require.NoError(t, err)
+			assert.InDelta(t, 28.0/46.0, alibabaObject(t, flashRatio)["video_input_ratio"], 1e-9)
+		}
+	})
+
+	t.Run("upstream doubao-seedance-2-5 defaults omitted resolution to 720p across submit and billing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			requestBody    map[string]any
+			wantResolution string
+			wantTokens     float64
+			wantErr        string
+		}{
+			{
+				name:           "native request omits resolution",
+				requestBody:    map[string]any{"model": "doubao-seedance-2.5", "vendorBody": map[string]any{"model": "doubao-seedance-2.5", "duration": float64(5), "content": []any{map[string]any{"type": "text", "text": "a cat"}}}},
+				wantResolution: "720p",
+				wantTokens:     5 * 21600,
+			},
+			{
+				name:           "host protocol request omits resolution",
+				requestBody:    map[string]any{"model": "doubao-seedance-2.5", "prompt": "a cat", "seconds": float64(6)},
+				wantResolution: "720p",
+				wantTokens:     6 * 21600,
+			},
+			{
+				name:           "native request with explicit 1080P normalizes consistently",
+				requestBody:    map[string]any{"model": "doubao-seedance-2.5", "vendorBody": map[string]any{"model": "doubao-seedance-2.5", "duration": float64(5), "resolution": "1080P", "content": []any{map[string]any{"type": "text", "text": "a cat"}}}},
+				wantResolution: "1080p",
+				wantTokens:     5 * 1920 * 1080 * 24 / 1024.0,
+			},
+			{
+				name:        "rejects unsupported 4k",
+				requestBody: map[string]any{"model": "doubao-seedance-2.5", "prompt": "a cat", "metadata": map[string]any{"resolution": "4k"}},
+				wantErr:     "doubao-seedance-2-5 resolution must be one of 480p, 720p, 1080p",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				info := &relaycommon.RelayInfo{
+					ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: "doubao-seedance-2-5"},
+					OriginModelName: "doubao-seedance-2.5",
+					TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public", Action: "text_to_video"},
+				}
+				adaptor := taskplugin.New(plugin)
+				adaptor.Init(info)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+				c.Set("task_request", tc.requestBody)
+				taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+				if tc.wantErr != "" {
+					require.NotNil(t, taskErr)
+					assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+					assert.Contains(t, taskErr.Message, tc.wantErr)
+					return
+				}
+				require.Nil(t, taskErr)
+				reader, err := adaptor.BuildRequestBody(c, info)
+				require.NoError(t, err)
+				encoded, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				var body map[string]any
+				require.NoError(t, common.Unmarshal(encoded, &body))
+				assert.Equal(t, "doubao-seedance-2-5", body["model"])
+				assert.Equal(t, tc.wantResolution, body["resolution"])
+				facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantResolution, facts["resolution"])
+				assert.InDelta(t, tc.wantTokens, facts["tokens"], 1e-6)
+			})
 		}
 	})
 }
@@ -960,7 +1117,7 @@ func TestDoubaoOpenAIImageProtocol(t *testing.T) {
 	}{
 		{"text to image", v40, "generate",
 			map[string]any{"prompt": "a cat", "size": "2K", "seed": 42, "watermark": false},
-			map[string]any{"n": 1, "response_format": "b64_json", "quality": "high", "user": "u1"}, facts(0, 1, 0, false)},
+			map[string]any{"n": 1, "response_format": "b64_json", "quality": "high", "user": "u1", "stream": nil}, facts(0, 1, 0, false)},
 		{"1K reserves the lower tier", pro, "generate",
 			map[string]any{"prompt": "a cat", "size": "1K", "output_format": "png"},
 			map[string]any{"response_format": "url", "style": "vivid", "stream": false}, facts(1, 0, 0, false)},
@@ -1207,6 +1364,144 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 		assert.Equal(t, map[string]any{"model": seedance, "content": []any{map[string]any{"type": "text", "text": "a cat"}}}, descriptor["body"])
 	})
 
+	t.Run("nova.shanhaix.com filters Seedance body to strict whitelist on native and protocol paths", func(t *testing.T) {
+		nativeBody := map[string]any{
+			"model":                    seedance,
+			"content":                  []any{map[string]any{"type": "text", "text": "ocean waves"}},
+			"resolution":               "720p",
+			"ratio":                    "16:9",
+			"duration":                 float64(5),
+			"generate_audio":           false,
+			"omni_reference_task_type": "standard",
+			"safety_identifier":        "org-1",
+			"seed":                     float64(42),
+			"camera_fixed":             true,
+			"watermark":                true,
+			"return_last_frame":        true,
+			"service_tier":             "flex",
+			"execution_expires_after":  float64(3600),
+			"priority":                 float64(5),
+			"draft":                    true,
+			"draft_task_id":            "draft-1",
+			"output_format":            "mov",
+			"unknown_vendor_flag":      "boom",
+		}
+		intent, err := call([]string{"native", "createTask"}, jsonBody(nativeBody))
+		require.NoError(t, err)
+		shanhaiDesc, err := call([]string{"buildSubmitRequest"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": intent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com", "apiKey": "sh-key",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"model":                    seedance,
+			"content":                  []any{map[string]any{"type": "text", "text": "ocean waves"}},
+			"resolution":               "720p",
+			"ratio":                    "16:9",
+			"duration":                 float64(5),
+			"generate_audio":           false,
+			"omni_reference_task_type": "standard",
+			"safety_identifier":        "org-1",
+		}, shanhaiDesc["body"])
+
+		// Non-Shanhai Volcengine Ark base URL preserves Ark options untouched.
+		arkDesc, err := call([]string{"buildSubmitRequest"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": intent["requestBody"],
+			"baseUrl": doubaoBaseURL, "apiKey": "ark-key",
+		})
+		require.NoError(t, err)
+		arkBody := arkDesc["body"].(map[string]any)
+		assert.Equal(t, float64(42), arkBody["seed"])
+		assert.Equal(t, true, arkBody["watermark"])
+
+		// Host openai_video protocol also strips unsupported metadata keys on nova.shanhaix.com.
+		protoIntent, err := call([]string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+			"model": seedance,
+			"body": map[string]any{"kind": "json", "value": map[string]any{
+				"model": seedance, "prompt": "sunrise", "seconds": 5,
+				"metadata": map[string]any{"ratio": "16:9", "watermark": true, "seed": 7, "camera_fixed": true, "unknown_key": 1},
+			}},
+		})
+		require.NoError(t, err)
+		protoShanhai, err := call([]string{"buildSubmitRequest"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": protoIntent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com", "apiKey": "sh-key",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{
+			"model":    seedance,
+			"content":  []any{map[string]any{"type": "text", "text": "sunrise"}},
+			"ratio":    "16:9",
+			"duration": float64(5),
+		}, protoShanhai["body"])
+
+		// [P2-32] Shanhai strips `frames`, so extractUsage must skip the metadata.frames fallback
+		// on nova.shanhaix.com and reserve maxDuration tokens instead of 1s (24 frames).
+		framesIntent, err := call([]string{"native", "createTask"}, jsonBody(map[string]any{
+			"model":      seedance,
+			"content":    []any{map[string]any{"type": "text", "text": "sunrise"}},
+			"resolution": "720p",
+			"frames":     24,
+		}))
+		require.NoError(t, err)
+		shanhaiFramesUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": framesIntent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com",
+		})
+		require.NoError(t, err)
+		arkFramesUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": framesIntent["requestBody"],
+			"baseUrl": doubaoBaseURL,
+		})
+		require.NoError(t, err)
+		assert.Greater(t, shanhaiFramesUsage["tokens"].(float64), arkFramesUsage["tokens"].(float64), "Shanhai must ignore stripped frames and reserve maxDuration tokens")
+		maxDurIntent, err := call([]string{"native", "createTask"}, jsonBody(map[string]any{
+			"model":      seedance,
+			"content":    []any{map[string]any{"type": "text", "text": "sunrise"}},
+			"resolution": "720p",
+		}))
+		require.NoError(t, err)
+		shanhaiDefaultUsage, err := call([]string{"extractUsage"}, map[string]any{
+			"model": seedance, "upstreamModel": seedance, "requestBody": maxDurIntent["requestBody"],
+			"baseUrl": "https://nova.shanhaix.com",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, shanhaiDefaultUsage["tokens"], shanhaiFramesUsage["tokens"])
+	})
+
+	t.Run("openai_video merges top-level input_reference and image into content", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, field, url string
+		}{
+			{"input_reference", "input_reference", "https://cdn.example/ref-1.png"},
+			{"image", "image", "https://cdn.example/ref-2.png"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				intent, err := call([]string{"protocols", "openai_video", "decodeRequest"}, map[string]any{
+					"model": seedance,
+					"body": map[string]any{"kind": "json", "value": map[string]any{
+						"model": seedance, "prompt": "animate frame", tc.field: tc.url,
+					}},
+				})
+				require.NoError(t, err)
+				assert.Equal(t, "image_to_video", intent["action"])
+				desc, err := call([]string{"buildSubmitRequest"}, map[string]any{
+					"model": seedance, "upstreamModel": seedance, "requestBody": intent["requestBody"],
+					"baseUrl": doubaoBaseURL, "apiKey": "key",
+				})
+				require.NoError(t, err)
+				assert.Equal(t, "image_to_video", desc["action"])
+				assert.Equal(t, map[string]any{
+					"model": seedance,
+					"content": []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": tc.url}, "role": "first_frame"},
+						map[string]any{"type": "text", "text": "animate frame"},
+					},
+				}, desc["body"])
+			})
+		}
+	})
+
 	t.Run("query replies", func(t *testing.T) {
 		created, err := call([]string{"native", "taskStatus"}, map[string]any{}, map[string]any{"task_id": "task_pub", "status": "SUBMITTED", "data": map[string]any{"id": "task_pub"}})
 		require.NoError(t, err)
@@ -1297,4 +1592,91 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 			map[string]any{"body": map[string]any{"error": map[string]any{"code": "AuthenticationError", "message": "the API key is invalid"}}})
 		require.ErrorContains(t, err, "AuthenticationError: the API key is invalid")
 	})
+}
+
+func TestDoubaoTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao"})
+	require.NoError(t, err)
+	parse := func(body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("a running video stays in progress", func(t *testing.T) {
+		assert.Equal(t, "QUEUED", parse(map[string]any{"status": "queued"})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"status": "running", "content": map[string]any{"video_url": "https://cdn.example/early.mp4"}})["status"])
+	})
+	t.Run("succeeded without a video url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded"})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded", "content": map[string]any{"video_url": "  "}})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"status": "succeeded", "content": map[string]any{"last_frame_url": "https://cdn.example/frame.png"}})["status"])
+	})
+	t.Run("succeeded with a video url stays success", func(t *testing.T) {
+		got := parse(map[string]any{"status": "succeeded", "content": map[string]any{"video_url": "https://cdn.example/v.mp4"}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/v.mp4", got["url"])
+	})
+}
+
+func TestDoubaoOpenAIVideoRejectsFractionalSecondsAndDeclaresSeedance25(t *testing.T) {
+	source, err := builtinplugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao"})
+	require.NoError(t, err)
+
+	assert.Contains(t, plugin.Meta.Models, "doubao-seedance-2-5")
+
+	// JSON fractional seconds must be rejected instead of reserving 0.001s while sending metadata.duration.
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "doubao-seedance-2-0-260128",
+		"body": map[string]any{
+			"kind": "json",
+			"value": map[string]any{
+				"model":    "doubao-seedance-2-0-260128",
+				"prompt":   "a cat",
+				"seconds":  0.001,
+				"metadata": map[string]any{"duration": 15},
+			},
+		},
+	})
+	require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
+
+	// Multipart fractional seconds must also be rejected.
+	_, err = plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+		"model": "doubao-seedance-2-0-260128",
+		"body": map[string]any{
+			"kind": "multipart",
+			"fields": map[string]any{
+				"model":   []string{"doubao-seedance-2-0-260128"},
+				"prompt":  []string{"a cat"},
+				"seconds": []string{"0.5"},
+			},
+		},
+	})
+	require.ErrorContains(t, err, "seconds must be -1 or between 1 and 3600")
+}
+
+func TestDoubaoRejectsMalformedWxHResolution(t *testing.T) {
+	_, plugin := newDoubaoPlugin(t)
+	for _, badSize := range []string{"1920xabc", "0x720", "1080x", "1920x1080x2", "abcxdef", "1920×abc"} {
+		t.Run(badSize, func(t *testing.T) {
+			_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model":         "doubao-seedance-2-0-260128",
+				"upstreamModel": "doubao-seedance-2-0-260128",
+				"apiKey":        "k",
+				"baseUrl":       "https://ark.example",
+				"requestBody": map[string]any{
+					"model":   "doubao-seedance-2-0-260128",
+					"prompt":  "a cat",
+					"seconds": 5,
+					"size":    badSize,
+				},
+			})
+			require.ErrorContains(t, err, "Invalid resolution")
+		})
+	}
 }
