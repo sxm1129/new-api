@@ -106,10 +106,13 @@ func (token *Token) GetIpLimits() []string {
 	return ipLimits
 }
 
-func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
+func GetAllUserTokens(userId int, startIdx int, num int, status ...int) ([]*Token, error) {
 	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	query := DB.Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		query = query.Where("status = ?", status[0])
+	}
+	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
 	return tokens, err
 }
 
@@ -160,7 +163,7 @@ func ValidateLikePattern(input string) error {
 
 const searchHardLimit = 100
 
-func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+func SearchUserTokens(userId int, keyword string, token string, offset int, limit int, status ...int) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -188,6 +191,9 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		baseQuery = baseQuery.Where("status = ?", status[0])
+	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -463,10 +469,14 @@ func increaseTokenQuota(db *gorm.DB, id, quota int) error {
 	).Error
 }
 
-// CountUserTokens returns total number of tokens for the given user, used for pagination
-func CountUserTokens(userId int) (int64, error) {
+// CountUserTokens returns total number of tokens for the given user, optionally filtered by status, used for pagination
+func CountUserTokens(userId int, status ...int) (int64, error) {
 	var total int64
-	err := DB.Model(&Token{}).Where("user_id = ?", userId).Count(&total).Error
+	query := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if len(status) > 0 && status[0] > 0 {
+		query = query.Where("status = ?", status[0])
+	}
+	err := query.Count(&total).Error
 	return total, err
 }
 

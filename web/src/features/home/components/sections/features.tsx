@@ -31,22 +31,26 @@ export function Features() {
         'Real-time health probing, multi-upstream load balancing, and instant circuit breaking to guarantee zero client connection drops.'
       ),
       icon: <GitBranch className='size-5 text-blue-500' />,
-      tag: 'Reliability',
+      tag: t('Reliability'),
       visual: (
         <div className='text-muted-foreground mt-5 flex flex-col gap-2 font-mono text-xs'>
           <div className='border-border/40 bg-muted/20 flex items-center justify-between rounded-lg border px-3 py-2'>
             <span className='text-foreground flex items-center gap-2 font-medium'>
               <span className='size-2 rounded-full bg-emerald-500' />
-              Primary: OpenAI US-East
+              {t('Primary: OpenAI US-East')}
             </span>
-            <span className='text-[11px] text-emerald-500'>100% Healthy</span>
+            <span className='text-[11px] text-emerald-500'>
+              {t('100% Healthy')}
+            </span>
           </div>
           <div className='border-border/40 bg-muted/20 flex items-center justify-between rounded-lg border px-3 py-2'>
             <span className='text-foreground flex items-center gap-2 font-medium'>
               <span className='size-2 rounded-full bg-blue-500' />
-              Backup: Claude EU-Central
+              {t('Backup: Claude EU-Central')}
             </span>
-            <span className='text-[11px] text-blue-500'>Hot Standby</span>
+            <span className='text-[11px] text-blue-500'>
+              {t('Hot Standby')}
+            </span>
           </div>
         </div>
       ),
@@ -59,17 +63,17 @@ export function Features() {
         'Hardware-level passkey authentication, fine-grained model permissions, IP whitelisting, and per-token quota ceilings.'
       ),
       icon: <Lock className='size-5 text-emerald-500' />,
-      tag: 'Security',
+      tag: t('Security'),
       visual: (
         <div className='mt-5 flex items-center justify-center p-2'>
           <div className='flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] px-4 py-3'>
             <ShieldCheck className='size-6 text-emerald-500' />
             <div className='font-mono text-xs'>
               <div className='text-foreground font-semibold'>
-                Encrypted Key Vault
+                {t('Encrypted Key Vault')}
               </div>
               <div className='text-muted-foreground text-[11px]'>
-                Zero-leakage upstream proxy
+                {t('Zero-leakage upstream proxy')}
               </div>
             </div>
           </div>
@@ -84,11 +88,11 @@ export function Features() {
         'Multi-tier dynamic pricing expressions, separate prompt cache accounting, and millisecond-accurate usage reconciliation.'
       ),
       icon: <Coins className='size-5 text-amber-500' />,
-      tag: 'Billing Engine',
+      tag: t('Billing Engine'),
       visual: (
         <div className='border-border/40 mt-5 rounded-lg border bg-zinc-950 p-3 font-mono text-[11.5px] text-zinc-300'>
           <div className='mb-1 text-zinc-500'>
-            // Dynamic Expression Settlement
+            {`// ${t('Dynamic Expression Settlement')}`}
           </div>
           <div className='text-amber-400'>
             len &lt;= 272k ? tier(&quot;standard&quot;, p * 4 + cr * 0.4 + c *
@@ -105,7 +109,7 @@ export function Features() {
         'Seamless bidirectional conversion across OpenAI, Anthropic, Gemini, and custom local open-source reasoning endpoints.'
       ),
       icon: <Layers className='size-5 text-purple-500' />,
-      tag: 'Protocol Engine',
+      tag: t('Protocol Engine'),
       visual: (
         <div className='mt-5 grid grid-cols-2 gap-2 font-mono text-xs'>
           <div className='border-border/40 bg-muted/20 text-foreground rounded-lg border p-2.5 text-center font-medium'>
@@ -148,7 +152,7 @@ export function Features() {
     <section className='relative z-10 mx-auto max-w-7xl px-6 py-16 md:py-24'>
       <div className='mx-auto mb-12 max-w-2xl text-center md:mb-16'>
         <div className='border-border/60 bg-muted/30 text-muted-foreground mb-3 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-xs font-medium'>
-          Architecture & Capabilities
+          {t('Architecture & Capabilities')}
         </div>
         <h2 className='text-foreground text-3xl font-extrabold tracking-tight md:text-4xl'>
           {t('Engineered for Mission-Critical AI Workloads')}

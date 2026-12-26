@@ -21,6 +21,7 @@ import { ArrowRight, ChevronRight, Laptop, Moon, Sun } from 'lucide-react'
 import React from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { SYSTEM_SETTINGS_VIEW } from '@/components/layout/config/system-settings.config'
 import {
   Command,
   CommandDialog,
@@ -33,7 +34,10 @@ import {
 } from '@/components/ui/command'
 import { useSearch } from '@/context/search-provider'
 import { useTheme } from '@/context/theme-provider'
-import { useSidebarView } from '@/hooks/use-sidebar-view'
+import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
+import { useRootNavGroups } from '@/hooks/use-sidebar-view'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { ScrollArea } from './ui/scroll-area'
 
@@ -42,9 +46,24 @@ export function CommandMenu() {
   const navigate = useNavigate()
   const { setTheme } = useTheme()
   const { open, setOpen } = useSearch()
-  // Offer the same pages as the sidebar, so search never lists pages the
-  // user's role or the sidebar settings hide.
-  const { navGroups } = useSidebarView()
+  const userRole = useAuthStore((s) => s.auth.user?.role ?? ROLE.GUEST)
+  const isSystemSettingsVisible = useIsSidebarModuleVisible('/system-settings')
+  // Always offer root console pages regardless of drill-in route, plus all
+  // System Settings sections for super admins (respecting sidebar visibility).
+  const { navGroups: rootNavGroups, badges } = useRootNavGroups()
+  const navGroups = React.useMemo(() => {
+    if (userRole < ROLE.SUPER_ADMIN || !isSystemSettingsVisible) {
+      return rootNavGroups
+    }
+    const settingsGroups = SYSTEM_SETTINGS_VIEW.getNavGroups(t, badges).map(
+      (group) => ({
+        ...group,
+        id: `settings-${group.id || group.title}`,
+        title: `${t('System Settings')} · ${group.title}`,
+      })
+    )
+    return [...rootNavGroups, ...settingsGroups]
+  }, [badges, isSystemSettingsVisible, rootNavGroups, t, userRole])
 
   const runCommand = React.useCallback(
     (command: () => unknown) => {

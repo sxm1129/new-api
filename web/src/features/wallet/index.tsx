@@ -19,10 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
+import { handleServerError } from '@/lib/handle-server-error'
 
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
@@ -110,21 +112,27 @@ export function Wallet(props: WalletProps) {
   const { processing: pancakeProcessing, processWaffoPancakePayment } =
     useWaffoPancakePayment()
 
+  const [userLoadError, setUserLoadError] = useState(false)
+
   // Fetch and refresh user data
   const fetchUser = useCallback(async () => {
     try {
       setUserLoading(true)
+      setUserLoadError(false)
       const response = await getSelf()
       if (response.success && response.data) {
         setUser(response.data as UserWalletData)
+      } else {
+        setUserLoadError(true)
+        handleServerError(response, t('Failed to load wallet data'))
       }
     } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error('Failed to fetch user data:', error)
+      setUserLoadError(true)
+      handleServerError(error, t('Failed to load wallet data'))
     } finally {
       setUserLoading(false)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     let cancelled = false
@@ -283,8 +291,15 @@ export function Wallet(props: WalletProps) {
       <SectionPageLayout>
         <SectionPageLayout.Title>{t('Wallet')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
-          <div className='mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5'>
-            <WalletStatsCard user={user} loading={userLoading} />
+          {userLoadError && !user && !userLoading ? (
+            <ErrorState
+              onRetry={() => {
+                void fetchUser()
+              }}
+            />
+          ) : (
+            <div className='mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5'>
+              <WalletStatsCard user={user} loading={userLoading} />
 
             <div
               className={
@@ -343,7 +358,8 @@ export function Wallet(props: WalletProps) {
               }
               loading={affiliateLoading}
             />
-          </div>
+            </div>
+          )}
         </SectionPageLayout.Content>
       </SectionPageLayout>
 

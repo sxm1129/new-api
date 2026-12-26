@@ -46,7 +46,7 @@ export function HowItWorks() {
       <div className='mx-auto max-w-7xl'>
         <div className='mx-auto mb-12 max-w-2xl text-center md:mb-16'>
           <div className='border-border/60 bg-muted/30 text-muted-foreground mb-3 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-xs font-medium'>
-            Workflow Pipeline
+            {t('Workflow Pipeline')}
           </div>
           <h2 className='text-foreground text-3xl font-extrabold tracking-tight md:text-4xl'>
             {t('Three Steps to Production Readiness')}

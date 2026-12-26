@@ -23,8 +23,6 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
-const FEEDBACK_URL = 'https://github.com/QuantumNous/new-api/issues'
-
 type GeneralErrorProps = React.HTMLAttributes<HTMLDivElement> & {
   minimal?: boolean
   error?: unknown
@@ -89,7 +87,9 @@ export function GeneralError({
         </p>
         {!minimal && (
           <p className='text-muted-foreground text-center text-sm'>
-            {t('If this keeps happening, please report it on GitHub Issues.')}
+            {t(
+              'If this keeps happening, please refresh the page or contact your administrator.'
+            )}
           </p>
         )}
         {!minimal && (
@@ -99,15 +99,9 @@ export function GeneralError({
             </Button>
             <Button
               variant='outline'
-              render={
-                <a
-                  href={FEEDBACK_URL}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                />
-              }
+              onClick={() => window.location.reload()}
             >
-              {t('Report an issue')}
+              {t('Refresh Page')}
             </Button>
             <Button onClick={() => navigate({ to: '/' })}>
               {t('Back to Home')}

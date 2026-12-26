@@ -133,15 +133,36 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 	return true
 }
 
+func parseTokenStatusQuery(c *gin.Context) (int, bool) {
+	raw := strings.TrimSpace(c.Query("status"))
+	if raw == "" {
+		return 0, true
+	}
+	status, err := strconv.Atoi(raw)
+	if err != nil || status < common.TokenStatusEnabled || status > common.TokenStatusExhausted {
+		common.ApiErrorT(c, "Invalid parameters")
+		return 0, false
+	}
+	return status, true
+}
+
 func GetAllTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	status, ok := parseTokenStatusQuery(c)
+	if !ok {
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), status)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
+	total, err := model.CountUserTokens(userId, status)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
@@ -149,12 +170,16 @@ func GetAllTokens(c *gin.Context) {
 
 func SearchTokens(c *gin.Context) {
 	userId := c.GetInt("id")
+	status, ok := parseTokenStatusQuery(c)
+	if !ok {
+		return
+	}
 	keyword := c.Query("keyword")
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), status)
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -137,7 +137,7 @@ export function Stats() {
                 {s.icon}
               </div>
               <span className='text-muted-foreground/70 font-mono text-[10px] tracking-wider uppercase'>
-                Metrics
+                {t('Metrics')}
               </span>
             </div>
             <div className='text-foreground text-3xl font-extrabold tracking-tight'>

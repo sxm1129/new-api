@@ -8,6 +8,7 @@ License, or (at your option) any later version.
 */
 import { Cpu, ShieldCheck, Zap } from 'lucide-react'
 import { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
@@ -17,7 +18,7 @@ import { GlassCard } from './glass-card'
 interface UpstreamNode {
   id: string
   name: string
-  provider: string
+  providerKey: string
   latency: number
   status: 'healthy' | 'routing'
   trafficPercent: number
@@ -28,7 +29,7 @@ const NODES: UpstreamNode[] = [
   {
     id: 'node-openai',
     name: 'gpt-5.6 / gpt-4o',
-    provider: 'OpenAI Cluster',
+    providerKey: 'OpenAI Cluster',
     latency: 18,
     status: 'routing',
     trafficPercent: 42,
@@ -37,7 +38,7 @@ const NODES: UpstreamNode[] = [
   {
     id: 'node-claude',
     name: 'claude-3-7-sonnet',
-    provider: 'Anthropic Fabric',
+    providerKey: 'Anthropic Fabric',
     latency: 22,
     status: 'healthy',
     trafficPercent: 36,
@@ -46,7 +47,7 @@ const NODES: UpstreamNode[] = [
   {
     id: 'node-deepseek',
     name: 'deepseek-r1 / v3',
-    provider: 'High-Throughput Pool',
+    providerKey: 'High-Throughput Pool',
     latency: 12,
     status: 'healthy',
     trafficPercent: 22,
@@ -54,46 +55,56 @@ const NODES: UpstreamNode[] = [
   },
 ]
 
+const DEMO_THROUGHPUT_SERIES = [148, 164, 156, 174, 162, 151] as const
+
 export function RoutingVisualizer() {
+  const { t } = useTranslation()
   const [activeTab, setActiveTab] = useState<'stream' | 'metrics' | 'request'>(
     'stream'
   )
   const [activeNodeIndex, setActiveNodeIndex] = useState(0)
-  const [tokensStreamed, setTokensStreamed] = useState(148)
+  const [throughputTick, setThroughputTick] = useState(0)
 
   useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return
+    }
     const timer = setInterval(() => {
       setActiveNodeIndex((prev) => (prev + 1) % NODES.length)
-      setTokensStreamed((prev) => prev + Math.floor(Math.random() * 8) + 3)
+      setThroughputTick((prev) => (prev + 1) % DEMO_THROUGHPUT_SERIES.length)
     }, 2800)
     return () => clearInterval(timer)
   }, [])
 
   const currentNode = NODES[activeNodeIndex]
+  const tokensStreamed = DEMO_THROUGHPUT_SERIES[throughputTick]
 
   return (
     <GlassCard glow className='w-full max-w-2xl overflow-hidden p-0'>
       {/* Top Bar: Gateway Live Telemetry */}
       <div className='border-border/40 bg-muted/20 flex items-center justify-between border-b px-4 py-3 dark:border-white/[0.06] dark:bg-white/[0.02]'>
         <div className='flex items-center gap-2'>
-          <span className='relative flex size-2'>
-            <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75' />
+          <span className='relative flex size-2' aria-hidden='true'>
+            <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none' />
             <span className='relative inline-flex size-2 rounded-full bg-emerald-500' />
           </span>
           <span className='text-foreground/90 font-mono text-xs font-medium tracking-tight'>
-            LFMaas Intelligent Routing Fabric
+            {t('LFMaas Intelligent Routing Fabric')}
           </span>
         </div>
         <div className='text-muted-foreground flex items-center gap-2 font-mono text-[11px]'>
           <span className='bg-background/60 border-border/40 hidden items-center gap-1 rounded border px-2 py-0.5 sm:inline-flex'>
-            <Zap className='size-3 text-amber-500' />
-            14ms Gateway Overhead
+            <Zap className='size-3 text-amber-500' aria-hidden='true' />
+            {t('14ms Gateway Overhead')}
           </span>
           <Badge
             variant='outline'
             className='h-5 border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-600 dark:text-emerald-400'
           >
-            Active
+            {t('Active')}
           </Badge>
         </div>
       </div>
@@ -119,10 +130,11 @@ export function RoutingVisualizer() {
               >
                 <div className='mb-1.5 flex items-center justify-between'>
                   <span className='text-muted-foreground font-mono text-[10px] tracking-wider uppercase'>
-                    {node.provider}
+                    {t(node.providerKey)}
                   </span>
                   <div
-                    className={`size-1.5 rounded-full ${isSelected ? 'bg-primary animate-pulse' : 'bg-muted-foreground/40'}`}
+                    aria-hidden='true'
+                    className={`size-1.5 rounded-full ${isSelected ? 'bg-primary animate-pulse motion-reduce:animate-none' : 'bg-muted-foreground/40'}`}
                   />
                 </div>
                 <div className='text-foreground truncate font-mono text-xs font-semibold'>
@@ -131,7 +143,7 @@ export function RoutingVisualizer() {
                 <div className='text-muted-foreground mt-2.5 flex items-center justify-between font-mono text-[11px]'>
                   <span>P99 {node.p99}ms</span>
                   <span className='text-foreground/80 font-semibold'>
-                    {node.trafficPercent}% Load
+                    {t('{{percent}}% Load', { percent: node.trafficPercent })}
                   </span>
                 </div>
                 {isSelected && (
@@ -148,18 +160,22 @@ export function RoutingVisualizer() {
             <div className='flex items-center gap-2'>
               <button
                 type='button'
+                aria-pressed={activeTab === 'stream'}
                 onClick={() => setActiveTab('stream')}
                 className={`cursor-pointer transition-colors ${activeTab === 'stream' ? 'font-semibold text-zinc-100' : 'hover:text-zinc-300'}`}
               >
-                Live Token Stream
+                {t('Live Token Stream')}
               </button>
-              <span className='text-zinc-700'>/</span>
+              <span className='text-zinc-700' aria-hidden='true'>
+                /
+              </span>
               <button
                 type='button'
+                aria-pressed={activeTab === 'metrics'}
                 onClick={() => setActiveTab('metrics')}
                 className={`cursor-pointer transition-colors ${activeTab === 'metrics' ? 'font-semibold text-zinc-100' : 'hover:text-zinc-300'}`}
               >
-                Zero-Downtime Failover
+                {t('Zero-Downtime Failover')}
               </button>
             </div>
             <span className='text-[10px] text-zinc-500'>
@@ -180,37 +196,41 @@ export function RoutingVisualizer() {
                 <span className='text-amber-300/90'>data:</span>{' '}
                 &#123;&quot;id&quot;: &quot;chatcmpl-lfmaas-{activeNodeIndex}
                 &quot;, &quot;model&quot;: &quot;{currentNode.name}&quot;,
-                &quot;delta&quot;: &#123;&quot;content&quot;: &quot;Optimizing
-                enterprise inference at scale...&quot;&#125;&#125;
+                &quot;delta&quot;: &#123;&quot;content&quot;: &quot;
+                {t('Optimizing enterprise inference at scale...')}
+                &quot;&#125;&#125;
               </div>
               <div className='flex items-center justify-between border-t border-zinc-900 pt-2 text-[10px] text-zinc-500'>
                 <span className='flex items-center gap-1.5'>
-                  <Cpu className='text-primary size-3' />
-                  Streaming Throughput:{' '}
+                  <Cpu className='text-primary size-3' aria-hidden='true' />
+                  {t('Streaming Throughput:')}{' '}
                   <strong className='font-normal text-zinc-300'>
-                    {tokensStreamed} tokens/sec
+                    {t('{{count}} tokens/sec', { count: tokensStreamed })}
                   </strong>
                 </span>
                 <span className='flex items-center gap-1 text-emerald-400'>
-                  <ShieldCheck className='size-3' />
-                  Deterministic Metering Active
+                  <ShieldCheck className='size-3' aria-hidden='true' />
+                  {t('Deterministic Metering Active')}
                 </span>
               </div>
             </div>
           ) : (
             <div className='space-y-2 text-[11.5px] leading-relaxed'>
               <div className='text-zinc-400'>
-                <span className='text-blue-400'>[Health Probe]</span> Continuous
-                synthetic probing across 3 cloud regions
+                <span className='text-blue-400'>[{t('Health Probe')}]</span>{' '}
+                {t('Continuous synthetic probing across 3 cloud regions')}
               </div>
               <div className='text-zinc-400'>
-                <span className='text-emerald-400'>[Circuit Breaker]</span>{' '}
-                Error rate &lt; 0.01% · Automatic seamless upstream failover
-                enabled
+                <span className='text-emerald-400'>
+                  [{t('Circuit Breaker')}]
+                </span>{' '}
+                {t(
+                  'Error rate < 0.01% · Automatic seamless upstream failover enabled'
+                )}
               </div>
               <div className='flex items-center justify-between border-t border-zinc-900 pt-2 text-[10px] text-zinc-500'>
-                <span>Zero client connection drops</span>
-                <span className='text-zinc-400'>SLA Target: 99.99%</span>
+                <span>{t('Zero client connection drops')}</span>
+                <span className='text-zinc-400'>{t('SLA Target: 99.99%')}</span>
               </div>
             </div>
           )}

@@ -50,16 +50,20 @@ const ROOT_VIEW_KEY = '__root'
  * — those filters target known dashboard URLs only, and gating is
  * already enforced at the route level (`beforeLoad` redirects).
  */
-export function useSidebarView(): ResolvedSidebarView {
-  const { t } = useTranslation()
-  const pathname = useLocation({ select: (l) => l.pathname })
+export function useRootNavGroups(): {
+  navGroups: NavGroup[]
+  badges: SidebarBadges
+} {
   const user = useAuthStore((s) => s.auth.user)
   const modelPricingBadge = useModelPricingIssueBadge()
-  const badges: SidebarBadges = { modelPricing: modelPricingBadge }
+  const badges = useMemo<SidebarBadges>(
+    () => ({ modelPricing: modelPricingBadge }),
+    [modelPricingBadge]
+  )
   const rootSidebarData = useSidebarData(badges)
   const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
 
-  const rootNavGroups = useMemo<NavGroup[]>(() => {
+  const navGroups = useMemo<NavGroup[]>(() => {
     const role = user?.role ?? ROLE.GUEST
     const isAdmin = role >= ROLE.ADMIN
     return configFilteredRoot
@@ -81,6 +85,14 @@ export function useSidebarView(): ResolvedSidebarView {
       })
       .filter((group) => group.items.length > 0)
   }, [configFilteredRoot, user])
+
+  return { navGroups, badges }
+}
+
+export function useSidebarView(): ResolvedSidebarView {
+  const { t } = useTranslation()
+  const pathname = useLocation({ select: (l) => l.pathname })
+  const { navGroups: rootNavGroups, badges } = useRootNavGroups()
 
   const view = resolveSidebarView(pathname)
 

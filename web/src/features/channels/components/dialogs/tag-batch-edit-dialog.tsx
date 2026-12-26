@@ -83,40 +83,52 @@ export function TagBatchEditDialog({
     }))
   }, [groupsData, groups])
 
+  const loadRequestIdRef = useRef(0)
+
   useEffect(() => {
-    if (open && currentTag) {
-      // Keep the current name before the fetch. A failed load must not
-      // leave the field empty and submit new_tag: "".
-      setNewTag(currentTag)
-      setTagLoadFailed(false)
-      void loadTagData()
+    if (!open || !currentTag) {
+      loadRequestIdRef.current += 1
+      setIsLoading(false)
+      return
+    }
+    // Keep the current name before the fetch. A failed load must not
+    // leave the field empty and submit new_tag: "".
+    setNewTag(currentTag)
+    setTagLoadFailed(false)
+    void loadTagData(currentTag)
+    return () => {
+      loadRequestIdRef.current += 1
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, currentTag])
 
-  const loadTagData = async () => {
-    if (!currentTag) return
-
+  const loadTagData = async (tagToLoad: string) => {
+    const requestId = ++loadRequestIdRef.current
     setIsLoading(true)
     try {
       // Fetch current tag models
       const tagModelsResponse = await queryClient.fetchQuery({
-        ...channelTagModelOptions(currentTag),
+        ...channelTagModelOptions(tagToLoad),
         staleTime: 0,
       })
+      if (loadRequestIdRef.current !== requestId) return
       if (tagModelsResponse.success && tagModelsResponse.data) {
         setModels(tagModelsResponse.data)
         openedModelsRef.current = tagModelsResponse.data
       } else {
+        setModels('')
         openedModelsRef.current = ''
       }
 
-      setNewTag(currentTag)
+      setNewTag(tagToLoad)
     } catch (_error: unknown) {
+      if (loadRequestIdRef.current !== requestId) return
       setTagLoadFailed(true)
       handleServerError(_error, t('Failed to load tag data'))
     } finally {
-      setIsLoading(false)
+      if (loadRequestIdRef.current === requestId) {
+        setIsLoading(false)
+      }
     }
   }
 

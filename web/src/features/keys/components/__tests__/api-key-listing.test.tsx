@@ -716,3 +716,17 @@ it('keeps mobile quota readable and opens complete model and IP restrictions by 
   expect(within(details).getByText('192.0.2.1')).toBeVisible()
   expect(within(details).getByText('2001:db8::1')).toBeVisible()
 })
+
+it('sends status filter to server API instead of client-only page filtering', async () => {
+  const user = userEvent.setup()
+  await renderKeysPage()
+
+  await user.click(screen.getByRole('button', { name: /Status/i }))
+  await user.click(await screen.findByRole('option', { name: /Disabled/i }))
+
+  await waitFor(() => {
+    expect(vi.mocked(api.get)).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/token\/\?.*status=2/)
+    )
+  })
+})

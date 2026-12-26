@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2, RefreshCw, DollarSign } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -65,39 +65,57 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
   )
   const [codexUsageResponse, setCodexUsageResponse] =
     useState<CodexUsageDialogData | null>(null)
+  const requestIdRef = useRef(0)
 
   const isCodex = currentRow?.type === 57
 
   const handleQueryCodexUsage = async () => {
     const row = currentRow
     if (!row) return
+    const requestId = ++requestIdRef.current
     setIsQuerying(true)
     try {
       const res = await getCodexUsage(row.id)
+      if (requestIdRef.current !== requestId) return
       if (!res.success) {
         throw createServerError(res, t('Failed to fetch usage'))
       }
       setCodexUsageResponse(res)
     } catch (error: unknown) {
+      if (requestIdRef.current !== requestId) return
       handleServerError(error, t('Failed to fetch usage'))
     } finally {
-      setIsQuerying(false)
+      if (requestIdRef.current === requestId) {
+        setIsQuerying(false)
+      }
     }
   }
 
   useEffect(() => {
-    if (!isCodex) return
-    if (!props.open) return
-    handleQueryCodexUsage()
+    requestIdRef.current += 1
+    setIsQuerying(false)
+    setBalance(null)
+    setBalanceUpdatedTime(null)
+    setRawResponse(props.initialRawResponse ?? null)
+    setCodexUsageResponse(null)
+    if (isCodex && props.open && currentRow) {
+      void handleQueryCodexUsage()
+    }
+    return () => {
+      requestIdRef.current += 1
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.open, isCodex])
+  }, [props.open, currentRow?.id, isCodex])
 
   if (!currentRow) return null
 
   const handleQueryBalance = async () => {
+    const targetRow = currentRow
+    const requestId = ++requestIdRef.current
     setIsQuerying(true)
     try {
-      const response = await updateChannelBalance(currentRow.id)
+      const response = await updateChannelBalance(targetRow.id)
+      if (requestIdRef.current !== requestId) return
       if (response.success && response.balance !== undefined) {
         const newBalance = response.balance
         const now = Math.floor(Date.now() / 1000)
@@ -108,10 +126,10 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
 
         // Update currentRow immediately with new balance and timestamp
         setCurrentRow({
-          ...currentRow,
+          ...targetRow,
           balance: newBalance,
           balance_updated_time: now,
-          balance_detail: response.balance_detail ?? currentRow.balance_detail,
+          balance_detail: response.balance_detail ?? targetRow.balance_detail,
         })
 
         // Invalidate queries to refresh the table
@@ -125,13 +143,18 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
         handleServerError(response, t('Failed to query balance'))
       }
     } catch (error: unknown) {
+      if (requestIdRef.current !== requestId) return
       handleServerError(error, t('Failed to query balance'))
     } finally {
-      setIsQuerying(false)
+      if (requestIdRef.current === requestId) {
+        setIsQuerying(false)
+      }
     }
   }
 
   const handleClose = () => {
+    requestIdRef.current += 1
+    setIsQuerying(false)
     setBalance(null)
     setBalanceUpdatedTime(null)
     setRawResponse(null)

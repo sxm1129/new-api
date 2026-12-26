@@ -45,7 +45,7 @@ export function CTA(props: CTAProps) {
 
           <div className='border-primary/25 bg-primary/[0.06] text-primary mb-6 inline-flex items-center gap-2 rounded-full border px-3.5 py-1 font-mono text-xs font-medium'>
             <Sparkles className='size-3.5' />
-            Enterprise-Ready In Minutes
+            {t('Enterprise-Ready In Minutes')}
           </div>
 
           <h2 className='text-foreground text-3xl leading-[1.15] font-extrabold tracking-tight md:text-5xl'>
