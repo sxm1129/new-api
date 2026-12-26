@@ -658,6 +658,71 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 	}, true
 }
 
+// BuildSimulationChannelFilters mirrors the runtime request-path and task-plugin
+// channel filters applied by RouteTaskPluginEndpoint, PinTaskPluginEndpoint, and
+// Distribute for a dry-run routing simulation on POST endpoint + modelName.
+func BuildSimulationChannelFilters(endpoint, modelName string) []dto.ChannelFilter {
+	filters := []dto.ChannelFilter{
+		{
+			Kind:        dto.FilterRequestPath,
+			RequestPath: endpoint,
+		},
+	}
+	generation := pluginruntime.DefaultRegistry.Generation()
+	if generation == nil {
+		filters = append(filters, dto.ChannelFilter{
+			Kind:        dto.FilterTaskPluginIdentity,
+			RequestPath: endpoint,
+		})
+		return filters
+	}
+	pinned, found := lookupTaskPluginEndpoint(generation, http.MethodPost, endpoint, modelName)
+	if !found {
+		filters = append(filters, dto.ChannelFilter{
+			Kind:        dto.FilterTaskPluginIdentity,
+			RequestPath: endpoint,
+		})
+		return filters
+	}
+	seenKeys := make(map[string]struct{}, len(pinned.Candidates))
+	pluginKeys := make([]string, 0, len(pinned.Candidates))
+	seenTypes := make(map[int]struct{})
+	channelTypes := make([]int, 0)
+	for _, candidate := range pinned.Candidates {
+		key := candidate.Plugin.Meta.Key
+		if key != "" {
+			if _, dup := seenKeys[key]; !dup {
+				seenKeys[key] = struct{}{}
+				pluginKeys = append(pluginKeys, key)
+			}
+		}
+		for _, chType := range candidate.Plugin.Meta.ChannelTypes {
+			if _, dup := seenTypes[chType]; !dup {
+				seenTypes[chType] = struct{}{}
+				channelTypes = append(channelTypes, chType)
+			}
+		}
+	}
+	switch endpoint {
+	case "/v1/responses", "/v1/images/generations", "/v1/images/edits", "/v1/videos":
+		filters = append(filters, dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginEndpoint,
+			RequestPath:            endpoint,
+			TaskPluginKeys:         pluginKeys,
+			TaskPluginChannelTypes: channelTypes,
+		})
+	default:
+		filters = append(filters, dto.ChannelFilter{
+			Kind:                   dto.FilterTaskPluginIdentity,
+			RequestPath:            endpoint,
+			TaskPluginKey:          pinned.Plugin.Meta.Key,
+			TaskPluginKeys:         pluginKeys,
+			TaskPluginChannelTypes: channelTypes,
+		})
+	}
+	return filters
+}
+
 // PinTaskPluginEndpoint decides shared-endpoint ownership without executing
 // plugin code. Invalid or unidentifiable ordinary requests deliberately fall
 // through so the existing endpoint remains responsible for its validation.

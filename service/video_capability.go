@@ -305,19 +305,35 @@ func videoOnlyChannelIDs(generation *jsplugin.RoutingGeneration, routes []model.
 // model, "auto" without request context, and legacy text routes fail open to
 // keep the existing distributor and pricing behavior.
 func ChatOperationAvailable(group, modelName string) (bool, error) {
-	if group == "" || group == "auto" || modelName == "" {
-		return true, nil
-	}
-	generation := jsplugin.DefaultRegistry.Generation()
-	if !generationHasVideoClaimForModel(generation, modelName) {
-		return true, nil
-	}
-	routes, err := model.GetGroupModelRoutesForModel(group, modelName)
+	hasOp, hasChat, _, err := EvaluateGroupChatCapability(group, modelName)
 	if err != nil {
 		return false, err
 	}
-	hasOp, hasChat := inspectRoutesChatSupport(generation, routes)
 	return !hasOp || hasChat, nil
+}
+
+// EvaluateGroupChatCapability reports whether a loaded video plugin claims
+// modelName and, if so, inspects group's enabled routes to identify whether any
+// operation exists, whether chat is supported, and which channel IDs are
+// video-only and must be excluded on chat endpoints. When no plugin claims
+// modelName for video, it fails open with (false, true, nil, nil).
+func EvaluateGroupChatCapability(group, modelName string) (hasOp bool, hasChat bool, videoOnlyIDs map[int]bool, err error) {
+	if group == "" || group == "auto" || modelName == "" {
+		return false, true, nil, nil
+	}
+	generation := jsplugin.DefaultRegistry.Generation()
+	if !generationHasVideoClaimForModel(generation, modelName) {
+		return false, true, nil, nil
+	}
+	routes, err := model.GetGroupModelRoutesForModel(group, modelName)
+	if err != nil {
+		return false, false, nil, err
+	}
+	hasOp, hasChat = inspectRoutesChatSupport(generation, routes)
+	if hasChat {
+		videoOnlyIDs = videoOnlyChannelIDs(generation, routes)
+	}
+	return hasOp, hasChat, videoOnlyIDs, nil
 }
 
 // ChatOperationAvailableForRequest resolves "auto" tokens via the selected

@@ -140,6 +140,214 @@ func GetGroupModelRoutes(group string) ([]GroupModelRoute, error) {
 	return routes, nil
 }
 
+// SimulatedCandidateChannel pairs an enabled channel matching group+modelName
+// under runtime filters with the matched ability model spelling.
+type SimulatedCandidateChannel struct {
+	Channel      *Channel
+	MatchedModel string
+}
+
+// GetFilteredCandidateChannels resolves enabled channels serving modelName in
+// group by applying filters and excludeChannelIDs at each tier (exact ->
+// RoutingMatchModelName -> ASCII case-fold) before falling back to the next
+// tier, mirroring runtime GetCandidateChannels without loading channel keys in
+// DB mode or mutating cache state.
+func GetFilteredCandidateChannels(
+	group, modelName string,
+	filters []dto.ChannelFilter,
+	excludeChannelIDs map[int]bool,
+) ([]SimulatedCandidateChannel, error) {
+	if group == "" || modelName == "" {
+		return nil, nil
+	}
+	if common.MemoryCacheEnabled && channelCacheFailures.Load() == 0 {
+		if candidates, ok := getFilteredCandidateChannelsFromCache(group, modelName, filters, excludeChannelIDs); ok {
+			return candidates, nil
+		}
+	}
+	return getFilteredCandidateChannelsFromDB(group, modelName, filters, excludeChannelIDs)
+}
+
+func getFilteredCandidateChannelsFromCache(
+	group, modelName string,
+	filters []dto.ChannelFilter,
+	excludeChannelIDs map[int]bool,
+) ([]SimulatedCandidateChannel, bool) {
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2model2channels == nil {
+		return nil, false
+	}
+	modelMap := group2model2channels[group]
+	if len(modelMap) == 0 {
+		return nil, true
+	}
+	collectTier := func(entries []struct {
+		name string
+		ids  []int
+	}) []SimulatedCandidateChannel {
+		seen := make(map[int]struct{})
+		out := make([]SimulatedCandidateChannel, 0)
+		for _, entry := range entries {
+			if len(entry.ids) == 0 {
+				continue
+			}
+			matchedIDs, _ := filterCandidateIDs(entry.ids, modelName, filters)
+			for _, id := range matchedIDs {
+				if excludeChannelIDs[id] {
+					continue
+				}
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				ch := channelsIDM[id]
+				if ch == nil || ch.Status != common.ChannelStatusEnabled {
+					continue
+				}
+				seen[id] = struct{}{}
+				out = append(out, SimulatedCandidateChannel{
+					Channel:      ch,
+					MatchedModel: entry.name,
+				})
+			}
+		}
+		return out
+	}
+
+	if exact := collectTier([]struct {
+		name string
+		ids  []int
+	}{{name: modelName, ids: modelMap[modelName]}}); len(exact) > 0 {
+		return exact, true
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	if normalized != "" && normalized != modelName {
+		if norm := collectTier([]struct {
+			name string
+			ids  []int
+		}{{name: normalized, ids: modelMap[normalized]}}); len(norm) > 0 {
+			return norm, true
+		}
+	}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	cachedNames := make([]string, 0)
+	for cachedModel := range modelMap {
+		foldedCached := jsplugin.ASCIIFold(cachedModel)
+		if foldedCached == foldedModel || (foldedNormalized != "" && foldedCached == foldedNormalized) {
+			cachedNames = append(cachedNames, cachedModel)
+		}
+	}
+	slices.Sort(cachedNames)
+	entries := make([]struct {
+		name string
+		ids  []int
+	}, 0, len(cachedNames))
+	for _, name := range cachedNames {
+		entries = append(entries, struct {
+			name string
+			ids  []int
+		}{name: name, ids: modelMap[name]})
+	}
+	return collectTier(entries), true
+}
+
+func getFilteredCandidateChannelsFromDB(
+	group, modelName string,
+	filters []dto.ChannelFilter,
+	excludeChannelIDs map[int]bool,
+) ([]SimulatedCandidateChannel, error) {
+	loadFilteredTier := func(abilities []Ability) ([]SimulatedCandidateChannel, error) {
+		if len(abilities) == 0 {
+			return nil, nil
+		}
+		channelIDs := make([]int, 0, len(abilities))
+		matchedByID := make(map[int]string, len(abilities))
+		seenID := make(map[int]struct{}, len(abilities))
+		for _, ab := range abilities {
+			if excludeChannelIDs[ab.ChannelId] {
+				continue
+			}
+			if _, dup := seenID[ab.ChannelId]; dup {
+				continue
+			}
+			seenID[ab.ChannelId] = struct{}{}
+			channelIDs = append(channelIDs, ab.ChannelId)
+			matchedByID[ab.ChannelId] = ab.Model
+		}
+		if len(channelIDs) == 0 {
+			return nil, nil
+		}
+		var loaded []*Channel
+		if err := DB.Omit("key").Where("id IN ? AND status = ?", channelIDs, common.ChannelStatusEnabled).Find(&loaded).Error; err != nil {
+			return nil, channelSelectionDatabaseError(err)
+		}
+		channelsByID := make(map[int]*Channel, len(loaded))
+		for _, ch := range loaded {
+			if ch != nil {
+				channelsByID[ch.Id] = ch
+			}
+		}
+		out := make([]SimulatedCandidateChannel, 0, len(loaded))
+		for _, id := range channelIDs {
+			ch := channelsByID[id]
+			if ch == nil {
+				continue
+			}
+			if ok, _ := ChannelSatisfiesFilters(ch, modelName, filters); !ok {
+				continue
+			}
+			out = append(out, SimulatedCandidateChannel{
+				Channel:      ch,
+				MatchedModel: matchedByID[id],
+			})
+		}
+		return out, nil
+	}
+
+	var abilities []Ability
+	if err := DB.Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, modelName, true).Order("priority DESC, weight DESC").Find(&abilities).Error; err != nil {
+		return nil, channelSelectionDatabaseError(err)
+	}
+	if candidates, err := loadFilteredTier(abilities); err != nil || len(candidates) > 0 {
+		return candidates, err
+	}
+
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	if normalized != "" && normalized != modelName {
+		abilities = nil
+		if err := DB.Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error; err != nil {
+			return nil, channelSelectionDatabaseError(err)
+		}
+		if candidates, err := loadFilteredTier(abilities); err != nil || len(candidates) > 0 {
+			return candidates, err
+		}
+	}
+
+	lowerTargets := []string{strings.ToLower(modelName)}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		lowerTargets = append(lowerTargets, strings.ToLower(normalized))
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	abilities = nil
+	if err := DB.Where(commonGroupCol+" = ? AND LOWER(model) IN ? AND enabled = ?", group, lowerTargets, true).Order("priority DESC, weight DESC").Find(&abilities).Error; err != nil {
+		return nil, channelSelectionDatabaseError(err)
+	}
+	foldedAbilities := make([]Ability, 0, len(abilities))
+	for _, ab := range abilities {
+		folded := jsplugin.ASCIIFold(ab.Model)
+		if folded == foldedModel || (foldedNormalized != "" && folded == foldedNormalized) {
+			foldedAbilities = append(foldedAbilities, ab)
+		}
+	}
+	return loadFilteredTier(foldedAbilities)
+}
+
 // GetGroupModelRoutesForModel returns enabled routes serving modelName in group,
 // matching exact name, RoutingMatchModelName fallback, and then ASCII case-fold.
 func GetGroupModelRoutesForModel(group, modelName string) ([]GroupModelRoute, error) {

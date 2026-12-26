@@ -11,7 +11,10 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -914,5 +917,213 @@ func TestChannelModelRoutingPartialOutageAndExactModelFilter(t *testing.T) {
 			assert.Equal(t, 2, item.TotalCount)
 			assert.Equal(t, []string{"default", "beta"}, item.UnavailableGroups)
 		}
+	}
+}
+
+func TestSimulateChannelModelRoutingCoversAuthLimitsAutoPricingAndSecrets(t *testing.T) {
+	origDB, origLogDB := model.DB, model.LOG_DB
+	require.NoError(t, i18n.Init())
+	db := setupModelListControllerTestDB(t)
+	origSelfUse := operation_setting.SelfUseModeEnabled
+	origMemCache := common.MemoryCacheEnabled
+	origUsable := setting.UserUsableGroups2JSONString()
+	origSpecial := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.MarshalJSONString()
+	origAuto := setting.AutoGroups2JsonString()
+	origRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = origDB, origLogDB
+		operation_setting.SelfUseModeEnabled = origSelfUse
+		common.MemoryCacheEnabled = origMemCache
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(origUsable))
+		require.NoError(t, ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.UnmarshalJSON([]byte(origSpecial)))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(origAuto))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(origRatios))
+	})
+
+	common.MemoryCacheEnabled = false
+	operation_setting.SelfUseModeEnabled = true
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto","legacy":"Legacy","free":"Free"}`))
+	require.NoError(t, ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.UnmarshalJSON([]byte(`{"internal":{"internal":"Internal"}}`)))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["vip","default"]`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2,"internal":1,"free":0}`))
+
+	p200 := int64(200)
+	p100 := int64(100)
+	w100 := uint(100)
+	mappingJSON := `{"gpt-4o":"openai/gpt-4o"}`
+	ch1 := model.Channel{
+		Id: 401, Name: "default-primary", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled, Key: "sk-super-secret-do-not-leak",
+		Models: "gpt-4o,zz-unpriced-sim-model,clip-chat-v1,claude-sonnet-4-6", Group: "default,internal,free",
+		Priority: &p200, Weight: &w100, ModelMapping: &mappingJSON,
+	}
+	ch2 := model.Channel{
+		Id: 402, Name: "default-fallback", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled, Key: "sk-super-secret-2",
+		Models: "gpt-4o", Group: "default",
+		Priority: &p100, Weight: &w100,
+	}
+	chDisabled := model.Channel{
+		Id: 403, Name: "disabled-only", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusManuallyDisabled, Key: "sk-disabled",
+		Models: "disabled-model", Group: "default",
+		Priority: &p100, Weight: &w100,
+	}
+	chPlugin := model.Channel{
+		Id: 404, Name: "plugin-only-channel", Type: constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled, Key: "sk-plugin",
+		Models: "plugin-only-model", Group: "default",
+		Priority: &p200, Weight: &w100,
+	}
+	chPlugin.SetSetting(dto.ChannelSettings{TaskPluginKey: "unregistered-video-plugin"})
+	chResponsesOnly := model.Channel{
+		Id: 405, Name: "responses-only-exact", Type: constant.ChannelTypeAdvancedCustom,
+		Status: common.ChannelStatusEnabled, Key: "sk-adv",
+		Models: "claude-sonnet-4-6@thinking:on", Group: "default",
+		Priority: &p200, Weight: &w100,
+	}
+	chResponsesOnly.SetOtherSettings(dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{
+			Routes: []dto.AdvancedCustomRoute{
+				{IncomingPath: "/v1/responses", UpstreamPath: "/v1/responses"},
+			},
+		},
+	})
+	for _, ch := range []*model.Channel{&ch1, &ch2, &chDisabled, &chPlugin, &chResponsesOnly} {
+		require.NoError(t, db.Create(ch).Error)
+		require.NoError(t, ch.AddAbilities(db))
+	}
+
+	router := gin.New()
+	router.GET("/api/channel/model-routing/simulate", SimulateChannelModelRouting)
+
+	callSim := func(query string) (*httptest.ResponseRecorder, RoutingSimulationResult) {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing/simulate?"+query, nil))
+		var resp struct {
+			Success bool                    `json:"success"`
+			Data    RoutingSimulationResult `json:"data"`
+		}
+		if rec.Code == http.StatusOK {
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+			require.True(t, resp.Success)
+		}
+		return rec, resp.Data
+	}
+
+	// 1. Missing model returns 400.
+	recBad, _ := callSim("user_group=default")
+	assert.Equal(t, http.StatusBadRequest, recBad.Code)
+	assert.Contains(t, recBad.Header().Get("Cache-Control"), "no-store")
+
+	// 2. Unauthorized or deprecated token_group is blocked cleanly.
+	recForbidden, resForbidden := callSim("user_group=default&token_group=internal&model=gpt-4o")
+	require.Equal(t, http.StatusOK, recForbidden.Code)
+	assert.False(t, resForbidden.Allowed)
+	assert.Equal(t, "token_group_auth", resForbidden.BlockedStage)
+	assert.Equal(t, "token_group_forbidden", resForbidden.BlockedReason)
+
+	_, resDeprecated := callSim("user_group=default&token_group=legacy&model=gpt-4o")
+	assert.False(t, resDeprecated.Allowed)
+	assert.Equal(t, "token_group_auth", resDeprecated.BlockedStage)
+	assert.Equal(t, "token_group_deprecated", resDeprecated.BlockedReason)
+
+	// 3. Token model_limits blocks disallowed model.
+	_, resLimit := callSim("user_group=default&token_group=default&model=gpt-4o&model_limits=claude-3-5-sonnet")
+	assert.False(t, resLimit.Allowed)
+	assert.Equal(t, "model_limits", resLimit.BlockedStage)
+	assert.Equal(t, "model_not_in_token_limits", resLimit.BlockedReason)
+
+	// 4. Auto group skips vip (no gpt-4o) and selects default with primary/fallback tiers and zero secret leakage.
+	recAuto, resAuto := callSim("user_group=default&token_group=auto&model=gpt-4o")
+	require.Equal(t, http.StatusOK, recAuto.Code)
+	assert.NotContains(t, recAuto.Body.String(), "sk-super-secret")
+	assert.True(t, resAuto.Allowed)
+	assert.Equal(t, []string{"vip", "default"}, resAuto.ResolvedGroups)
+	assert.Equal(t, "default", resAuto.SelectedGroup)
+	require.NotNil(t, resAuto.SelectedGroupRatio)
+	assert.Equal(t, 1.0, *resAuto.SelectedGroupRatio)
+	require.Len(t, resAuto.Groups, 2)
+	assert.False(t, resAuto.Groups[0].Selected)
+	assert.Equal(t, 0, resAuto.Groups[0].EligibleCount)
+	assert.True(t, resAuto.Groups[1].Selected)
+	require.Len(t, resAuto.Groups[1].Channels, 2)
+	assert.Equal(t, 401, resAuto.Groups[1].Channels[0].ID)
+	assert.Equal(t, "openai/gpt-4o", resAuto.Groups[1].Channels[0].UpstreamModel)
+	assert.Equal(t, "primary", resAuto.Groups[1].Channels[0].TierRole)
+	assert.Equal(t, "backup", resAuto.Groups[1].Channels[1].TierRole)
+
+	// 4b. Custom token_auto_groups filters out unauthorized groups and handles empty intersection cleanly.
+	_, resCustomAuto := callSim("user_group=default&token_group=auto&token_auto_groups=internal,default&model=gpt-4o")
+	assert.True(t, resCustomAuto.Allowed)
+	assert.Equal(t, []string{"default"}, resCustomAuto.ResolvedGroups)
+	assert.Equal(t, "default", resCustomAuto.SelectedGroup)
+
+	_, resNoAuto := callSim("user_group=default&token_group=auto&token_auto_groups=internal&model=gpt-4o")
+	assert.False(t, resNoAuto.Allowed)
+	assert.Equal(t, "group_resolution", resNoAuto.BlockedStage)
+	assert.Equal(t, "no_usable_auto_groups", resNoAuto.BlockedReason)
+
+	// 5. Unpriced model reports PricingReady=false even under SelfUseModeEnabled=true,
+	// and blocks at pricing stage when SelfUseModeEnabled=false.
+	operation_setting.SelfUseModeEnabled = true
+	_, resUnpricedSelfUse := callSim("user_group=default&model=zz-unpriced-sim-model")
+	assert.True(t, resUnpricedSelfUse.Allowed)
+	assert.False(t, resUnpricedSelfUse.PricingReady)
+	assert.True(t, resUnpricedSelfUse.SelfUseMode)
+
+	operation_setting.SelfUseModeEnabled = false
+	_, resUnpriced := callSim("user_group=default&model=zz-unpriced-sim-model")
+	assert.False(t, resUnpriced.Allowed)
+	assert.False(t, resUnpriced.PricingReady)
+	assert.Equal(t, "pricing", resUnpriced.BlockedStage)
+	assert.Equal(t, "model_price_not_configured", resUnpriced.BlockedReason)
+	assert.Equal(t, "default", resUnpriced.SelectedGroup)
+	require.Len(t, resUnpriced.Groups, 1)
+	assert.Equal(t, 1, resUnpriced.Groups[0].EligibleCount)
+
+	// 6. Disabled-only vs unconfigured model distinguish no_available_channel vs model_not_found.
+	operation_setting.SelfUseModeEnabled = true
+	_, resDisabled := callSim("user_group=default&model=disabled-model")
+	assert.False(t, resDisabled.Allowed)
+	assert.Equal(t, "channel_selection", resDisabled.BlockedStage)
+	assert.Equal(t, "no_available_channel", resDisabled.BlockedReason)
+
+	_, resMissing := callSim("user_group=default&model=totally-missing-model")
+	assert.False(t, resMissing.Allowed)
+	assert.Equal(t, "channel_selection", resMissing.BlockedStage)
+	assert.Equal(t, "model_not_found", resMissing.BlockedReason)
+
+	// 7. Zero-ratio free group preserves explicit selected_group_ratio: 0 in JSON.
+	recFree, resFree := callSim("user_group=default&token_group=free&model=gpt-4o")
+	assert.True(t, resFree.Allowed)
+	require.NotNil(t, resFree.SelectedGroupRatio)
+	assert.Equal(t, 0.0, *resFree.SelectedGroupRatio)
+	assert.Contains(t, recFree.Body.String(), `"selected_group_ratio":0`)
+
+	// 8. Incompatible type-61 task-plugin channel is excluded by FilterTaskPluginIdentity on /v1/responses.
+	_, resPluginRejected := callSim("user_group=default&model=plugin-only-model&endpoint=/v1/responses")
+	assert.False(t, resPluginRejected.Allowed)
+	assert.Equal(t, "channel_selection", resPluginRejected.BlockedStage)
+	assert.Equal(t, "no_available_channel", resPluginRejected.BlockedReason)
+
+	// 9. Non-video embedding-named model is not falsely dropped on chat paths when no video plugin claims it.
+	_, resClipChat := callSim("user_group=default&model=clip-chat-v1&endpoint=/v1/chat/completions")
+	assert.True(t, resClipChat.Allowed)
+	require.Len(t, resClipChat.Groups, 1)
+	require.Len(t, resClipChat.Groups[0].Channels, 1)
+	assert.Equal(t, 401, resClipChat.Groups[0].Channels[0].ID)
+
+	// 10. Exact modifier tier filtered out by RequestPath falls through to normalized OpenAI channel (DB + MemoryCache).
+	for _, useCache := range []bool{false, true} {
+		common.MemoryCacheEnabled = useCache
+		if useCache {
+			model.InitChannelCache()
+		}
+		_, resFallback := callSim("user_group=default&model=claude-sonnet-4-6@thinking:on&endpoint=/v1/chat/completions")
+		assert.True(t, resFallback.Allowed, "useCache=%v", useCache)
+		require.Len(t, resFallback.Groups, 1, "useCache=%v", useCache)
+		require.Len(t, resFallback.Groups[0].Channels, 1, "useCache=%v", useCache)
+		assert.Equal(t, 401, resFallback.Groups[0].Channels[0].ID, "useCache=%v", useCache)
 	}
 }

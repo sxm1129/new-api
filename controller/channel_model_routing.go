@@ -3,14 +3,19 @@ package controller
 import (
 	"cmp"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -636,4 +641,294 @@ func GetChannelModelRouting(c *gin.Context) {
 		"summary":  summary,
 		"items":    items,
 	})
+}
+
+type RoutingSimulationGroupResult struct {
+	Group         string                `json:"group"`
+	GroupRatio    float64               `json:"group_ratio"`
+	Selected      bool                  `json:"selected"`
+	ChatSupported bool                  `json:"chat_supported"`
+	EligibleCount int                   `json:"eligible_count"`
+	Channels      []ModelRoutingChannel `json:"channels"`
+}
+
+type RoutingSimulationResult struct {
+	Allowed            bool                           `json:"allowed"`
+	BlockedStage       string                         `json:"blocked_stage,omitempty"`
+	BlockedReason      string                         `json:"blocked_reason,omitempty"`
+	Strategy           string                         `json:"strategy"`
+	UserGroup          string                         `json:"user_group"`
+	TokenGroup         string                         `json:"token_group"`
+	EffectiveGroup     string                         `json:"effective_group"`
+	SelectedGroup      string                         `json:"selected_group,omitempty"`
+	SelectedGroupRatio *float64                       `json:"selected_group_ratio,omitempty"`
+	Model              string                         `json:"model"`
+	Endpoint           string                         `json:"endpoint"`
+	PricingReady       bool                           `json:"pricing_ready"`
+	SelfUseMode        bool                           `json:"self_use_mode"`
+	UsableGroups       []string                       `json:"usable_groups"`
+	ResolvedGroups     []string                       `json:"resolved_groups"`
+	Groups             []RoutingSimulationGroupResult `json:"groups"`
+}
+
+func parseSimulationCSVList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for part := range strings.SplitSeq(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+// SimulateChannelModelRouting performs a strictly read-only dry-run of how a
+// user group, token group (including "auto"), optional model limits, and
+// endpoint path resolve against live group permissions, pricing, capability
+// guards, and enabled channel priority tiers.
+func SimulateChannelModelRouting(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+
+	modelName := strings.TrimSpace(c.Query("model"))
+	if modelName == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Model name is required"))
+		return
+	}
+	userGroup := strings.TrimSpace(c.Query("user_group"))
+	if userGroup == "" {
+		userGroup = "default"
+	}
+	tokenGroup := strings.TrimSpace(c.Query("token_group"))
+	endpointRaw := strings.TrimSpace(c.Query("endpoint"))
+	if endpointRaw == "" {
+		endpointRaw = "/v1/chat/completions"
+	}
+	if !strings.HasPrefix(endpointRaw, "/") {
+		endpointRaw = "/" + endpointRaw
+	}
+	endpoint := common.NormalizeRelayPath(endpointRaw)
+
+	strategy := operation_setting.SmartRoutingStrategyWeightedRandom
+	if routingSetting := operation_setting.GetSmartRoutingSetting(); routingSetting != nil && routingSetting.Strategy != "" {
+		strategy = routingSetting.Strategy
+	}
+
+	usableMap := service.GetUserUsableGroups(userGroup)
+	usableGroups := make([]string, 0, len(usableMap))
+	for g := range usableMap {
+		usableGroups = append(usableGroups, g)
+	}
+	slices.SortFunc(usableGroups, compareRoutingGroupNames)
+
+	effectiveGroup := userGroup
+	if tokenGroup != "" {
+		effectiveGroup = tokenGroup
+	}
+
+	pricingReady := helper.HasModelBillingConfig(modelName)
+	selfUseMode := operation_setting.SelfUseModeEnabled
+
+	result := RoutingSimulationResult{
+		Strategy:       strategy,
+		UserGroup:      userGroup,
+		TokenGroup:     tokenGroup,
+		EffectiveGroup: effectiveGroup,
+		Model:          modelName,
+		Endpoint:       endpoint,
+		PricingReady:   pricingReady,
+		SelfUseMode:    selfUseMode,
+		UsableGroups:   usableGroups,
+		ResolvedGroups: []string{},
+		Groups:         []RoutingSimulationGroupResult{},
+	}
+
+	// 1. Token group authorization (mirrors middleware/auth.go TokenAuth).
+	if tokenGroup != "" {
+		if _, ok := usableMap[tokenGroup]; !ok {
+			result.BlockedStage = "token_group_auth"
+			result.BlockedReason = "token_group_forbidden"
+			common.ApiSuccess(c, result)
+			return
+		}
+		if tokenGroup != "auto" && !ratio_setting.ContainsGroupRatio(tokenGroup) {
+			result.BlockedStage = "token_group_auth"
+			result.BlockedReason = "token_group_deprecated"
+			common.ApiSuccess(c, result)
+			return
+		}
+	}
+
+	// 2. Token model limits check (mirrors middleware/distributor.go).
+	if limits := parseSimulationCSVList(c.Query("model_limits")); len(limits) > 0 {
+		limitMap := make(map[string]bool, len(limits))
+		for _, allowedModel := range limits {
+			limitMap[allowedModel] = true
+		}
+		if !middleware.TokenModelLimitAllows(limitMap, modelName) {
+			result.BlockedStage = "model_limits"
+			result.BlockedReason = "model_not_in_token_limits"
+			common.ApiSuccess(c, result)
+			return
+		}
+	}
+
+	// 3. Resolve ordered candidate groups (single group vs auto expansion).
+	var resolvedGroups []string
+	if effectiveGroup == "auto" {
+		customAutoGroups := parseSimulationCSVList(c.Query("token_auto_groups"))
+		if len(customAutoGroups) > 0 {
+			resolvedGroups = service.FilterUserTokenAutoGroups(userGroup, customAutoGroups)
+		} else {
+			resolvedGroups = service.GetUserAutoGroup(userGroup)
+		}
+		if len(resolvedGroups) == 0 {
+			result.BlockedStage = "group_resolution"
+			result.BlockedReason = "no_usable_auto_groups"
+			common.ApiSuccess(c, result)
+			return
+		}
+	} else {
+		resolvedGroups = []string{effectiveGroup}
+	}
+	result.ResolvedGroups = resolvedGroups
+
+	// 4. Evaluate each resolved group against live enabled routes, path/plugin filters, and chat/video guards.
+	filters := middleware.BuildSimulationChannelFilters(endpoint, modelName)
+	isChatPath := service.IsChatCapabilityPath(endpoint)
+	sawVideoOnlyBlock := false
+	sawChatCapableRoute := false
+	selectedIdx := -1
+
+	for _, group := range resolvedGroups {
+		groupRatio := service.GetUserGroupRatio(userGroup, group)
+		chatSupported := true
+		var videoOnlyIDs map[int]bool
+		if isChatPath {
+			hasOp, hasChat, excludedVideoIDs, capErr := service.EvaluateGroupChatCapability(group, modelName)
+			if capErr != nil {
+				common.SysError(common.LogText("failed to simulate chat capability for group %s model %s: %s", group, modelName, capErr.Error()))
+				common.ApiErrorT(c, "Failed to simulate routing. Please try again later")
+				return
+			}
+			chatSupported = !hasOp || hasChat
+			if hasOp && hasChat {
+				sawChatCapableRoute = true
+				videoOnlyIDs = excludedVideoIDs
+			} else if hasOp && !hasChat {
+				sawVideoOnlyBlock = true
+			}
+		}
+
+		groupChannels := make([]ModelRoutingChannel, 0)
+		if chatSupported {
+			candidates, routeErr := model.GetFilteredCandidateChannels(group, modelName, filters, videoOnlyIDs)
+			if routeErr != nil {
+				common.SysError(common.LogText("failed to simulate routes for group %s model %s: %s", group, modelName, routeErr.Error()))
+				common.ApiErrorT(c, "Failed to simulate routing. Please try again later")
+				return
+			}
+			groupChannels = make([]ModelRoutingChannel, 0, len(candidates))
+			for _, candidate := range candidates {
+				ch := candidate.Channel
+				if ch == nil {
+					continue
+				}
+				chSetting := ch.GetSetting()
+				var pluginRoutes map[string]bool
+				if ch.Type == constant.ChannelTypeTaskPlugin {
+					pluginRoutes = ch.GetOtherSettings().PluginRoutes
+				}
+				mapping := parseChannelModelMapping(ch.GetModelMapping())
+				matchedName := candidate.MatchedModel
+				if matchedName == "" {
+					matchedName = modelName
+				}
+				upstreamModel := ""
+				if mapping != nil {
+					if mapped := strings.TrimSpace(mapping[matchedName]); mapped != "" && mapped != matchedName {
+						upstreamModel = mapped
+					} else if mappedExact := strings.TrimSpace(mapping[modelName]); mappedExact != "" && mappedExact != modelName {
+						upstreamModel = mappedExact
+					}
+				}
+				groupChannels = append(groupChannels, ModelRoutingChannel{
+					ID:              ch.Id,
+					Name:            ch.Name,
+					Tag:             strings.TrimSpace(ch.GetTag()),
+					Type:            ch.Type,
+					TaskPluginKey:   chSetting.TaskPluginKey,
+					PluginRoutes:    pluginRoutes,
+					Status:          ch.Status,
+					StatusReason:    extractChannelStatusReason(ch),
+					Priority:        ch.GetPriority(),
+					Weight:          ch.GetWeight(),
+					WeightDefaulted: ch.Weight == nil,
+					CostMultiplier:  chSetting.CostMultiplier,
+					Group:           ch.Group,
+					ResponseTime:    ch.ResponseTime,
+					TestTime:        ch.TestTime,
+					UpstreamModel:   upstreamModel,
+				})
+			}
+		}
+
+		tiered := assignRoutingTiers(groupChannels, strategy, true)
+		entry := RoutingSimulationGroupResult{
+			Group:         group,
+			GroupRatio:    groupRatio,
+			ChatSupported: chatSupported,
+			EligibleCount: len(tiered),
+			Channels:      tiered,
+		}
+		if selectedIdx < 0 && chatSupported && len(tiered) > 0 {
+			entry.Selected = true
+			selectedIdx = len(result.Groups)
+			result.SelectedGroup = group
+			ratioCopy := groupRatio
+			result.SelectedGroupRatio = &ratioCopy
+		}
+		result.Groups = append(result.Groups, entry)
+	}
+
+	if selectedIdx < 0 {
+		if sawVideoOnlyBlock && !sawChatCapableRoute {
+			result.BlockedStage = "capability_guard"
+			result.BlockedReason = "video_model_chat_unsupported"
+		} else {
+			configured, err := model.IsModelConfiguredForGroups(resolvedGroups, modelName)
+			if err != nil {
+				common.SysError(common.LogText("failed to check model configuration during routing simulation: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to simulate routing. Please try again later")
+				return
+			}
+			result.BlockedStage = "channel_selection"
+			if configured {
+				result.BlockedReason = "no_available_channel"
+			} else {
+				result.BlockedReason = "model_not_found"
+			}
+		}
+		common.ApiSuccess(c, result)
+		return
+	}
+
+	if !pricingReady && !selfUseMode {
+		result.Allowed = false
+		result.BlockedStage = "pricing"
+		result.BlockedReason = "model_price_not_configured"
+		common.ApiSuccess(c, result)
+		return
+	}
+
+	result.Allowed = true
+	common.ApiSuccess(c, result)
 }

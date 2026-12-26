@@ -25,6 +25,7 @@ import {
   EyeOff,
   Loader2,
   Pencil,
+  Play,
   Plus,
   Power,
   PowerOff,
@@ -100,6 +101,7 @@ import {
   handleToggleChannelStatus,
   handleUpdateChannelField,
   invalidateChannelQueries,
+  observeChannelAccess,
   parseGroupsList,
 } from '../lib'
 import type {
@@ -118,6 +120,7 @@ import {
   syncChannelStatusFilterStorage,
 } from './channels-columns'
 import { useChannels, usePrivateChannelSearch } from './channels-provider'
+import { RoutingSimulateDialog } from './dialogs/routing-simulate-dialog'
 
 const route = getRouteApi('/_authenticated/channels/')
 const OTHER_VENDOR_KEY = '__other__'
@@ -785,6 +788,7 @@ export function ModelRoutingView() {
   const { search: pendingKeyword, setKeyword: setPendingKeyword } =
     usePrivateChannelSearch()
   const [editingChannelId, setEditingChannelId] = useState<number | null>(null)
+  const [simulateDialogOpen, setSimulateDialogOpen] = useState(false)
   const [busyChannelActions, setBusyChannelActions] = useState<
     Record<number, ChannelBusyAction>
   >({})
@@ -801,6 +805,14 @@ export function ModelRoutingView() {
       editRequestSeqRef.current += 1
     }
   }, [])
+
+  useEffect(
+    () =>
+      observeChannelAccess(queryClient, () => {
+        setSimulateDialogOpen(false)
+      }),
+    [queryClient]
+  )
 
   const runChannelAction = useCallback(
     async (
@@ -855,6 +867,10 @@ export function ModelRoutingView() {
 
   const groupsQuery = useQuery(channelGroupOptions)
   const groupsData = groupsQuery.data
+  const availableGroupNames = useMemo(
+    () => groupsData?.data ?? [],
+    [groupsData]
+  )
 
   const queryParams = useMemo(
     () => ({
@@ -1767,6 +1783,17 @@ export function ModelRoutingView() {
             </Button>
           )}
 
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            className='h-8 gap-1.5 px-2.5 text-xs'
+            onClick={() => setSimulateDialogOpen(true)}
+          >
+            <Play className='size-3.5' aria-hidden='true' />
+            <span>{t('Simulate')}</span>
+          </Button>
+
           <Tooltip>
             <TooltipTrigger
               render={
@@ -1905,6 +1932,15 @@ export function ModelRoutingView() {
           {routingListContent}
         </div>
       </div>
+
+      <RoutingSimulateDialog
+        open={simulateDialogOpen}
+        onOpenChange={setSimulateDialogOpen}
+        availableGroups={availableGroupNames}
+        initialModel={exactModel || undefined}
+        initialGroup={groupFilter}
+        sensitiveVisible={sensitiveVisible}
+      />
     </TooltipProvider>
   )
 }

@@ -29,6 +29,9 @@ func TestChannelReadRoutesRequireAdmin(t *testing.T) {
 			assert.Equal(t, http.StatusUnauthorized, recorder.Code, "%s %s", method, path)
 		}
 	}
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing/simulate", nil))
+	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 }
 
 func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
@@ -36,6 +39,7 @@ func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
 		assertChannelRoutePermission(t, method, "/search", authz.ChannelRead, controller.SearchChannels)
 		assertChannelRoutePermission(t, method, "/model-routing", authz.ChannelRead, controller.GetChannelModelRouting)
 	}
+	assertChannelRoutePermission(t, http.MethodGet, "/model-routing/simulate", authz.ChannelRead, controller.SimulateChannelModelRouting)
 	assertChannelRoutePermission(t, http.MethodGet, "/priority/order", authz.ChannelRead, controller.GetChannelPriorityOrder)
 	assertChannelRoutePermission(t, http.MethodPost, "/priority/reorder", authz.ChannelWrite, controller.ReorderChannelPriority)
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/vllm/status", authz.ChannelRead, controller.GetVLLMChannelStatus)

@@ -26,13 +26,19 @@ const { I18nextProvider, initReactI18next } = await import('react-i18next')
 const { QueryClient, QueryClientProvider } =
   await import('@tanstack/react-query')
 const { api } = await import('@/lib/api')
+const { useAuthStore } = await import('@/stores/auth-store')
 const { ApiKeysProvider } = await import('../api-keys-provider')
 const { ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer')
 
 const i18n = createInstance()
 await i18n.use(initReactI18next).init({
   lng: 'en',
-  resources: { en: { translation: {} } },
+  fallbackLng: 'en',
+  resources: {
+    en: { translation: {} },
+    zhCN: { translation: {} },
+    zhTW: { translation: {} },
+  },
 })
 
 type ApiMethod = (url: string, data?: unknown) => Promise<{ data: unknown }>
@@ -197,9 +203,11 @@ function selectComboboxOption(
   fireEvent.click(option)
 }
 
-afterEach(() => {
+afterEach(async () => {
   apiClient.get = originalGet
   apiClient.post = originalPost
+  useAuthStore.getState().auth.reset('idle')
+  await i18n.changeLanguage('en')
   localStorage.clear()
   if (renderedDrawer) {
     renderedDrawer.queryClient.clear()
@@ -514,6 +522,215 @@ describe('API keys mutate drawer finite quota baseline', () => {
     expect(put.mock.calls[1][1]).toMatchObject({
       id: 9,
       remain_quota: 500_000,
+    })
+  })
+})
+
+describe('API keys mutate drawer group model coverage preview', () => {
+  test('queries group-scoped models across auto, custom auto groups, concrete group, and Follow user group with zhCN/zhTW formatting', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'alice',
+      role: 1,
+      group: 'default',
+    })
+    const requestedModelGroups: Array<string | undefined> = []
+    installApiFixtures([])
+    const baseGet = apiClient.get
+    apiClient.get = async (url, config) => {
+      if (url === '/api/user/models') {
+        const group = (config as { params?: { group?: string } } | undefined)
+          ?.params?.group
+        requestedModelGroups.push(group)
+        if (group === 'auto') {
+          return {
+            data: {
+              success: true,
+              data: [
+                'gpt-4o',
+                'claude-sonnet-4.6',
+                'gemini-2.5-pro',
+                'deepseek-r1',
+              ],
+            },
+          }
+        }
+        if (group === 'vip') {
+          return {
+            data: {
+              success: true,
+              data: ['claude-sonnet-4.6', 'o3-pro'],
+            },
+          }
+        }
+        if (group === 'default') {
+          return {
+            data: {
+              success: true,
+              data: ['gpt-4o'],
+            },
+          }
+        }
+      }
+      return baseGet(url, config)
+    }
+
+    await renderCreateDrawer()
+
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain('Covers 4 available models')
+    })
+    expect(requestedModelGroups).toContain('auto')
+
+    // Switch to concrete group 'vip' -> queries ?group=vip and updates count to 2.
+    const groupTrigger = getControlByLabel('Group')
+    selectComboboxOption(groupTrigger, 'Priority access')
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain('Covers 2 available models')
+    })
+    expect(requestedModelGroups).toContain('vip')
+
+    // Switch to Follow user group -> queries user's own group ('default') and shows 1 model.
+    selectComboboxOption(groupTrigger, 'Follow user group')
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain('Covers 1 available models')
+    })
+    expect(requestedModelGroups).toContain('default')
+
+    // Switch back to Auto, clear recorded requests, and pick custom Auto order ['vip', 'default'] -> unions both groups (3 unique models, distinct from auto's 4).
+    selectComboboxOption(groupTrigger, 'Automatic routing')
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="group-model-coverage"]')
+          ?.textContent
+      ).toContain('Covers 4 available models')
+    })
+    requestedModelGroups.length = 0
+
+    const autoOrderControl = getControlByLabel('Auto group order')
+    const addGroupTrigger = autoOrderControl.querySelector<HTMLButtonElement>(
+      'button[role="combobox"]'
+    )
+    if (!addGroupTrigger) {
+      throw new Error('Expected Auto group order combobox')
+    }
+    selectComboboxOption(addGroupTrigger, 'Priority access')
+    selectComboboxOption(addGroupTrigger, 'Standard access')
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain('Covers 3 available models')
+    })
+    expect(requestedModelGroups).toEqual(
+      expect.arrayContaining(['vip', 'default'])
+    )
+    expect(requestedModelGroups).not.toContain('auto')
+
+    // Removing all custom Auto groups must report 0 models instead of falling back to global 'auto'.
+    requestedModelGroups.length = 0
+    fireEvent.click(screen.getByRole('button', { name: 'Remove vip' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove default' }))
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain('Covers 0 available models')
+    })
+    expect(requestedModelGroups).not.toContain('auto')
+
+    // Switching UI locale to zhCN and zhTW formats counts via toIntlLocale without throwing.
+    await act(async () => {
+      await i18n.changeLanguage('zhCN')
+    })
+    expect(
+      document.querySelector('[data-slot="group-model-coverage"]')?.textContent
+    ).toContain('0')
+    await act(async () => {
+      await i18n.changeLanguage('zhTW')
+    })
+    expect(
+      document.querySelector('[data-slot="group-model-coverage"]')?.textContent
+    ).toContain('0')
+  })
+
+  test('shows restricted model count when editing a key with model_limits', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'alice',
+      role: 1,
+      group: 'default',
+    })
+    installApiFixtures([])
+    const limitedKey: ApiKey = {
+      id: 21,
+      name: 'limited-key',
+      key: '',
+      status: 1,
+      remain_quota: 0,
+      used_quota: 0,
+      unlimited_quota: true,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'vip',
+      auto_groups: [],
+      cross_group_retry: false,
+      model_limits_enabled: true,
+      model_limits: 'gpt-4o,claude-sonnet-4.6',
+      allow_ips: '',
+      allow_user_quota_query: true,
+    }
+    const baseGet = apiClient.get
+    apiClient.get = async (url, config) => {
+      if (url === '/api/token/21') {
+        return { data: { success: true, data: limitedKey } }
+      }
+      if (url === '/api/user/models') {
+        return {
+          data: {
+            success: true,
+            data: ['gpt-4o', 'claude-sonnet-4.6', 'gemini-2.5-pro'],
+          },
+        }
+      }
+      return baseGet(url, config)
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderedDrawer = { queryClient }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              onOpenChange={() => undefined}
+              currentRow={limitedKey}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain(
+        'Group covers 3 models; restricted to 2 selected model(s).'
+      )
     })
   })
 })

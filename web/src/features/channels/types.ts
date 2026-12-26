@@ -567,3 +567,50 @@ export interface VolcAssetTestResponse {
     message?: string
   }
 }
+
+// ============================================================================
+// Routing Dry-Run Simulation Types
+// ============================================================================
+
+export interface SimulateChannelModelRoutingParams {
+  model: string
+  user_group?: string
+  token_group?: string
+  token_auto_groups?: string
+  endpoint?: string
+  model_limits?: string
+}
+
+export interface RoutingSimulationGroupResult {
+  group: string
+  group_ratio: number
+  selected: boolean
+  chat_supported: boolean
+  eligible_count: number
+  channels: ModelRoutingChannel[]
+}
+
+export interface RoutingSimulationResult {
+  allowed: boolean
+  blocked_stage?: string
+  blocked_reason?: string
+  strategy: ModelRoutingStrategy
+  user_group: string
+  token_group: string
+  effective_group: string
+  selected_group?: string
+  selected_group_ratio?: number
+  model: string
+  endpoint: string
+  pricing_ready: boolean
+  self_use_mode: boolean
+  usable_groups: string[]
+  resolved_groups: string[]
+  groups: RoutingSimulationGroupResult[]
+}
+
+export interface SimulateChannelModelRoutingResponse {
+  success: boolean
+  message?: string
+  data?: RoutingSimulationResult
+}

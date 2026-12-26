@@ -53,6 +53,8 @@ import type {
   GetChannelsResponse,
   GetModelRoutingParams,
   GetModelRoutingResponse,
+  SimulateChannelModelRoutingParams,
+  SimulateChannelModelRoutingResponse,
   MultiKeyManageParams,
   MultiKeyStatusResponse,
   SearchChannelsParams,
@@ -250,6 +252,19 @@ export async function getChannelModelRouting(
 }
 
 /**
+ * Simulate read-only routing for a user group, token group, model, and endpoint
+ */
+export async function simulateChannelModelRouting(
+  params: SimulateChannelModelRoutingParams
+): Promise<SimulateChannelModelRoutingResponse> {
+  const res = await api.get<SimulateChannelModelRoutingResponse>(
+    '/api/channel/model-routing/simulate',
+    { params, disableDuplicate: true }
+  )
+  return res.data
+}
+
+/**
  * Get single channel by ID
  */
 export async function getChannel(id: number): Promise<GetChannelResponse> {
@@ -286,9 +301,7 @@ export async function getChannelDefaultBaseURLs(): Promise<
  * Create new channel(s)
  * Supports single, batch, and multi-key modes
  */
-export async function createChannel(
-  data: AddChannelRequest
-): Promise<{
+export async function createChannel(data: AddChannelRequest): Promise<{
   success: boolean
   message?: string
   data?: { ids?: number[] }
@@ -798,9 +811,7 @@ export async function disableTagChannels(
 /**
  * Edit all channels with a specific tag
  */
-export async function editTagChannels(
-  params: TagOperationParams
-): Promise<{
+export async function editTagChannels(params: TagOperationParams): Promise<{
   success: boolean
   message?: string
   unpriced_models?: string[]

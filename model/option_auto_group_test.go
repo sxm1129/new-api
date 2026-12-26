@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,6 +115,16 @@ func TestAutoGroupOptionsConcurrentLockOrderAndReloadNoDeadlock(t *testing.T) {
 	origAuto := setting.AutoGroups2JsonString()
 	origRatios := ratio_setting.GroupRatio2JSONString()
 	origRetryTimes := common.RetryTimes
+	origPolicy := requestPolicySnapshot.Load()
+	origServerAddress := system_setting.ServerAddress
+	origPasskey := *system_setting.GetPasskeySettings()
+
+	common.OptionMapRWMutex.Lock()
+	origOptionMap := maps.Clone(common.OptionMap)
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	common.OptionMapRWMutex.Unlock()
 
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
@@ -122,15 +134,16 @@ func TestAutoGroupOptionsConcurrentLockOrderAndReloadNoDeadlock(t *testing.T) {
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, db.AutoMigrate(&Option{}, &PasskeyCredential{}))
 	DB = db
-	common.OptionMapRWMutex.Lock()
-	if common.OptionMap == nil {
-		common.OptionMap = make(map[string]string)
-	}
-	common.OptionMapRWMutex.Unlock()
 
 	t.Cleanup(func() {
 		DB = origDB
 		common.RetryTimes = origRetryTimes
+		system_setting.ServerAddress = origServerAddress
+		*system_setting.GetPasskeySettings() = origPasskey
+		requestPolicySnapshot.Store(origPolicy)
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = origOptionMap
+		common.OptionMapRWMutex.Unlock()
 		setting.SetDefaultUseAutoGroup(origDefault)
 		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(origUsable))
 		require.NoError(t, ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.UnmarshalJSON([]byte(origSpecial)))
@@ -153,27 +166,38 @@ func TestAutoGroupOptionsConcurrentLockOrderAndReloadNoDeadlock(t *testing.T) {
 	// 1. LoadOptionsFromDatabase (requestPolicy -> passkey -> autoGroup)
 	// 2. UpdateOptionsBulk with passkey + autoGroup (passkey -> autoGroup)
 	// 3. UpdateOptionsBulk with autoGroup + requestPolicy (requestPolicy -> autoGroup)
+	errCh := make(chan error, 45)
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 15 {
-			_ = LoadOptionsFromDatabase()
+			if err := LoadOptionsFromDatabase(); err != nil {
+				errCh <- fmt.Errorf("LoadOptionsFromDatabase: %w", err)
+			}
 		}
 	})
 	wg.Go(func() {
 		for range 15 {
-			_ = UpdateOptionsBulk(map[string]string{
+			if err := UpdateOptionsBulk(map[string]string{
 				"ServerAddress": "https://example.com",
 				"AutoGroups":    `["default"]`,
-			})
+			}); err != nil {
+				errCh <- fmt.Errorf("UpdateOptionsBulk(passkey+auto): %w", err)
+			}
 		}
 	})
 	wg.Go(func() {
 		for range 15 {
-			_ = UpdateOptionsBulk(map[string]string{
+			if err := UpdateOptionsBulk(map[string]string{
 				"AutoGroups": `["default"]`,
 				"RetryTimes": "2",
-			})
+			}); err != nil {
+				errCh <- fmt.Errorf("UpdateOptionsBulk(auto+policy): %w", err)
+			}
 		}
 	})
 	wg.Wait()
+	close(errCh)
+	for runErr := range errCh {
+		require.NoError(t, runErr)
+	}
 }

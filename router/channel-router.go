@@ -62,6 +62,7 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/search", permission: authz.ChannelRead, handler: controller.SearchChannels},
 	{method: http.MethodGet, path: "/model-routing", permission: authz.ChannelRead, handler: controller.GetChannelModelRouting},
 	{method: http.MethodPost, path: "/model-routing", permission: authz.ChannelRead, handler: controller.GetChannelModelRouting},
+	{method: http.MethodGet, path: "/model-routing/simulate", permission: authz.ChannelRead, handler: controller.SimulateChannelModelRouting},
 	{method: http.MethodGet, path: "/models", permission: authz.ChannelRead, handler: controller.ChannelListModels},
 	{method: http.MethodGet, path: "/default_base_urls", permission: authz.ChannelRead, handler: controller.GetChannelDefaultBaseURLs},
 	{method: http.MethodGet, path: "/models_enabled", permission: authz.ChannelRead, handler: controller.EnabledListModels},
