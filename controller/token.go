@@ -477,18 +477,18 @@ func UpdateToken(c *gin.Context) {
 	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
-	if token.Status == common.TokenStatusEnabled {
-		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
-			common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
-			return
-		}
-		if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
-			common.ApiErrorT(c, "Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
-			return
-		}
-	}
 	includeRemainQuota := false
 	if statusOnly != "" {
+		if token.Status == common.TokenStatusEnabled {
+			if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
+				common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
+				return
+			}
+			if cleanToken.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
+				common.ApiErrorT(c, "Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
+				return
+			}
+		}
 		cleanToken.Status = token.Status
 	} else {
 		if !token.UnlimitedQuota && request.RemainQuota == nil && previous.UnlimitedQuota {
@@ -532,6 +532,23 @@ func UpdateToken(c *gin.Context) {
 				}
 			}
 		}
+		if token.Status == common.TokenStatusEnabled {
+			if previous.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
+				common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
+				return
+			}
+			if previous.Status == common.TokenStatusExhausted && cleanToken.RemainQuota <= 0 && !cleanToken.UnlimitedQuota {
+				common.ApiErrorT(c, "Token quota is exhausted and cannot be enabled. Please modify the remaining quota or set it to unlimited")
+				return
+			}
+		}
+		if previous.Status == common.TokenStatusExhausted || previous.Status == common.TokenStatusExpired {
+			expiryValid := cleanToken.ExpiredTime == -1 || cleanToken.ExpiredTime > common.GetTimestamp()
+			quotaValid := cleanToken.UnlimitedQuota || cleanToken.RemainQuota > 0
+			if expiryValid && quotaValid {
+				cleanToken.Status = common.TokenStatusEnabled
+			}
+		}
 	}
 	if statusOnly != "" {
 		err = cleanToken.UpdateStatus()
@@ -552,6 +569,7 @@ func UpdateToken(c *gin.Context) {
 			changed bool
 		}{
 			{"name", previous.Name != cleanToken.Name},
+			{"status", previous.Status != cleanToken.Status},
 			{"expired_time", previous.ExpiredTime != cleanToken.ExpiredTime},
 			{"remain_quota", previous.RemainQuota != cleanToken.RemainQuota},
 			{"unlimited_quota", previous.UnlimitedQuota != cleanToken.UnlimitedQuota},

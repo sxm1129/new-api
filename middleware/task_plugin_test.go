@@ -3433,3 +3433,91 @@ export function parseTaskResult() { return {}; }
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.JSONEq(t, `{"candidates":["alias-p1","alias-p2"],"mapped_model":"vendor-a-img","upstream_model":"vendor-a-img"}`, rec.Body.String())
 }
+
+func TestBuildSimulationChannelFiltersTaskRoutesAndIdentity(t *testing.T) {
+	nativeSrc := sharedRouteTestPluginSource(
+		"sim-native-plugin",
+		`["sim-native-v1"]`,
+		`[{method: "POST", path: "/sim-native/v1/jobs/:kind", type: "submit", decode: "createJob", render: "jobStatus"}]`,
+		"",
+	)
+	_, err := jsplugin.DefaultRegistry.Register(nativeSrc, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("sim-native-plugin") })
+
+	openAICh := &model.Channel{Id: 1, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Models: "wan3.0-video,kling-v3,sim-native-v1,gemini-2.5-pro"}
+	geminiCh := &model.Channel{Id: 2, Type: constant.ChannelTypeGemini, Status: common.ChannelStatusEnabled, Models: "gemini-2.5-pro"}
+
+	shanhaiCh := &model.Channel{Id: 3, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "wan3.0-video,custom-wan-alias"}
+	shanhaiCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "shanhai-wan"})
+
+	klingCh := &model.Channel{Id: 4, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "kling-v3"}
+	klingCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "kling"})
+
+	nativeCh := &model.Channel{Id: 5, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: "sim-native-v1"}
+	nativeCh.SetSetting(kitdto.ChannelSettings{TaskPluginKey: "sim-native-plugin"})
+
+	// 1. Shared host protocol /v1/videos with wan3.0-video emits FilterTaskPluginEndpoint for shanhai-wan.
+	videoFilters := BuildSimulationChannelFilters("/v1/videos", "wan3.0-video")
+	require.Len(t, videoFilters, 2)
+	assert.Equal(t, dto.FilterTaskPluginEndpoint, videoFilters[1].Kind)
+	assert.Contains(t, videoFilters[1].TaskPluginKeys, "shanhai-wan")
+	ok, _ := model.ChannelSatisfiesFilters(shanhaiCh, "wan3.0-video", videoFilters)
+	assert.True(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(klingCh, "wan3.0-video", videoFilters)
+	assert.False(t, ok, "unrelated task plugin channel must not match /v1/videos for wan3.0-video")
+
+	// 2. Generic /v1/tasks/shanhai-wan emits FilterTaskPluginIdentity pinned to shanhai-wan,
+	// rejecting ordinary OpenAI channels and unrelated plugin channels.
+	genericFilters := BuildSimulationChannelFilters("/v1/tasks/shanhai-wan", "custom-wan-alias")
+	require.Len(t, genericFilters, 2)
+	assert.Equal(t, dto.FilterTaskPluginIdentity, genericFilters[1].Kind)
+	assert.Equal(t, "shanhai-wan", genericFilters[1].TaskPluginKey)
+	assert.Equal(t, []string{"shanhai-wan"}, genericFilters[1].TaskPluginKeys)
+	ok, _ = model.ChannelSatisfiesFilters(shanhaiCh, "custom-wan-alias", genericFilters)
+	assert.True(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(openAICh, "wan3.0-video", genericFilters)
+	assert.False(t, ok, "ordinary OpenAI channel must not match /v1/tasks/shanhai-wan")
+	ok, _ = model.ChannelSatisfiesFilters(klingCh, "wan3.0-video", genericFilters)
+	assert.False(t, ok)
+
+	// Unregistered /v1/tasks/<unknown> rejects all channels instead of falling back to ordinary relay.
+	unknownTaskFilters := BuildSimulationChannelFilters("/v1/tasks/nonexistent-plugin-xyz", "wan3.0-video")
+	ok, _ = model.ChannelSatisfiesFilters(openAICh, "wan3.0-video", unknownTaskFilters)
+	assert.False(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(shanhaiCh, "wan3.0-video", unknownTaskFilters)
+	assert.False(t, ok)
+
+	// 3. Native plugin submit routes (built-in kling and custom parameterized route) emit FilterTaskPluginIdentity.
+	klingNativeFilters := BuildSimulationChannelFilters("/kling/v1/videos/text2video", "kling-v3")
+	require.Len(t, klingNativeFilters, 2)
+	assert.Equal(t, dto.FilterTaskPluginIdentity, klingNativeFilters[1].Kind)
+	assert.Equal(t, "kling", klingNativeFilters[1].TaskPluginKey)
+	ok, _ = model.ChannelSatisfiesFilters(klingCh, "kling-v3", klingNativeFilters)
+	assert.True(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(openAICh, "kling-v3", klingNativeFilters)
+	assert.False(t, ok, "ordinary OpenAI channel must not match native /kling/v1/videos/text2video")
+	ok, _ = model.ChannelSatisfiesFilters(shanhaiCh, "kling-v3", klingNativeFilters)
+	assert.False(t, ok)
+
+	paramNativeFilters := BuildSimulationChannelFilters("/sim-native/v1/jobs/video", "sim-native-v1")
+	require.Len(t, paramNativeFilters, 2)
+	assert.Equal(t, dto.FilterTaskPluginIdentity, paramNativeFilters[1].Kind)
+	assert.Equal(t, "sim-native-plugin", paramNativeFilters[1].TaskPluginKey)
+	ok, _ = model.ChannelSatisfiesFilters(nativeCh, "sim-native-v1", paramNativeFilters)
+	assert.True(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(openAICh, "sim-native-v1", paramNativeFilters)
+	assert.False(t, ok)
+
+	// Disallowed model on native submit route must not invert into an ordinary OpenAI match.
+	wrongModelNative := BuildSimulationChannelFilters("/kling/v1/videos/text2video", "gpt-4o")
+	ok, _ = model.ChannelSatisfiesFilters(openAICh, "gpt-4o", wrongModelNative)
+	assert.False(t, ok)
+
+	// Ordinary Gemini :generateContent path stays on Gemini relay instead of matching google's :predictLongRunning route.
+	geminiChatFilters := BuildSimulationChannelFilters("/v1beta/models/gemini-2.5-pro:generateContent", "gemini-2.5-pro")
+	ok, _ = model.ChannelSatisfiesFilters(geminiCh, "gemini-2.5-pro", geminiChatFilters)
+	assert.True(t, ok)
+	ok, _ = model.ChannelSatisfiesFilters(shanhaiCh, "gemini-2.5-pro", geminiChatFilters)
+	assert.False(t, ok)
+}

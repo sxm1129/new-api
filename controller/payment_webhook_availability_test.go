@@ -6,7 +6,9 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -777,4 +779,150 @@ func TestStripePaidWebhookRetries(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ? AND plan_id = ?", u.Id, plan.Id).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
+}
+
+func TestSubscriptionRequestEpayConvertsUSDPlanByPriceWithoutGroupRatio(t *testing.T) {
+	setupEpayCallbackTest(t)
+	paymentSetting := operation_setting.GetPaymentSetting()
+	paymentSetting.EpaySignType = operation_setting.EpaySignTypeMD5
+	operation_setting.EpayKey = "test-epay-secret"
+
+	origPrice := operation_setting.Price
+	origTopupGroupRatio := common.TopupGroupRatio2JSONString()
+	prevDB, prevLogDB := model.DB, model.LOG_DB
+	prevMainType, prevLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		operation_setting.Price = origPrice
+		_ = common.UpdateTopupGroupRatioByJSONString(origTopupGroupRatio)
+		model.DB, model.LOG_DB = prevDB, prevLogDB
+		common.SetDatabaseTypes(prevMainType, prevLogType)
+		_ = model.PurgeSubscriptionPlanCache()
+	})
+
+	db, err := gorm.Open(sqlite.Open("file:epay-sub-usd-cny?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+
+	// TopupGroupRatio must NOT affect subscription plan CNY pricing.
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2.5,"default":1.5}`))
+	user := &model.User{Id: 88, Username: "epay-sub-vip", Group: "vip", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+
+	plan := &model.SubscriptionPlan{
+		Title:         "USD Pro",
+		PriceAmount:   10.00,
+		Currency:      "USD",
+		DurationUnit:  model.SubscriptionDurationMonth,
+		DurationValue: 1,
+		TotalAmount:   500000,
+		Enabled:       true,
+	}
+	require.NoError(t, db.Create(plan).Error)
+
+	callCreate := func(planID int) (*httptest.ResponseRecorder, map[string]any) {
+		body := fmt.Sprintf(`{"plan_id":%d,"payment_method":"alipay"}`, planID)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/subscription/epay/pay", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		SubscriptionRequestEpay(c)
+		var resp map[string]any
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		return rec, resp
+	}
+
+	// 1. Invalid operation_setting.Price values are rejected before creating an order.
+	for _, badPrice := range []float64{0, -7.3, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		operation_setting.Price = badPrice
+		_, resp := callCreate(plan.Id)
+		assert.Equal(t, false, resp["success"])
+		assert.Equal(t, "Payment information has not been configured by administrator", resp["message_key"])
+	}
+
+	// 2. Sub-cent converted CNY amount (< 0.01) is rejected cleanly.
+	tinyPlan := &model.SubscriptionPlan{
+		Title:         "Tiny Plan",
+		PriceAmount:   0.01,
+		Currency:      "USD",
+		DurationUnit:  model.SubscriptionDurationDay,
+		DurationValue: 1,
+		TotalAmount:   1000,
+		Enabled:       true,
+	}
+	require.NoError(t, db.Create(tinyPlan).Error)
+	operation_setting.Price = 0.4
+	_, tinyResp := callCreate(tinyPlan.Id)
+	assert.Equal(t, false, tinyResp["success"])
+	assert.Equal(t, "Plan amount is too low", tinyResp["message_key"])
+
+	var preCount int64
+	require.NoError(t, db.Model(&model.SubscriptionOrder{}).Count(&preCount).Error)
+	assert.Zero(t, preCount)
+
+	// 3. Valid Price=7.3 converts $10.00 USD -> 73.00 CNY (ignoring vip 2.5x TopupGroupRatio).
+	operation_setting.Price = 7.3
+	rec, okResp := callCreate(plan.Id)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "success", okResp["message"])
+	paramsMap, ok := okResp["data"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "73.00", paramsMap["money"])
+	tradeNo, _ := paramsMap["out_trade_no"].(string)
+	require.NotEmpty(t, tradeNo)
+
+	storedOrder, err := model.GetSubscriptionOrderByTradeNo(tradeNo)
+	require.NoError(t, err)
+	assert.InDelta(t, 73.00, storedOrder.Money, 1e-9)
+
+	// 4. Webhook paying raw USD numeric value "10.00" CNY is rejected as underpaid.
+	underpaidRaw := fmt.Sprintf("money=10.00&name=SUB:USD Pro&out_trade_no=%s&pid=epay_id&trade_status=TRADE_SUCCESS&type=alipay", tradeNo)
+	underpaidVals := url.Values{
+		"money":        {"10.00"},
+		"name":         {"SUB:USD Pro"},
+		"out_trade_no": {tradeNo},
+		"pid":          {"epay_id"},
+		"trade_status": {"TRADE_SUCCESS"},
+		"type":         {"alipay"},
+		"sign":         {epay.MD5String(underpaidRaw, "test-epay-secret")},
+		"sign_type":    {"MD5"},
+	}
+	notifyRec := httptest.NewRecorder()
+	notifyCtx, _ := gin.CreateTestContext(notifyRec)
+	notifyCtx.Request = httptest.NewRequest(http.MethodGet, "/api/subscription/epay/notify?"+underpaidVals.Encode(), nil)
+	SubscriptionEpayNotify(notifyCtx)
+	assert.Equal(t, "fail", notifyRec.Body.String())
+
+	storedOrder, err = model.GetSubscriptionOrderByTradeNo(tradeNo)
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusPending, storedOrder.Status)
+
+	// 5. Webhook paying exact converted CNY "73.00" completes the order.
+	exactRaw := fmt.Sprintf("money=73.00&name=SUB:USD Pro&out_trade_no=%s&pid=epay_id&trade_status=TRADE_SUCCESS&type=alipay", tradeNo)
+	exactVals := url.Values{
+		"money":        {"73.00"},
+		"name":         {"SUB:USD Pro"},
+		"out_trade_no": {tradeNo},
+		"pid":          {"epay_id"},
+		"trade_status": {"TRADE_SUCCESS"},
+		"type":         {"alipay"},
+		"sign":         {epay.MD5String(exactRaw, "test-epay-secret")},
+		"sign_type":    {"MD5"},
+	}
+	notifyRec2 := httptest.NewRecorder()
+	notifyCtx2, _ := gin.CreateTestContext(notifyRec2)
+	notifyCtx2.Request = httptest.NewRequest(http.MethodGet, "/api/subscription/epay/notify?"+exactVals.Encode(), nil)
+	SubscriptionEpayNotify(notifyCtx2)
+	assert.Equal(t, "success", notifyRec2.Body.String())
+
+	storedOrder, err = model.GetSubscriptionOrderByTradeNo(tradeNo)
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusSuccess, storedOrder.Status)
 }

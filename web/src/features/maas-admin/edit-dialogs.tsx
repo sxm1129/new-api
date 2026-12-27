@@ -46,6 +46,7 @@ import {
   type AdminModelProduct,
   type AdminModelRevision,
   type BindingStatus,
+  type RevisionLifecycle,
 } from './api'
 import {
   COMMON_PROTOCOLS,
@@ -125,17 +126,19 @@ export interface ProtocolFieldProps {
 
 export function ProtocolField(props: ProtocolFieldProps) {
   const { t } = useTranslation()
+  const [prevValue, setPrevValue] = React.useState(props.value)
   const [useCustom, setUseCustom] = React.useState(
     () => Boolean(props.value) && !isCommonProtocol(props.value)
   )
 
-  React.useEffect(() => {
+  if (prevValue !== props.value) {
+    setPrevValue(props.value)
     if (props.value && !isCommonProtocol(props.value)) {
       setUseCustom(true)
     } else if (isCommonProtocol(props.value)) {
       setUseCustom(false)
     }
-  }, [props.value])
+  }
 
   const selectValue = useCustom ? 'custom' : props.value || 'openai'
 
@@ -360,19 +363,28 @@ export interface EditProductDialogProps {
 
 export function EditProductDialog(props: EditProductDialogProps) {
   const { t } = useTranslation()
-  const [name, setName] = React.useState('')
-  const [developerKey, setDeveloperKey] = React.useState('')
-  const [description, setDescription] = React.useState('')
-  const [status, setStatus] = React.useState<CatalogStatus>('active')
+  const [prevProduct, setPrevProduct] =
+    React.useState<AdminModelProduct | null>(props.product)
+  const [name, setName] = React.useState(() => props.product?.name ?? '')
+  const [developerKey, setDeveloperKey] = React.useState(
+    () => props.product?.developer_key ?? ''
+  )
+  const [description, setDescription] = React.useState(
+    () => props.product?.description ?? ''
+  )
+  const [status, setStatus] = React.useState<CatalogStatus>(
+    () => props.product?.status ?? 'active'
+  )
 
-  React.useEffect(() => {
+  if (prevProduct !== props.product) {
+    setPrevProduct(props.product)
     if (props.product) {
       setName(props.product.name)
       setDeveloperKey(props.product.developer_key)
       setDescription(props.product.description ?? '')
       setStatus(props.product.status)
     }
-  }, [props.product])
+  }
 
   return (
     <Dialog
@@ -485,16 +497,23 @@ export interface EditCatalogModelDialogProps {
 
 export function EditCatalogModelDialog(props: EditCatalogModelDialogProps) {
   const { t } = useTranslation()
-  const [visibility, setVisibility] =
-    React.useState<CatalogVisibility>('private')
-  const [status, setStatus] = React.useState<CatalogStatus>('active')
+  const [prevModel, setPrevModel] = React.useState<AdminCatalogModel | null>(
+    props.model
+  )
+  const [visibility, setVisibility] = React.useState<CatalogVisibility>(
+    () => props.model?.visibility ?? 'private'
+  )
+  const [status, setStatus] = React.useState<CatalogStatus>(
+    () => props.model?.status ?? 'active'
+  )
 
-  React.useEffect(() => {
+  if (prevModel !== props.model) {
+    setPrevModel(props.model)
     if (props.model) {
       setVisibility(props.model.visibility)
       setStatus(props.model.status)
     }
-  }, [props.model])
+  }
 
   return (
     <Dialog
@@ -594,10 +613,19 @@ export interface EditRevisionSchemaDialogProps {
 
 export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   const { t } = useTranslation()
-  const [schemaText, setSchemaText] = React.useState('')
+  const [prevRevision, setPrevRevision] =
+    React.useState<AdminModelRevision | null>(props.revision)
+  const [schemaText, setSchemaText] = React.useState(() =>
+    props.revision ? formatJsonString(props.revision.capability_schema) : ''
+  )
   const [schemaError, setSchemaError] = React.useState<string | null>(null)
-  const [salePriceRevisionIdText, setSalePriceRevisionIdText] =
-    React.useState('0')
+  const [salePriceRevisionIdText, setSalePriceRevisionIdText] = React.useState(
+    () =>
+      props.revision?.sale_price_revision_id &&
+      props.revision.sale_price_revision_id > 0
+        ? String(props.revision.sale_price_revision_id)
+        : '0'
+  )
   const [manualSalePricePublicId, setManualSalePricePublicId] =
     React.useState('')
   const [salePriceError, setSalePriceError] = React.useState<string | null>(
@@ -612,7 +640,8 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
       props.revision?.lifecycle === 'validated') &&
     canWriteBilling
 
-  React.useEffect(() => {
+  if (prevRevision !== props.revision) {
+    setPrevRevision(props.revision)
     setIsResolvingSalePrice(false)
     if (props.revision) {
       setSchemaText(formatJsonString(props.revision.capability_schema))
@@ -626,7 +655,7 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
       setSalePriceError(null)
       setSchemaError(null)
     }
-  }, [props.revision])
+  }
 
   const salePriceResolveControllerRef = React.useRef<AbortController | null>(
     null
@@ -635,7 +664,6 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
     return () => {
       salePriceResolveControllerRef.current?.abort()
       salePriceResolveControllerRef.current = null
-      setIsResolvingSalePrice(false)
     }
   }, [props.revision])
 
@@ -861,8 +889,29 @@ export function EditRevisionSchemaDialog(props: EditRevisionSchemaDialogProps) {
   )
 }
 
+export type EditableAdminEndpointBinding = AdminEndpointBinding & {
+  execution_config?: string | Record<string, unknown> | null
+}
+
+function formatBindingExecutionConfig(
+  raw: string | Record<string, unknown> | null | undefined
+): string {
+  if (!raw) return ''
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    return formatJsonString(trimmed)
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    if (Object.keys(raw).length === 0) return ''
+    return JSON.stringify(raw, null, 2)
+  }
+  return ''
+}
+
 export interface EditBindingDialogProps {
-  binding: AdminEndpointBinding | null
+  binding: EditableAdminEndpointBinding | null
+  revisionLifecycle?: RevisionLifecycle
   costPriceRevisions?: AdminPriceRevision[]
   canWrite?: boolean
   canWriteBilling?: boolean
@@ -887,34 +936,65 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
   const canWriteCatalog = props.canWrite ?? false
   const canWriteBilling = props.canWriteBilling ?? false
   const canPublish = props.canPublish ?? false
-  const [upstreamModel, setUpstreamModel] = React.useState('')
-  const [protocol, setProtocol] = React.useState('openai')
-  const [status, setStatus] = React.useState<BindingStatus>('active')
-  const [scenarios, setScenarios] = React.useState<OperationScenario[]>([])
-  const [executionConfigText, setExecutionConfigText] = React.useState('')
+  const isPublishedRevision = props.revisionLifecycle === 'published'
+  const canEditRouting = canWriteCatalog && !isPublishedRevision
+  const [prevBinding, setPrevBinding] =
+    React.useState<EditableAdminEndpointBinding | null>(props.binding)
+  const [upstreamModel, setUpstreamModel] = React.useState(
+    () => props.binding?.upstream_model ?? ''
+  )
+  const [protocol, setProtocol] = React.useState(
+    () => props.binding?.protocol ?? 'openai'
+  )
+  const [status, setStatus] = React.useState<BindingStatus>(
+    () => props.binding?.status ?? 'active'
+  )
+  const [scenarios, setScenarios] = React.useState<OperationScenario[]>(() =>
+    props.binding
+      ? parseOperationScenarios(props.binding.operation_scenarios)
+      : []
+  )
+  const [executionConfigText, setExecutionConfigText] = React.useState(() =>
+    formatBindingExecutionConfig(props.binding?.execution_config)
+  )
   const [executionConfigError, setExecutionConfigError] = React.useState<
     string | null
   >(null)
-  const [costPriceRevisionIdText, setCostPriceRevisionIdText] =
-    React.useState('0')
+  const [costPriceRevisionIdText, setCostPriceRevisionIdText] = React.useState(
+    () =>
+      props.binding?.cost_price_revision_id &&
+      props.binding.cost_price_revision_id > 0
+        ? String(props.binding.cost_price_revision_id)
+        : '0'
+  )
   const [manualCostPricePublicId, setManualCostPricePublicId] =
     React.useState('')
   const [costPriceError, setCostPriceError] = React.useState<string | null>(
     null
   )
   const [isResolvingCostPrice, setIsResolvingCostPrice] = React.useState(false)
-  const [maxCostPerOpText, setMaxCostPerOpText] = React.useState('')
-  const [subsidyApproved, setSubsidyApproved] = React.useState(false)
+  const [maxCostPerOpText, setMaxCostPerOpText] = React.useState(() =>
+    props.binding?.max_cost_per_operation &&
+    props.binding.max_cost_per_operation > 0
+      ? String(props.binding.max_cost_per_operation)
+      : ''
+  )
+  const [subsidyApproved, setSubsidyApproved] = React.useState(
+    () => props.binding?.subsidy_approved === 1
+  )
   const [subsidyTouched, setSubsidyTouched] = React.useState(false)
 
-  React.useEffect(() => {
+  if (prevBinding !== props.binding) {
+    setPrevBinding(props.binding)
     setIsResolvingCostPrice(false)
     if (props.binding) {
       setUpstreamModel(props.binding.upstream_model)
       setProtocol(props.binding.protocol)
       setStatus(props.binding.status)
       setScenarios(parseOperationScenarios(props.binding.operation_scenarios))
-      setExecutionConfigText('')
+      setExecutionConfigText(
+        formatBindingExecutionConfig(props.binding.execution_config)
+      )
       setExecutionConfigError(null)
       setCostPriceRevisionIdText(
         props.binding.cost_price_revision_id &&
@@ -933,7 +1013,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
       setSubsidyApproved(props.binding.subsidy_approved === 1)
       setSubsidyTouched(false)
     }
-  }, [props.binding])
+  }
 
   const costPriceResolveControllerRef = React.useRef<AbortController | null>(
     null
@@ -942,11 +1022,24 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
     return () => {
       costPriceResolveControllerRef.current?.abort()
       costPriceResolveControllerRef.current = null
-      setIsResolvingCostPrice(false)
     }
   }, [props.binding])
 
-  const costOptions = props.costPriceRevisions ?? []
+  const costOptions = React.useMemo(() => {
+    const all = props.costPriceRevisions ?? []
+    if (!props.binding) return []
+    const bindingId = props.binding.id
+    const revisionId = props.binding.revision_id
+    return all.filter(
+      (rev) =>
+        rev.kind === 'cost' &&
+        rev.status === 'published' &&
+        ((rev.target_type === 'endpoint_binding' &&
+          rev.target_id === bindingId) ||
+          (rev.target_type === 'model_revision' &&
+            rev.target_id === revisionId))
+    )
+  }, [props.binding, props.costPriceRevisions])
   const currentCostPriceId = props.binding?.cost_price_revision_id ?? 0
   const hasCurrentCostOption =
     currentCostPriceId > 0 &&
@@ -954,7 +1047,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
 
   let dialogDescription: string | undefined
   if (props.binding) {
-    dialogDescription = canWriteCatalog
+    dialogDescription = canEditRouting
       ? t('Update upstream routing and status for channel #{{channelId}}.', {
           channelId: props.binding.channel_id,
         })
@@ -982,11 +1075,14 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           if (!props.binding) return
           if (!canWriteCatalog && !canWriteBilling && !canPublish) return
           const bindingSnapshot = props.binding
+          const hadInitialExecConfig =
+            formatBindingExecutionConfig(bindingSnapshot.execution_config) !==
+            ''
 
           let trimmedUpstream: string | undefined
           let trimmedProtocol: string | undefined
           let executionConfig: Record<string, unknown> | undefined
-          if (canWriteCatalog) {
+          if (canEditRouting) {
             trimmedUpstream = upstreamModel.trim()
             trimmedProtocol = protocol.trim()
             if (
@@ -1008,6 +1104,8 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
                 return
               }
               executionConfig = result.value
+            } else if (hadInitialExecConfig) {
+              executionConfig = {}
             }
           }
 
@@ -1049,13 +1147,15 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             setCostPriceError(null)
             props.onSubmit({
               binding: bindingSnapshot,
-              ...(canWriteCatalog
+              ...(canWriteCatalog ? { status } : {}),
+              ...(canEditRouting
                 ? {
                     upstream_model: trimmedUpstream,
                     protocol: trimmedProtocol,
-                    status,
                     operation_scenarios: scenarios,
-                    execution_config: executionConfig,
+                    ...(executionConfig !== undefined
+                      ? { execution_config: executionConfig }
+                      : {}),
                   }
                 : {}),
               ...(costPriceRevisionId !== undefined
@@ -1079,7 +1179,16 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             void resolvePublishedPriceRevisionId(
               trimmedManualCost,
               'cost',
-              'endpoint_binding',
+              [
+                {
+                  target_type: 'endpoint_binding',
+                  target_id: bindingSnapshot.id,
+                },
+                {
+                  target_type: 'model_revision',
+                  target_id: bindingSnapshot.revision_id,
+                },
+              ],
               costOptions,
               controller.signal
             )
@@ -1121,15 +1230,15 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
           <Input
             id='maas-edit-binding-upstream-model'
             value={upstreamModel}
-            disabled={!canWriteCatalog}
+            disabled={!canEditRouting}
             onChange={(event) => setUpstreamModel(event.target.value)}
-            required={canWriteCatalog}
+            required={canEditRouting}
           />
         </div>
         <ProtocolField
           idPrefix='maas-edit-binding'
           value={protocol}
-          disabled={!canWriteCatalog}
+          disabled={!canEditRouting}
           onChange={setProtocol}
         />
         <div className='flex flex-col gap-1.5'>
@@ -1153,7 +1262,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
         <OperationScenariosEditor
           idPrefix='maas-edit-binding'
           scenarios={scenarios}
-          disabled={!canWriteCatalog}
+          disabled={!canEditRouting}
           onChange={setScenarios}
           testId='maas-edit-binding-selected-scenarios'
         />
@@ -1247,7 +1356,7 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             id='maas-edit-binding-exec-config'
             className='min-h-[90px] font-mono text-xs'
             value={executionConfigText}
-            disabled={!canWriteCatalog}
+            disabled={!canEditRouting}
             onChange={(event) => {
               setExecutionConfigText(event.target.value)
               if (executionConfigError) setExecutionConfigError(null)
@@ -1270,11 +1379,11 @@ export function EditBindingDialog(props: EditBindingDialogProps) {
             disabled={
               props.isPending ||
               isResolvingCostPrice ||
-              (canWriteCatalog
+              (canEditRouting
                 ? !upstreamModel.trim() ||
                   !protocol.trim() ||
                   scenarios.length === 0
-                : !canWriteBilling && !canPublish)
+                : !canWriteCatalog && !canWriteBilling && !canPublish)
             }
           >
             {t('Save Changes')}

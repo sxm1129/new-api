@@ -34,6 +34,9 @@ const i18n = createInstance()
 await i18n.use(initReactI18next).init({
   lng: 'en',
   fallbackLng: 'en',
+  interpolation: {
+    escapeValue: false,
+  },
   resources: {
     en: { translation: {} },
     zhCN: { translation: {} },
@@ -731,6 +734,217 @@ describe('API keys mutate drawer group model coverage preview', () => {
       expect(coverage?.textContent).toContain(
         'Group covers 3 models; restricted to 2 selected model(s).'
       )
+      expect(coverage).not.toHaveClass('text-destructive')
     })
+  })
+
+  test('shows destructive zero-intersection warning when selected model_limits are unavailable in the group', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 7,
+      username: 'alice',
+      role: 1,
+      group: 'default',
+    })
+    installApiFixtures([])
+    const mismatchedKey: ApiKey = {
+      id: 22,
+      name: 'mismatched-key',
+      key: '',
+      status: 1,
+      remain_quota: 0,
+      used_quota: 0,
+      unlimited_quota: true,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'default',
+      auto_groups: [],
+      cross_group_retry: false,
+      model_limits_enabled: true,
+      model_limits: 'o3-pro',
+      allow_ips: '',
+      allow_user_quota_query: true,
+    }
+    const baseGet = apiClient.get
+    apiClient.get = async (url, config) => {
+      if (url === '/api/token/22') {
+        return { data: { success: true, data: mismatchedKey } }
+      }
+      if (url === '/api/user/models') {
+        const group = (config as { params?: { group?: string } } | undefined)
+          ?.params?.group
+        return {
+          data: {
+            success: true,
+            data:
+              group === 'vip'
+                ? ['gpt-4o', 'o3-pro']
+                : ['gpt-4o', 'claude-sonnet-4.6'],
+          },
+        }
+      }
+      return baseGet(url, config)
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderedDrawer = { queryClient }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              onOpenChange={() => undefined}
+              currentRow={mismatchedKey}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain(
+        'None of the 1 selected model(s) are available in this group (2 group models).'
+      )
+      expect(coverage).toHaveClass('text-destructive')
+    })
+
+    // Switching to 'vip' (which contains o3-pro) clears the destructive warning.
+    selectComboboxOption(getControlByLabel('Group'), 'Priority access')
+    await waitFor(() => {
+      const coverage = document.querySelector(
+        '[data-slot="group-model-coverage"]'
+      )
+      expect(coverage?.textContent).toContain(
+        'Group covers 2 models; restricted to 1 selected model(s).'
+      )
+      expect(coverage).not.toHaveClass('text-destructive')
+    })
+  })
+})
+
+describe('API keys mutate drawer IP whitelist validation and numeric input drafts', () => {
+  test('auto-opens collapsed Advanced Settings and shows error when allow_ips is invalid', async () => {
+    installApiFixtures([])
+    const invalidIpKey: ApiKey = {
+      id: 31,
+      name: 'bad-ip-key',
+      key: '',
+      status: 1,
+      remain_quota: 0,
+      used_quota: 0,
+      unlimited_quota: true,
+      expired_time: -1,
+      created_time: 1,
+      accessed_time: 0,
+      group: 'default',
+      auto_groups: [],
+      cross_group_retry: false,
+      model_limits_enabled: false,
+      model_limits: '',
+      allow_ips: '192.168.1.1\n999.999.999.999/33',
+      allow_user_quota_query: true,
+    }
+    const baseGet = apiClient.get
+    apiClient.get = async (url, config) => {
+      if (url === '/api/token/31') {
+        return { data: { success: true, data: invalidIpKey } }
+      }
+      return baseGet(url, config)
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderedDrawer = { queryClient }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={i18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer
+              open
+              onOpenChange={() => undefined}
+              currentRow={invalidIpKey}
+            />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(findButton('Save changes', true)).toBeEnabled())
+    expect(
+      screen.queryByLabelText('IP Whitelist (supports CIDR)')
+    ).not.toBeInTheDocument()
+
+    fireEvent.click(findButton('Save changes', true))
+
+    const ipTextarea = await screen.findByLabelText<HTMLTextAreaElement>(
+      'IP Whitelist (supports CIDR)'
+    )
+    expect(ipTextarea).toBeVisible()
+    await waitFor(() => {
+      expect(document.body.textContent).toContain(
+        'Invalid IP address or CIDR range: 999.999.999.999/33'
+      )
+    })
+    expect(put).not.toHaveBeenCalled()
+
+    fireEvent.change(ipTextarea, {
+      target: { value: '10.0.0.0/24\n2001:db8::/32' },
+    })
+    fireEvent.click(findButton('Save changes', true))
+
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(put.mock.calls[0]?.[1]).toMatchObject({
+      id: 31,
+      allow_ips: '10.0.0.0/24\n2001:db8::/32',
+    })
+  })
+
+  test('allows backspace-clearing Quantity and Quota without snapping back until blur', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+
+    const quantityInput = getControlByLabel('Quantity')
+    expect(quantityInput.value).toBe('1')
+
+    // Clearing Quantity stays empty while editing instead of snapping back to '1'.
+    fireEvent.change(quantityInput, { target: { value: '' } })
+    expect(quantityInput.value).toBe('')
+
+    // Blurring while empty restores default '1'.
+    fireEvent.blur(quantityInput)
+    expect(quantityInput.value).toBe('1')
+
+    // Turn off Unlimited Quota to reveal Quota (USD) input.
+    const unlimitedSwitch = screen.getByRole('switch', {
+      name: 'Unlimited Quota',
+    })
+    fireEvent.click(unlimitedSwitch)
+
+    const quotaInput = getControlByLabel('Quota (USD)')
+    changeInput(quotaInput, '5')
+    expect(quotaInput.value).toBe('5')
+
+    // Backspace-clearing Quota keeps the draft empty while typing a replacement value.
+    fireEvent.change(quotaInput, { target: { value: '' } })
+    expect(quotaInput.value).toBe('')
+    fireEvent.change(quotaInput, { target: { value: '2.5' } })
+    expect(quotaInput.value).toBe('2.5')
+
+    // Clearing and blurring restores '0'.
+    fireEvent.change(quotaInput, { target: { value: '' } })
+    expect(quotaInput.value).toBe('')
+    fireEvent.blur(quotaInput)
+    expect(quotaInput.value).toBe('0')
   })
 })

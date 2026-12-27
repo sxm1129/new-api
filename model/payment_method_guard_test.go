@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -655,4 +656,21 @@ func TestRechargeCreemAndManualCompletionCreditSameQuota(t *testing.T) {
 
 	require.NoError(t, ManualCompleteTopUp("CREEMMANUAL", "127.0.0.1"))
 	assert.Equal(t, 1000000, getUserQuotaForPaymentGuardTest(t, user.Id))
+
+	// Duplicate RechargeCreem call is idempotent (no error, no double credit, no duplicate log),
+	// and the recorded top-up log formats quota via logger.FormatQuota rather than raw integer.
+	require.NoError(t, RechargeCreem("CREEMCALLBACK", "", "", "127.0.0.1"))
+	assert.Equal(t, 1000000, getUserQuotaForPaymentGuardTest(t, user.Id))
+
+	var topupLogs []Log
+	require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", user.Id, LogTypeTopup).Find(&topupLogs).Error)
+	creemLogCount := 0
+	for _, entry := range topupLogs {
+		if strings.Contains(entry.Content, "Creem") {
+			creemLogCount++
+			assert.Contains(t, entry.Content, logger.FormatQuota(500000))
+			assert.NotContains(t, entry.Content, `"quota":500000`)
+		}
+	}
+	assert.Equal(t, 1, creemLogCount)
 }

@@ -1629,10 +1629,11 @@ func (s *CatalogService) UpdateBinding(ctx context.Context, bindingPublicID stri
 			return fmt.Errorf("%w: revision capability_schema is not valid: %v", ErrCatalogInvalidInput, err)
 		}
 
-		nextScenarios, err := UnmarshalOperationScenarios(existing.OperationScenarios)
+		existingScenarios, err := UnmarshalOperationScenarios(existing.OperationScenarios)
 		if err != nil {
 			return fmt.Errorf("%w: decode binding scenarios: %v", ErrMaaSUnavailable, err)
 		}
+		nextScenarios := existingScenarios
 		if input.OperationScenarios != nil {
 			nextScenarios, err = NormalizeOperationScenarios(*input.OperationScenarios)
 			if err != nil {
@@ -1719,6 +1720,18 @@ func (s *CatalogService) UpdateBinding(ctx context.Context, bindingPublicID stri
 			}
 			if nextUpstream != existing.UpstreamModel {
 				return fmt.Errorf("%w: cannot mutate upstream_model on published revision %q", ErrCatalogConflict, rev.PublicID)
+			}
+			if nextProtocol != existing.Protocol {
+				return fmt.Errorf("%w: cannot mutate protocol on published revision %q", ErrCatalogConflict, rev.PublicID)
+			}
+			if nextPluginVersionID != existing.PluginVersionID {
+				return fmt.Errorf("%w: cannot mutate plugin_version_id on published revision %q", ErrCatalogConflict, rev.PublicID)
+			}
+			if nextNamespaceHash != existing.ProviderNamespaceHash {
+				return fmt.Errorf("%w: cannot mutate provider_namespace_hash on published revision %q", ErrCatalogConflict, rev.PublicID)
+			}
+			if !slices.Equal(nextScenarios, existingScenarios) {
+				return fmt.Errorf("%w: cannot mutate operation_scenarios on published revision %q", ErrCatalogConflict, rev.PublicID)
 			}
 			if existing.Status == BindingStatusActive && nextStatus != BindingStatusActive {
 				var otherActiveCount int64
@@ -1811,6 +1824,9 @@ func (s *CatalogService) UpdateBinding(ctx context.Context, bindingPublicID stri
 		})
 		if err != nil {
 			return err
+		}
+		if rev.Lifecycle == RevisionLifecyclePublished && fingerprint != existing.ConfigFingerprint {
+			return fmt.Errorf("%w: cannot mutate config_fingerprint on published revision %q", ErrCatalogConflict, rev.PublicID)
 		}
 		encodedScenarios, err := MarshalOperationScenarios(nextScenarios)
 		if err != nil {

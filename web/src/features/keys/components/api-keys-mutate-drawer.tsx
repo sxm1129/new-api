@@ -104,6 +104,56 @@ type ApiKeyMutateDrawerProps = {
   currentRow?: ApiKey
 }
 
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+
+function isValidIpv4(value: string): boolean {
+  return IPV4_REGEX.test(value)
+}
+
+function isValidIpv6(value: string): boolean {
+  if (!value.includes(':') || value.includes('/')) return false
+  try {
+    const parsed = new URL(`http://[${value}]/`)
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+  } catch {
+    return false
+  }
+}
+
+function isValidIpOrCidr(entry: string): boolean {
+  const slashIndex = entry.indexOf('/')
+  if (slashIndex === -1) {
+    return isValidIpv4(entry) || isValidIpv6(entry)
+  }
+  const addr = entry.slice(0, slashIndex)
+  const prefix = entry.slice(slashIndex + 1)
+  if (!/^\d+$/.test(prefix)) return false
+  const prefixLen = Number(prefix)
+  if (isValidIpv4(addr)) {
+    return prefixLen >= 0 && prefixLen <= 32
+  }
+  if (isValidIpv6(addr)) {
+    return prefixLen >= 0 && prefixLen <= 128
+  }
+  return false
+}
+
+function findInvalidAllowIpEntry(
+  rawAllowIps: string | undefined
+): string | null {
+  if (!rawAllowIps) return null
+  const cleanIps = rawAllowIps.replaceAll(' ', '')
+  if (!cleanIps) return null
+  for (const line of cleanIps.split('\n')) {
+    const ip = line.trim().replaceAll(',', '')
+    if (ip && !isValidIpOrCidr(ip)) {
+      return ip
+    }
+  }
+  return null
+}
+
 export function ApiKeysMutateDrawer({
   open,
   onOpenChange,
@@ -118,6 +168,8 @@ export function ApiKeysMutateDrawer({
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [tokenCountDraft, setTokenCountDraft] = useState<string | null>(null)
+  const [quotaDraft, setQuotaDraft] = useState<string | null>(null)
   const [initializedTarget, setInitializedTarget] = useState<string | null>(
     null
   )
@@ -200,7 +252,19 @@ export function ApiKeysMutateDrawer({
       ? Number(autoGroupsData?.data?.max_count)
       : 5
   const schema = useMemo(
-    () => getApiKeyFormSchema(t, maxAutoGroups),
+    () =>
+      getApiKeyFormSchema(t, maxAutoGroups).superRefine((data, ctx) => {
+        const invalidEntry = findInvalidAllowIpEntry(data.allow_ips)
+        if (invalidEntry) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['allow_ips'],
+            message: t('Invalid IP address or CIDR range: {{entry}}', {
+              entry: invalidEntry,
+            }),
+          })
+        }
+      }),
     [t, maxAutoGroups]
   )
 
@@ -215,6 +279,10 @@ export function ApiKeysMutateDrawer({
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAdvancedOpen(false)
+      setTokenCountDraft(null)
+      setQuotaDraft(null)
       setInitializedTarget(null)
       setOpenedQuotaBaseline(null)
       return
@@ -240,6 +308,8 @@ export function ApiKeysMutateDrawer({
           maxAutoGroups
         )
         form.reset(loadedDefaults)
+        setTokenCountDraft(null)
+        setQuotaDraft(null)
         setOpenedQuotaBaseline({
           unlimitedQuota: apiKeyData.data.unlimited_quota,
           remainQuota: apiKeyData.data.unlimited_quota
@@ -252,6 +322,8 @@ export function ApiKeysMutateDrawer({
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      setTokenCountDraft(null)
+      setQuotaDraft(null)
       setOpenedQuotaBaseline(null)
       setInitializedTarget(target)
     }
@@ -449,7 +521,10 @@ export function ApiKeysMutateDrawer({
     }
   }
 
-  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = () => {
+  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = (errors) => {
+    if (errors.allow_ips || errors.model_limits) {
+      setAdvancedOpen(true)
+    }
     toast.error(t('Please fix the highlighted fields before saving'))
   }
 
@@ -480,6 +555,7 @@ export function ApiKeysMutateDrawer({
   })
 
   let groupCoverageText: string | null = null
+  let hasZeroModelIntersection = false
   if (
     isFormInitialized &&
     !modelsError &&
@@ -488,13 +564,28 @@ export function ApiKeysMutateDrawer({
     if (!isEmptyCustomAuto && modelsFetching && scopedModels === undefined) {
       groupCoverageText = t('Loading available models...')
     } else if (selectedModelLimits.length > 0) {
-      groupCoverageText = t(
-        'Group covers {{count}} models; restricted to {{limited}} selected model(s).',
-        {
-          count: formatNumber(models.length, locale),
-          limited: formatNumber(selectedModelLimits.length, locale),
-        }
-      )
+      const modelSet = new Set(models)
+      const matchedCount = selectedModelLimits.filter((m) =>
+        modelSet.has(m)
+      ).length
+      if (!modelsFetching && models.length > 0 && matchedCount === 0) {
+        hasZeroModelIntersection = true
+        groupCoverageText = t(
+          'None of the {{limited}} selected model(s) are available in this group ({{count}} group models).',
+          {
+            limited: formatNumber(selectedModelLimits.length, locale),
+            count: formatNumber(models.length, locale),
+          }
+        )
+      } else {
+        groupCoverageText = t(
+          'Group covers {{count}} models; restricted to {{limited}} selected model(s).',
+          {
+            count: formatNumber(models.length, locale),
+            limited: formatNumber(selectedModelLimits.length, locale),
+          }
+        )
+      }
     } else {
       groupCoverageText = t(
         'Covers {{count}} available models (leave Model Limits empty to allow all).',
@@ -521,7 +612,9 @@ export function ApiKeysMutateDrawer({
         <Form {...form}>
           <form
             id='api-key-form'
-            onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+            onSubmit={(event) => {
+              void form.handleSubmit(onSubmit, onInvalid)(event)
+            }}
             aria-busy={!isFormInitialized}
             inert={!isFormInitialized || isSubmitting ? true : undefined}
             className={sideDrawerFormClassName('gap-5')}
@@ -573,7 +666,13 @@ export function ApiKeysMutateDrawer({
                       />
                     </FormControl>
                     {groupCoverageText && (
-                      <FormDescription data-slot='group-model-coverage'>
+                      <FormDescription
+                        data-slot='group-model-coverage'
+                        className={cn(
+                          hasZeroModelIntersection &&
+                            'text-destructive font-medium'
+                        )}
+                      >
                         {groupCoverageText}
                       </FormDescription>
                     )}
@@ -720,14 +819,36 @@ export function ApiKeysMutateDrawer({
                       <FormControl>
                         <Input
                           {...field}
+                          value={
+                            tokenCountDraft !== null
+                              ? tokenCountDraft
+                              : String(field.value ?? '')
+                          }
                           type='number'
                           min='1'
                           placeholder={t('Number of keys to create')}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseInt(e.target.value, 10) || 1
-                            )
-                          }
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            setTokenCountDraft(raw)
+                            if (raw.trim() === '') {
+                              field.onChange(undefined)
+                              return
+                            }
+                            const parsed = Number.parseInt(raw, 10)
+                            if (!Number.isNaN(parsed)) {
+                              field.onChange(parsed)
+                            }
+                          }}
+                          onBlur={() => {
+                            field.onBlur()
+                            if (
+                              tokenCountDraft !== null &&
+                              tokenCountDraft.trim() === ''
+                            ) {
+                              field.onChange(1)
+                            }
+                            setTokenCountDraft(null)
+                          }}
                         />
                       </FormControl>
                       <FormDescription>
@@ -759,14 +880,36 @@ export function ApiKeysMutateDrawer({
                       <FormControl>
                         <Input
                           {...field}
+                          value={
+                            quotaDraft !== null
+                              ? quotaDraft
+                              : String(field.value ?? '')
+                          }
                           type='number'
                           step={tokensOnly ? 1 : 0.01}
                           placeholder={quotaPlaceholder}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseFloat(e.target.value) || 0
-                            )
-                          }
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            setQuotaDraft(raw)
+                            if (raw.trim() === '') {
+                              field.onChange(0)
+                              return
+                            }
+                            const parsed = Number.parseFloat(raw)
+                            if (!Number.isNaN(parsed)) {
+                              field.onChange(parsed)
+                            }
+                          }}
+                          onBlur={() => {
+                            field.onBlur()
+                            if (
+                              quotaDraft !== null &&
+                              quotaDraft.trim() === ''
+                            ) {
+                              field.onChange(0)
+                            }
+                            setQuotaDraft(null)
+                          }}
                         />
                       </FormControl>
                       <FormDescription>

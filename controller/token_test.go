@@ -1178,3 +1178,115 @@ func TestGetAllTokensAndSearchTokensFilterByStatusPostgres(t *testing.T) {
 	migrateTokenControllerTestDB(t, db)
 	runTokenStatusFilterTest(t, db)
 }
+
+func TestUpdateTokenAutoEnablesReplenishedOrExtendedStatus(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 350, Username: "token-auto-enable", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+
+	now := common.GetTimestamp()
+	future := now + 3600
+	past := now - 3600
+
+	cases := []struct {
+		name              string
+		initialStatus     int
+		initialQuota      int
+		initialUnlimited  bool
+		initialExpired    int64
+		payload           map[string]any
+		wantStatus        int
+		wantStatusChanged bool
+	}{
+		{
+			name:             "exhausted replenished auto-enables",
+			initialStatus:    common.TokenStatusExhausted,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   -1,
+			payload: map[string]any{
+				"name":            "replenished-token",
+				"remain_quota":    500,
+				"expired_time":    -1,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusEnabled,
+			wantStatusChanged: true,
+		},
+		{
+			name:             "expired extended auto-enables",
+			initialStatus:    common.TokenStatusExpired,
+			initialQuota:     200,
+			initialUnlimited: false,
+			initialExpired:   past,
+			payload: map[string]any{
+				"name":            "extended-token",
+				"expired_time":    future,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusEnabled,
+			wantStatusChanged: true,
+		},
+		{
+			name:             "exhausted but still expired stays non-enabled",
+			initialStatus:    common.TokenStatusExhausted,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   past,
+			payload: map[string]any{
+				"name":            "still-expired-token",
+				"remain_quota":    500,
+				"expired_time":    past,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusExhausted,
+			wantStatusChanged: false,
+		},
+		{
+			name:             "manually disabled stays disabled",
+			initialStatus:    common.TokenStatusDisabled,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   -1,
+			payload: map[string]any{
+				"name":            "disabled-token",
+				"remain_quota":    500,
+				"expired_time":    -1,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusDisabled,
+			wantStatusChanged: false,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := seedToken(t, db, user.Id, fmt.Sprintf("tok-%d", i), fmt.Sprintf("raw-auto-status-key-%d", i))
+			tok.Status = tc.initialStatus
+			tok.RemainQuota = tc.initialQuota
+			tok.UnlimitedQuota = tc.initialUnlimited
+			tok.ExpiredTime = tc.initialExpired
+			require.NoError(t, db.Model(tok).Select("status", "remain_quota", "unlimited_quota", "expired_time").Updates(tok).Error)
+
+			body := maps.Clone(tc.payload)
+			body["id"] = tok.Id
+			ctx, rec := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, user.Id)
+			UpdateToken(ctx)
+			resp := decodeAPIResponse(t, rec)
+			require.True(t, resp.Success, rec.Body.String())
+
+			var updated model.Token
+			require.NoError(t, db.First(&updated, tok.Id).Error)
+			assert.Equal(t, tc.wantStatus, updated.Status)
+
+			auditParams := tokenAuditParams(ctx)
+			changedFields, _ := auditParams["changed_fields"].([]string)
+			assert.Equal(t, tc.wantStatusChanged, slices.Contains(changedFields, "status"))
+		})
+	}
+}

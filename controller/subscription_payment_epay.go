@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"time"
@@ -44,12 +45,24 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		common.ApiErrorT(c, "Subscription plan is not enabled")
 		return
 	}
-	if plan.PriceAmount < 0.01 {
+	if !(plan.PriceAmount >= 0.01) || math.IsNaN(plan.PriceAmount) || math.IsInf(plan.PriceAmount, 0) {
 		common.ApiErrorT(c, "Plan amount is too low")
 		return
 	}
 	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
 		common.ApiErrorT(c, "Payment method does not exist")
+		return
+	}
+
+	unitPrice := operation_setting.Price
+	if !(unitPrice > 0) || math.IsNaN(unitPrice) || math.IsInf(unitPrice, 0) {
+		common.ApiErrorT(c, "Payment information has not been configured by administrator")
+		return
+	}
+	payMoneyDecimal := decimal.NewFromFloat(plan.PriceAmount).Mul(decimal.NewFromFloat(unitPrice)).Round(2)
+	payMoney := payMoneyDecimal.InexactFloat64()
+	if payMoneyDecimal.LessThan(decimal.RequireFromString("0.01")) || !(payMoney >= 0.01) || math.IsNaN(payMoney) || math.IsInf(payMoney, 0) {
+		common.ApiErrorT(c, "Plan amount is too low")
 		return
 	}
 
@@ -90,7 +103,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 	order := &model.SubscriptionOrder{
 		UserId:          userId,
 		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
+		Money:           payMoney,
 		TradeNo:         tradeNo,
 		PaymentMethod:   req.PaymentMethod,
 		PaymentProvider: model.PaymentProviderEpay,
@@ -105,7 +118,7 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,
 		Name:           fmt.Sprintf("SUB:%s", plan.Title),
-		Money:          decimal.NewFromFloat(plan.PriceAmount).StringFixed(2),
+		Money:          payMoneyDecimal.StringFixed(2),
 		Device:         epay.PC,
 		NotifyUrl:      notifyUrl,
 		ReturnUrl:      returnUrl,

@@ -247,6 +247,7 @@ export function invalidateChannelQueries(
   void queryClient.cancelQueries({
     queryKey: channelsQueryKeys.modelRoutings(),
   })
+  void queryClient.cancelQueries({ queryKey: channelsQueryKeys.details() })
   // A remounted editor needs the acknowledged value while the next GET runs.
   if (saved) {
     patchChannelListItem(queryClient, saved.id, { [saved.field]: saved.value })
@@ -256,6 +257,7 @@ export function invalidateChannelQueries(
     queryClient.invalidateQueries({
       queryKey: channelsQueryKeys.modelRoutings(),
     }),
+    queryClient.invalidateQueries({ queryKey: channelsQueryKeys.details() }),
   ]).then(() => undefined)
 }
 

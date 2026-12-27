@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { CalendarClock, CreditCard, RefreshCw, Settings2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useForm, type Resolver } from 'react-hook-form'
+import { useForm, useWatch, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -150,11 +150,17 @@ export function SubscriptionsMutateDrawer({
     }
   }, [open, currentRow, form])
 
-  const durationUnit = form.watch('duration_unit')
-  const resetPeriod = form.watch('quota_reset_period')
+  const durationUnit = useWatch({
+    control: form.control,
+    name: 'duration_unit',
+  })
+  const resetPeriod = useWatch({
+    control: form.control,
+    name: 'quota_reset_period',
+  })
   // Gate "+ Create on Pancake" on the same checks the mint handler runs.
-  const watchedTitle = form.watch('title')
-  const watchedPrice = form.watch('price_amount')
+  const watchedTitle = useWatch({ control: form.control, name: 'title' })
+  const watchedPrice = useWatch({ control: form.control, name: 'price_amount' })
   const pancakeCreateReady =
     typeof watchedTitle === 'string' &&
     watchedTitle.trim().length > 0 &&
@@ -751,7 +757,7 @@ export function SubscriptionsMutateDrawer({
                 name='stripe_price_id'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Stripe Price ID</FormLabel>
+                    <FormLabel>{t('Stripe Price ID')}</FormLabel>
                     <FormControl>
                       <Input {...field} placeholder='price_...' />
                     </FormControl>
@@ -765,7 +771,7 @@ export function SubscriptionsMutateDrawer({
                 name='creem_product_id'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Creem Product ID</FormLabel>
+                    <FormLabel>{t('Creem Product ID')}</FormLabel>
                     <FormControl>
                       <Input {...field} placeholder='prod_...' />
                     </FormControl>
@@ -784,6 +790,7 @@ export function SubscriptionsMutateDrawer({
                     label: `${p.name} (${p.id})`,
                   }))
                   if (
+                    pancakeProducts.length > 0 &&
                     field.value &&
                     !pancakeProducts.some((p) => p.id === field.value)
                   ) {
@@ -791,16 +798,30 @@ export function SubscriptionsMutateDrawer({
                   }
                   return (
                     <FormItem>
-                      <FormLabel>Waffo Pancake Product ID</FormLabel>
+                      <FormLabel>{t('Waffo Pancake Product ID')}</FormLabel>
                       <div className='flex gap-2'>
-                        <Combobox
-                          options={items}
-                          value={field.value || ''}
-                          onValueChange={(v) => field.onChange(v)}
-                          disabled={items.length === 0}
-                          className='w-full flex-1'
-                          placeholder={t('Select a product')}
-                        />
+                        {items.length === 0 ? (
+                          <FormControl>
+                            <Input
+                              {...field}
+                              value={field.value || ''}
+                              className='w-full flex-1'
+                              placeholder='PROD_...'
+                            />
+                          </FormControl>
+                        ) : (
+                          <FormControl>
+                            <Combobox
+                              options={items}
+                              value={field.value || ''}
+                              onValueChange={(v) => field.onChange(v ?? '')}
+                              allowCustomValue
+                              openOnFocus={false}
+                              className='w-full flex-1'
+                              placeholder={t('Select a product')}
+                            />
+                          </FormControl>
+                        )}
                         <Button
                           type='button'
                           variant='outline'

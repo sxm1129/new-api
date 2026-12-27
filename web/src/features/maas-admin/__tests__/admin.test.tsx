@@ -2564,14 +2564,25 @@ describe('MaaSAdminWorkspace', () => {
       public_id: 'prc_cost_pub',
       kind: 'cost',
       target_type: 'endpoint_binding',
+      target_id: sampleBinding.id,
       status: 'published',
     }
-    const mismatchedCostOnRevision: AdminPriceRevision = {
+    const publishedRevisionCost: AdminPriceRevision = {
       ...sampleCostPriceRevision,
       id: 604,
-      public_id: 'prc_cost_wrong_target',
+      public_id: 'prc_cost_rev_pub',
       kind: 'cost',
       target_type: 'model_revision',
+      target_id: sampleRevision.id,
+      status: 'published',
+    }
+    const foreignRevisionCost: AdminPriceRevision = {
+      ...sampleCostPriceRevision,
+      id: 605,
+      public_id: 'prc_cost_foreign_rev',
+      kind: 'cost',
+      target_type: 'model_revision',
+      target_id: 999,
       status: 'published',
     }
 
@@ -2580,7 +2591,8 @@ describe('MaaSAdminWorkspace', () => {
         publishedSale,
         mismatchedSaleOnBinding,
         publishedCost,
-        mismatchedCostOnRevision,
+        publishedRevisionCost,
+        foreignRevisionCost,
       ],
     })
     mockedApi.post.mockResolvedValueOnce({
@@ -2590,7 +2602,7 @@ describe('MaaSAdminWorkspace', () => {
           ...sampleBinding,
           id: 205,
           public_id: 'bnd_with_cost',
-          cost_price_revision_id: 603,
+          cost_price_revision_id: 604,
         },
       },
     })
@@ -2609,13 +2621,14 @@ describe('MaaSAdminWorkspace', () => {
       </QueryClientProvider>
     )
 
-    // 1. Add Endpoint Binding with published endpoint_binding cost price revision
+    // 1. Add Endpoint Binding requires published model_revision cost price revision matching selectedRevision.id
     fireEvent.click(
       await screen.findByRole('button', { name: /Add Endpoint Binding/i })
     )
     const costSelect = await screen.findByLabelText('Cost Price Revision ID')
-    expect(costSelect).toHaveTextContent('prc_cost_pub')
-    expect(costSelect).not.toHaveTextContent('prc_cost_wrong_target')
+    expect(costSelect).toHaveTextContent('prc_cost_rev_pub')
+    expect(costSelect).not.toHaveTextContent('prc_cost_pub')
+    expect(costSelect).not.toHaveTextContent('prc_cost_foreign_rev')
 
     fireEvent.change(screen.getByLabelText('Channel ID'), {
       target: { value: '7' },
@@ -2623,7 +2636,7 @@ describe('MaaSAdminWorkspace', () => {
     fireEvent.change(screen.getByLabelText('Upstream Model'), {
       target: { value: 'gpt-4o-costed' },
     })
-    fireEvent.change(costSelect, { target: { value: '603' } })
+    fireEvent.change(costSelect, { target: { value: '604' } })
 
     const submitBindingBtn = screen
       .getAllByRole('button', { name: /Add Endpoint Binding/i })
@@ -2638,7 +2651,7 @@ describe('MaaSAdminWorkspace', () => {
           upstream_model: 'gpt-4o-costed',
           protocol: 'openai',
           operation_scenarios: [{ operation: 'chat', scenario: 'default' }],
-          cost_price_revision_id: 603,
+          cost_price_revision_id: 604,
         },
         expect.any(Object)
       )
@@ -2662,7 +2675,7 @@ describe('MaaSAdminWorkspace', () => {
     expect(salePicker).toHaveTextContent('prc_sale_pub')
     expect(salePicker).not.toHaveTextContent('prc_sale_wrong_target')
     expect(costPicker).toHaveTextContent('prc_cost_pub')
-    expect(costPicker).not.toHaveTextContent('prc_cost_wrong_target')
+    expect(costPicker).not.toHaveTextContent('prc_cost_rev_pub')
 
     // Change input to custom value, close dialog, reopen -> values reset to default instead of stale custom value
     fireEvent.change(screen.getByLabelText('Sale Price Revision Public ID'), {

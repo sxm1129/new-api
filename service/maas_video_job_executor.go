@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -469,17 +470,46 @@ func parseMaaSOpenAIVideoPayload(respBody []byte) parsedMaaSVideoPayload {
 		if !res.Exists() {
 			continue
 		}
-		if res.Type == ojson.Number {
-			if n := int(res.Int()); n > 0 {
-				out.durationSeconds = min(n, maas.MaxVideoDurationSeconds)
-				break
+		var (
+			f        float64
+			ok       bool
+			overflow bool
+		)
+		switch res.Type {
+		case ojson.Number:
+			f = res.Float()
+			if math.IsInf(f, 1) {
+				overflow = true
+			} else {
+				ok = true
 			}
-		} else if res.Type == ojson.String {
-			if n, err := strconv.Atoi(strings.TrimSpace(res.Str)); err == nil && n > 0 {
-				out.durationSeconds = min(n, maas.MaxVideoDurationSeconds)
-				break
+		case ojson.String:
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(res.Str), 64)
+			if err == nil {
+				f = parsed
+				ok = true
+			} else if errors.Is(err, strconv.ErrRange) && math.IsInf(parsed, 1) {
+				overflow = true
 			}
 		}
+		if overflow {
+			out.durationSeconds = maas.MaxVideoDurationSeconds
+			break
+		}
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+			continue
+		}
+		if f >= float64(maas.MaxVideoDurationSeconds) {
+			out.durationSeconds = maas.MaxVideoDurationSeconds
+		} else {
+			rounded, clamp := common.QuotaRoundChecked(math.Ceil(f))
+			if clamp != nil || rounded >= maas.MaxVideoDurationSeconds {
+				out.durationSeconds = maas.MaxVideoDurationSeconds
+			} else {
+				out.durationSeconds = rounded
+			}
+		}
+		break
 	}
 
 	seenURLs := make(map[string]struct{})

@@ -511,13 +511,51 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 	if len(groups) == 0 {
 		return false, nil
 	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
 	names := []string{modelName}
-	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+	if normalized != "" && normalized != modelName {
 		names = append(names, normalized)
 	}
-	var ability Ability
-	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
-	return result.RowsAffected > 0, result.Error
+	var abilities []Ability
+	if err := DB.Select("group", "model").Where(map[string]any{"group": groups, "model": names}).Find(&abilities).Error; err != nil {
+		return false, err
+	}
+	foldedModel := jsplugin.ASCIIFold(modelName)
+	foldedNormalized := ""
+	if normalized != "" && normalized != modelName {
+		foldedNormalized = jsplugin.ASCIIFold(normalized)
+	}
+	for _, ability := range abilities {
+		if !slices.Contains(groups, ability.Group) {
+			continue
+		}
+		folded := jsplugin.ASCIIFold(ability.Model)
+		if folded == foldedModel || (foldedNormalized != "" && folded == foldedNormalized) {
+			return true, nil
+		}
+	}
+
+	lowerTargets := []string{strings.ToLower(modelName)}
+	if normalized != "" && normalized != modelName {
+		lowerTargets = append(lowerTargets, strings.ToLower(normalized))
+	}
+	abilities = nil
+	if err := DB.Select("group", "model").
+		Where(map[string]any{"group": groups}).
+		Where("LOWER(model) IN ?", lowerTargets).
+		Find(&abilities).Error; err != nil {
+		return false, err
+	}
+	for _, ability := range abilities {
+		if !slices.Contains(groups, ability.Group) {
+			continue
+		}
+		folded := jsplugin.ASCIIFold(ability.Model)
+		if folded == foldedModel || (foldedNormalized != "" && folded == foldedNormalized) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func GetEnabledModels() []string {

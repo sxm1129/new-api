@@ -494,12 +494,93 @@ export async function listAdminPriceRevisions(
 const MAX_PRICE_REVISION_LOOKUP_PAGES = 20
 const PRICE_REVISION_LOOKUP_PAGE_SIZE = 100
 
+export interface PriceRevisionTargetMatcher {
+  target_type: PriceRevisionTargetType
+  target_id?: number
+}
+
+export type PriceRevisionTargetSpec =
+  | PriceRevisionTargetType
+  | PriceRevisionTargetMatcher
+  | readonly (PriceRevisionTargetType | PriceRevisionTargetMatcher)[]
+
+function normalizePriceRevisionTargets(
+  targetType: PriceRevisionTargetSpec,
+  targetId?: number
+): PriceRevisionTargetMatcher[] {
+  const normalizedTargetId =
+    targetId !== undefined && Number.isInteger(targetId) && targetId > 0
+      ? targetId
+      : undefined
+  if (typeof targetType === 'string') {
+    return [
+      {
+        target_type: targetType,
+        ...(normalizedTargetId !== undefined
+          ? { target_id: normalizedTargetId }
+          : {}),
+      },
+    ]
+  }
+  if (!Array.isArray(targetType)) {
+    const single = targetType as PriceRevisionTargetMatcher
+    const singleId =
+      single.target_id !== undefined &&
+      Number.isInteger(single.target_id) &&
+      single.target_id > 0
+        ? single.target_id
+        : normalizedTargetId
+    return [
+      {
+        target_type: single.target_type,
+        ...(singleId !== undefined ? { target_id: singleId } : {}),
+      },
+    ]
+  }
+  return targetType.map((entry) => {
+    if (typeof entry === 'string') {
+      return {
+        target_type: entry,
+        ...(normalizedTargetId !== undefined
+          ? { target_id: normalizedTargetId }
+          : {}),
+      }
+    }
+    const entryId =
+      entry.target_id !== undefined &&
+      Number.isInteger(entry.target_id) &&
+      entry.target_id > 0
+        ? entry.target_id
+        : undefined
+    return {
+      target_type: entry.target_type,
+      ...(entryId !== undefined ? { target_id: entryId } : {}),
+    }
+  })
+}
+
+function matchesPriceRevisionTarget(
+  rev: AdminPriceRevision,
+  kind: PriceRevisionKind,
+  targets: readonly PriceRevisionTargetMatcher[]
+): boolean {
+  if (rev.kind !== kind || rev.status !== 'published') {
+    return false
+  }
+  return targets.some(
+    (target) =>
+      rev.target_type === target.target_type &&
+      (target.target_id === undefined || rev.target_id === target.target_id)
+  )
+}
+
 export async function resolvePublishedPriceRevisionId(
   manualInput: string,
   kind: PriceRevisionKind,
-  targetType: PriceRevisionTargetType,
+  targetType: PriceRevisionTargetSpec,
   cachedOptions: AdminPriceRevision[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  targetId?: number
 ): Promise<number | null> {
   const trimmed = manualInput.trim()
   if (!trimmed) {
@@ -512,10 +593,25 @@ export async function resolvePublishedPriceRevisionId(
     }
     return null
   }
-  const cached = cachedOptions.find((rev) => rev.public_id === trimmed)
+  const targets = normalizePriceRevisionTargets(targetType, targetId)
+  if (targets.length === 0) {
+    return null
+  }
+  const cached = cachedOptions.find(
+    (rev) =>
+      rev.public_id === trimmed &&
+      matchesPriceRevisionTarget(rev, kind, targets)
+  )
   if (cached) {
     return cached.id
   }
+  const distinctTargetTypes = [
+    ...new Set(targets.map((target) => target.target_type)),
+  ]
+  const queryTargetType =
+    distinctTargetTypes.length === 1 ? distinctTargetTypes[0] : undefined
+  const queryTargetId = targets.length === 1 ? targets[0]?.target_id : undefined
+
   for (let page = 1; page <= MAX_PRICE_REVISION_LOOKUP_PAGES; page++) {
     if (signal?.aborted) {
       return null
@@ -523,7 +619,8 @@ export async function resolvePublishedPriceRevisionId(
     const res = await listAdminPriceRevisions(
       {
         kind,
-        target_type: targetType,
+        ...(queryTargetType ? { target_type: queryTargetType } : {}),
+        ...(queryTargetId !== undefined ? { target_id: queryTargetId } : {}),
         status: 'published',
         page,
         size: PRICE_REVISION_LOOKUP_PAGE_SIZE,
@@ -534,9 +631,11 @@ export async function resolvePublishedPriceRevisionId(
       return null
     }
     const items = res.items ?? []
-    const matched = items.find((rev) => rev.public_id === trimmed)
-    if (matched) {
-      return matched.id
+    const byPublicId = items.find((rev) => rev.public_id === trimmed)
+    if (byPublicId) {
+      return matchesPriceRevisionTarget(byPublicId, kind, targets)
+        ? byPublicId.id
+        : null
     }
     const pageSize = res.size || PRICE_REVISION_LOOKUP_PAGE_SIZE
     const totalPages = Math.ceil((res.total ?? 0) / pageSize)

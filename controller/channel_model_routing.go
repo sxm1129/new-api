@@ -10,12 +10,20 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
 )
 
@@ -734,7 +742,8 @@ func SimulateChannelModelRouting(c *gin.Context) {
 		effectiveGroup = tokenGroup
 	}
 
-	pricingReady := helper.HasModelBillingConfig(modelName)
+	filters := middleware.BuildSimulationChannelFilters(endpoint, modelName)
+	pricingReady := initialSimulationPricingReady(endpoint, modelName, filters)
 	selfUseMode := operation_setting.SelfUseModeEnabled
 
 	result := RoutingSimulationResult{
@@ -802,11 +811,11 @@ func SimulateChannelModelRouting(c *gin.Context) {
 	result.ResolvedGroups = resolvedGroups
 
 	// 4. Evaluate each resolved group against live enabled routes, path/plugin filters, and chat/video guards.
-	filters := middleware.BuildSimulationChannelFilters(endpoint, modelName)
 	isChatPath := service.IsChatCapabilityPath(endpoint)
 	sawVideoOnlyBlock := false
 	sawChatCapableRoute := false
 	selectedIdx := -1
+	channelSettingsByID := make(map[int]kitdto.ChannelSettings)
 
 	for _, group := range resolvedGroups {
 		groupRatio := service.GetUserGroupRatio(userGroup, group)
@@ -843,6 +852,7 @@ func SimulateChannelModelRouting(c *gin.Context) {
 					continue
 				}
 				chSetting := ch.GetSetting()
+				channelSettingsByID[ch.Id] = chSetting
 				var pluginRoutes map[string]bool
 				if ch.Type == constant.ChannelTypeTaskPlugin {
 					pluginRoutes = ch.GetOtherSettings().PluginRoutes
@@ -921,6 +931,15 @@ func SimulateChannelModelRouting(c *gin.Context) {
 		return
 	}
 
+	pricingReady = evaluateSelectedGroupPricingReady(
+		endpoint,
+		modelName,
+		filters,
+		result.Groups[selectedIdx].Channels,
+		channelSettingsByID,
+	)
+	result.PricingReady = pricingReady
+
 	if !pricingReady && !selfUseMode {
 		result.Allowed = false
 		result.BlockedStage = "pricing"
@@ -931,4 +950,204 @@ func SimulateChannelModelRouting(c *gin.Context) {
 
 	result.Allowed = true
 	common.ApiSuccess(c, result)
+}
+
+func initialSimulationPricingReady(endpoint, modelName string, filters []appdto.ChannelFilter) bool {
+	for _, filter := range filters {
+		switch filter.Kind {
+		case appdto.FilterTaskPluginIdentity:
+			if filter.TaskPluginKey != "" {
+				return hasTaskSimulationBillingConfig(filter.TaskPluginKey, modelName, "")
+			}
+		case appdto.FilterTaskPluginEndpoint:
+			if hasOrdinarySimulationBillingConfig(modelName) {
+				return true
+			}
+			for _, key := range filter.TaskPluginKeys {
+				if hasTaskSimulationBillingConfig(key, modelName, "") {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	if endpoint == "/v1/videos" {
+		return hasTaskSimulationBillingConfig("", modelName, "")
+	}
+	return hasOrdinarySimulationBillingConfig(modelName)
+}
+
+func evaluateSelectedGroupPricingReady(
+	endpoint, modelName string,
+	filters []appdto.ChannelFilter,
+	channels []ModelRoutingChannel,
+	settingsByID map[int]kitdto.ChannelSettings,
+) bool {
+	sawPrimary := false
+	for _, ch := range channels {
+		if ch.TierRank != 1 {
+			continue
+		}
+		sawPrimary = true
+		if simulationChannelPricingReady(endpoint, modelName, filters, ch, settingsByID[ch.ID]) {
+			return true
+		}
+	}
+	if !sawPrimary {
+		return initialSimulationPricingReady(endpoint, modelName, filters)
+	}
+	return false
+}
+
+func simulationChannelPricingReady(
+	endpoint, modelName string,
+	filters []appdto.ChannelFilter,
+	ch ModelRoutingChannel,
+	setting kitdto.ChannelSettings,
+) bool {
+	for _, filter := range filters {
+		switch filter.Kind {
+		case appdto.FilterTaskPluginIdentity:
+			if filter.TaskPluginKey != "" {
+				pluginKey := filter.TaskPluginKey
+				if ch.TaskPluginKey != "" && (ch.TaskPluginKey == filter.TaskPluginKey || slices.Contains(filter.TaskPluginKeys, ch.TaskPluginKey)) {
+					pluginKey = ch.TaskPluginKey
+				} else if ch.Type == constant.ChannelTypeNewAPI {
+					for _, candidateKey := range filter.TaskPluginKeys {
+						if setting.BindsTaskPlugin(candidateKey) {
+							pluginKey = candidateKey
+							break
+						}
+					}
+				}
+				return hasTaskSimulationBillingConfig(pluginKey, modelName, ch.UpstreamModel)
+			}
+		case appdto.FilterTaskPluginEndpoint:
+			if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
+				for _, candidateKey := range filter.TaskPluginKeys {
+					if setting.BindsTaskPlugin(candidateKey) {
+						return hasTaskSimulationBillingConfig(candidateKey, modelName, ch.UpstreamModel)
+					}
+				}
+			} else if slices.Contains(filter.TaskPluginChannelTypes, ch.Type) && len(filter.TaskPluginKeys) > 0 {
+				return hasTaskSimulationBillingConfig(filter.TaskPluginKeys[0], modelName, ch.UpstreamModel)
+			}
+			return hasOrdinarySimulationBillingConfig(modelName)
+		}
+	}
+	if endpoint == "/v1/videos" {
+		return hasTaskSimulationBillingConfig(ch.TaskPluginKey, modelName, ch.UpstreamModel)
+	}
+	return hasOrdinarySimulationBillingConfig(modelName)
+}
+
+func resolveSimulationBillingModelName(origin string) string {
+	var candidates []string
+	if !reasoning.ParseModelModifiers(origin).HasModifiers() {
+		candidates = append(candidates, origin)
+	}
+	candidates = append(candidates, hostreasoning.CanonicalBillingModelNames(origin)...)
+	base := hostreasoning.BaseModelName(origin)
+	if deepSeekBase, _, _, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(base); ok && !model_setting.ShouldPreserveThinkingSuffix(base) {
+		candidates = append(candidates, deepSeekBase)
+	}
+	if origin == "SparkDesk" || base == "SparkDesk" {
+		candidates = append(candidates, "SparkDesk-v1.1")
+	}
+	candidates = append(candidates, base)
+
+	seen := make(map[string]struct{}, len(candidates))
+	for _, name := range candidates {
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		if helper.HasPriceOrRatioEntry(name) {
+			return name
+		}
+	}
+	return base
+}
+
+func hasDirectOrdinaryBillingConfig(name string) bool {
+	if _, ok := ratio_setting.GetModelPrice(name, false); ok {
+		return true
+	}
+	if ratio_setting.HasConfiguredModelRatio(name) {
+		return true
+	}
+	if billing_setting.GetBillingMode(name) != billing_setting.BillingModeTieredExpr {
+		return false
+	}
+	expr, ok := billing_setting.GetBillingExpr(name)
+	if !ok || strings.TrimSpace(expr) == "" {
+		return false
+	}
+	if _, err := billingexpr.CompileFromCache(expr); err != nil {
+		return false
+	}
+	return !billingexpr.UsedVars(expr)["u"]
+}
+
+func hasOrdinarySimulationBillingConfig(modelName string) bool {
+	if hasDirectOrdinaryBillingConfig(modelName) {
+		return true
+	}
+	billingName := resolveSimulationBillingModelName(modelName)
+	return billingName != "" && billingName != modelName && hasDirectOrdinaryBillingConfig(billingName)
+}
+
+func hasTaskSimulationBillingConfig(pluginKey, modelName, upstreamModel string) bool {
+	if strings.HasPrefix(pluginKey, "\x00") {
+		return false
+	}
+	generation := jsplugin.DefaultRegistry.Generation()
+	var plugin *jsplugin.LoadedPlugin
+	if generation != nil && pluginKey != "" {
+		plugin, _ = generation.Get(pluginKey)
+	}
+	effectiveModel := modelName
+	if plugin != nil && !slices.Contains(plugin.Meta.Models, modelName) {
+		if declared, ok := generation.CanonicalModel(modelName); ok && slices.Contains(plugin.Meta.Models, declared) {
+			effectiveModel = declared
+		}
+	}
+	effectiveUpstream := upstreamModel
+	if effectiveUpstream == "" {
+		effectiveUpstream = effectiveModel
+	}
+
+	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, effectiveModel, effectiveUpstream)
+	useTiered := exists || billing_setting.GetBillingMode(effectiveModel) == billing_setting.BillingModeTieredExpr
+	relaysModel := plugin != nil && plugin.Meta.RelaysModel(effectiveModel)
+	if exists && !billing_setting.TaskPriceExpr(exprStr, overridden, relaysModel) {
+		return false
+	}
+	if useTiered {
+		if !exists || strings.TrimSpace(exprStr) == "" {
+			return false
+		}
+		if plugin != nil && generation != nil && (generation.SharedModel(effectiveModel) || generation.SharedModel(effectiveUpstream)) {
+			schema, _ := plugin.Meta.UsageForModels(effectiveUpstream, effectiveModel)
+			return billing_setting.TaskExprCompatible(exprStr, schema)
+		}
+		if _, err := billingexpr.CompileFromCache(exprStr); err != nil {
+			return false
+		}
+		return !billingexpr.UsesFixedPricing(exprStr) && !billingexpr.UsesChatQuantities(exprStr)
+	}
+
+	if _, ok := ratio_setting.GetModelPrice(effectiveModel, false); ok {
+		return true
+	}
+	if _, ok := ratio_setting.GetDefaultModelPriceMap()[effectiveModel]; ok {
+		return true
+	}
+	if relaysModel {
+		return false
+	}
+	return ratio_setting.HasConfiguredModelRatio(effectiveModel)
 }

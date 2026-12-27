@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { toast } from 'sonner'
@@ -247,6 +248,7 @@ describe('RoutingSimulateDialog', () => {
                   group: 'secret-free',
                   response_time: 100,
                   test_time: 0,
+                  upstream_model: 'secret-provider/gpt-4o',
                   tier_rank: 1,
                   tier_role: 'primary',
                   estimated_share: 1,
@@ -260,11 +262,25 @@ describe('RoutingSimulateDialog', () => {
 
     const testI18n = await createTestI18n('en')
     renderSimulator(testI18n, {
-      availableGroups: ['default', 'secret-free'],
+      availableGroups: ['default', 'secret-free', 'secret-vip'],
       initialModel: 'gpt-4o',
       sensitiveVisible: false,
     })
 
+    const user = userEvent.setup()
+    await user.click(screen.getByLabelText('User Group'))
+    const maskedOptions = await screen.findAllByRole('option')
+    const optionTexts = maskedOptions.map((opt) => opt.textContent?.trim())
+    expect(optionTexts).toEqual([
+      'Public Plaza (default)',
+      '•••• #1',
+      '•••• #2',
+    ])
+    expect(optionTexts.join(' ')).not.toContain('secret-free')
+    expect(optionTexts.join(' ')).not.toContain('secret-vip')
+    await user.click(maskedOptions[2])
+
+    const getSpy = vi.spyOn(api, 'get')
     fireEvent.click(screen.getByRole('button', { name: 'Run Simulation' }))
 
     await waitFor(() =>
@@ -273,13 +289,133 @@ describe('RoutingSimulateDialog', () => {
       ).toBeInTheDocument()
     )
 
+    expect(getSpy).toHaveBeenCalledWith(
+      '/api/channel/model-routing/simulate',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          user_group: 'secret-vip',
+        }),
+      })
+    )
+
     const resultPanel = document.querySelector(
       '[data-slot="routing-simulation-result"]'
     )
     expect(resultPanel?.textContent).toContain('(0x)')
     expect(resultPanel?.textContent).toContain('#201 ••••')
+    expect(resultPanel?.textContent).toContain('→ ••••')
     expect(resultPanel?.textContent).not.toContain('internal-secret-channel')
+    expect(resultPanel?.textContent).not.toContain('secret-provider/gpt-4o')
     expect(resultPanel?.textContent).not.toContain('secret-free')
+  })
+
+  test('supports /v1/videos and custom endpoint paths and marks results stale when inputs change', async () => {
+    const getSpy = vi
+      .spyOn(api, 'get')
+      .mockImplementation(async (_url, cfg) => {
+        const params = (
+          cfg as { params?: { model?: string; endpoint?: string } } | undefined
+        )?.params
+        return {
+          data: {
+            success: true,
+            data: {
+              allowed: true,
+              strategy: 'weighted_random',
+              user_group: 'default',
+              token_group: '',
+              effective_group: 'default',
+              model: params?.model ?? 'sora-2',
+              endpoint: params?.endpoint ?? '/v1/videos',
+              pricing_ready: true,
+              self_use_mode: false,
+              usable_groups: ['default'],
+              resolved_groups: ['default'],
+              selected_group: 'default',
+              selected_group_ratio: 1,
+              groups: [],
+            },
+          },
+        }
+      })
+
+    const testI18n = await createTestI18n('en')
+    renderSimulator(testI18n, {
+      availableGroups: ['default'],
+      initialModel: 'sora-2',
+    })
+
+    const endpointInput = screen.getByLabelText<HTMLInputElement>('Endpoint')
+    fireEvent.pointerDown(endpointInput)
+    fireEvent.focus(endpointInput)
+
+    const videosOption = await screen.findByRole('option', {
+      name: '/v1/videos',
+    })
+    fireEvent.mouseDown(videosOption)
+    expect(endpointInput.value).toBe('/v1/videos')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Run Simulation' }))
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-slot="routing-simulation-result"]')
+      ).toBeInTheDocument()
+    )
+
+    expect(getSpy).toHaveBeenLastCalledWith(
+      '/api/channel/model-routing/simulate',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          model: 'sora-2',
+          endpoint: '/v1/videos',
+        }),
+      })
+    )
+
+    const resultPanel = document.querySelector(
+      '[data-slot="routing-simulation-result"]'
+    )
+    expect(resultPanel).not.toHaveAttribute('data-stale')
+    expect(
+      document.querySelector('[data-slot="routing-simulation-stale-badge"]')
+    ).not.toBeInTheDocument()
+
+    // Changing endpoint to a custom path marks the existing result stale.
+    fireEvent.change(endpointInput, {
+      target: { value: '/v1/custom/rerank' },
+    })
+    expect(resultPanel).toHaveAttribute('data-stale', 'true')
+    expect(
+      document.querySelector('[data-slot="routing-simulation-stale-badge"]')
+        ?.textContent
+    ).toContain('Parameters changed — run simulation to refresh')
+
+    // Reverting to the simulated endpoint clears stale state immediately.
+    fireEvent.change(endpointInput, {
+      target: { value: '/v1/videos' },
+    })
+    expect(resultPanel).not.toHaveAttribute('data-stale')
+
+    // Submitting a custom endpoint refreshes snapshot and clears stale indicator.
+    fireEvent.change(endpointInput, {
+      target: { value: '/v1/custom/rerank' },
+    })
+    expect(resultPanel).toHaveAttribute('data-stale', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'Run Simulation' }))
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenLastCalledWith(
+        '/api/channel/model-routing/simulate',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            endpoint: '/v1/custom/rerank',
+          }),
+        })
+      )
+      expect(
+        document.querySelector('[data-slot="routing-simulation-result"]')
+      ).not.toHaveAttribute('data-stale')
+    })
   })
 
   test('renders blocked alert details when simulation is blocked at auth or pricing stage', async () => {

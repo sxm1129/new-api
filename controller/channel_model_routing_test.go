@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -1126,4 +1127,110 @@ func TestSimulateChannelModelRoutingCoversAuthLimitsAutoPricingAndSecrets(t *tes
 		require.Len(t, resFallback.Groups[0].Channels, 1, "useCache=%v", useCache)
 		assert.Equal(t, 401, resFallback.Groups[0].Channels[0].ID, "useCache=%v", useCache)
 	}
+}
+
+func TestSimulateChannelModelRoutingPricingParityAndCaseFoldConfigured(t *testing.T) {
+	db := setupChannelRoutingTestDB(t)
+
+	origSelfUse := operation_setting.SelfUseModeEnabled
+	origMemCache := common.MemoryCacheEnabled
+	origUsable := setting.UserUsableGroups2JSONString()
+	origRatios := ratio_setting.GroupRatio2JSONString()
+	savedConfig := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedConfig[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		operation_setting.SelfUseModeEnabled = origSelfUse
+		common.MemoryCacheEnabled = origMemCache
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(origUsable))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(origRatios))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedConfig))
+	})
+
+	common.MemoryCacheEnabled = false
+	operation_setting.SelfUseModeEnabled = false
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":        `{"zz-task-u-only-chat":"tiered_expr"}`,
+		"billing_setting.billing_expr":        `{"zz-task-u-only-chat":"u(\"seconds\") * 0.05"}`,
+		"billing_setting.plugin_billing_expr": `{"shanhai-wan::wan3.0-video":"u(\"seconds\") * 0.08","shanhai-wan::zz-plugin-override-chat":"0.10"}`,
+	}))
+
+	p100 := int64(100)
+	w100 := uint(100)
+
+	// Disabled channel with uppercase model tests Tier-3 LOWER(model) IN ? fallback in IsModelConfiguredForGroups.
+	chDisabledUpper := model.Channel{
+		Id: 501, Name: "disabled-upper", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusManuallyDisabled, Key: "sk-dis",
+		Models: "Disabled-Upper-Model", Group: "default",
+		Priority: &p100, Weight: &w100,
+	}
+	// Ordinary OpenAI channel serving models that ONLY have task u() or <otherPlugin>::<model> pricing.
+	chOpenAI := model.Channel{
+		Id: 502, Name: "openai-chat", Type: constant.ChannelTypeOpenAI,
+		Status: common.ChannelStatusEnabled, Key: "sk-chat",
+		Models: "zz-task-u-only-chat,zz-plugin-override-chat", Group: "default",
+		Priority: &p100, Weight: &w100,
+	}
+	// Task plugin channel mapping custom alias -> wan3.0-video on shanhai-wan.
+	taskMapping := `{"my-custom-wan-alias":"wan3.0-video"}`
+	chShanhai := model.Channel{
+		Id: 503, Name: "shanhai-task", Type: constant.ChannelTypeTaskPlugin,
+		Status: common.ChannelStatusEnabled, Key: "sk-shanhai",
+		Models: "my-custom-wan-alias", Group: "default",
+		Priority: &p100, Weight: &w100, ModelMapping: &taskMapping,
+	}
+	chShanhai.SetSetting(dto.ChannelSettings{TaskPluginKey: "shanhai-wan"})
+
+	for _, ch := range []*model.Channel{&chDisabledUpper, &chOpenAI, &chShanhai} {
+		require.NoError(t, db.Create(ch).Error)
+		require.NoError(t, ch.AddAbilities(db))
+	}
+
+	router := gin.New()
+	router.GET("/api/channel/model-routing/simulate", SimulateChannelModelRouting)
+	callSim := func(query string) RoutingSimulationResult {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/channel/model-routing/simulate?"+query, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Success bool                    `json:"success"`
+			Data    RoutingSimulationResult `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success)
+		return resp.Data
+	}
+
+	// 1. Case-folded disabled model reports no_available_channel instead of model_not_found.
+	resFolded := callSim("user_group=default&model=disabled-upper-model")
+	assert.False(t, resFolded.Allowed)
+	assert.Equal(t, "channel_selection", resFolded.BlockedStage)
+	assert.Equal(t, "no_available_channel", resFolded.BlockedReason)
+
+	// 2. Mapped task-plugin alias resolves pricing through ch.UpstreamModel ("wan3.0-video").
+	resAlias := callSim("user_group=default&model=my-custom-wan-alias&endpoint=/v1/tasks/shanhai-wan")
+	assert.True(t, resAlias.Allowed)
+	assert.True(t, resAlias.PricingReady)
+	require.Len(t, resAlias.Groups, 1)
+	require.Len(t, resAlias.Groups[0].Channels, 1)
+	assert.Equal(t, 503, resAlias.Groups[0].Channels[0].ID)
+
+	// 3. Task-only u(...) expression does NOT mark an ordinary /v1/chat/completions channel as pricing_ready.
+	resTaskExprOnChat := callSim("user_group=default&model=zz-task-u-only-chat&endpoint=/v1/chat/completions")
+	assert.False(t, resTaskExprOnChat.Allowed)
+	assert.False(t, resTaskExprOnChat.PricingReady)
+	assert.Equal(t, "pricing", resTaskExprOnChat.BlockedStage)
+	assert.Equal(t, "model_price_not_configured", resTaskExprOnChat.BlockedReason)
+
+	// 4. Unrelated <otherPlugin>::<model> override does NOT mark an ordinary /v1/chat/completions channel as pricing_ready.
+	resPluginOverrideOnChat := callSim("user_group=default&model=zz-plugin-override-chat&endpoint=/v1/chat/completions")
+	assert.False(t, resPluginOverrideOnChat.Allowed)
+	assert.False(t, resPluginOverrideOnChat.PricingReady)
+	assert.Equal(t, "pricing", resPluginOverrideOnChat.BlockedStage)
+	assert.Equal(t, "model_price_not_configured", resPluginOverrideOnChat.BlockedReason)
 }

@@ -151,4 +151,30 @@ func TestMaaSJobExecutorRegressions(t *testing.T) {
 		assert.Equal(t, int64(100), res.ImageInputTokens)
 		assert.Equal(t, int64(2048), res.ImageOutputTokens)
 	})
+
+	t.Run("video_payload_duration_ceiling_and_saturation", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			want int
+		}{
+			{name: "integer_number", body: `{"id":"vid_1","status":"succeeded","seconds":5}`, want: 5},
+			{name: "fractional_number_ceils", body: `{"id":"vid_2","status":"succeeded","seconds":5.2}`, want: 6},
+			{name: "sub_second_number_ceils_to_one", body: `{"id":"vid_3","status":"succeeded","duration_seconds":0.4}`, want: 1},
+			{name: "float_string_exact_integer", body: `{"id":"vid_4","status":"succeeded","seconds":"5.0"}`, want: 5},
+			{name: "float_string_fractional_ceils", body: `{"id":"vid_5","status":"succeeded","duration":"5.5"}`, want: 6},
+			{name: "negative_string_ignored", body: `{"id":"vid_6","status":"succeeded","seconds":"-3"}`, want: 0},
+			{name: "huge_exponent_string_saturates", body: `{"id":"vid_7","status":"succeeded","seconds":"1e30"}`, want: maas.MaxVideoDurationSeconds},
+			{name: "float64_overflow_exponent_string_saturates", body: `{"id":"vid_8","status":"succeeded","seconds":"1e400"}`, want: maas.MaxVideoDurationSeconds},
+			{name: "nan_string_ignored", body: `{"id":"vid_9","status":"succeeded","seconds":"NaN"}`, want: 0},
+			{name: "inf_string_ignored_falls_through_to_next_field", body: `{"id":"vid_10","status":"succeeded","seconds":"Inf","duration":4.1}`, want: 5},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed := parseMaaSOpenAIVideoPayload([]byte(tc.body))
+				assert.Equal(t, tc.want, parsed.durationSeconds)
+			})
+		}
+	})
 }

@@ -1890,3 +1890,211 @@ func TestBatchedINQueriesExceedChunkLimit(t *testing.T) {
 		assert.Equal(t, []int{maxSQLInChunkSize, 5}, lens, "table %s should query in deduplicated <=%d chunks", tbl, maxSQLInChunkSize)
 	}
 }
+
+func TestUpdateBindingPublishedRevisionFingerprintProtection(t *testing.T) {
+	ctx := context.Background()
+	db, catalogSvc, _, _ := setupCatalogPolicyTestEnv(t)
+	pricingSvc := NewPricingService(db, func() time.Time { return time.Unix(testClockNow, 0).UTC() })
+
+	prod, err := catalogSvc.CreateProduct(ctx, CreateProductInput{
+		ProductKey:   "pub-fp-guard-prod",
+		Name:         "Published Fingerprint Guard Product",
+		DeveloperKey: "acme",
+	})
+	require.NoError(t, err)
+
+	mdl, err := catalogSvc.CreateCatalogModel(ctx, CreateCatalogModelInput{
+		PublicModelID: "acme/pub-fp-video",
+		ProductID:     prod.ID,
+		Visibility:    VisibilityPublic,
+		Status:        CatalogStatusActive,
+	})
+	require.NoError(t, err)
+
+	rev, err := catalogSvc.CreateRevision(ctx, mdl.PublicID, CreateRevisionInput{
+		Revision:         "2026-12",
+		CapabilitySchema: videoDualScenarioSchema,
+		SchemaVersion:    1,
+	})
+	require.NoError(t, err)
+	rev, err = catalogSvc.UpdateOrValidateRevision(ctx, rev.PublicID, UpdateRevisionInput{
+		Validate:        true,
+		ExpectedVersion: rev.Version,
+	})
+	require.NoError(t, err)
+
+	saleRev, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindSale,
+		TargetType: PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "sale-v1",
+		Expression: `tier("base", p * 5 + c * 20)`,
+	})
+	require.NoError(t, err)
+	saleRev, err = pricingSvc.PublishPriceRevision(ctx, saleRev.PublicID, saleRev.Version)
+	require.NoError(t, err)
+	rev, err = catalogSvc.UpdateOrValidateRevision(ctx, rev.PublicID, UpdateRevisionInput{
+		SalePriceRevisionID: &saleRev.ID,
+		ExpectedVersion:     rev.Version,
+	})
+	require.NoError(t, err)
+
+	revCost1, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindCost,
+		TargetType: PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "cost-rev-v1",
+		Expression: `tier("base", p * 2 + c * 8)`,
+	})
+	require.NoError(t, err)
+	revCost1, err = pricingSvc.PublishPriceRevision(ctx, revCost1.PublicID, revCost1.Version)
+	require.NoError(t, err)
+
+	dualScenarios := []OperationScenario{
+		{Operation: OperationVideoGenerate, Scenario: "text_to_video"},
+		{Operation: OperationVideoGenerate, Scenario: "image_to_video"},
+	}
+	bindingA, err := catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios:    dualScenarios,
+		ChannelID:             21,
+		UpstreamModel:         "vid-up-a",
+		Protocol:              "openai",
+		PluginVersionID:       3,
+		ProviderNamespaceHash: "ns_hash_initial",
+		ExecutionConfig:       map[string]any{"timeout_sec": 45},
+		CostPriceRevisionID:   revCost1.ID,
+	})
+	require.NoError(t, err)
+
+	// Second active binding so Status transitions on bindingA can also be exercised post-publish.
+	bindingB, err := catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios:  dualScenarios,
+		ChannelID:           22,
+		UpstreamModel:       "vid-up-b",
+		Protocol:            "openai",
+		CostPriceRevisionID: revCost1.ID,
+	})
+	require.NoError(t, err)
+
+	for _, sc := range dualScenarios {
+		insertSyntheticContractTestEvidence(t, db, *bindingA, *rev, sc, testClockNow, testClockNow+86400)
+		insertSyntheticContractTestEvidence(t, db, *bindingB, *rev, sc, testClockNow, testClockNow+86400)
+	}
+
+	rev, err = catalogSvc.PublishRevisionWithCAS(ctx, rev.PublicID, rev.Version)
+	require.NoError(t, err)
+	assert.Equal(t, RevisionLifecyclePublished, rev.Lifecycle)
+	originalFP := bindingA.ConfigFingerprint
+
+	newProtocol := "anthropic"
+	newPluginVer := int64(4)
+	newNamespace := "ns_hash_mutated"
+	subsetScenarios := []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}}
+	newChannel := 99
+	newUpstream := "vid-up-mutated"
+
+	rejectedCases := []struct {
+		name        string
+		buildInput  func(ver int64) UpdateBindingInput
+		errContains string
+	}{
+		{
+			name: "protocol_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{Protocol: &newProtocol, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate protocol on published revision",
+		},
+		{
+			name: "operation_scenarios_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{OperationScenarios: &subsetScenarios, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate operation_scenarios on published revision",
+		},
+		{
+			name: "plugin_version_id_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{PluginVersionID: &newPluginVer, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate plugin_version_id on published revision",
+		},
+		{
+			name: "provider_namespace_hash_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{ProviderNamespaceHash: &newNamespace, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate provider_namespace_hash on published revision",
+		},
+		{
+			name: "execution_config_clear_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{ExecutionConfig: map[string]any{}, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate execution_config on published revision",
+		},
+		{
+			name: "channel_id_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{ChannelID: &newChannel, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate channel_id on published revision",
+		},
+		{
+			name: "upstream_model_mutation_rejected",
+			buildInput: func(ver int64) UpdateBindingInput {
+				return UpdateBindingInput{UpstreamModel: &newUpstream, ExpectedVersion: ver}
+			},
+			errContains: "cannot mutate upstream_model on published revision",
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, updateErr := catalogSvc.UpdateBinding(ctx, bindingA.PublicID, tc.buildInput(bindingA.Version))
+			require.ErrorIs(t, updateErr, ErrCatalogConflict)
+			assert.Contains(t, updateErr.Error(), tc.errContains)
+
+			var persisted EndpointBinding
+			require.NoError(t, db.Where("id = ?", bindingA.ID).First(&persisted).Error)
+			assert.Equal(t, originalFP, persisted.ConfigFingerprint)
+			assert.Equal(t, bindingA.Version, persisted.Version)
+		})
+	}
+
+	// Non-fingerprint fields (CostPriceRevisionID, MaxCostPerOperation, SubsidyApproved, Status)
+	// and canonical no-op scenario ordering remain allowed on published revisions.
+	bindingCost2, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindCost,
+		TargetType: PriceTargetEndpointBinding,
+		TargetID:   bindingA.ID,
+		Revision:   "cost-bnd-v2",
+		Expression: `tier("base", p * 10 + c * 40)`,
+	})
+	require.NoError(t, err)
+	bindingCost2, err = pricingSvc.PublishPriceRevision(ctx, bindingCost2.PublicID, bindingCost2.Version)
+	require.NoError(t, err)
+
+	reorderedSameScenarios := []OperationScenario{
+		{Operation: OperationVideoGenerate, Scenario: "image_to_video"},
+		{Operation: OperationVideoGenerate, Scenario: "text_to_video"},
+	}
+	subsidyOn := 1
+	maxCost := int64(5000)
+	disabled := BindingStatusDisabled
+
+	updatedA, err := catalogSvc.UpdateBinding(ctx, bindingA.PublicID, UpdateBindingInput{
+		OperationScenarios:  &reorderedSameScenarios,
+		CostPriceRevisionID: &bindingCost2.ID,
+		SubsidyApproved:     &subsidyOn,
+		MaxCostPerOperation: &maxCost,
+		Status:              &disabled,
+		ExpectedVersion:     bindingA.Version,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, originalFP, updatedA.ConfigFingerprint)
+	assert.Equal(t, bindingCost2.ID, updatedA.CostPriceRevisionID)
+	assert.Equal(t, 1, updatedA.SubsidyApproved)
+	assert.Equal(t, int64(5000), updatedA.MaxCostPerOperation)
+	assert.Equal(t, BindingStatusDisabled, updatedA.Status)
+}

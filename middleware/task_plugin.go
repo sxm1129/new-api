@@ -659,8 +659,9 @@ func lookupTaskPluginEndpoint(generation *pluginruntime.RoutingGeneration, metho
 }
 
 // BuildSimulationChannelFilters mirrors the runtime request-path and task-plugin
-// channel filters applied by RouteTaskPluginEndpoint, PinTaskPluginEndpoint, and
-// Distribute for a dry-run routing simulation on POST endpoint + modelName.
+// channel filters applied by RouteTaskPluginEndpoint, PinTaskPluginEndpoint,
+// PrepareTaskPluginSubmit, PrepareTaskPluginRoute, and Distribute for a dry-run
+// routing simulation on POST endpoint + modelName.
 func BuildSimulationChannelFilters(endpoint, modelName string) []dto.ChannelFilter {
 	filters := []dto.ChannelFilter{
 		{
@@ -676,51 +677,207 @@ func BuildSimulationChannelFilters(endpoint, modelName string) []dto.ChannelFilt
 		})
 		return filters
 	}
-	pinned, found := lookupTaskPluginEndpoint(generation, http.MethodPost, endpoint, modelName)
-	if !found {
-		filters = append(filters, dto.ChannelFilter{
-			Kind:        dto.FilterTaskPluginIdentity,
-			RequestPath: endpoint,
-		})
-		return filters
-	}
-	seenKeys := make(map[string]struct{}, len(pinned.Candidates))
-	pluginKeys := make([]string, 0, len(pinned.Candidates))
-	seenTypes := make(map[int]struct{})
-	channelTypes := make([]int, 0)
-	for _, candidate := range pinned.Candidates {
-		key := candidate.Plugin.Meta.Key
-		if key != "" {
-			if _, dup := seenKeys[key]; !dup {
-				seenKeys[key] = struct{}{}
-				pluginKeys = append(pluginKeys, key)
+
+	collectChannelTypes := func(plugins ...*pluginruntime.LoadedPlugin) []int {
+		seen := make(map[int]struct{})
+		channelTypes := make([]int, 0)
+		for _, plugin := range plugins {
+			if plugin == nil {
+				continue
+			}
+			for _, chType := range plugin.Meta.ChannelTypes {
+				if chType == 0 || chType == constant.ChannelTypeTaskPlugin {
+					continue
+				}
+				if _, dup := seen[chType]; !dup {
+					seen[chType] = struct{}{}
+					channelTypes = append(channelTypes, chType)
+				}
 			}
 		}
-		for _, chType := range candidate.Plugin.Meta.ChannelTypes {
-			if _, dup := seenTypes[chType]; !dup {
-				seenTypes[chType] = struct{}{}
-				channelTypes = append(channelTypes, chType)
-			}
-		}
+		return channelTypes
 	}
+
 	switch endpoint {
 	case "/v1/responses", "/v1/images/generations", "/v1/images/edits", "/v1/videos":
+		pinned, found := lookupTaskPluginEndpoint(generation, http.MethodPost, endpoint, modelName)
+		if !found {
+			filters = append(filters, dto.ChannelFilter{
+				Kind:        dto.FilterTaskPluginIdentity,
+				RequestPath: endpoint,
+			})
+			return filters
+		}
+		seenKeys := make(map[string]struct{}, len(pinned.Candidates))
+		pluginKeys := make([]string, 0, len(pinned.Candidates))
+		plugins := make([]*pluginruntime.LoadedPlugin, 0, len(pinned.Candidates))
+		for _, candidate := range pinned.Candidates {
+			if candidate.Plugin == nil {
+				continue
+			}
+			plugins = append(plugins, candidate.Plugin)
+			key := candidate.Plugin.Meta.Key
+			if key != "" {
+				if _, dup := seenKeys[key]; !dup {
+					seenKeys[key] = struct{}{}
+					pluginKeys = append(pluginKeys, key)
+				}
+			}
+		}
 		filters = append(filters, dto.ChannelFilter{
 			Kind:                   dto.FilterTaskPluginEndpoint,
 			RequestPath:            endpoint,
 			TaskPluginKeys:         pluginKeys,
-			TaskPluginChannelTypes: channelTypes,
+			TaskPluginChannelTypes: collectChannelTypes(plugins...),
 		})
-	default:
+		return filters
+	}
+
+	// Generic /v1/tasks/:key submit route (exact 1 path segment after /v1/tasks/).
+	if rest, ok := strings.CutPrefix(endpoint, "/v1/tasks/"); ok && rest != "" && !strings.Contains(rest, "/") {
+		plugin, found := generation.Get(rest)
+		if !found || plugin == nil {
+			filters = append(filters, dto.ChannelFilter{
+				Kind:          dto.FilterTaskPluginIdentity,
+				RequestPath:   endpoint,
+				TaskPluginKey: "\x00unregistered:" + rest,
+			})
+			return filters
+		}
 		filters = append(filters, dto.ChannelFilter{
 			Kind:                   dto.FilterTaskPluginIdentity,
 			RequestPath:            endpoint,
-			TaskPluginKey:          pinned.Plugin.Meta.Key,
-			TaskPluginKeys:         pluginKeys,
-			TaskPluginChannelTypes: channelTypes,
+			TaskPluginKey:          plugin.Meta.Key,
+			TaskPluginKeys:         []string{plugin.Meta.Key},
+			TaskPluginChannelTypes: collectChannelTypes(plugin),
 		})
+		return filters
 	}
+
+	// Native declarative plugin submit routes in generation.RouteGroups().
+	// /v1beta/models/*path only hands off to the plugin dispatcher on :predictLongRunning.
+	if !(strings.HasPrefix(endpoint, "/v1beta/models/") && !strings.HasSuffix(endpoint, ":predictLongRunning")) {
+		if group, matched := matchSimulationPluginRouteGroup(generation.RouteGroups(), http.MethodPost, endpoint); matched {
+			firstServed := ""
+			seenKeys := make(map[string]struct{}, len(group.Bindings))
+			pluginKeys := make([]string, 0, len(group.Bindings))
+			plugins := make([]*pluginruntime.LoadedPlugin, 0, len(group.Bindings))
+			for _, binding := range group.Bindings {
+				if binding.Plugin == nil {
+					continue
+				}
+				if binding.Route.Type != pluginruntime.RouteTypeSubmit && binding.Route.Type != pluginruntime.RouteTypeDynamic {
+					continue
+				}
+				served, declared, owned := model.ResolveTaskPluginModel(generation, modelName, binding.Plugin.Meta.Models)
+				if !owned {
+					continue
+				}
+				if len(binding.Route.Models) > 0 && !slices.Contains(binding.Route.Models, declared) {
+					continue
+				}
+				if firstServed == "" {
+					firstServed = served
+				} else if served != firstServed {
+					continue
+				}
+				plugins = append(plugins, binding.Plugin)
+				key := binding.Plugin.Meta.Key
+				if key != "" {
+					if _, dup := seenKeys[key]; !dup {
+						seenKeys[key] = struct{}{}
+						pluginKeys = append(pluginKeys, key)
+					}
+				}
+			}
+			if len(pluginKeys) == 0 {
+				filters = append(filters, dto.ChannelFilter{
+					Kind:          dto.FilterTaskPluginIdentity,
+					RequestPath:   endpoint,
+					TaskPluginKey: "\x00unmatched_route:" + group.Shape,
+				})
+				return filters
+			}
+			filters = append(filters, dto.ChannelFilter{
+				Kind:                   dto.FilterTaskPluginIdentity,
+				RequestPath:            endpoint,
+				TaskPluginKey:          pluginKeys[0],
+				TaskPluginKeys:         pluginKeys,
+				TaskPluginChannelTypes: collectChannelTypes(plugins...),
+			})
+			return filters
+		}
+	}
+
+	filters = append(filters, dto.ChannelFilter{
+		Kind:        dto.FilterTaskPluginIdentity,
+		RequestPath: endpoint,
+	})
 	return filters
+}
+
+func matchSimulationPluginRouteGroup(groups []pluginruntime.RouteGroup, method, path string) (pluginruntime.RouteGroup, bool) {
+	if path == "" || path == "/" || path[0] != '/' || strings.Contains(path, "//") {
+		return pluginruntime.RouteGroup{}, false
+	}
+	reqSegs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	var best pluginruntime.RouteGroup
+	var bestRanks []int
+	found := false
+
+	for _, group := range groups {
+		if group.Method != method || group.Shape == "" {
+			continue
+		}
+		patSegs := strings.Split(strings.TrimPrefix(group.Shape, "/"), "/")
+		hasCatchAll := len(patSegs) > 0 && patSegs[len(patSegs)-1] == "*"
+		if !hasCatchAll && len(reqSegs) != len(patSegs) {
+			continue
+		}
+		if hasCatchAll && len(reqSegs) < len(patSegs) {
+			continue
+		}
+		ranks := make([]int, len(patSegs))
+		ok := true
+		for i, pat := range patSegs {
+			switch pat {
+			case "*":
+				ranks[i] = 1
+			case ":":
+				if reqSegs[i] == "" {
+					ok = false
+				}
+				ranks[i] = 2
+			default:
+				if reqSegs[i] != pat {
+					ok = false
+				}
+				ranks[i] = 3
+			}
+			if !ok {
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		if !found || compareRouteShapeRanks(ranks, bestRanks) > 0 {
+			best = group
+			bestRanks = ranks
+			found = true
+		}
+	}
+	return best, found
+}
+
+func compareRouteShapeRanks(a, b []int) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return a[i] - b[i]
+		}
+	}
+	return len(a) - len(b)
 }
 
 // PinTaskPluginEndpoint decides shared-endpoint ownership without executing

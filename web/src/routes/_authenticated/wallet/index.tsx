@@ -22,7 +22,8 @@ import { z } from 'zod'
 import { Wallet } from '@/features/wallet'
 
 const walletSearchSchema = z.object({
-  show_history: z.boolean().optional(),
+  show_history: z.boolean().optional().catch(undefined),
+  pay: z.enum(['success', 'fail', 'pending']).optional().catch(undefined),
 })
 
 export const Route = createFileRoute('/_authenticated/wallet/')({
@@ -31,6 +32,6 @@ export const Route = createFileRoute('/_authenticated/wallet/')({
 })
 
 function RouteComponent() {
-  const { show_history } = Route.useSearch()
-  return <Wallet initialShowHistory={show_history} />
+  const { show_history, pay } = Route.useSearch()
+  return <Wallet initialShowHistory={show_history} initialPayStatus={pay} />
 }

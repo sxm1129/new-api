@@ -1,17 +1,20 @@
 package service
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
@@ -1369,4 +1372,176 @@ func TestBuildTieredTokenParamsClampsNegativeTokens(t *testing.T) {
 	assert.Equal(t, 0.0, params.AI)
 	assert.Equal(t, 0.0, params.ImgO)
 	assert.Equal(t, 0.0, params.AO)
+}
+
+type failingReserveBillingSettler struct {
+	preConsumedQuota int
+	reserveErr       error
+}
+
+func (*failingReserveBillingSettler) Settle(int) error                { return nil }
+func (*failingReserveBillingSettler) Refund(*gin.Context)             {}
+func (*failingReserveBillingSettler) NeedsRefund() bool               { return false }
+func (s *failingReserveBillingSettler) GetPreConsumedQuota() int      { return s.preConsumedQuota }
+func (s *failingReserveBillingSettler) Reserve(int) error             { return s.reserveErr }
+func (s *failingReserveBillingSettler) ReserveBeforeSubmit(int) error { return s.reserveErr }
+
+func TestPrepareTieredBillingForSelectedGroupNonTieredAutoGroupRetries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = testQuotaPerUnit
+	t.Cleanup(func() { common.QuotaPerUnit = origQuotaPerUnit })
+
+	t.Run("0x to 1.0x ModelRatio pre-consumes wallet and clears FreeModel", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		const userID = 710
+		seedUser(t, userID, 100_000)
+
+		info := &relaycommon.RelayInfo{
+			RequestId:       "req-sub-free-to-paid-1",
+			UserId:          userID,
+			IsPlayground:    true,
+			ForcePreConsume: true,
+			OriginModelName: "gpt-ratio-test",
+			UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
+			PriceData: types.PriceData{
+				FreeModel:      true,
+				UsePrice:       false,
+				ModelRatio:     2.0,
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1.0},
+			},
+		}
+		info.SetEstimatePromptTokens(1_000)
+		ctx := newBillingTestContext(t)
+
+		apiErr := PrepareTieredBillingForSelectedGroup(ctx, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, info.Billing)
+		assert.False(t, info.PriceData.FreeModel)
+		assert.Equal(t, 2_000, info.PriceData.QuotaToPreConsume)
+		assert.Equal(t, 2_000, info.FinalPreConsumedQuota)
+
+		userQuota, err := model.GetUserQuota(userID, false)
+		require.NoError(t, err)
+		assert.Equal(t, 98_000, userQuota)
+	})
+
+	t.Run("0x to 1.0x UsePrice rejects $0 wallet with 403 insufficient_user_quota", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		const userID = 711
+		seedUser(t, userID, 0)
+
+		info := &relaycommon.RelayInfo{
+			RequestId:       "req-sub-free-to-paid-1",
+			UserId:          userID,
+			IsPlayground:    true,
+			ForcePreConsume: true,
+			OriginModelName: "rerank-price-test",
+			UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
+			PriceData: types.PriceData{
+				FreeModel:      true,
+				UsePrice:       true,
+				ModelPrice:     0.02, // 0.02 * 500_000 * 1.0 = 10_000
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1.0},
+			},
+		}
+		ctx := newBillingTestContext(t)
+
+		apiErr := PrepareTieredBillingForSelectedGroup(ctx, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, relaytypes.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+		assert.True(t, relaytypes.IsSkipRetryError(apiErr))
+		assert.Nil(t, info.Billing)
+	})
+
+	t.Run("0x to 1.0x subscription_only binds BillingSourceSubscription", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		const userID = 712
+		seedUser(t, userID, 0)
+		sub := seedSubscriptionPlanAndInstance(t, userID, 100_000, 0, false, time.Hour)
+
+		info := &relaycommon.RelayInfo{
+			RequestId:       "req-sub-free-to-paid-1",
+			UserId:          userID,
+			IsPlayground:    true,
+			ForcePreConsume: true,
+			OriginModelName: "gpt-sub-test",
+			UserSetting:     dto.UserSetting{BillingPreference: "subscription_only"},
+			PriceData: types.PriceData{
+				FreeModel:      true,
+				UsePrice:       false,
+				ModelRatio:     5.0,
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1.0},
+			},
+		}
+		info.SetEstimatePromptTokens(1_000)
+		ctx := newBillingTestContext(t)
+
+		apiErr := PrepareTieredBillingForSelectedGroup(ctx, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, info.Billing)
+		assert.Equal(t, BillingSourceSubscription, info.BillingSource)
+		assert.Equal(t, sub.Id, info.SubscriptionId)
+		assert.Equal(t, 5_000, info.FinalPreConsumedQuota)
+	})
+
+	t.Run("0.1x to 2.0x non-tiered reserve delta and Reserve error unwrapping", func(t *testing.T) {
+		billing := &recordingBillingSettler{preConsumedQuota: 200}
+		info := &relaycommon.RelayInfo{
+			Billing:               billing,
+			FinalPreConsumedQuota: 200,
+			PriceData: types.PriceData{
+				UsePrice:          false,
+				ModelRatio:        2.0,
+				QuotaToPreConsume: 200,
+				GroupRatioInfo:    types.GroupRatioInfo{GroupRatio: 2.0},
+			},
+		}
+		info.SetEstimatePromptTokens(1_000) // 1_000 * 2.0 * 2.0 = 4_000
+
+		require.Nil(t, PrepareTieredBillingForSelectedGroup(nil, info))
+		assert.Equal(t, []int{4_000}, billing.reserveTargets)
+		assert.Equal(t, 4_000, info.PriceData.QuotaToPreConsume)
+		assert.Equal(t, 4_000, info.FinalPreConsumedQuota)
+
+		// ImageRequest with nil TieredBillingSnapshot is skipped (handled by PrepareImageBillingForRequest).
+		imgBilling := &recordingBillingSettler{preConsumedQuota: 100}
+		imgInfo := &relaycommon.RelayInfo{
+			Billing: imgBilling,
+			Request: &dto.ImageRequest{Model: "dall-e-3"},
+			PriceData: types.PriceData{
+				UsePrice:       true,
+				ModelPrice:     0.04,
+				GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 2.0},
+			},
+		}
+		require.Nil(t, PrepareTieredBillingForSelectedGroup(nil, imgInfo))
+		assert.Empty(t, imgBilling.reserveTargets)
+
+		// Reserve errors unwrap *types.NewAPIError or fall back to 403 insufficient_user_quota (not 500).
+		wrappedErr := relaytypes.NewErrorWithStatusCode(errors.New("subscription cap exceeded"), relaytypes.ErrorCodeInsufficientUserQuota, http.StatusForbidden, relaytypes.ErrOptionWithSkipRetry())
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "wrapped NewAPIError", err: wrappedErr},
+			{name: "plain insufficient error", err: errors.New("not enough quota")},
+		} {
+			failInfo := &relaycommon.RelayInfo{
+				Billing: &failingReserveBillingSettler{preConsumedQuota: 100, reserveErr: tc.err},
+				PriceData: types.PriceData{
+					UsePrice:       true,
+					ModelPrice:     0.02,
+					GroupRatioInfo: types.GroupRatioInfo{GroupRatio: 1.0},
+				},
+			}
+			gotErr := PrepareTieredBillingForSelectedGroup(nil, failInfo)
+			require.NotNil(t, gotErr, tc.name)
+			assert.Equal(t, http.StatusForbidden, gotErr.StatusCode, tc.name)
+			assert.Equal(t, relaytypes.ErrorCodeInsufficientUserQuota, gotErr.GetErrorCode(), tc.name)
+			assert.True(t, relaytypes.IsSkipRetryError(gotErr), tc.name)
+		}
+	})
 }

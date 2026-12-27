@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next'
 import { Dialog } from '@/components/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -38,6 +39,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { cn } from '@/lib/utils'
 
 import { simulateChannelModelRouting } from '../../api'
 import {
@@ -56,9 +58,26 @@ const ENDPOINT_OPTIONS = [
   '/v1/responses',
   '/v1/messages',
   '/v1/images/generations',
+  '/v1/images/edits',
   '/v1/video/generations',
+  '/v1/videos',
+  '/v1/embeddings',
   '/v1/audio/speech',
 ] as const
+
+const ENDPOINT_COMBOBOX_OPTIONS = ENDPOINT_OPTIONS.map((ep) => ({
+  value: ep,
+  label: ep,
+}))
+
+type SimulationParamsSnapshot = {
+  model: string
+  endpoint: string
+  userGroup: string
+  tokenGroup: string
+  tokenAutoGroups: string
+  modelLimits: string
+}
 
 type RoutingSimulateDialogProps = {
   open: boolean
@@ -158,6 +177,8 @@ function RoutingSimulateDialogBody(props: {
   const [modelLimits, setModelLimits] = useState('')
   const [isSimulating, setIsSimulating] = useState(false)
   const [result, setResult] = useState<RoutingSimulationResult | null>(null)
+  const [simulatedSnapshot, setSimulatedSnapshot] =
+    useState<SimulationParamsSnapshot | null>(null)
   const requestSeqRef = useRef(0)
 
   useEffect(() => {
@@ -165,6 +186,18 @@ function RoutingSimulateDialogBody(props: {
       requestSeqRef.current += 1
     }
   }, [])
+
+  const currentSnapshot = useMemo<SimulationParamsSnapshot>(
+    () => ({
+      model: modelName.trim(),
+      endpoint: endpoint.trim() || '/v1/chat/completions',
+      userGroup: userGroup.trim() || 'default',
+      tokenGroup: tokenGroup === FOLLOW_USER_GROUP_VALUE ? '' : tokenGroup,
+      tokenAutoGroups: tokenGroup === 'auto' ? tokenAutoGroups.trim() : '',
+      modelLimits: modelLimits.trim(),
+    }),
+    [endpoint, modelLimits, modelName, tokenAutoGroups, tokenGroup, userGroup]
+  )
 
   const groupOptions = useMemo(() => {
     const seen = new Set<string>(['default'])
@@ -180,46 +213,47 @@ function RoutingSimulateDialogBody(props: {
     return [...seen]
   }, [props.availableGroups, userGroup])
 
-  const userGroupSelectItems = useMemo(
-    () =>
-      groupOptions.map((g) => ({
+  const userGroupSelectItems = useMemo(() => {
+    let maskIndex = 0
+    return groupOptions.map((g) => {
+      if (props.sensitiveVisible || g === 'default') {
+        return {
+          value: g,
+          label: getChannelGroupFilterOptionLabel(g, t),
+        }
+      }
+      maskIndex += 1
+      return {
         value: g,
-        label: props.sensitiveVisible
-          ? getChannelGroupFilterOptionLabel(g, t)
-          : SENSITIVE_MASK,
-      })),
-    [groupOptions, props.sensitiveVisible, t]
-  )
+        label: `${SENSITIVE_MASK} #${formatNumber(maskIndex, locale)}`,
+      }
+    })
+  }, [groupOptions, locale, props.sensitiveVisible, t])
 
   const tokenGroupOptions = useMemo(
     () => [
       { value: FOLLOW_USER_GROUP_VALUE, label: t('Follow user group') },
       { value: 'auto', label: 'auto' },
-      ...groupOptions.map((g) => ({
-        value: g,
-        label: props.sensitiveVisible
-          ? getChannelGroupFilterOptionLabel(g, t)
-          : SENSITIVE_MASK,
-      })),
+      ...userGroupSelectItems,
     ],
-    [groupOptions, props.sensitiveVisible, t]
+    [t, userGroupSelectItems]
   )
 
   const handleSimulate = async (event: React.FormEvent) => {
     event.preventDefault()
-    const trimmedModel = modelName.trim()
-    if (!trimmedModel) {
+    if (!currentSnapshot.model) {
       return
     }
+    const submittedSnapshot = { ...currentSnapshot }
     const seq = ++requestSeqRef.current
     setIsSimulating(true)
     const params = {
-      model: trimmedModel,
-      user_group: userGroup.trim() || 'default',
-      token_group: tokenGroup === FOLLOW_USER_GROUP_VALUE ? '' : tokenGroup,
-      token_auto_groups: tokenGroup === 'auto' ? tokenAutoGroups.trim() : '',
-      endpoint,
-      model_limits: modelLimits.trim(),
+      model: submittedSnapshot.model,
+      user_group: submittedSnapshot.userGroup,
+      token_group: submittedSnapshot.tokenGroup,
+      token_auto_groups: submittedSnapshot.tokenAutoGroups,
+      endpoint: submittedSnapshot.endpoint,
+      model_limits: submittedSnapshot.modelLimits,
     }
     try {
       const response = await queryClient.fetchQuery({
@@ -232,10 +266,13 @@ function RoutingSimulateDialogBody(props: {
         meta: channelSnapshotMeta,
       })
       if (seq !== requestSeqRef.current) return
-      setResult(response.data ?? null)
+      const nextResult = response.data ?? null
+      setResult(nextResult)
+      setSimulatedSnapshot(nextResult ? submittedSnapshot : null)
     } catch (error) {
       if (seq !== requestSeqRef.current) return
       setResult(null)
+      setSimulatedSnapshot(null)
       handleServerError(error, t('Failed to simulate routing'))
     } finally {
       if (seq === requestSeqRef.current) {
@@ -243,6 +280,16 @@ function RoutingSimulateDialogBody(props: {
       }
     }
   }
+
+  const isResultStale =
+    result !== null &&
+    simulatedSnapshot !== null &&
+    (currentSnapshot.model !== simulatedSnapshot.model ||
+      currentSnapshot.endpoint !== simulatedSnapshot.endpoint ||
+      currentSnapshot.userGroup !== simulatedSnapshot.userGroup ||
+      currentSnapshot.tokenGroup !== simulatedSnapshot.tokenGroup ||
+      currentSnapshot.tokenAutoGroups !== simulatedSnapshot.tokenAutoGroups ||
+      currentSnapshot.modelLimits !== simulatedSnapshot.modelLimits)
 
   const selectedGroupRatio =
     result?.selected_group_ratio ??
@@ -264,23 +311,16 @@ function RoutingSimulateDialogBody(props: {
           </div>
           <div className='flex flex-col gap-1.5'>
             <Label htmlFor='sim-endpoint'>{t('Endpoint')}</Label>
-            <Select
+            <Combobox
+              id='sim-endpoint'
+              options={ENDPOINT_COMBOBOX_OPTIONS}
               value={endpoint}
-              onValueChange={(value) => {
-                if (value) setEndpoint(value)
-              }}
-            >
-              <SelectTrigger id='sim-endpoint' className='w-full'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {ENDPOINT_OPTIONS.map((ep) => (
-                  <SelectItem key={ep} value={ep}>
-                    {ep}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              onValueChange={(value) => setEndpoint(value ?? '')}
+              allowCustomValue
+              openOnFocus={false}
+              placeholder='/v1/chat/completions'
+              className='w-full'
+            />
           </div>
           <div className='flex flex-col gap-1.5'>
             <Label htmlFor='sim-user-group'>{t('User Group')}</Label>
@@ -374,7 +414,11 @@ function RoutingSimulateDialogBody(props: {
       {result && (
         <div
           data-slot='routing-simulation-result'
-          className='mt-4 flex flex-col gap-3 border-t pt-4'
+          data-stale={isResultStale ? 'true' : undefined}
+          className={cn(
+            'mt-4 flex flex-col gap-3 border-t pt-4 transition-opacity',
+            isResultStale && 'opacity-70'
+          )}
         >
           <div className='flex flex-wrap items-center gap-2'>
             {result.allowed ? (
@@ -388,6 +432,10 @@ function RoutingSimulateDialogBody(props: {
                 {t('Blocked')}
               </Badge>
             )}
+            <span className='text-muted-foreground font-mono text-xs'>
+              {result.model || simulatedSnapshot?.model} ·{' '}
+              {result.endpoint || simulatedSnapshot?.endpoint}
+            </span>
             {result.selected_group && (
               <span className='text-muted-foreground flex items-center gap-1.5 text-xs'>
                 <span>{t('Selected Group')}:</span>
@@ -407,6 +455,15 @@ function RoutingSimulateDialogBody(props: {
                 ? t('Pricing configured')
                 : t('Pricing unset')}
             </Badge>
+            {isResultStale && (
+              <Badge
+                variant='outline'
+                data-slot='routing-simulation-stale-badge'
+                className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+              >
+                {t('Parameters changed — run simulation to refresh')}
+              </Badge>
+            )}
           </div>
 
           {!result.allowed && result.blocked_reason && (
@@ -472,7 +529,10 @@ function RoutingSimulateDialogBody(props: {
                             </span>
                             {ch.upstream_model && (
                               <span className='text-muted-foreground font-mono'>
-                                → {ch.upstream_model}
+                                →{' '}
+                                {props.sensitiveVisible
+                                  ? ch.upstream_model
+                                  : SENSITIVE_MASK}
                               </span>
                             )}
                           </div>

@@ -369,6 +369,8 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const [selectedRevisionId, setSelectedRevisionId] = React.useState<
     string | null
   >(null)
+  const [selectedRevisionRecord, setSelectedRevisionRecord] =
+    React.useState<AdminModelRevision | null>(null)
   const [publishConflict, setPublishConflict] =
     React.useState<PublishConflictState | null>(null)
   const [attestBinding, setAttestBinding] =
@@ -512,6 +514,26 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     [revisionsQuery.data?.items]
   )
 
+  const currentPageSelectedRevision = selectedRevisionId
+    ? (revisions.find((r) => r.public_id === selectedRevisionId) ?? null)
+    : null
+  if (
+    currentPageSelectedRevision &&
+    selectedRevisionRecord !== currentPageSelectedRevision
+  ) {
+    setSelectedRevisionRecord(currentPageSelectedRevision)
+  }
+
+  const selectedRevision = React.useMemo(() => {
+    if (!selectedRevisionId) return null
+    const fromPage = revisions.find((r) => r.public_id === selectedRevisionId)
+    if (fromPage) return fromPage
+    if (selectedRevisionRecord?.public_id === selectedRevisionId) {
+      return selectedRevisionRecord
+    }
+    return null
+  }, [revisions, selectedRevisionId, selectedRevisionRecord])
+
   React.useEffect(() => {
     if (!selectedRevisionId && revisions.length > 0) {
       setSelectedRevisionId(revisions[0].public_id)
@@ -610,7 +632,6 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const publishedCostPricesQuery = useQuery({
     queryKey: maasAdminP2QueryKeys.priceRevisions({
       kind: 'cost',
-      target_type: 'endpoint_binding',
       status: 'published',
       page: 1,
       size: 100,
@@ -619,7 +640,6 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       listAdminPriceRevisions(
         {
           kind: 'cost',
-          target_type: 'endpoint_binding',
           status: 'published',
           page: 1,
           size: 100,
@@ -640,10 +660,55 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
   const publishedCostPrices = React.useMemo(
     () =>
       (publishedCostPricesQuery.data?.items ?? []).filter(
-        (r) => r.kind === 'cost' && r.target_type === 'endpoint_binding'
+        (r) =>
+          r.kind === 'cost' &&
+          r.status === 'published' &&
+          (r.target_type === 'model_revision' ||
+            r.target_type === 'endpoint_binding')
       ),
     [publishedCostPricesQuery.data?.items]
   )
+
+  const selectedRevisionNumericId = selectedRevision?.id
+  const createBindingCostPrices = React.useMemo(() => {
+    if (!selectedRevisionNumericId || selectedRevisionNumericId <= 0) {
+      return []
+    }
+    return publishedCostPrices.filter(
+      (r) =>
+        r.target_type === 'model_revision' &&
+        r.target_id === selectedRevisionNumericId
+    )
+  }, [publishedCostPrices, selectedRevisionNumericId])
+
+  const editingBindingRevisionLifecycle = React.useMemo(() => {
+    if (!editingBinding) return undefined
+    const fromPage = revisions.find((r) => r.id === editingBinding.revision_id)
+    if (fromPage) return fromPage.lifecycle
+    if (
+      selectedRevision?.id === editingBinding.revision_id &&
+      readinessQuery.data?.revision_id === selectedRevision.public_id &&
+      readinessQuery.data.lifecycle
+    ) {
+      return readinessQuery.data.lifecycle
+    }
+    if (selectedRevision?.id === editingBinding.revision_id) {
+      return selectedRevision.lifecycle
+    }
+    if (
+      selectedRevisionId &&
+      readinessQuery.data?.revision_id === selectedRevisionId
+    ) {
+      return readinessQuery.data.lifecycle
+    }
+    return undefined
+  }, [
+    editingBinding,
+    readinessQuery.data,
+    revisions,
+    selectedRevision,
+    selectedRevisionId,
+  ])
 
   const createProductMutation = useMutation({
     retry: false,
@@ -728,6 +793,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       setSelectedModelId(created.public_id)
       setSelectedModelRecord(created)
       setSelectedRevisionId(null)
+      setSelectedRevisionRecord(null)
       setPublishConflict(null)
       toast.success(t('Catalog model created'))
       void queryClient.invalidateQueries({
@@ -876,6 +942,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       setNewRevisionCapabilitySchema(DEFAULT_CAPABILITY_SCHEMA_TEMPLATE)
       setRevisionSchemaError(null)
       setSelectedRevisionId(created.public_id)
+      setSelectedRevisionRecord(created)
       setPublishConflict(null)
       toast.success(t('Model revision created'))
       void queryClient.invalidateQueries({
@@ -903,7 +970,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
           : {}),
         expected_version: input.revision.version,
       }),
-    onSuccess: (_updated, input) => {
+    onSuccess: (updated, input) => {
+      if (selectedRevisionId === updated.public_id) {
+        setSelectedRevisionRecord(updated)
+      }
       setEditingSchemaRevision(null)
       toast.success(
         input.capability_schema !== undefined
@@ -1013,7 +1083,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         ...(input.operation_scenarios !== undefined
           ? { operation_scenarios: input.operation_scenarios }
           : {}),
-        ...(input.execution_config
+        ...(input.execution_config !== undefined
           ? { execution_config: input.execution_config }
           : {}),
         ...(input.cost_price_revision_id !== undefined
@@ -1068,7 +1138,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
         validate: true,
         expected_version: revision.version,
       }),
-    onSuccess: (_updated, revision) => {
+    onSuccess: (updated, revision) => {
+      if (selectedRevisionId === updated.public_id) {
+        setSelectedRevisionRecord(updated)
+      }
       toast.success(t('Revision statically validated'))
       if (selectedModelId) {
         void queryClient.invalidateQueries({
@@ -1134,6 +1207,9 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
     },
     onSuccess: (published, revision) => {
       if (!published) return
+      if (selectedRevisionId === published.public_id) {
+        setSelectedRevisionRecord(published)
+      }
       toast.success(t('Revision published'))
       if (selectedModelId) {
         void queryClient.invalidateQueries({
@@ -1387,6 +1463,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 setSelectedModelId(row.public_id)
                 setSelectedModelRecord(row)
                 setSelectedRevisionId(null)
+                setSelectedRevisionRecord(null)
                 setPublishConflict(null)
               }}
             >
@@ -1474,6 +1551,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
                 variant='outline'
                 onClick={() => {
                   setSelectedRevisionId(row.public_id)
+                  setSelectedRevisionRecord(row)
                   setPublishConflict(null)
                 }}
               >
@@ -2592,6 +2670,15 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
 
             const trimmedManualCost = bindingCostPricePublicId.trim()
             if (canWriteBilling && trimmedManualCost !== '') {
+              if (
+                !selectedRevisionNumericId ||
+                selectedRevisionNumericId <= 0
+              ) {
+                setBindingCostPriceError(
+                  t('Published price revision not found')
+                )
+                return
+              }
               bindingCostResolveControllerRef.current?.abort()
               const controller = new AbortController()
               bindingCostResolveControllerRef.current = controller
@@ -2599,9 +2686,10 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               void resolvePublishedPriceRevisionId(
                 trimmedManualCost,
                 'cost',
-                'endpoint_binding',
-                publishedCostPrices,
-                controller.signal
+                'model_revision',
+                createBindingCostPrices,
+                controller.signal,
+                selectedRevisionNumericId
               )
                 .then((resolvedId) => {
                   if (controller.signal.aborted) return
@@ -2724,7 +2812,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
               }}
             >
               <NativeSelectOption value='0'>{t('None (0)')}</NativeSelectOption>
-              {publishedCostPrices.map((rev) => (
+              {createBindingCostPrices.map((rev) => (
                 <NativeSelectOption key={rev.id} value={String(rev.id)}>
                   {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
                 </NativeSelectOption>
@@ -2779,6 +2867,7 @@ export function MaaSAdminWorkspace(props: MaaSAdminWorkspaceProps) {
       {/* A04 Edit Endpoint Binding Dialog */}
       <EditBindingDialog
         binding={editingBinding}
+        revisionLifecycle={editingBindingRevisionLifecycle}
         costPriceRevisions={publishedCostPrices}
         canWrite={canWrite}
         canWriteBilling={canWriteBilling}
