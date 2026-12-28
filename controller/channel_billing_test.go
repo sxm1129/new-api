@@ -1,14 +1,20 @@
 package controller
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,4 +186,85 @@ func TestUpdateChannelNewAPIBalanceUsesTheSmallerRemainingQuota(t *testing.T) {
 			assert.InDelta(t, tc.want, channel.Balance, 1e-9)
 		})
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type closeTrackingReadCloser struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *closeTrackingReadCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestGetResponseBodyGuards(t *testing.T) {
+	t.Run("non-200 response closes body", func(t *testing.T) {
+		channel := &model.Channel{}
+		client, err := service.GetHttpClientWithProxySettings("", channel.GetSetting())
+		require.NoError(t, err)
+		oldTransport := client.Transport
+		t.Cleanup(func() { client.Transport = oldTransport })
+
+		tracked := &closeTrackingReadCloser{Reader: bytes.NewBufferString("upstream error")}
+		client.Transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Body:       tracked,
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		body, err := GetResponseBody(http.MethodGet, "http://example.invalid/billing", channel, nil)
+		require.ErrorContains(t, err, "status code: 502")
+		assert.Nil(t, body)
+		assert.True(t, tracked.closed.Load(), "non-200 response body must be closed")
+	})
+
+	t.Run("enforces timeout", func(t *testing.T) {
+		oldTimeout := channelBillingHTTPTimeout
+		channelBillingHTTPTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { channelBillingHTTPTimeout = oldTimeout })
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+
+		body, err := GetResponseBody(http.MethodGet, server.URL, &model.Channel{}, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Nil(t, body)
+	})
+
+	t.Run("rejects oversized response body", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte("a"), maxChannelBillingResponseBytes+1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(oversized)
+		}))
+		defer server.Close()
+
+		body, err := GetResponseBody(http.MethodGet, server.URL, &model.Channel{}, nil)
+		require.ErrorContains(t, err, "exceeds")
+		assert.Nil(t, body)
+	})
+
+	t.Run("returns valid 200 body", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "Bearer sk-ok", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer server.Close()
+
+		body, err := GetResponseBody(http.MethodGet, server.URL, &model.Channel{}, GetAuthHeader("sk-ok"))
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"ok":true}`, string(body))
+	})
 }

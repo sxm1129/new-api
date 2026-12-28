@@ -1472,11 +1472,12 @@ func (s *LedgerService) settleReservationTx(
 		billingOpState = BillingOpStateApplied
 	)
 
+	if input.CaptureQuota < 0 || input.CaptureQuota > res.ReservedQuota {
+		return nil, nil, nil, nil, fmt.Errorf("%w: capture_quota %d exceeds reserved_quota %d", ErrInvalidInput, input.CaptureQuota, res.ReservedQuota)
+	}
+
 	switch res.State {
 	case ReservationStateReserved:
-		if input.CaptureQuota < 0 || input.CaptureQuota > res.ReservedQuota {
-			return nil, nil, nil, nil, fmt.Errorf("%w: capture_quota %d exceeds reserved_quota %d", ErrInvalidInput, input.CaptureQuota, res.ReservedQuota)
-		}
 		if acct.ReservedQuota < res.ReservedQuota {
 			return nil, nil, nil, nil, fmt.Errorf("%w: account reserved_quota %d is less than reservation %d", ErrReconciliationRequired, acct.ReservedQuota, res.ReservedQuota)
 		}

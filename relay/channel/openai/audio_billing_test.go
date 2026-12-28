@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -141,6 +143,118 @@ func TestOpenaiTTSHandlerStreamPopulatesAudioTokensAndFallback(t *testing.T) {
 		assert.Equal(t, 50, usage.CompletionTokenDetails.AudioTokens)
 		assert.Equal(t, 850, usage.TotalTokens)
 	})
+
+	t.Run("sse_mode_falls_back_to_binary_audio_when_content_type_is_audio_mpeg", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream: true,
+			Request: &dto.AudioRequest{
+				Model:          "tts-1",
+				Input:          "hello",
+				ResponseFormat: "pcm",
+				StreamFormat:   "sse",
+			},
+		}
+		info.SetEstimatePromptTokens(10)
+
+		rawPCM := make([]byte, 48000) // 1s of 24kHz 16-bit mono PCM -> 17 tokens
+		usage, apiErr := OpenaiTTSHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"audio/mpeg"}},
+			Body:       io.NopCloser(strings.NewReader(string(rawPCM))),
+		}, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, rawPCM, rec.Body.Bytes())
+		assert.Equal(t, 17, usage.CompletionTokens)
+		assert.Equal(t, 17, usage.CompletionTokenDetails.AudioTokens)
+	})
+
+	t.Run("sse_zero_event_cutoff_returns_error_and_marks_stream_status", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			DisablePing: true,
+			Request:     &dto.AudioRequest{Model: "gpt-4o-mini-tts", Input: "hello", StreamFormat: "sse"},
+		}
+		info.SetEstimatePromptTokens(50)
+
+		usage, apiErr := OpenaiTTSHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, info)
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, helper.UpstreamStreamCutOffError().GetErrorCode(), apiErr.GetErrorCode())
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
+
+	t.Run("sse_error_event_with_done_returns_zero_usage_and_no_trailing_done", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			DisablePing: true,
+			Request:     &dto.AudioRequest{Model: "gpt-4o-mini-tts", Input: "hello", StreamFormat: "sse"},
+		}
+		info.SetEstimatePromptTokens(50)
+
+		sseBody := strings.Join([]string{
+			`data: {"type":"error","error":{"message":"upstream boom"}}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		usage, apiErr := OpenaiTTSHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Zero(t, usage.TotalTokens)
+		assert.NotContains(t, rec.Body.String(), "[DONE]")
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
+
+	t.Run("sse_empty_done_event_with_done_marker_returns_zero_usage_and_no_trailing_done", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		info := &relaycommon.RelayInfo{
+			IsStream:    true,
+			DisablePing: true,
+			Request:     &dto.AudioRequest{Model: "gpt-4o-mini-tts", Input: "hello", StreamFormat: "sse"},
+		}
+		info.SetEstimatePromptTokens(50)
+
+		sseBody := strings.Join([]string{
+			`data: {"type":"speech.audio.done","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n")
+		usage, apiErr := OpenaiTTSHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Zero(t, usage.TotalTokens)
+		assert.NotContains(t, rec.Body.String(), "[DONE]")
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
 }
 
 func TestOpenaiSTTHandlerPopulatesAudioTokensFromSingularAndPluralInputDetails(t *testing.T) {
@@ -228,4 +342,75 @@ func TestOpenaiSTTHandlerPopulatesAudioTokensFromSingularAndPluralInputDetails(t
 			}
 		})
 	}
+}
+
+func TestOpenaiSTTHandlerStreamSSE(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("forwards_sse_frames_and_bills_output_and_audio_tokens", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{DisablePing: true}
+		info.SetEstimatePromptTokens(12)
+
+		sseBody := strings.Join([]string{
+			`data: {"type":"transcript.text.delta","delta":"hello"}`,
+			`data: {"type":"transcript.text.done","text":"hello","usage":{"type":"tokens","input_tokens":1000,"input_token_details":{"text_tokens":50,"audio_tokens":950},"output_tokens":200,"total_tokens":1200}}`,
+			``,
+		}, "\n\n")
+
+		apiErr, usage := OpenaiSTTHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}, info, "json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Contains(t, rec.Body.String(), `"transcript.text.delta"`)
+		assert.Contains(t, rec.Body.String(), `"transcript.text.done"`)
+		assert.Equal(t, 1000, usage.PromptTokens)
+		assert.Equal(t, 200, usage.CompletionTokens)
+		assert.Equal(t, 950, usage.PromptTokensDetails.AudioTokens)
+		assert.Equal(t, 50, usage.PromptTokensDetails.TextTokens)
+		assert.Equal(t, 1200, usage.TotalTokens)
+	})
+
+	t.Run("missing_usage_falls_back_to_duration_then_estimate", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{DisablePing: true}
+		info.SetEstimatePromptTokens(77)
+
+		sseBody := `data: {"type":"transcript.text.delta","delta":"hi"}` + "\n\n"
+		apiErr, usage := OpenaiSTTHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}, info, "json")
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 77, usage.PromptTokens)
+		assert.Equal(t, 77, usage.TotalTokens)
+	})
+
+	t.Run("zero_event_cutoff_returns_error_and_marks_stream_status", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", nil)
+		info := &relaycommon.RelayInfo{DisablePing: true}
+
+		apiErr, usage := OpenaiSTTHandler(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, info, "json")
+		assert.Nil(t, usage)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, helper.UpstreamStreamCutOffError().GetErrorCode(), apiErr.GetErrorCode())
+		status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+		require.True(t, ok)
+		assert.True(t, status.ResponseFailed())
+	})
 }

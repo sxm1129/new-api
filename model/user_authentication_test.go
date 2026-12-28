@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -43,6 +44,9 @@ func TestHardDeleteUserFailsClosedWhenAuthFenceCannotPublish(t *testing.T) {
 		TokenHash: "hard-delete-auth-flow", Purpose: AuthFlowPurposeTwoFALogin,
 		UserId: user.Id, ExpiresAt: time.Now().Add(time.Minute),
 	}).Error)
+	require.NoError(t, DB.Create(&CasbinRule{
+		Ptype: "p", V0: "user:" + strconv.Itoa(user.Id), V1: "channel", V2: "read", V3: "allow",
+	}).Error)
 
 	oldRedisEnabled, oldRDB := common.RedisEnabled, common.RDB
 	common.RedisEnabled = true
@@ -77,6 +81,8 @@ func TestHardDeleteUserFailsClosedWhenAuthFenceCannotPublish(t *testing.T) {
 		require.NoError(t, DB.Unscoped().Model(record).Where("user_id = ?", user.Id).Count(&count).Error)
 		assert.EqualValues(t, 1, count)
 	}
+	require.NoError(t, DB.Model(&CasbinRule{}).Where("v0 = ?", "user:"+strconv.Itoa(user.Id)).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
 }
 
 func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.T) {
@@ -106,6 +112,16 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		TokenHash: "hard-delete-success-flow", Purpose: AuthFlowPurposeTwoFALogin,
 		UserId: user.Id, ExpiresAt: time.Now().Add(time.Minute),
 	}).Error)
+	userSubject := "user:" + strconv.Itoa(user.Id)
+	otherSubject := "user:" + strconv.Itoa(user.Id+1)
+	prefixSubject := userSubject + "0"
+	require.NoError(t, DB.Create(&[]CasbinRule{
+		{Ptype: "p", V0: userSubject, V1: "channel", V2: "read", V3: "allow"},
+		{Ptype: "g", V0: userSubject, V1: "role:admin"},
+		{Ptype: "p", V0: otherSubject, V1: "channel", V2: "read", V3: "allow"},
+		{Ptype: "p", V0: prefixSubject, V1: "channel", V2: "read", V3: "allow"},
+		{Ptype: "p", V0: "role:admin", V1: "channel", V2: "read", V3: "allow"},
+	}).Error)
 	require.NoError(t, populateUserCache(user))
 	// Administrative hard deletion commonly targets an already soft-deleted
 	// user; the shared version increment must therefore query unscoped.
@@ -132,6 +148,18 @@ func TestHardDeleteUserPublishesTombstoneAndPurgesAuthenticationData(t *testing.
 		require.NoError(t, DB.Unscoped().Model(record).Where("user_id = ?", user.Id).Count(&count).Error)
 		assert.Zero(t, count)
 	}
+	for subject, want := range map[string]int64{
+		userSubject:   0,
+		otherSubject:  1,
+		prefixSubject: 1,
+		"role:admin":  1,
+	} {
+		require.NoError(t, DB.Model(&CasbinRule{}).Where("v0 = ?", subject).Count(&count).Error)
+		assert.Equal(t, want, count, "subject %s", subject)
+	}
+	var authzSyncCount int64
+	require.NoError(t, DB.Model(&SystemTask{}).Where("type = ?", SyncTaskType(SyncTopicAuthz)).Count(&authzSyncCount).Error)
+	assert.EqualValues(t, 1, authzSyncCount)
 	assert.False(t, server.Exists(getUserAuthFenceKey(user.Id)))
 	committed, err := common.RDB.Get(t.Context(), getUserAuthVersionKey(user.Id)).Result()
 	require.NoError(t, err)

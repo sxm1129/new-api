@@ -1130,6 +1130,7 @@ func (user *User) HardDelete() (int64, error) {
 	var activeSessions []UserSession
 	var deletedAuthVersion int64
 	var revokedAccessTokens int64
+	var authzRulesCleared bool
 	now := common.GetTimestamp()
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
@@ -1152,10 +1153,18 @@ func (user *User) HardDelete() (int64, error) {
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
 			return err
 		}
+		casbinDelete := tx.Where("v0 = ?", "user:"+strconv.Itoa(user.Id)).Delete(&CasbinRule{})
+		if casbinDelete.Error != nil {
+			return casbinDelete.Error
+		}
+		authzRulesCleared = casbinDelete.RowsAffected > 0
 		return tx.Unscoped().Delete(user).Error
 	})
 	if err != nil {
 		return 0, err
+	}
+	if authzRulesCleared {
+		BumpSyncTopic(SyncTopicAuthz)
 	}
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))

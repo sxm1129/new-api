@@ -238,10 +238,10 @@ func writeOpenaiImageStreamChunk(c *gin.Context, data []byte) error {
 }
 
 // isOpenAIImageStreamErrorEvent detects upstream error chunks by JSON content
-// only ("type" of error/upstream_error, or a non-empty "error" field). The SSE
-// "event:" line is not available here: StreamScannerHandler delivers only the
-// "data:" payload. A payload carrying just a "message" key is deliberately NOT
-// treated as an error to avoid false positives.
+// only ("type" of error/upstream_error, or a non-empty, non-null "error" field).
+// The SSE "event:" line is not available here: StreamScannerHandler delivers
+// only the "data:" payload. A payload carrying just a "message" key is
+// deliberately NOT treated as an error to avoid false positives.
 func isOpenAIImageStreamErrorEvent(data []byte) bool {
 	if !json.Valid(data) {
 		return false
@@ -254,7 +254,26 @@ func isOpenAIImageStreamErrorEvent(data []byte) bool {
 		return false
 	}
 	payloadType := strings.ToLower(strings.TrimSpace(payload.Type))
-	return payloadType == "error" || payloadType == "upstream_error" || len(payload.Error) > 0
+	if payloadType == "error" || payloadType == "upstream_error" {
+		return true
+	}
+	trimmedErr := strings.TrimSpace(string(payload.Error))
+	if trimmedErr == "" || trimmedErr == "null" || trimmedErr == "{}" {
+		return false
+	}
+	if trimmedErr[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := common.Unmarshal(payload.Error, &obj); err == nil {
+			return len(obj) > 0
+		}
+	}
+	if trimmedErr[0] == '"' {
+		var msg string
+		if err := common.Unmarshal(payload.Error, &msg); err == nil {
+			return strings.TrimSpace(msg) != ""
+		}
+	}
+	return true
 }
 
 func extractOpenAIImageStreamErrorMessage(data []byte) string {

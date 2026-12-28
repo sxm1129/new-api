@@ -726,4 +726,50 @@ func TestOpenaiImageStreamHandlerRecordsUpstreamErrorEvent(t *testing.T) {
 		assert.False(t, info6.StreamStatus.ResponseFailed())
 		assert.Equal(t, 3.0, info6.PriceData.OtherRatios()["n"])
 	})
+
+	t.Run("null or empty error fields are not classified as upstream errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			data string
+			want bool
+		}{
+			{name: "absent error", data: `{"type":"image_generation.completed"}`, want: false},
+			{name: "null error", data: `{"type":"image_generation.completed","error":null}`, want: false},
+			{name: "whitespace null error", data: `{"type":"image_generation.completed","error":  null  }`, want: false},
+			{name: "empty object error", data: `{"type":"image_generation.completed","error":{}}`, want: false},
+			{name: "whitespace empty object error", data: `{"type":"image_generation.completed","error":{  }}`, want: false},
+			{name: "empty string error", data: `{"type":"image_generation.completed","error":""}`, want: false},
+			{name: "whitespace string error", data: `{"type":"image_generation.completed","error":"   "}`, want: false},
+			{name: "explicit error type with null payload", data: `{"type":"error","error":null}`, want: true},
+			{name: "explicit upstream_error type", data: `{"type":"upstream_error"}`, want: true},
+			{name: "non-empty error object", data: `{"type":"image_generation.completed","error":{"message":"boom"}}`, want: true},
+			{name: "non-empty error string", data: `{"type":"image_generation.completed","error":"boom"}`, want: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, isOpenAIImageStreamErrorEvent([]byte(tc.data)))
+			})
+		}
+
+		okBody := strings.Join([]string{
+			`data: {"type":"image_generation.completed","b64_json":"img1","error":null,"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`,
+			``,
+			`data: {"type":"image_generation.completed","b64_json":"img2","error":{}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		c7, _, resp7, info7 := newImageTestContext(t, okBody, "text/event-stream", true)
+		info7.PriceData.UsePrice = true
+		info7.PriceData.AddOtherRatio("n", 2)
+
+		usage7, err7 := OpenaiImageStreamHandler(c7, info7, resp7)
+		require.Nil(t, err7)
+		require.NotNil(t, usage7)
+		assert.Equal(t, 30, usage7.TotalTokens)
+		require.NotNil(t, info7.StreamStatus)
+		assert.False(t, info7.StreamStatus.HasErrors())
+		assert.False(t, info7.StreamStatus.ResponseFailed())
+		assert.Equal(t, 2.0, info7.PriceData.OtherRatios()["n"])
+	})
 }

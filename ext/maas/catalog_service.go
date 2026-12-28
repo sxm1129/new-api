@@ -1448,148 +1448,155 @@ func (s *CatalogService) CreateBinding(ctx context.Context, revisionPublicID str
 	if err != nil {
 		return nil, err
 	}
-	var rev ModelRevision
-	if err := db.Where("public_id = ?", revisionPublicID).First(&rev).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrCatalogNotFound
-		}
-		return nil, fmt.Errorf("%w: load revision: %v", ErrMaaSUnavailable, err)
-	}
-	if rev.Lifecycle == RevisionLifecycleDeprecated {
-		return nil, fmt.Errorf("%w: cannot create binding on deprecated revision %q", ErrCatalogConflict, rev.PublicID)
-	}
-	validatedSchema, err := ValidateCapabilitySchema(rev.SchemaVersion, rev.CapabilitySchema)
-	if err != nil {
-		return nil, fmt.Errorf("%w: revision capability_schema is not valid: %v", ErrCatalogInvalidInput, err)
-	}
-	normalizedScenarios, err := NormalizeOperationScenarios(input.OperationScenarios)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCatalogInvalidInput, err)
-	}
-	if !IsOperationScenarioSubset(normalizedScenarios, validatedSchema.OperationScenarios) {
-		return nil, fmt.Errorf("%w: binding operation_scenarios must be a subset of revision declared scenarios", ErrCatalogInvalidInput)
-	}
-	status := strings.TrimSpace(input.Status)
-	if status == "" {
-		status = BindingStatusActive
-	}
-	if !IsValidBindingStatus(status) {
-		return nil, fmt.Errorf("%w: invalid binding status %q", ErrCatalogInvalidInput, status)
-	}
-	if len(input.UpstreamModel) > 191 {
-		return nil, fmt.Errorf("%w: upstream_model exceeds 191 characters", ErrCatalogInvalidInput)
-	}
-	if len(input.Protocol) > 48 {
-		return nil, fmt.Errorf("%w: protocol exceeds 48 characters", ErrCatalogInvalidInput)
-	}
-	if len(input.ProviderNamespaceHash) > 64 {
-		return nil, fmt.Errorf("%w: provider_namespace_hash exceeds 64 characters", ErrCatalogInvalidInput)
-	}
-	if input.CostPriceRevisionID < 0 {
-		return nil, fmt.Errorf("%w: cost_price_revision_id must be >= 0", ErrCatalogInvalidInput)
-	}
-	if input.SubsidyApproved != 0 && input.SubsidyApproved != 1 {
-		return nil, fmt.Errorf("%w: subsidy_approved must be 0 or 1", ErrCatalogInvalidInput)
-	}
-	if input.MaxCostPerOperation < 0 {
-		return nil, fmt.Errorf("%w: max_cost_per_operation must be >= 0", ErrCatalogInvalidInput)
-	}
-
-	var costRev *PriceRevision
-	if input.CostPriceRevisionID > 0 {
-		var loadedCost PriceRevision
-		if err := db.Where("id = ?", input.CostPriceRevisionID).First(&loadedCost).Error; err != nil {
+	var binding EndpointBinding
+	err = db.Transaction(func(tx *gorm.DB) error {
+		var rev ModelRevision
+		if err := lockForUpdate(tx).Where("public_id = ?", revisionPublicID).First(&rev).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, fmt.Errorf("%w: cost price revision %d not found", ErrCatalogNotFound, input.CostPriceRevisionID)
+				return ErrCatalogNotFound
 			}
-			return nil, fmt.Errorf("%w: load cost price revision: %v", ErrMaaSUnavailable, err)
+			return fmt.Errorf("%w: load revision: %v", ErrMaaSUnavailable, err)
 		}
-		if loadedCost.Kind != PriceKindCost {
-			return nil, fmt.Errorf("%w: price revision %d must have kind=%s, got %q", ErrCatalogInvalidInput, input.CostPriceRevisionID, PriceKindCost, loadedCost.Kind)
+		if rev.Lifecycle == RevisionLifecycleDeprecated {
+			return fmt.Errorf("%w: cannot create binding on deprecated revision %q", ErrCatalogConflict, rev.PublicID)
 		}
-		if loadedCost.TargetType != PriceTargetModelRevision || loadedCost.TargetID != rev.ID {
-			return nil, fmt.Errorf("%w: cost price revision %d does not target model revision %d", ErrCatalogInvalidInput, input.CostPriceRevisionID, rev.ID)
-		}
-		costRev = &loadedCost
-	}
-
-	if rev.Lifecycle == RevisionLifecyclePublished {
-		if costRev == nil || costRev.Status != PriceStatusPublished {
-			return nil, fmt.Errorf("%w: published revision %q requires a published cost_price_revision_id", ErrPublishPricingNotReady, rev.PublicID)
-		}
-		if rev.SalePriceRevisionID <= 0 {
-			return nil, fmt.Errorf("%w: published revision %q has no sale price revision", ErrPublishPricingNotReady, rev.PublicID)
-		}
-		var saleRev PriceRevision
-		if err := db.Where("id = ?", rev.SalePriceRevisionID).First(&saleRev).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, fmt.Errorf("%w: sale price revision %d not found", ErrPublishPricingNotReady, rev.SalePriceRevisionID)
-			}
-			return nil, fmt.Errorf("%w: load sale price revision: %v", ErrMaaSUnavailable, err)
-		}
-		if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
-			return nil, fmt.Errorf("%w: sale price revision %s is not published", ErrPublishPricingNotReady, saleRev.PublicID)
-		}
-		pricingSvc := NewPricingService(db, func() time.Time { return time.Unix(s.currentTime(), 0).UTC() })
-		candidate := EndpointBinding{SubsidyApproved: input.SubsidyApproved}
-		if _, err := pricingSvc.ValidateAntiInversion(ctx, &saleRev, costRev, &candidate); err != nil {
-			return nil, err
-		}
-	}
-
-	var encodedExecConfig string
-	if len(input.ExecutionConfig) > 0 {
-		encodedExecConfig, err = marshalCanonicalJSON(input.ExecutionConfig)
+		validatedSchema, err := ValidateCapabilitySchema(rev.SchemaVersion, rev.CapabilitySchema)
 		if err != nil {
-			return nil, fmt.Errorf("%w: canonicalize execution_config: %v", ErrCatalogInvalidInput, err)
+			return fmt.Errorf("%w: revision capability_schema is not valid: %v", ErrCatalogInvalidInput, err)
 		}
-		if len(encodedExecConfig) > ledgerMaxTextBytes {
-			return nil, fmt.Errorf("%w: execution_config exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+		normalizedScenarios, err := NormalizeOperationScenarios(input.OperationScenarios)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCatalogInvalidInput, err)
 		}
-	}
+		if !IsOperationScenarioSubset(normalizedScenarios, validatedSchema.OperationScenarios) {
+			return fmt.Errorf("%w: binding operation_scenarios must be a subset of revision declared scenarios", ErrCatalogInvalidInput)
+		}
+		status := strings.TrimSpace(input.Status)
+		if status == "" {
+			status = BindingStatusActive
+		}
+		if !IsValidBindingStatus(status) {
+			return fmt.Errorf("%w: invalid binding status %q", ErrCatalogInvalidInput, status)
+		}
+		if len(input.UpstreamModel) > 191 {
+			return fmt.Errorf("%w: upstream_model exceeds 191 characters", ErrCatalogInvalidInput)
+		}
+		if len(input.Protocol) > 48 {
+			return fmt.Errorf("%w: protocol exceeds 48 characters", ErrCatalogInvalidInput)
+		}
+		if len(input.ProviderNamespaceHash) > 64 {
+			return fmt.Errorf("%w: provider_namespace_hash exceeds 64 characters", ErrCatalogInvalidInput)
+		}
+		if input.CostPriceRevisionID < 0 {
+			return fmt.Errorf("%w: cost_price_revision_id must be >= 0", ErrCatalogInvalidInput)
+		}
+		if input.SubsidyApproved != 0 && input.SubsidyApproved != 1 {
+			return fmt.Errorf("%w: subsidy_approved must be 0 or 1", ErrCatalogInvalidInput)
+		}
+		if input.MaxCostPerOperation < 0 {
+			return fmt.Errorf("%w: max_cost_per_operation must be >= 0", ErrCatalogInvalidInput)
+		}
 
-	fingerprint, err := ComputeBindingFingerprint(BindingFingerprintInput{
-		ChannelID:             input.ChannelID,
-		UpstreamModel:         input.UpstreamModel,
-		Protocol:              input.Protocol,
-		PluginVersionID:       input.PluginVersionID,
-		ProviderNamespaceHash: input.ProviderNamespaceHash,
-		OperationScenarios:    normalizedScenarios,
-		ExecutionConfig:       input.ExecutionConfig,
+		var costRev *PriceRevision
+		if input.CostPriceRevisionID > 0 {
+			var loadedCost PriceRevision
+			if err := tx.Where("id = ?", input.CostPriceRevisionID).First(&loadedCost).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: cost price revision %d not found", ErrCatalogNotFound, input.CostPriceRevisionID)
+				}
+				return fmt.Errorf("%w: load cost price revision: %v", ErrMaaSUnavailable, err)
+			}
+			if loadedCost.Kind != PriceKindCost {
+				return fmt.Errorf("%w: price revision %d must have kind=%s, got %q", ErrCatalogInvalidInput, input.CostPriceRevisionID, PriceKindCost, loadedCost.Kind)
+			}
+			if loadedCost.TargetType != PriceTargetModelRevision || loadedCost.TargetID != rev.ID {
+				return fmt.Errorf("%w: cost price revision %d does not target model revision %d", ErrCatalogInvalidInput, input.CostPriceRevisionID, rev.ID)
+			}
+			costRev = &loadedCost
+		}
+
+		if rev.Lifecycle == RevisionLifecyclePublished {
+			if costRev == nil || costRev.Status != PriceStatusPublished {
+				return fmt.Errorf("%w: published revision %q requires a published cost_price_revision_id", ErrPublishPricingNotReady, rev.PublicID)
+			}
+			if rev.SalePriceRevisionID <= 0 {
+				return fmt.Errorf("%w: published revision %q has no sale price revision", ErrPublishPricingNotReady, rev.PublicID)
+			}
+			var saleRev PriceRevision
+			if err := tx.Where("id = ?", rev.SalePriceRevisionID).First(&saleRev).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: sale price revision %d not found", ErrPublishPricingNotReady, rev.SalePriceRevisionID)
+				}
+				return fmt.Errorf("%w: load sale price revision: %v", ErrMaaSUnavailable, err)
+			}
+			if saleRev.Kind != PriceKindSale || saleRev.Status != PriceStatusPublished {
+				return fmt.Errorf("%w: sale price revision %s is not published", ErrPublishPricingNotReady, saleRev.PublicID)
+			}
+			pricingSvc := NewPricingService(tx, func() time.Time { return time.Unix(s.currentTime(), 0).UTC() })
+			candidate := EndpointBinding{SubsidyApproved: input.SubsidyApproved}
+			if _, err := pricingSvc.ValidateAntiInversion(ctx, &saleRev, costRev, &candidate); err != nil {
+				return err
+			}
+		}
+
+		var encodedExecConfig string
+		if len(input.ExecutionConfig) > 0 {
+			encodedExecConfig, err = marshalCanonicalJSON(input.ExecutionConfig)
+			if err != nil {
+				return fmt.Errorf("%w: canonicalize execution_config: %v", ErrCatalogInvalidInput, err)
+			}
+			if len(encodedExecConfig) > ledgerMaxTextBytes {
+				return fmt.Errorf("%w: execution_config exceeds %d bytes", ErrCatalogInvalidInput, ledgerMaxTextBytes)
+			}
+		}
+
+		fingerprint, err := ComputeBindingFingerprint(BindingFingerprintInput{
+			ChannelID:             input.ChannelID,
+			UpstreamModel:         input.UpstreamModel,
+			Protocol:              input.Protocol,
+			PluginVersionID:       input.PluginVersionID,
+			ProviderNamespaceHash: input.ProviderNamespaceHash,
+			OperationScenarios:    normalizedScenarios,
+			ExecutionConfig:       input.ExecutionConfig,
+		})
+		if err != nil {
+			return err
+		}
+		encodedScenarios, err := MarshalOperationScenarios(normalizedScenarios)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCatalogInvalidInput, err)
+		}
+		pubID, err := NewPublicID(PrefixEndpointBinding)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrMaaSUnavailable, err)
+		}
+		now := s.currentTime()
+		binding = EndpointBinding{
+			PublicID:              pubID,
+			RevisionID:            rev.ID,
+			OperationScenarios:    encodedScenarios,
+			ChannelID:             input.ChannelID,
+			UpstreamModel:         input.UpstreamModel,
+			Protocol:              input.Protocol,
+			PluginVersionID:       input.PluginVersionID,
+			ProviderNamespaceHash: input.ProviderNamespaceHash,
+			ExecutionConfig:       encodedExecConfig,
+			ConfigFingerprint:     fingerprint,
+			CostPriceRevisionID:   input.CostPriceRevisionID,
+			SubsidyApproved:       input.SubsidyApproved,
+			MaxCostPerOperation:   input.MaxCostPerOperation,
+			Status:                status,
+			Version:               1,
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		}
+		if err := tx.Create(&binding).Error; err != nil {
+			return fmt.Errorf("%w: create binding: %v", ErrMaaSUnavailable, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-	encodedScenarios, err := MarshalOperationScenarios(normalizedScenarios)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCatalogInvalidInput, err)
-	}
-	pubID, err := NewPublicID(PrefixEndpointBinding)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMaaSUnavailable, err)
-	}
-	now := s.currentTime()
-	binding := EndpointBinding{
-		PublicID:              pubID,
-		RevisionID:            rev.ID,
-		OperationScenarios:    encodedScenarios,
-		ChannelID:             input.ChannelID,
-		UpstreamModel:         input.UpstreamModel,
-		Protocol:              input.Protocol,
-		PluginVersionID:       input.PluginVersionID,
-		ProviderNamespaceHash: input.ProviderNamespaceHash,
-		ExecutionConfig:       encodedExecConfig,
-		ConfigFingerprint:     fingerprint,
-		CostPriceRevisionID:   input.CostPriceRevisionID,
-		SubsidyApproved:       input.SubsidyApproved,
-		MaxCostPerOperation:   input.MaxCostPerOperation,
-		Status:                status,
-		Version:               1,
-		CreatedAt:             now,
-		UpdatedAt:             now,
-	}
-	if err := db.Create(&binding).Error; err != nil {
-		return nil, fmt.Errorf("%w: create binding: %v", ErrMaaSUnavailable, err)
 	}
 	return &binding, nil
 }

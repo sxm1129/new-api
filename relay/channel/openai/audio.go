@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -206,68 +207,83 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 	}
 
-	if info.IsStream {
+	if info != nil && info.IsStream && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		for k, v := range resp.Header {
 			if !service.ShouldCopyUpstreamHeader(c, k, v) {
 				continue
 			}
 			c.Writer.Header().Set(k, v[0])
 		}
-		c.Writer.WriteHeader(resp.StatusCode)
 		var streamedAudioBytes int64
+		hasAudioOrUsageEvent := false
 		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-			if service.SundaySearch(data, `"usage"`) {
-				var streamEvent struct {
-					Usage *openAIAudioUsagePayload `json:"usage"`
-				}
-				if err := common.Unmarshal([]byte(data), &streamEvent); err != nil {
-					logger.LogError(c, err.Error())
-					sr.Error(err)
-				} else if streamEvent.Usage != nil {
-					raw := streamEvent.Usage
-					inTok := raw.InputTokens
-					if inTok == 0 {
-						inTok = raw.PromptTokens
-					}
-					outTok := raw.OutputTokens
-					if outTok == 0 {
-						outTok = raw.CompletionTokens
-					}
-					if inTok >= 0 && outTok >= 0 &&
-						inTok <= maxPluginSTTTokens && outTok <= maxPluginSTTTokens &&
-						(inTok > 0 || outTok > 0) {
-						if inTok > 0 {
-							usage.PromptTokens = inTok
-						}
-						if outTok > 0 {
-							usage.CompletionTokens = outTok
-						}
-						usage.PromptTokensDetails = raw.PromptTokensDetails
-						usage.CompletionTokenDetails = raw.CompletionTokenDetails
-						mergeAudioUsageDetails(usage, raw)
-						if usage.PromptTokensDetails.TextTokens == 0 && usage.PromptTokensDetails.AudioTokens == 0 {
-							usage.PromptTokensDetails.TextTokens = usage.PromptTokens
-						}
-						if usage.CompletionTokens > 0 && usage.CompletionTokenDetails.AudioTokens == 0 {
-							usage.CompletionTokenDetails.AudioTokens = usage.CompletionTokens
-						}
-						usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-					}
-				}
+			var eventMeta struct {
+				Type  string            `json:"type"`
+				Error common.RawMessage `json:"error"`
 			}
-			if usage.CompletionTokens == 0 && service.SundaySearch(data, `"audio"`) {
-				var audioDelta struct {
-					Type  string `json:"type"`
-					Audio string `json:"audio"`
+			isErrorEvent := common.Unmarshal([]byte(data), &eventMeta) == nil &&
+				(strings.EqualFold(strings.TrimSpace(eventMeta.Type), "error") ||
+					(len(eventMeta.Error) > 0 && string(bytes.TrimSpace(eventMeta.Error)) != "null"))
+			if isErrorEvent {
+				sr.Error(errors.New(data))
+			} else {
+				if service.SundaySearch(data, `"usage"`) {
+					var streamEvent struct {
+						Usage *openAIAudioUsagePayload `json:"usage"`
+					}
+					if err := common.Unmarshal([]byte(data), &streamEvent); err != nil {
+						logger.LogError(c, err.Error())
+						sr.Error(err)
+					} else if streamEvent.Usage != nil {
+						raw := streamEvent.Usage
+						inTok := raw.InputTokens
+						if inTok == 0 {
+							inTok = raw.PromptTokens
+						}
+						outTok := raw.OutputTokens
+						if outTok == 0 {
+							outTok = raw.CompletionTokens
+						}
+						if inTok >= 0 && outTok >= 0 &&
+							inTok <= maxPluginSTTTokens && outTok <= maxPluginSTTTokens &&
+							(inTok > 0 || outTok > 0) {
+							hasAudioOrUsageEvent = true
+							if inTok > 0 {
+								usage.PromptTokens = inTok
+							}
+							if outTok > 0 {
+								usage.CompletionTokens = outTok
+							}
+							usage.PromptTokensDetails = raw.PromptTokensDetails
+							usage.CompletionTokenDetails = raw.CompletionTokenDetails
+							mergeAudioUsageDetails(usage, raw)
+							if usage.PromptTokensDetails.TextTokens == 0 && usage.PromptTokensDetails.AudioTokens == 0 {
+								usage.PromptTokensDetails.TextTokens = usage.PromptTokens
+							}
+							if usage.CompletionTokens > 0 && usage.CompletionTokenDetails.AudioTokens == 0 {
+								usage.CompletionTokenDetails.AudioTokens = usage.CompletionTokens
+							}
+							usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+						}
+					}
 				}
-				if err := common.Unmarshal([]byte(data), &audioDelta); err == nil &&
-					audioDelta.Audio != "" &&
-					(audioDelta.Type == "" || audioDelta.Type == "speech.audio.delta") {
-					decoded := base64DecodedLen(audioDelta.Audio)
-					if streamedAudioBytes <= math.MaxInt64-decoded {
-						streamedAudioBytes += decoded
-					} else {
-						streamedAudioBytes = math.MaxInt64
+				if service.SundaySearch(data, `"audio"`) {
+					var audioDelta struct {
+						Type  string `json:"type"`
+						Audio string `json:"audio"`
+					}
+					if err := common.Unmarshal([]byte(data), &audioDelta); err == nil &&
+						audioDelta.Audio != "" &&
+						(audioDelta.Type == "" || audioDelta.Type == "speech.audio.delta") {
+						hasAudioOrUsageEvent = true
+						if usage.CompletionTokens == 0 {
+							decoded := base64DecodedLen(audioDelta.Audio)
+							if streamedAudioBytes <= math.MaxInt64-decoded {
+								streamedAudioBytes += decoded
+							} else {
+								streamedAudioBytes = math.MaxInt64
+							}
+						}
 					}
 				}
 			}
@@ -275,6 +291,32 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 				sr.Error(err)
 			}
 		})
+		if info != nil && info.StreamStatus != nil {
+			if hasAudioOrUsageEvent {
+				info.StreamStatus.MarkCompleted()
+			}
+			info.StreamStatus.RequireTerminal()
+			if !hasAudioOrUsageEvent && (info.StreamStatus.CutOff() || info.StreamStatus.EndedWithoutEvent() || info.StreamStatus.HasErrors() || info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone) {
+				if !helper.ResponseBodyStarted(c) {
+					info.StreamStatus.MarkFailed("upstream_stream_cutoff", "upstream_error", http.StatusBadGateway)
+					if c != nil {
+						common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+					}
+					return nil, helper.UpstreamStreamCutOffError()
+				}
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+				return &dto.Usage{}, nil
+			}
+			if info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
+				helper.Done(c)
+			}
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+			}
+		}
 		if usage.PromptTokensDetails.TextTokens == 0 && usage.PromptTokensDetails.AudioTokens == 0 {
 			usage.PromptTokensDetails.TextTokens = usage.PromptTokens
 		}
@@ -355,17 +397,65 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	return usage, nil
 }
 
+func parseOpenAIAudioTokenUsage(rawUsage common.RawMessage) (*dto.Usage, bool) {
+	if len(rawUsage) == 0 {
+		return nil, false
+	}
+	var parsedRaw openAIAudioUsagePayload
+	if err := common.Unmarshal(rawUsage, &parsedRaw); err != nil || parsedRaw.TotalTokens < 0 {
+		return nil, false
+	}
+	parsedUsage := parsedRaw.Usage
+	if parsedUsage.PromptTokens == 0 {
+		parsedUsage.PromptTokens = parsedUsage.InputTokens
+	}
+	if parsedUsage.CompletionTokens == 0 {
+		parsedUsage.CompletionTokens = parsedUsage.OutputTokens
+	}
+	if parsedUsage.PromptTokens >= 0 &&
+		parsedUsage.CompletionTokens >= 0 &&
+		parsedUsage.InputTokens >= 0 &&
+		parsedUsage.OutputTokens >= 0 &&
+		parsedUsage.PromptTokens <= maxPluginSTTTokens &&
+		parsedUsage.CompletionTokens <= maxPluginSTTTokens &&
+		parsedUsage.TotalTokens <= maxPluginSTTTokens*2 &&
+		(parsedUsage.PromptTokens > 0 || parsedUsage.CompletionTokens > 0) {
+		mergeAudioUsageDetails(&parsedUsage, &parsedRaw)
+		parsedUsage.TotalTokens = parsedUsage.PromptTokens + parsedUsage.CompletionTokens
+		return &parsedUsage, true
+	}
+	return nil, false
+}
+
+func parseOpenAIAudioDuration(rawUsage common.RawMessage, duration *float64) (usageDur float64, topDur float64) {
+	if len(rawUsage) > 0 {
+		var parsed struct {
+			Type    string   `json:"type"`
+			Seconds *float64 `json:"seconds"`
+		}
+		if err := common.Unmarshal(rawUsage, &parsed); err == nil &&
+			strings.EqualFold(strings.TrimSpace(parsed.Type), "duration") &&
+			parsed.Seconds != nil &&
+			!math.IsNaN(*parsed.Seconds) &&
+			!math.IsInf(*parsed.Seconds, 0) &&
+			*parsed.Seconds > 0 {
+			usageDur = *parsed.Seconds
+		}
+	}
+	if duration != nil &&
+		!math.IsNaN(*duration) &&
+		!math.IsInf(*duration, 0) &&
+		*duration > 0 {
+		topDur = *duration
+	}
+	return usageDur, topDur
+}
+
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {
 	defer service.CloseResponseBodyGracefully(resp)
 
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
-	}
 	// Defense-in-depth: strip internal billing headers before forwarding headers to client.
 	stripInternalAudioHeaders(resp)
-	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	var pluginDurationSeconds float64
 	if info != nil && info.HasChannelMeta() && info.ChannelType == constant.ChannelTypeTaskPlugin &&
@@ -374,33 +464,91 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		pluginDurationSeconds = info.PluginSTTDurationSeconds
 	}
 
-	var responseMeta struct {
-		Duration *float64          `json:"duration"`
-		Usage    common.RawMessage `json:"usage"`
-	}
 	var jsonUsageDuration float64
 	var topLevelDuration float64
-	parsedJSON := common.Unmarshal(responseBody, &responseMeta) == nil
-	if parsedJSON {
-		if len(responseMeta.Usage) > 0 {
-			var usageDur struct {
-				Type    string   `json:"type"`
-				Seconds *float64 `json:"seconds"`
+	var parsedTokenUsage *dto.Usage
+
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		for k, v := range resp.Header {
+			if !service.ShouldCopyUpstreamHeader(c, k, v) {
+				continue
 			}
-			if err := common.Unmarshal(responseMeta.Usage, &usageDur); err == nil &&
-				strings.EqualFold(strings.TrimSpace(usageDur.Type), "duration") &&
-				usageDur.Seconds != nil &&
-				!math.IsNaN(*usageDur.Seconds) &&
-				!math.IsInf(*usageDur.Seconds, 0) &&
-				*usageDur.Seconds > 0 {
-				jsonUsageDuration = *usageDur.Seconds
+			c.Writer.Header().Set(k, v[0])
+		}
+		hasEvent := false
+		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+			var eventMeta struct {
+				Type     string            `json:"type"`
+				Error    common.RawMessage `json:"error"`
+				Duration *float64          `json:"duration"`
+				Usage    common.RawMessage `json:"usage"`
+			}
+			if err := common.Unmarshal([]byte(data), &eventMeta); err == nil {
+				if strings.EqualFold(strings.TrimSpace(eventMeta.Type), "error") || (len(eventMeta.Error) > 0 && string(bytes.TrimSpace(eventMeta.Error)) != "null") {
+					sr.Error(errors.New(data))
+				} else {
+					hasEvent = true
+					uDur, tDur := parseOpenAIAudioDuration(eventMeta.Usage, eventMeta.Duration)
+					if uDur > 0 {
+						jsonUsageDuration = uDur
+					}
+					if tDur > 0 {
+						topLevelDuration = tDur
+					}
+					if parsed, ok := parseOpenAIAudioTokenUsage(eventMeta.Usage); ok {
+						parsedTokenUsage = parsed
+					}
+				}
+			} else {
+				hasEvent = true
+			}
+			if err := helper.StringData(c, data); err != nil {
+				sr.Error(err)
+			}
+		})
+		if info != nil && info.StreamStatus != nil {
+			if hasEvent {
+				info.StreamStatus.MarkCompleted()
+			}
+			info.StreamStatus.RequireTerminal()
+			if !hasEvent && (info.StreamStatus.CutOff() || info.StreamStatus.EndedWithoutEvent() || info.StreamStatus.HasErrors()) {
+				if !helper.ResponseBodyStarted(c) {
+					info.StreamStatus.MarkFailed("upstream_stream_cutoff", "upstream_error", http.StatusBadGateway)
+					if c != nil {
+						common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+					}
+					return helper.UpstreamStreamCutOffError(), nil
+				}
+				info.StreamStatus.MarkResponseFailed()
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+				return nil, &dto.Usage{}
+			}
+			if info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
+				helper.Done(c)
+			}
+			if c != nil {
+				common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 			}
 		}
-		if responseMeta.Duration != nil &&
-			!math.IsNaN(*responseMeta.Duration) &&
-			!math.IsInf(*responseMeta.Duration, 0) &&
-			*responseMeta.Duration > 0 {
-			topLevelDuration = *responseMeta.Duration
+	} else {
+		responseBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
+		}
+		// 写入新的 response body
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+
+		var responseMeta struct {
+			Duration *float64          `json:"duration"`
+			Usage    common.RawMessage `json:"usage"`
+		}
+		if common.Unmarshal(responseBody, &responseMeta) == nil {
+			jsonUsageDuration, topLevelDuration = parseOpenAIAudioDuration(responseMeta.Usage, responseMeta.Duration)
+			if parsed, ok := parseOpenAIAudioTokenUsage(responseMeta.Usage); ok {
+				parsedTokenUsage = parsed
+			}
 		}
 	}
 
@@ -427,29 +575,8 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 	}
 
-	if parsedJSON && pluginDurationSeconds <= 0 && len(responseMeta.Usage) > 0 {
-		var parsedRaw openAIAudioUsagePayload
-		if err := common.Unmarshal(responseMeta.Usage, &parsedRaw); err == nil && parsedRaw.TotalTokens >= 0 {
-			parsedUsage := parsedRaw.Usage
-			if parsedUsage.PromptTokens == 0 {
-				parsedUsage.PromptTokens = parsedUsage.InputTokens
-			}
-			if parsedUsage.CompletionTokens == 0 {
-				parsedUsage.CompletionTokens = parsedUsage.OutputTokens
-			}
-			if parsedUsage.PromptTokens >= 0 &&
-				parsedUsage.CompletionTokens >= 0 &&
-				parsedUsage.InputTokens >= 0 &&
-				parsedUsage.OutputTokens >= 0 &&
-				parsedUsage.PromptTokens <= maxPluginSTTTokens &&
-				parsedUsage.CompletionTokens <= maxPluginSTTTokens &&
-				parsedUsage.TotalTokens <= maxPluginSTTTokens*2 &&
-				(parsedUsage.PromptTokens > 0 || parsedUsage.CompletionTokens > 0) {
-				mergeAudioUsageDetails(&parsedUsage, &parsedRaw)
-				parsedUsage.TotalTokens = parsedUsage.PromptTokens + parsedUsage.CompletionTokens
-				return nil, &parsedUsage
-			}
-		}
+	if pluginDurationSeconds <= 0 && parsedTokenUsage != nil {
+		return nil, parsedTokenUsage
 	}
 
 	usage := &dto.Usage{}

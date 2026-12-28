@@ -59,6 +59,7 @@ type BillingSession struct {
 	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
 	tokenConsumed    int    // 令牌额度实际扣减量
 	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	subHoldExtra     int    // 封顶订阅首次预扣中已写入预扣记录的额外输出预留（仅用于 panic 结算扣除）
 	trusted          bool   // 是否命中信任额度旁路
 	settlementDelta  int    // 开始结算后固定差额，不能再追加预扣或退回预扣
 	commitErr        error  // 提交结果不明时禁止重放非幂等增量
@@ -435,11 +436,39 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
+		if sub, ok := s.funding.(*SubscriptionFunding); ok && sub.cappedHoldErr != nil && errors.Is(err, sub.cappedHoldErr) {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
 		errMsg := err.Error()
-		if strings.Contains(errMsg, "no active subscription") || strings.Contains(errMsg, "subscription quota insufficient") {
+		if strings.Contains(errMsg, "no active subscription") || strings.Contains(errMsg, "subscription quota insufficient") || strings.Contains(errMsg, "capped subscription cannot bound this request") {
 			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": errMsg})), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
+
+	if sub, ok := s.funding.(*SubscriptionFunding); ok && int(sub.preConsumed) > effectiveQuota {
+		tokenDelta := int(sub.preConsumed) - effectiveQuota
+		if apiErr := s.reserveToken(tokenDelta); apiErr != nil {
+			if refundErr := s.funding.Refund(); refundErr != nil {
+				common.SysLog(common.LogText("error rolling back subscription funding after token reserve failure (userId=%d, requestId=%s): %s",
+					s.relayInfo.UserId, sub.requestId, refundErr.Error()))
+			}
+			if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
+				if rollbackErr := s.writes.ApplyTokenQuotaDelta(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
+					common.SysLog(common.LogText("error rolling back token quota (userId=%d, tokenId=%d, amount=%d): %s",
+						s.relayInfo.UserId, s.relayInfo.TokenId, s.tokenConsumed, rollbackErr.Error()))
+				}
+				s.tokenConsumed = 0
+			}
+			var typedErr *types.NewAPIError
+			if errors.As(apiErr, &typedErr) {
+				return typedErr
+			}
+			return types.NewErrorWithStatusCode(apiErr, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+		}
+		s.tokenConsumed += tokenDelta
+		s.subHoldExtra += tokenDelta
+		effectiveQuota = int(sub.preConsumed)
 	}
 
 	s.preConsumedQuota = effectiveQuota
@@ -579,8 +608,22 @@ func (s *BillingSession) syncRelayInfo() {
 // NewBillingSession 工厂 — 根据计费偏好创建会话并处理回退
 // ---------------------------------------------------------------------------
 
+// CappedSubscriptionPolicy describes the hold and compatibility constraints
+// that apply only when a candidate subscription is capped (AmountTotal > 0).
+type CappedSubscriptionPolicy struct {
+	RequiredQuota int
+	Unbounded     bool
+	HoldError     error
+}
+
 // NewBillingSession 根据用户计费偏好创建 BillingSession，处理 subscription_first / wallet_first 的回退。
 func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preConsumedQuota int) (*BillingSession, *types.NewAPIError) {
+	return NewBillingSessionWithCappedPolicy(c, relayInfo, preConsumedQuota, CappedSubscriptionPolicy{})
+}
+
+// NewBillingSessionWithCappedPolicy creates a BillingSession while evaluating capped
+// subscription eligibility and full completion holds during funding-source selection.
+func NewBillingSessionWithCappedPolicy(c *gin.Context, relayInfo *relaycommon.RelayInfo, preConsumedQuota int, policy CappedSubscriptionPolicy) (*BillingSession, *types.NewAPIError) {
 	if relayInfo == nil {
 		return nil, types.NewError(fmt.Errorf("relayInfo is nil"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -631,11 +674,14 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			relayInfo: relayInfo,
 			lang:      i18n.StatedLang(c),
 			funding: &SubscriptionFunding{
-				writes:    writes,
-				requestId: relayInfo.RequestId,
-				userId:    relayInfo.UserId,
-				modelName: relayInfo.GetBillingModelName(),
-				amount:    subConsume,
+				writes:          writes,
+				requestId:       relayInfo.RequestId,
+				userId:          relayInfo.UserId,
+				modelName:       relayInfo.GetBillingModelName(),
+				amount:          subConsume,
+				cappedHoldQuota: int64(max(policy.RequiredQuota, 0)),
+				cappedUnbounded: policy.Unbounded,
+				cappedHoldErr:   policy.HoldError,
 			},
 		}
 		// 必须传 subConsume 而非 preConsumedQuota，保证 SubscriptionFunding.amount、

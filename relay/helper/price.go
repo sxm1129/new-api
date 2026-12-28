@@ -513,6 +513,12 @@ func ReserveCappedSubscriptionCompletion(c *gin.Context, info *relaycommon.Relay
 	return nil
 }
 
+// PossibleCompletionQuota returns the full quota hold (prompt + max completion)
+// for a capped subscription without mutating the request or billing session.
+func PossibleCompletionQuota(info *relaycommon.RelayInfo, promptTokens, maxCompletionTokens int) (int, error) {
+	return possibleCompletionQuota(info, promptTokens, maxCompletionTokens)
+}
+
 func possibleCompletionQuota(info *relaycommon.RelayInfo, promptTokens, maxCompletionTokens int) (int, error) {
 	if promptTokens < 0 {
 		promptTokens = 0

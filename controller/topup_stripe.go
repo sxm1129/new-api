@@ -338,7 +338,7 @@ func sessionCompleted(ctx context.Context, event stripe.Event, referenceId, rawS
 	}
 
 	paymentStatus := event.GetObjectValue("payment_status")
-	if paymentStatus != "paid" {
+	if paymentStatus != "paid" && !(paymentStatus == "no_payment_required" && setting.GetStripeSettings().PromotionCodesEnabled) {
 		logger.LogInfo(ctx, common.LogText("Stripe Checkout payment not completed, waiting for async result trade_no=%s payment_status=%s client_ip=%s", referenceId, paymentStatus, callerIp))
 		return nil
 	}

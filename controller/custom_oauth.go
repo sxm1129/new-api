@@ -276,11 +276,11 @@ type UpdateCustomOAuthProviderRequest struct {
 	AuthorizationEndpoint string  `json:"authorization_endpoint"`
 	TokenEndpoint         string  `json:"token_endpoint"`
 	UserInfoEndpoint      string  `json:"user_info_endpoint"`
-	Scopes                string  `json:"scopes"`
+	Scopes                *string `json:"scopes"` // Optional: if nil, keep existing
 	UserIdField           string  `json:"user_id_field"`
-	UsernameField         string  `json:"username_field"`
-	DisplayNameField      string  `json:"display_name_field"`
-	EmailField            string  `json:"email_field"`
+	UsernameField         *string `json:"username_field"`        // Optional: if nil, keep existing
+	DisplayNameField      *string `json:"display_name_field"`    // Optional: if nil, keep existing
+	EmailField            *string `json:"email_field"`           // Optional: if nil, keep existing
 	WellKnown             *string `json:"well_known"`            // Optional: if nil, keep existing
 	AuthStyle             *int    `json:"auth_style"`            // Optional: if nil, keep existing
 	AccessPolicy          *string `json:"access_policy"`         // Optional: if nil, keep existing
@@ -352,20 +352,20 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 	if req.UserInfoEndpoint != "" {
 		provider.UserInfoEndpoint = req.UserInfoEndpoint
 	}
-	if req.Scopes != "" {
-		provider.Scopes = req.Scopes
+	if req.Scopes != nil {
+		provider.Scopes = *req.Scopes
 	}
 	if req.UserIdField != "" {
 		provider.UserIdField = req.UserIdField
 	}
-	if req.UsernameField != "" {
-		provider.UsernameField = req.UsernameField
+	if req.UsernameField != nil {
+		provider.UsernameField = *req.UsernameField
 	}
-	if req.DisplayNameField != "" {
-		provider.DisplayNameField = req.DisplayNameField
+	if req.DisplayNameField != nil {
+		provider.DisplayNameField = *req.DisplayNameField
 	}
-	if req.EmailField != "" {
-		provider.EmailField = req.EmailField
+	if req.EmailField != nil {
+		provider.EmailField = *req.EmailField
 	}
 	if req.WellKnown != nil {
 		provider.WellKnown = *req.WellKnown

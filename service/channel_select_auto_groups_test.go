@@ -536,3 +536,89 @@ func TestCacheGetRandomSatisfiedChannelCapsCrossGroupRetryAttempts(t *testing.T)
 	assert.Equal(t, 8, visitedGroups["g2"])
 	assert.Zero(t, visitedGroups["g3"])
 }
+
+func TestCacheGetRandomSatisfiedChannelCrossGroupRetrySkipsExcludedNonVideoChannel(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 2
+	smartSetting := operation_setting.GetSmartRoutingSetting()
+	prevExcludeFailed := smartSetting.ExcludeFailedChannels
+	smartSetting.ExcludeFailedChannels = true
+	t.Cleanup(func() {
+		smartSetting.ExcludeFailedChannels = prevExcludeFailed
+	})
+
+	const modelName = "gpt-4o-nonvideo"
+	createChannelSelectAutoGroupsChannel(t, db, 4101, "default", modelName)
+	createChannelSelectAutoGroupsChannel(t, db, 4102, "vip", modelName)
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+
+	t.Run("skips already-failed non-video channel in group A and picks healthy group B", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("use_channel", []string{"4101"})
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+		retry := 1
+		param := &RetryParam{
+			Ctx:         ctx,
+			TokenGroup:  "auto",
+			ModelName:   modelName,
+			RequestPath: "/v1/chat/completions",
+			Retry:       &retry,
+		}
+		ch, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+		assert.Equal(t, 4102, ch.Id)
+		assert.Equal(t, "vip", selectedGroup)
+	})
+
+	t.Run("falls back to first failed group when all auto groups only have excluded channels", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("use_channel", []string{"4101", "4102"})
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+		retry := 1
+		param := &RetryParam{
+			Ctx:         ctx,
+			TokenGroup:  "auto",
+			ModelName:   modelName,
+			RequestPath: "/v1/chat/completions",
+			Retry:       &retry,
+		}
+		ch, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+		assert.Equal(t, 4101, ch.Id)
+		assert.Equal(t, "default", selectedGroup)
+		assert.Equal(t, 1, param.GetRetry())
+	})
+
+	t.Run("stays locked to current group when CrossGroupRetry is disabled", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("use_channel", []string{"4101"})
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, false)
+		common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "default")
+
+		retry := 1
+		param := &RetryParam{
+			Ctx:         ctx,
+			TokenGroup:  "auto",
+			ModelName:   modelName,
+			RequestPath: "/v1/chat/completions",
+			Retry:       &retry,
+		}
+		ch, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+		assert.Equal(t, 4101, ch.Id)
+		assert.Equal(t, "default", selectedGroup)
+	})
+}

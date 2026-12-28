@@ -245,6 +245,14 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 // estimate before sending. If the initial group was free and skipped
 // pre-consume, switching to a paid group creates the session at that point.
 func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	return PrepareTieredBillingForSelectedGroupWithCappedPolicy(c, relayInfo, nil)
+}
+
+// PrepareTieredBillingForSelectedGroupWithCappedPolicy mirrors
+// PrepareTieredBillingForSelectedGroup and invokes policyFn (after refreshing
+// the selected group's ratio and target quota) when starting a billing session
+// after a free initial group.
+func PrepareTieredBillingForSelectedGroupWithCappedPolicy(c *gin.Context, relayInfo *relaycommon.RelayInfo, policyFn func() CappedSubscriptionPolicy) *types.NewAPIError {
 	if relayInfo == nil || (c != nil && HasMaaSAdmittedOperation(c)) {
 		return nil
 	}
@@ -312,7 +320,11 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 	relayInfo.PriceData.FreeModel = false
 
 	if relayInfo.Billing == nil {
-		return PreConsumeBilling(c, targetQuota, relayInfo)
+		var policy CappedSubscriptionPolicy
+		if policyFn != nil {
+			policy = policyFn()
+		}
+		return PreConsumeBillingWithCappedPolicy(c, targetQuota, relayInfo, policy)
 	}
 	if err := relayInfo.Billing.Reserve(targetQuota); err != nil {
 		var apiErr *types.NewAPIError

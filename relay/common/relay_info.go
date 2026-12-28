@@ -391,22 +391,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
 
-	if (channelType == constant.ChannelTypeAdvancedCustom || providerPlugin) &&
-		!channelMeta.ChannelSetting.PassThroughBodyEnabled &&
-		c.Request != nil && c.Request.URL != nil {
-		requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
-		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(requestPath, info.OriginModelName)
-		if !matched && channelMeta.UpstreamModelName != "" && channelMeta.UpstreamModelName != info.OriginModelName {
-			route, matched = channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(requestPath, channelMeta.UpstreamModelName)
-		}
-		if !matched {
-			if mapped := resolveMappedModelForRoute(c.GetString("model_mapping"), info.OriginModelName); mapped != "" && mapped != info.OriginModelName {
-				route, matched = channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(requestPath, mapped)
-			}
-		}
-		if matched && route.PassThroughBodyEnabled {
-			channelMeta.ChannelSetting.PassThroughBodyEnabled = true
-		}
+	if resolveRoutePassThroughBodyEnabled(c, info, channelType, providerPlugin, channelMeta.UpstreamModelName, channelMeta.ChannelSetting, channelMeta.ChannelOtherSettings) {
+		channelMeta.ChannelSetting.PassThroughBodyEnabled = true
 	}
 
 	if streamSupportedChannels[channelMeta.ChannelType] || providerPlugin {
@@ -443,6 +429,44 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	if info.Request != nil {
 		info.Request.SetModelName(info.OriginModelName)
 	}
+}
+
+// ResolvePassThroughBodyEnabled checks channel- and AdvancedCustom route-level
+// pass-through flags without mutating RelayInfo, so pre-consume checks before
+// InitChannelMeta match the outbound body behavior.
+func ResolvePassThroughBodyEnabled(c *gin.Context, info *RelayInfo) bool {
+	if c == nil {
+		return false
+	}
+	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+	pinnedProvider, _ := common.GetContextKey(c, constant.ContextKeyProviderPlugin)
+	providerPlugin := pinnedProvider != nil && channelType == constant.ChannelTypeTaskPlugin
+	upstreamModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	other, _ := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+	if setting.PassThroughBodyEnabled {
+		return true
+	}
+	return resolveRoutePassThroughBodyEnabled(c, info, channelType, providerPlugin, upstreamModel, setting, other)
+}
+
+func resolveRoutePassThroughBodyEnabled(c *gin.Context, info *RelayInfo, channelType int, providerPlugin bool, upstreamModel string, setting dto.ChannelSettings, other dto.ChannelOtherSettings) bool {
+	if (channelType != constant.ChannelTypeAdvancedCustom && !providerPlugin) ||
+		setting.PassThroughBodyEnabled ||
+		c == nil || c.Request == nil || c.Request.URL == nil || info == nil {
+		return false
+	}
+	requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
+	route, matched := other.AdvancedCustom.MatchPathForModel(requestPath, info.OriginModelName)
+	if !matched && upstreamModel != "" && upstreamModel != info.OriginModelName {
+		route, matched = other.AdvancedCustom.MatchPathForModel(requestPath, upstreamModel)
+	}
+	if !matched {
+		if mapped := resolveMappedModelForRoute(c.GetString("model_mapping"), info.OriginModelName); mapped != "" && mapped != info.OriginModelName {
+			route, matched = other.AdvancedCustom.MatchPathForModel(requestPath, mapped)
+		}
+	}
+	return matched && route.PassThroughBodyEnabled
 }
 
 func (info *RelayInfo) ToString() string {

@@ -387,3 +387,105 @@ func TestBillingSessionReverseSettlementCapsSubscriptionOverrunRefund(t *testing
 		assert.Equal(t, "refunded", record.Status)
 	})
 }
+
+func TestNewBillingSessionWithCappedPolicy(t *testing.T) {
+	newInfo := func(userID, tokenID int, tokenKey, reqID string) *relaycommon.RelayInfo {
+		return &relaycommon.RelayInfo{
+			RequestId:       reqID,
+			UserId:          userID,
+			TokenId:         tokenID,
+			TokenKey:        tokenKey,
+			OriginModelName: "test-model",
+			RelayFormat:     types.RelayFormatOpenAI,
+			UserSetting: dto.UserSetting{
+				BillingPreference:   "subscription_first",
+				QuotaWarningEnabled: common.GetPointer(false),
+			},
+		}
+	}
+
+	t.Run("skips_low_remain_sub_and_reserves_full_hold_on_sub_b", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		seedUser(t, 921, 1000)
+		seedToken(t, 921, 921, "sk-cap-switch", 5000)
+		subA := seedSubscriptionPlanAndInstance(t, 921, 100, 60, true, time.Hour)
+		subB := seedSubscriptionPlanAndInstance(t, 921, 1000, 0, true, 2*time.Hour)
+
+		c := newBillingTestContext(t)
+		info := newInfo(921, 921, "sk-cap-switch", "req-cap-switch")
+		apiErr := PreConsumeBillingWithCappedPolicy(c, 10, info, CappedSubscriptionPolicy{RequiredQuota: 500})
+		require.Nil(t, apiErr)
+		assert.Equal(t, BillingSourceSubscription, info.BillingSource)
+		assert.Equal(t, subB.Id, info.SubscriptionId)
+		assert.Equal(t, int64(60), getSubscriptionUsed(t, subA.Id))
+		assert.Equal(t, int64(500), getSubscriptionUsed(t, subB.Id))
+		assert.Equal(t, 500, info.Billing.GetPreConsumedQuota())
+		assert.Equal(t, 4500, getTokenRemainQuota(t, 921))
+		assert.Equal(t, 10, PanicSettlementQuota(info))
+
+		info.Billing.Refund(c)
+		require.NoError(t, WaitBillingRefunds(context.Background()))
+		assert.Equal(t, int64(0), getSubscriptionUsed(t, subB.Id))
+		assert.Equal(t, 5000, getTokenRemainQuota(t, 921))
+	})
+
+	t.Run("falls_back_to_wallet_when_allow_wallet_overflow_true", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		seedUser(t, 922, 1000)
+		seedToken(t, 922, 922, "sk-cap-overflow", 5000)
+		subA := seedSubscriptionPlanAndInstance(t, 922, 100, 60, true, time.Hour)
+
+		c := newBillingTestContext(t)
+		info := newInfo(922, 922, "sk-cap-overflow", "req-cap-overflow")
+		apiErr := PreConsumeBillingWithCappedPolicy(c, 10, info, CappedSubscriptionPolicy{RequiredQuota: 500})
+		require.Nil(t, apiErr)
+		assert.Equal(t, BillingSourceWallet, info.BillingSource)
+		assert.Equal(t, int64(60), getSubscriptionUsed(t, subA.Id))
+		assert.Equal(t, 990, getUserQuota(t, 922))
+	})
+
+	t.Run("blocks_overflow_when_allow_wallet_overflow_false", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		seedUser(t, 923, 1000)
+		seedToken(t, 923, 923, "sk-cap-no-overflow", 5000)
+		seedSubscriptionPlanAndInstance(t, 923, 100, 60, false, time.Hour)
+
+		c := newBillingTestContext(t)
+		info := newInfo(923, 923, "sk-cap-no-overflow", "req-cap-no-overflow")
+		apiErr := PreConsumeBillingWithCappedPolicy(c, 10, info, CappedSubscriptionPolicy{RequiredQuota: 500})
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+		assert.Equal(t, 1000, getUserQuota(t, 923))
+	})
+
+	t.Run("unbounded_format_falls_back_to_wallet", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		seedUser(t, 924, 1000)
+		seedToken(t, 924, 924, "sk-cap-unbounded-w", 5000)
+		seedSubscriptionPlanAndInstance(t, 924, 1000, 0, true, time.Hour)
+
+		c := newBillingTestContext(t)
+		info := newInfo(924, 924, "sk-cap-unbounded-w", "req-cap-unbounded-w")
+		info.RelayFormat = types.RelayFormatOpenAIAudio
+		apiErr := PreConsumeBillingWithCappedPolicy(c, 10, info, CappedSubscriptionPolicy{Unbounded: true})
+		require.Nil(t, apiErr)
+		assert.Equal(t, BillingSourceWallet, info.BillingSource)
+	})
+
+	t.Run("unbounded_format_prefers_uncapped_sub", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		seedUser(t, 925, 1000)
+		seedToken(t, 925, 925, "sk-cap-unbounded-u", 5000)
+		seedSubscriptionPlanAndInstance(t, 925, 1000, 0, false, time.Hour)
+		uncapped := seedSubscriptionPlanAndInstance(t, 925, 0, 0, false, 2*time.Hour)
+
+		c := newBillingTestContext(t)
+		info2 := newInfo(925, 925, "sk-cap-unbounded-u", "req-cap-unbounded-u")
+		info2.RelayFormat = types.RelayFormatOpenAIRealtime
+		apiErr := PreConsumeBillingWithCappedPolicy(c, 10, info2, CappedSubscriptionPolicy{Unbounded: true})
+		require.Nil(t, apiErr)
+		assert.Equal(t, BillingSourceSubscription, info2.BillingSource)
+		assert.Equal(t, uncapped.Id, info2.SubscriptionId)
+	})
+}

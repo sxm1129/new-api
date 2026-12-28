@@ -1713,16 +1713,22 @@ func (s *JobService) compensateFailedAdmission(
 	releaseBizKey string,
 	releaseReason string,
 ) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	nowUnix := s.currentTime().UTC().Unix()
+	terminalStates := []string{ExecStateSucceeded, ExecStateFailed, ExecStateCancelled}
 	if releaseBizKey != "" {
-		if _, _, relErr := s.ledgerSvc.ReleaseReservation(ctx, ReleaseReservationInput{
+		if _, _, relErr := s.ledgerSvc.ReleaseReservation(cleanupCtx, ReleaseReservationInput{
 			BusinessKey:    releaseBizKey,
 			OrganizationID: op.OrganizationID,
 			OperationID:    op.ID,
 			Reason:         releaseReason,
 		}); relErr != nil {
-			_ = db.WithContext(ctx).Model(&Operation{}).
-				Where("id = ?", op.ID).
+			_ = db.WithContext(cleanupCtx).Model(&Operation{}).
+				Where("id = ? AND execution_state NOT IN ?", op.ID, terminalStates).
 				Updates(map[string]any{
 					"execution_state": ExecStateFailed,
 					"funding_state":   FundingStateReconciliationRequired,
@@ -1733,17 +1739,21 @@ func (s *JobService) compensateFailedAdmission(
 			return fmt.Errorf("%w: failed to release reservation for operation %d: %v", ErrReconciliationRequired, op.ID, relErr)
 		}
 	}
-	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&Operation{}).
-			Where("id = ?", op.ID).
+	if err := db.WithContext(cleanupCtx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&Operation{}).
+			Where("id = ? AND execution_state NOT IN ?", op.ID, terminalStates).
 			Updates(map[string]any{
 				"execution_state": ExecStateFailed,
 				"funding_state":   FundingStateReleased,
 				"error_code":      errCode,
 				"version":         gorm.Expr("version + 1"),
 				"updated_at":      nowUnix,
-			}).Error; err != nil {
-			return err
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
 		}
 		return tx.Where("operation_id = ?", op.ID).Delete(&IdempotencyKey{}).Error
 	}); err != nil {

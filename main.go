@@ -154,7 +154,7 @@ func main() {
 	go authz.StartPolicySync(common.SyncFrequency)
 
 	// 数据看板
-	go model.UpdateQuotaData()
+	model.StartQuotaDataUpdater()
 
 	// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 	// task registered below.
@@ -332,6 +332,7 @@ func main() {
 		}
 	}
 
+	model.StopQuotaDataUpdater()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()

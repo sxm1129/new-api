@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -626,4 +628,69 @@ func TestResetPasswordInvalidJSONReturnsFixedMessage(t *testing.T) {
 	assert.False(t, body.Success)
 	assert.Equal(t, "Invalid parameters", body.Message)
 	assert.NotContains(t, response.Body.String(), "invalid character")
+}
+
+func TestUpdateCustomOAuthProviderClearsOptionalFieldsAndPreservesOmitted(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousDB := model.DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.CustomOAuthProvider{}, &model.UserOAuthBinding{}, &model.SystemTask{}))
+	model.DB = db
+	t.Cleanup(func() {
+		oauth.UnregisterCustomProvider("corp-sso")
+		model.DB = previousDB
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	provider := &model.CustomOAuthProvider{
+		Name:                  "Corp SSO",
+		Slug:                  "corp-sso",
+		Enabled:               true,
+		ClientId:              "client-id",
+		ClientSecret:          "client-secret",
+		AuthorizationEndpoint: "https://idp.example.com/authorize",
+		TokenEndpoint:         "https://idp.example.com/token",
+		UserInfoEndpoint:      "https://idp.example.com/userinfo",
+		Scopes:                "openid email",
+		UserIdField:           "sub",
+		UsernameField:         "login",
+		DisplayNameField:      "full_name",
+		EmailField:            "mail",
+	}
+	require.NoError(t, model.CreateCustomOAuthProvider(provider))
+
+	putUpdate := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(provider.Id)}}
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/custom-oauth-provider/"+strconv.Itoa(provider.Id), strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateCustomOAuthProvider(ctx)
+		return rec
+	}
+
+	// Omitted fields must preserve stored values.
+	rec := putUpdate(`{"name":"Corp SSO Renamed"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	stored, err := model.GetCustomOAuthProviderById(provider.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "Corp SSO Renamed", stored.Name)
+	assert.Equal(t, "openid email", stored.Scopes)
+	assert.Equal(t, "login", stored.UsernameField)
+	assert.Equal(t, "full_name", stored.DisplayNameField)
+	assert.Equal(t, "mail", stored.EmailField)
+
+	// Explicit empty strings must clear optional fields and persist as "".
+	rec = putUpdate(`{"scopes":"","username_field":"","display_name_field":"","email_field":""}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	stored, err = model.GetCustomOAuthProviderById(provider.Id)
+	require.NoError(t, err)
+	assert.Empty(t, stored.Scopes)
+	assert.Empty(t, stored.UsernameField)
+	assert.Empty(t, stored.DisplayNameField)
+	assert.Empty(t, stored.EmailField)
+	assert.Equal(t, "sub", stored.UserIdField)
 }

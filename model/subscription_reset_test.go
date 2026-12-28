@@ -417,3 +417,259 @@ func TestCreateUserSubscriptionFromPlanTx_StackedSameGroupInheritsPrevGroup(t *t
 	assert.Equal(t, "default", first.PrevUserGroup)
 	assert.Equal(t, "default", second.PrevUserGroup)
 }
+
+func TestPurchaseSubscriptionWithBalanceLiveRedisAndFence(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	require.NoError(t, DB.AutoMigrate(&SubscriptionOrder{}, &Log{}))
+	t.Cleanup(func() {
+		DB.Exec("DELETE FROM subscription_orders")
+		DB.Exec("DELETE FROM logs")
+	})
+
+	mr := useUserCacheMiniRedis(t)
+	prevQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 10
+	t.Cleanup(func() { common.QuotaPerUnit = prevQuotaPerUnit })
+
+	// Plan costs $3 -> 30 quota; plan60 costs $6 -> 60 quota.
+	plan30 := &SubscriptionPlan{
+		Id: 9901, Title: "Plan30", PriceAmount: 3, DurationUnit: SubscriptionDurationDay,
+		DurationValue: 1, TotalAmount: 100, Enabled: true, AllowBalancePay: common.GetPointer(true),
+	}
+	plan60 := &SubscriptionPlan{
+		Id: 9902, Title: "Plan60", PriceAmount: 6, DurationUnit: SubscriptionDurationDay,
+		DurationValue: 1, TotalAmount: 200, Enabled: true, AllowBalancePay: common.GetPointer(true),
+	}
+	planLimit := &SubscriptionPlan{
+		Id: 9903, Title: "PlanLimit", PriceAmount: 3, DurationUnit: SubscriptionDurationDay,
+		DurationValue: 1, TotalAmount: 100, Enabled: true, MaxPurchasePerUser: 1, AllowBalancePay: common.GetPointer(true),
+	}
+	seedSubscriptionResetPlan(t, plan30)
+	seedSubscriptionResetPlan(t, plan60)
+	seedSubscriptionResetPlan(t, planLimit)
+
+	t.Run("batch_quota_veto_and_single_debit", func(t *testing.T) {
+		common.BatchUpdateEnabled = true
+		user := createReserveTestUser(t, 100)
+		require.NoError(t, populateUserCache(user))
+		require.NoError(t, common.RDB.HDel(t.Context(), getUserCacheKey(user.Id), "QuotaSnapshot").Err())
+		// Queue a 60-quota batch debit so SQL=100 while live Redis=40 (BatchQuota=1).
+		ok, err := TryReserveUserQuota(user.Id, 10)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, SettleWalletQuota(user.Id, 50, nil))
+		assert.Equal(t, "40", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+		assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+		assert.Equal(t, 90, getUserQuotaFromDB(t, user.Id))
+
+		err = PurchaseSubscriptionWithBalance(user.Id, plan60.Id)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Insufficient balance")
+		assert.Equal(t, 90, getUserQuotaFromDB(t, user.Id))
+		assert.Equal(t, "40", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+
+		require.NoError(t, PurchaseSubscriptionWithBalance(user.Id, plan30.Id))
+		assert.Equal(t, 60, getUserQuotaFromDB(t, user.Id))
+		assert.Equal(t, "10", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+		assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+
+		require.NoError(t, batchUpdate())
+		assert.Equal(t, 10, getUserQuotaFromDB(t, user.Id))
+	})
+
+	t.Run("tx_error_compensates_redis_reservation", func(t *testing.T) {
+		common.BatchUpdateEnabled = true
+		user := createReserveTestUser(t, 100)
+		seedSubscriptionResetSub(t, &UserSubscription{
+			UserId: user.Id, PlanId: planLimit.Id, AmountTotal: 100,
+			StartTime: GetDBTimestamp() - 10, EndTime: GetDBTimestamp() + 3600, Status: "active",
+		})
+		require.NoError(t, populateUserCache(user))
+		require.NoError(t, common.RDB.HDel(t.Context(), getUserCacheKey(user.Id), "QuotaSnapshot").Err())
+		require.NoError(t, common.RDB.HSet(t.Context(), getUserCacheKey(user.Id), "BatchQuota", "1", "Quota", "40").Err())
+
+		err := PurchaseSubscriptionWithBalance(user.Id, planLimit.Id)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Purchase limit")
+		assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+		assert.Equal(t, "40", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+		assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	})
+
+	t.Run("direct_untouched_cache_invalidated_via_fenced_sync", func(t *testing.T) {
+		common.BatchUpdateEnabled = false
+		user := createReserveTestUser(t, 100)
+		_, err := GetUserCache(user.Id)
+		require.NoError(t, err)
+		assert.True(t, mr.Exists(getUserCacheKey(user.Id)))
+
+		require.NoError(t, PurchaseSubscriptionWithBalance(user.Id, plan30.Id))
+		assert.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+		// RecordLog calls GetUsernameById -> GetUserCache, so if syncCommittedUserQuotaDelta
+		// deleted the stale untouched 100 hash, the cache was freshly rehydrated with QuotaSnapshot=70
+		// and no QuotaGeneration (whereas an unfenced or in-place decrement keeps QuotaSnapshot=100).
+		key := getUserCacheKey(user.Id)
+		assert.Equal(t, "70", mr.HGet(key, "Quota"))
+		assert.Equal(t, "70", mr.HGet(key, "QuotaSnapshot"))
+		assert.Empty(t, mr.HGet(key, "QuotaGeneration"))
+		assert.Empty(t, mr.HGet(key, "BatchQuota"))
+	})
+
+	t.Run("free_to_paid_price_change_rejected", func(t *testing.T) {
+		common.BatchUpdateEnabled = false
+		user := createReserveTestUser(t, 100)
+		planFree := &SubscriptionPlan{
+			Id: 9904, Title: "PlanFreeToPaid", PriceAmount: 0, DurationUnit: SubscriptionDurationDay,
+			DurationValue: 1, TotalAmount: 100, Enabled: true, AllowBalancePay: common.GetPointer(true),
+		}
+		seedSubscriptionResetPlan(t, planFree)
+		// Prime cache with price=0, then raise the authoritative DB price to $3 (30 quota).
+		_, err := getSubscriptionPlanByIdTx(nil, planFree.Id)
+		require.NoError(t, err)
+		require.NoError(t, DB.Model(&SubscriptionPlan{}).Where("id = ?", planFree.Id).Update("price_amount", 3).Error)
+
+		err = PurchaseSubscriptionWithBalance(user.Id, planFree.Id)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "price changed")
+		assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+	})
+
+	t.Run("plan_deleted_before_tx_preserves_batch_quota_and_compensates", func(t *testing.T) {
+		common.BatchUpdateEnabled = true
+		user := createReserveTestUser(t, 100)
+		planDel := &SubscriptionPlan{
+			Id: 9905, Title: "PlanDeleted", PriceAmount: 3, DurationUnit: SubscriptionDurationDay,
+			DurationValue: 1, TotalAmount: 100, Enabled: true, AllowBalancePay: common.GetPointer(true),
+		}
+		seedSubscriptionResetPlan(t, planDel)
+		_, err := getSubscriptionPlanByIdTx(nil, planDel.Id)
+		require.NoError(t, err)
+		require.NoError(t, DB.Delete(&SubscriptionPlan{}, planDel.Id).Error)
+
+		require.NoError(t, populateUserCache(user))
+		require.NoError(t, common.RDB.HDel(t.Context(), getUserCacheKey(user.Id), "QuotaSnapshot").Err())
+		require.NoError(t, common.RDB.HSet(t.Context(), getUserCacheKey(user.Id), "BatchQuota", "1", "Quota", "40").Err())
+
+		err = PurchaseSubscriptionWithBalance(user.Id, planDel.Id)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+		assert.Equal(t, "40", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+		assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	})
+}
+
+func TestStackedUpgradeGroupTransitions(t *testing.T) {
+	truncateTables(t)
+
+	now := GetDBTimestamp()
+	getUserGroup := func(userId int) string {
+		var u User
+		require.NoError(t, DB.Select(commonGroupCol).First(&u, userId).Error)
+		return u.Group
+	}
+	vipPlan := &SubscriptionPlan{Id: 9921, Title: "VIP", PriceAmount: 10, DurationUnit: SubscriptionDurationDay, DurationValue: 30, TotalAmount: 1000, UpgradeGroup: "vip"}
+	svipPlan := &SubscriptionPlan{Id: 9922, Title: "SVIP", PriceAmount: 20, DurationUnit: SubscriptionDurationDay, DurationValue: 1, TotalAmount: 2000, UpgradeGroup: "svip"}
+	seedSubscriptionResetPlan(t, vipPlan)
+	seedSubscriptionResetPlan(t, svipPlan)
+
+	t.Run("default_vip30d_svip1d_expiry_chain", func(t *testing.T) {
+		user := &User{Id: 9931, Username: "stack_exp", Password: "pw", Group: "default", AffCode: "aff_exp", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(user).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", user.Id).Delete(&User{}) })
+
+		vip := &UserSubscription{UserId: user.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: now - 100, EndTime: now + 30*86400, Status: "active", UpgradeGroup: "vip", PrevUserGroup: "default"}
+		svip := &UserSubscription{UserId: user.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: now - 50, EndTime: now - 1, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"}
+		seedSubscriptionResetSub(t, vip)
+		seedSubscriptionResetSub(t, svip)
+		require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("group", "svip").Error)
+
+		expired, err := ExpireDueSubscriptions(100)
+		require.NoError(t, err)
+		assert.Equal(t, 1, expired)
+		assert.Equal(t, "vip", getUserGroup(user.Id), "day 2 must revert from expired svip to active vip")
+
+		require.NoError(t, DB.Model(&UserSubscription{}).Where("id = ?", vip.Id).Update("end_time", now-1).Error)
+		expired, err = ExpireDueSubscriptions(100)
+		require.NoError(t, err)
+		assert.Equal(t, 1, expired)
+		assert.Equal(t, "default", getUserGroup(user.Id), "day 30 must revert from expired vip to default")
+	})
+
+	t.Run("admin_cancel_and_delete_svip_falls_back_to_active_vip", func(t *testing.T) {
+		for _, op := range []string{"cancel", "delete"} {
+			user := &User{Username: "stack_" + op, Password: "pw", Group: "svip", AffCode: "aff_" + op, Status: common.UserStatusEnabled}
+			require.NoError(t, DB.Create(user).Error)
+			t.Cleanup(func() { DB.Unscoped().Where("id = ?", user.Id).Delete(&User{}) })
+
+			seedSubscriptionResetSub(t, &UserSubscription{UserId: user.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: now - 100, EndTime: now + 30*86400, Status: "active", UpgradeGroup: "vip", PrevUserGroup: "default"})
+			svip := &UserSubscription{UserId: user.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: now - 50, EndTime: now + 86400, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"}
+			seedSubscriptionResetSub(t, svip)
+
+			if op == "cancel" {
+				_, err := AdminInvalidateUserSubscription(svip.Id)
+				require.NoError(t, err)
+			} else {
+				_, err := AdminDeleteUserSubscription(svip.Id)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, "vip", getUserGroup(user.Id), op+" of svip must fall back to active vip")
+		}
+	})
+
+	t.Run("both_expire_together_and_reverse_order_revert_to_default", func(t *testing.T) {
+		uBoth := &User{Username: "stack_both", Password: "pw", Group: "svip", AffCode: "aff_both", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(uBoth).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", uBoth.Id).Delete(&User{}) })
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uBoth.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: now - 100, EndTime: now - 10, Status: "active", UpgradeGroup: "vip", PrevUserGroup: "default"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uBoth.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: now - 50, EndTime: now - 20, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+
+		uRev := &User{Username: "stack_rev", Password: "pw", Group: "svip", AffCode: "aff_rev", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(uRev).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", uRev.Id).Delete(&User{}) })
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uRev.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: now - 100, EndTime: now - 20, Status: "expired", UpgradeGroup: "vip", PrevUserGroup: "default"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uRev.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: now - 50, EndTime: now - 10, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+
+		_, err := ExpireDueSubscriptions(100)
+		require.NoError(t, err)
+		assert.Equal(t, "default", getUserGroup(uBoth.Id))
+		assert.Equal(t, "default", getUserGroup(uRev.Id))
+	})
+
+	t.Run("manual_group_not_overwritten_on_sub_expiry", func(t *testing.T) {
+		user := &User{Username: "stack_manual", Password: "pw", Group: "enterprise", AffCode: "aff_manual", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(user).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", user.Id).Delete(&User{}) })
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: user.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: now - 100, EndTime: now + 30*86400, Status: "active", UpgradeGroup: "vip", PrevUserGroup: "default"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: user.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: now - 50, EndTime: now - 1, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+
+		_, err := ExpireDueSubscriptions(100)
+		require.NoError(t, err)
+		assert.Equal(t, "enterprise", getUserGroup(user.Id))
+	})
+
+	t.Run("renewal_and_oscillation_chains_revert_to_default", func(t *testing.T) {
+		base := now - 500
+		// Chain 1: default -> vip(0..100) -> svip1(50..150) -> svip2(120..220)
+		uRenew := &User{Username: "stack_renew", Password: "pw", Group: "svip", AffCode: "aff_renew", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(uRenew).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", uRenew.Id).Delete(&User{}) })
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uRenew.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: base, EndTime: base + 100, Status: "expired", UpgradeGroup: "vip", PrevUserGroup: "default"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uRenew.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: base + 50, EndTime: base + 150, Status: "expired", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uRenew.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: base + 120, EndTime: base + 220, Status: "active", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+
+		// Chain 2: default -> vip1(0..100) -> svip(10..200) -> vip2(20..300)
+		uOsc := &User{Username: "stack_osc", Password: "pw", Group: "vip", AffCode: "aff_osc", Status: common.UserStatusEnabled}
+		require.NoError(t, DB.Create(uOsc).Error)
+		t.Cleanup(func() { DB.Unscoped().Where("id = ?", uOsc.Id).Delete(&User{}) })
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uOsc.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: base, EndTime: base + 100, Status: "expired", UpgradeGroup: "vip", PrevUserGroup: "default"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uOsc.Id, PlanId: svipPlan.Id, AmountTotal: 2000, StartTime: base + 10, EndTime: base + 200, Status: "expired", UpgradeGroup: "svip", PrevUserGroup: "vip"})
+		seedSubscriptionResetSub(t, &UserSubscription{UserId: uOsc.Id, PlanId: vipPlan.Id, AmountTotal: 1000, StartTime: base + 20, EndTime: base + 300, Status: "active", UpgradeGroup: "vip", PrevUserGroup: "svip"})
+
+		_, err := ExpireDueSubscriptions(100)
+		require.NoError(t, err)
+		assert.Equal(t, "default", getUserGroup(uRenew.Id), "same-group renewal chain must walk back to default")
+		assert.Equal(t, "default", getUserGroup(uOsc.Id), "oscillating vip->svip->vip chain must walk back to default")
+	})
+}

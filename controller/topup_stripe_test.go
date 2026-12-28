@@ -799,7 +799,52 @@ func TestStripeWebhookRejectsUnderpaidAndLogsNonMaaSReversal(t *testing.T) {
 	var promoTopUp model.TopUp
 	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_valid_promo")).First(&promoTopUp).Error)
 	assert.Equal(t, common.TopUpStatusSuccess, promoTopUp.Status)
+
+	// 100%-off promo code (payment_status=no_payment_required) fulfills when PromotionCodesEnabled=true
+	// and amount_discount covers amount_subtotal >= expected order money, rejects partial discount,
+	// rejects MaaS zero-net deposit, and stays pending when PromotionCodesEnabled=false.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10, Money: 10, TradeNo: stripeTradeNo("cs_free_promo_enabled"),
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10, Money: 10, TradeNo: stripeTradeNo("cs_free_promo_short"),
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 501, Amount: 10, Money: 10, TradeNo: stripeTradeNo("cs_free_promo_disabled"),
+		PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+	}).Error)
+	now := time.Now().Unix()
+	promoOrg := maas.Organization{
+		PublicID:    "org_free_promo_reject",
+		Name:        "Free Promo Org",
+		OwnerUserID: 501,
+		Status:      maas.StatusActive,
+		Version:     1,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	require.NoError(t, db.Create(&promoOrg).Error)
+
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_free_promo_enabled","type":"checkout.session.completed","data":{"object":{"id":"cs_free_promo_enabled","status":"complete","payment_status":"no_payment_required","amount_total":0,"amount_subtotal":1000,"total_details":{"amount_discount":1000},"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_free_promo_short","type":"checkout.session.completed","data":{"object":{"id":"cs_free_promo_short","status":"complete","payment_status":"no_payment_required","amount_total":0,"amount_subtotal":1000,"total_details":{"amount_discount":500},"currency":"usd"}}}`).Code)
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_free_promo_maas","type":"checkout.session.completed","data":{"object":{"id":"cs_free_promo_maas","status":"complete","payment_status":"no_payment_required","amount_total":0,"amount_subtotal":1000,"total_details":{"amount_discount":1000},"currency":"usd","metadata":{"maas_org_id":"org_free_promo_reject"}}}}`).Code)
+
+	var freePromoEnabled, freePromoShort model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_free_promo_enabled")).First(&freePromoEnabled).Error)
+	assert.Equal(t, common.TopUpStatusSuccess, freePromoEnabled.Status)
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_free_promo_short")).First(&freePromoShort).Error)
+	assert.Equal(t, common.TopUpStatusPending, freePromoShort.Status)
+	var maasPromoPE maas.PaymentEvent
+	require.NoError(t, db.Where("provider = ? AND provider_event_id = ?", "stripe", "evt_free_promo_maas").First(&maasPromoPE).Error)
+	assert.Equal(t, maas.PaymentEventStateFailed, maasPromoPE.State)
+
 	setting.StripePromotionCodesEnabled = false
+	assert.Equal(t, http.StatusOK, send(`{"id":"evt_free_promo_disabled","type":"checkout.session.completed","data":{"object":{"id":"cs_free_promo_disabled","status":"complete","payment_status":"no_payment_required","amount_total":0,"amount_subtotal":1000,"total_details":{"amount_discount":1000},"currency":"usd"}}}`).Code)
+	var freePromoDisabled model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", stripeTradeNo("cs_free_promo_disabled")).First(&freePromoDisabled).Error)
+	assert.Equal(t, common.TopUpStatusPending, freePromoDisabled.Status)
 
 	// Paid zero-decimal JPY order credits cleanly when amount_total == 1000 JPY for money=1000.
 	require.NoError(t, db.Create(&model.TopUp{

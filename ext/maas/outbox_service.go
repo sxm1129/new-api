@@ -51,9 +51,22 @@ func (s *OutboxService) requireDB(ctx context.Context) (*gorm.DB, error) {
 // ClaimPendingOutboxEvents atomically claims due pending events or expired-lease processing events
 // in a short transaction, bumping LeaseVersion and Attempts and extending NextRunAt by leaseDuration.
 func (s *OutboxService) ClaimPendingOutboxEvents(ctx context.Context, limit int, leaseDuration time.Duration) ([]OutboxEvent, error) {
+	claimed, _, err := s.claimPendingOutboxEventsInternal(ctx, limit, leaseDuration, false)
+	return claimed, err
+}
+
+// ClaimPendingOutboxEventsWithDeadLetters behaves like ClaimPendingOutboxEvents except expired-lease
+// processing events that crossed MaxAttempts remain in processing with a renewed lease so the caller
+// can perform terminal state convergence before calling MarkOutboxDeadLetter (or retry via
+// RetryOutboxDeadLetterConvergence on transient failure).
+func (s *OutboxService) ClaimPendingOutboxEventsWithDeadLetters(ctx context.Context, limit int, leaseDuration time.Duration) ([]OutboxEvent, []OutboxEvent, error) {
+	return s.claimPendingOutboxEventsInternal(ctx, limit, leaseDuration, true)
+}
+
+func (s *OutboxService) claimPendingOutboxEventsInternal(ctx context.Context, limit int, leaseDuration time.Duration, deferDeadLetter bool) ([]OutboxEvent, []OutboxEvent, error) {
 	db, err := s.requireDB(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if limit <= 0 {
@@ -70,6 +83,7 @@ func (s *OutboxService) ClaimPendingOutboxEvents(ctx context.Context, limit int,
 	leaseUntil := now + leaseSec
 
 	claimed := make([]OutboxEvent, 0)
+	deadLettered := make([]OutboxEvent, 0)
 	err = db.Transaction(func(tx *gorm.DB) error {
 		var candidates []OutboxEvent
 		if err := lockForUpdate(tx).
@@ -83,17 +97,47 @@ func (s *OutboxService) ClaimPendingOutboxEvents(ctx context.Context, limit int,
 		for _, evt := range candidates {
 			nextLeaseVersion := evt.LeaseVersion + 1
 			if evt.State == OutboxStateProcessing && evt.MaxAttempts > 0 && evt.Attempts >= evt.MaxAttempts {
+				const deadLetterReason = "lease expired after reaching max_attempts"
+				if deferDeadLetter {
+					res := tx.Model(&OutboxEvent{}).
+						Where("id = ? AND lease_version = ? AND state = ? AND next_run_at <= ?",
+							evt.ID, evt.LeaseVersion, OutboxStateProcessing, now).
+						Updates(map[string]any{
+							"lease_version": nextLeaseVersion,
+							"next_run_at":   leaseUntil,
+							"last_error":    deadLetterReason,
+							"updated_at":    now,
+						})
+					if res.Error != nil {
+						return fmt.Errorf("%w: renew expired outbox event %d for convergence: %v", ErrMaaSUnavailable, evt.ID, res.Error)
+					}
+					if res.RowsAffected == 1 {
+						evt.LeaseVersion = nextLeaseVersion
+						evt.NextRunAt = leaseUntil
+						evt.LastError = deadLetterReason
+						evt.UpdatedAt = now
+						deadLettered = append(deadLettered, evt)
+					}
+					continue
+				}
 				res := tx.Model(&OutboxEvent{}).
 					Where("id = ? AND lease_version = ? AND state = ? AND next_run_at <= ?",
 						evt.ID, evt.LeaseVersion, OutboxStateProcessing, now).
 					Updates(map[string]any{
 						"state":         OutboxStateDeadLetter,
 						"lease_version": nextLeaseVersion,
-						"last_error":    "lease expired after reaching max_attempts",
+						"last_error":    deadLetterReason,
 						"updated_at":    now,
 					})
 				if res.Error != nil {
 					return fmt.Errorf("%w: dead-letter expired outbox event %d: %v", ErrMaaSUnavailable, evt.ID, res.Error)
+				}
+				if res.RowsAffected == 1 {
+					evt.State = OutboxStateDeadLetter
+					evt.LeaseVersion = nextLeaseVersion
+					evt.LastError = deadLetterReason
+					evt.UpdatedAt = now
+					deadLettered = append(deadLettered, evt)
 				}
 				continue
 			}
@@ -124,10 +168,105 @@ func (s *OutboxService) ClaimPendingOutboxEvents(ctx context.Context, limit int,
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return claimed, nil
+	return claimed, deadLettered, nil
+}
+
+func truncateOutboxError(errMsg string) string {
+	if len(errMsg) <= maxOutboxErrorBytes {
+		return errMsg
+	}
+	end := maxOutboxErrorBytes
+	for end > 0 && !utf8.RuneStart(errMsg[end]) {
+		end--
+	}
+	return errMsg[:end]
+}
+
+// MarkOutboxDeadLetter transitions a processing outbox event held for dead-letter convergence
+// into dead_letter using LeaseVersion CAS once terminal convergence completes.
+func (s *OutboxService) MarkOutboxDeadLetter(ctx context.Context, eventID, leaseVersion int64, errMsg string) error {
+	db, err := s.requireDB(ctx)
+	if err != nil {
+		return err
+	}
+	if eventID <= 0 || leaseVersion <= 0 {
+		return fmt.Errorf("%w: event_id and lease_version must be positive", ErrInvalidInput)
+	}
+	if errMsg == "" {
+		errMsg = "lease expired after reaching max_attempts"
+	}
+	errMsg = truncateOutboxError(errMsg)
+
+	now := s.currentTime()
+	res := db.Model(&OutboxEvent{}).
+		Where("id = ? AND state = ? AND lease_version = ?", eventID, OutboxStateProcessing, leaseVersion).
+		Updates(map[string]any{
+			"state":         OutboxStateDeadLetter,
+			"lease_version": leaseVersion + 1,
+			"last_error":    errMsg,
+			"updated_at":    now,
+		})
+	if res.Error != nil {
+		return fmt.Errorf("%w: mark outbox event dead_letter: %v", ErrMaaSUnavailable, res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+
+	var existing OutboxEvent
+	if err := db.Select("id").Where("id = ?", eventID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("%w: verify outbox event %d: %v", ErrMaaSUnavailable, eventID, err)
+	}
+	return ErrVersionConflict
+}
+
+// RetryOutboxDeadLetterConvergence keeps a lease-expired event in processing with Attempts >= MaxAttempts
+// and schedules NextRunAt after retryDelay so the next tick retries terminal convergence without
+// re-dispatching the original RPC.
+func (s *OutboxService) RetryOutboxDeadLetterConvergence(ctx context.Context, eventID, leaseVersion int64, errMsg string, retryDelay time.Duration) error {
+	db, err := s.requireDB(ctx)
+	if err != nil {
+		return err
+	}
+	if eventID <= 0 || leaseVersion <= 0 {
+		return fmt.Errorf("%w: event_id and lease_version must be positive", ErrInvalidInput)
+	}
+	delaySec := int64(retryDelay.Seconds())
+	if delaySec <= 0 {
+		delaySec = 30
+	}
+	errMsg = truncateOutboxError(errMsg)
+
+	now := s.currentTime()
+	res := db.Model(&OutboxEvent{}).
+		Where("id = ? AND state = ? AND lease_version = ?", eventID, OutboxStateProcessing, leaseVersion).
+		Updates(map[string]any{
+			"lease_version": leaseVersion + 1,
+			"next_run_at":   now + delaySec,
+			"last_error":    errMsg,
+			"updated_at":    now,
+		})
+	if res.Error != nil {
+		return fmt.Errorf("%w: reschedule outbox dead-letter convergence: %v", ErrMaaSUnavailable, res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+
+	var existing OutboxEvent
+	if err := db.Select("id").Where("id = ?", eventID).First(&existing).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("%w: verify outbox event %d: %v", ErrMaaSUnavailable, eventID, err)
+	}
+	return ErrVersionConflict
 }
 
 // MarkOutboxCompleted transitions a processing outbox event to completed using LeaseVersion CAS
@@ -177,13 +316,7 @@ func (s *OutboxService) MarkOutboxFailed(ctx context.Context, eventID, leaseVers
 	if eventID <= 0 || leaseVersion <= 0 {
 		return fmt.Errorf("%w: event_id and lease_version must be positive", ErrInvalidInput)
 	}
-	if len(errMsg) > maxOutboxErrorBytes {
-		end := maxOutboxErrorBytes
-		for end > 0 && !utf8.RuneStart(errMsg[end]) {
-			end--
-		}
-		errMsg = errMsg[:end]
-	}
+	errMsg = truncateOutboxError(errMsg)
 
 	now := s.currentTime()
 	return db.Transaction(func(tx *gorm.DB) error {

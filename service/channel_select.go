@@ -299,8 +299,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			if channel != nil {
 				_, alreadyExcluded := excludeIDs[channel.Id]
-				if videoOnlyIDs[channel.Id] || (len(videoOnlyIDs) > 0 && alreadyExcluded) {
-					if len(videoOnlyIDs) > 0 && len(excludeIDs) > 0 && fallbackFailedGroupIdx < 0 {
+				if videoOnlyIDs[channel.Id] || (len(videoOnlyIDs) > 0 && alreadyExcluded) || (crossGroupRetry && alreadyExcluded) {
+					if (len(videoOnlyIDs) > 0 || crossGroupRetry) && len(excludeIDs) > 0 && fallbackFailedGroupIdx < 0 {
 						fallbackFailedGroupIdx = i
 						fallbackFailedVideoOnlyIDs = videoOnlyIDs
 					}

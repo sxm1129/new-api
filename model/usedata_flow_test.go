@@ -1,10 +1,15 @@
 package model
 
 import (
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedFlowQuotaData(t *testing.T, quotaData QuotaData) {
@@ -190,4 +195,166 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	require.Equal(t, 60, rows[0].TokenUsed)
 	require.Equal(t, "default", rows[1].UseGroup)
 	require.Equal(t, 25, rows[1].Quota)
+}
+
+func TestSaveQuotaDataCacheSerializesConcurrentFlushes(t *testing.T) {
+	truncateTables(t)
+	CacheQuotaDataLock.Lock()
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	firstQueryEntered := make(chan struct{})
+	releaseFirstQuery := make(chan struct{})
+	var pauseOnce sync.Once
+	const callbackName = "test:pause_first_quota_data_query"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "quota_data" {
+			pauseOnce.Do(func() {
+				close(firstQueryEntered)
+				<-releaseFirstQuery
+			})
+		}
+	}))
+	t.Cleanup(func() {
+		_ = DB.Callback().Query().Remove(callbackName)
+	})
+
+	LogQuotaData(QuotaDataLogParams{
+		UserID:    1,
+		Username:  "alice",
+		ModelName: "gpt-a",
+		CreatedAt: 3661,
+		UseGroup:  "vip",
+		TokenID:   11,
+		ChannelID: 1,
+		NodeName:  "node-a",
+		Quota:     100,
+		TokenUsed: 40,
+	})
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		SaveQuotaDataCache()
+	})
+	<-firstQueryEntered
+	assert.False(t, saveQuotaDataMu.TryLock(), "flush mutex must stay held across DB write")
+
+	LogQuotaData(QuotaDataLogParams{
+		UserID:    1,
+		Username:  "alice",
+		ModelName: "gpt-a",
+		CreatedAt: 3700,
+		UseGroup:  "vip",
+		TokenID:   11,
+		ChannelID: 1,
+		NodeName:  "node-a",
+		Quota:     50,
+		TokenUsed: 20,
+	})
+	bFinished := make(chan struct{})
+	wg.Go(func() {
+		SaveQuotaDataCache()
+		close(bFinished)
+	})
+
+	select {
+	case <-bFinished:
+		t.Fatal("concurrent SaveQuotaDataCache returned while first flush was still active")
+	default:
+	}
+
+	close(releaseFirstQuery)
+	wg.Wait()
+
+	var rows []QuotaData
+	require.NoError(t, DB.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 2, rows[0].Count)
+	assert.Equal(t, 150, rows[0].Quota)
+	assert.Equal(t, 60, rows[0].TokenUsed)
+}
+
+func TestSaveQuotaDataCacheSkipsCreateOnQueryError(t *testing.T) {
+	truncateTables(t)
+	CacheQuotaDataLock.Lock()
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+
+	const callbackName = "test:fail_quota_data_query"
+	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "quota_data" {
+			_ = tx.AddError(errors.New("forced query failure"))
+		}
+	}))
+	t.Cleanup(func() {
+		_ = DB.Callback().Query().Remove(callbackName)
+	})
+
+	LogQuotaData(QuotaDataLogParams{
+		UserID:    1,
+		Username:  "alice",
+		ModelName: "gpt-a",
+		CreatedAt: 3600,
+		Quota:     100,
+		TokenUsed: 40,
+	})
+
+	SaveQuotaDataCache()
+
+	require.NoError(t, DB.Callback().Query().Remove(callbackName))
+	var count int64
+	require.NoError(t, DB.Model(&QuotaData{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestQuotaDataUpdaterStartsStopsAndRestarts(t *testing.T) {
+	truncateTables(t)
+	oldEnabled, oldInterval := common.DataExportEnabled, common.DataExportInterval
+	common.DataExportEnabled = true
+	common.DataExportInterval = 10
+	t.Cleanup(func() {
+		StopQuotaDataUpdater()
+		common.DataExportEnabled = oldEnabled
+		common.DataExportInterval = oldInterval
+	})
+
+	var flushes atomic.Int32
+	flushed := make(chan struct{}, 2)
+	const callbackName = "test:count_quota_data_create"
+	require.NoError(t, DB.Callback().Create().After("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "quota_data" {
+			flushes.Add(1)
+			select {
+			case flushed <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		_ = DB.Callback().Create().Remove(callbackName)
+	})
+
+	CacheQuotaDataLock.Lock()
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	LogQuotaData(QuotaDataLogParams{
+		UserID:    1,
+		Username:  "alice",
+		ModelName: "gpt-a",
+		CreatedAt: 3600,
+		Quota:     10,
+	})
+
+	StartQuotaDataUpdater()
+	<-flushed
+	StopQuotaDataUpdater()
+	StopQuotaDataUpdater()
+	assert.Equal(t, int32(1), flushes.Load())
+
+	StartQuotaDataUpdater()
+	StopQuotaDataUpdater()
+	quotaDataMu.Lock()
+	running := quotaDataRunning
+	quotaDataMu.Unlock()
+	assert.False(t, running)
 }

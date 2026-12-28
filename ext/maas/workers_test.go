@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestRunOutboxTick(t *testing.T) {
@@ -2551,4 +2553,764 @@ func TestVideoWorkersWave2CancelPendingGuardAndUnknownSubmitStatus(t *testing.T)
 	require.NoError(t, fx.db.First(&opFailed, jobFailed.OperationID).Error)
 	assert.Equal(t, ExecStateFailed, opFailed.ExecutionState)
 	assert.Equal(t, FundingStateReleased, opFailed.FundingState)
+}
+
+func TestBatch5A_OutcomeUnknownConflictAndVideoPollEscalation(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("MAAS_ASSET_STORAGE_DIR", t.TempDir())
+	prevDelay := workerPostRPCSettleRetryDelay
+	workerPostRPCSettleRetryDelay = 0
+	t.Cleanup(func() {
+		workerPostRPCSettleRetryDelay = prevDelay
+		SetDefaultImageJobExecutor(nil)
+		SetDefaultAudioJobExecutor(nil)
+		SetDefaultVideoJobExecutors(nil, nil, nil)
+	})
+	store := DefaultAssetStorage()
+	require.NotNil(t, store)
+
+	t.Run("image_conflict_on_outcome_unknown_escalates_and_preserves_outputs", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		imgKey := fmt.Sprintf("org_1/prj_1/b5a_img_unknown_%d.png", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), imgKey) })
+
+		SetDefaultImageJobExecutor(func(callCtx context.Context, req ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, imgKey, bytes.NewReader([]byte("png-unknown")), 1024)
+			require.NoError(t, putErr)
+			require.NoError(t, fx.db.Model(&Operation{}).
+				Where("id = ?", req.OperationID).
+				Update("execution_state", ExecStateOutcomeUnknown).Error)
+			return &ImageJobExecutionResult{
+				ProviderRequestID: "req_img_unknown_conflict",
+				HTTPStatus:        200,
+				ActualImageCount:  2,
+				OutputBase64Count: 1,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: imgKey,
+					MimeType:   "image/png",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("b5a-img-unknown-conflict"),
+			IdempotencyKey: "b5a-img-unknown-conflict",
+			ImageCount:     2,
+			Async:          true,
+		})
+		require.NoError(t, err)
+
+		processed, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		rc, openErr := store.Open(ctx, imgKey)
+		require.NoError(t, openErr)
+		_ = rc.Close()
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op.ExecutionState)
+		assert.Equal(t, FundingStateReconciliationRequired, op.FundingState)
+		assert.Equal(t, "settlement_failed", op.ErrorCode)
+
+		var reconEvt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", admitted.Operation.ID, OutboxEventTypeReconciliationRequired).First(&reconEvt).Error)
+		var payload map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(reconEvt.Payload, &payload))
+		captured, ok := payload["captured_usage"].(map[string]any)
+		require.True(t, ok, "captured_usage must be preserved on outcome_unknown conflict")
+		assert.Equal(t, float64(2), captured["actual_image_count"])
+		assert.Equal(t, []any{imgKey}, captured["storage_keys"])
+
+		reconciled, err := fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: admitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "recover image output from conflict",
+			ActorUserID:       9,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reconciled.ExecutionState)
+		require.Len(t, reconciled.Assets, 1)
+		assert.Equal(t, DeliveryStateReady, reconciled.Assets[0].DeliveryState)
+	})
+
+	t.Run("audio_conflict_on_outcome_unknown_escalates_and_preserves_outputs", func(t *testing.T) {
+		fx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 500_000)
+		audKey := fmt.Sprintf("org_1/prj_1/b5a_aud_unknown_%d.mp3", time.Now().UnixNano())
+		t.Cleanup(func() { _ = store.Delete(context.Background(), audKey) })
+
+		SetDefaultAudioJobExecutor(func(callCtx context.Context, req AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			size, sha, putErr := store.Put(callCtx, audKey, bytes.NewReader([]byte("mp3-unknown")), 1024)
+			require.NoError(t, putErr)
+			require.NoError(t, fx.db.Model(&Operation{}).
+				Where("id = ?", req.OperationID).
+				Update("execution_state", ExecStateOutcomeUnknown).Error)
+			return &AudioJobExecutionResult{
+				ProviderRequestID: "req_aud_unknown_conflict",
+				HTTPStatus:        200,
+				ActualCharacters:  120,
+				OutputAudioBytes:  size,
+				OutputAssets: []GeneratedOutputAsset{{
+					StorageKey: audKey,
+					MimeType:   "audio/mpeg",
+					SHA256:     sha,
+					Kind:       AssetKindOutput,
+					SizeBytes:  size,
+				}},
+			}, nil
+		})
+
+		admitted, err := fx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("b5a-aud-unknown-conflict"),
+			IdempotencyKey:  "b5a-aud-unknown-conflict",
+			InputCharacters: 120,
+			Async:           true,
+		})
+		require.NoError(t, err)
+
+		processed, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		rc, openErr := store.Open(ctx, audKey)
+		require.NoError(t, openErr)
+		_ = rc.Close()
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op.ExecutionState)
+		assert.Equal(t, FundingStateReconciliationRequired, op.FundingState)
+		assert.Equal(t, "settlement_failed", op.ErrorCode)
+
+		var reconEvt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", admitted.Operation.ID, OutboxEventTypeReconciliationRequired).First(&reconEvt).Error)
+		var payload map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(reconEvt.Payload, &payload))
+		captured, ok := payload["captured_usage"].(map[string]any)
+		require.True(t, ok, "captured_usage must be preserved on audio outcome_unknown conflict")
+		assert.Equal(t, float64(120), captured["actual_characters"])
+		assert.Equal(t, []any{audKey}, captured["storage_keys"])
+
+		reconciled, err := fx.jobSvc.ReconcileOutcomeUnknownJob(ctx, ReconcileOutcomeUnknownInput{
+			OperationPublicID: admitted.Operation.PublicID,
+			Decision:          ReconcileDecisionConfirmSucceededSettle,
+			EvidenceNote:      "recover audio output from conflict",
+			ActorUserID:       9,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExecStateSucceeded, reconciled.ExecutionState)
+		require.Len(t, reconciled.Assets, 1)
+		assert.Equal(t, DeliveryStateReady, reconciled.Assets[0].DeliveryState)
+	})
+
+	t.Run("video_poll_outcome_unknown_conflict_and_non_conflict_failure_preserve_outputs", func(t *testing.T) {
+		fx := setupVideoWorkerTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 2_000_000)
+
+		pollMode := make(map[int64]string)
+		SetDefaultVideoJobExecutors(
+			func(_ context.Context, req VideoJobSubmitRequest) (*VideoJobSubmitResult, error) {
+				return &VideoJobSubmitResult{
+					ProviderTaskID: fmt.Sprintf("vid_b5a_%d", req.OperationID),
+					Status:         "running",
+					HTTPStatus:     202,
+				}, nil
+			},
+			func(_ context.Context, req VideoJobPollRequest) (*VideoJobPollResult, error) {
+				if pollMode[req.OperationID] == "conflict" {
+					require.NoError(t, fx.db.Model(&Operation{}).
+						Where("id = ?", req.OperationID).
+						Update("execution_state", ExecStateOutcomeUnknown).Error)
+					return &VideoJobPollResult{
+						Status:                "succeeded",
+						HTTPStatus:            200,
+						LatencyMs:             42,
+						ActualDurationSeconds: 8,
+						OutputURLs:            []string{"https://cdn.example.com/conflict-video.mp4"},
+					}, nil
+				}
+				return &VideoJobPollResult{
+					Status:                "succeeded",
+					HTTPStatus:            200,
+					LatencyMs:             -1, // triggers non-conflict validation failure in SettleVideoOperation
+					ActualDurationSeconds: 7,
+					OutputURLs:            []string{"https://cdn.example.com/retry-fail-video.mp4"},
+				}, nil
+			},
+			nil,
+		)
+
+		jobConflict, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "b5a-vid-poll-conflict",
+			DurationSeconds: 10,
+		})
+		require.NoError(t, err)
+		pollMode[jobConflict.OperationID] = "conflict"
+
+		jobFail, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "b5a-vid-poll-fail",
+			DurationSeconds: 10,
+		})
+		require.NoError(t, err)
+		pollMode[jobFail.OperationID] = "fail"
+
+		_, err = RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OperationAttempt{}).
+			Where("operation_id IN ?", []int64{jobConflict.OperationID, jobFail.OperationID}).
+			Update("next_run_at", time.Now().UTC().Unix()-1).Error)
+
+		polled, err := RunVideoPollTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 2, polled)
+
+		for _, tc := range []struct {
+			opID     int64
+			duration float64
+			url      string
+		}{
+			{opID: jobConflict.OperationID, duration: 8, url: "https://cdn.example.com/conflict-video.mp4"},
+			{opID: jobFail.OperationID, duration: 7, url: "https://cdn.example.com/retry-fail-video.mp4"},
+		} {
+			var op Operation
+			require.NoError(t, fx.db.First(&op, tc.opID).Error)
+			assert.Equal(t, ExecStateOutcomeUnknown, op.ExecutionState)
+			assert.Equal(t, FundingStateReconciliationRequired, op.FundingState)
+			assert.Equal(t, "settlement_failed", op.ErrorCode)
+
+			var att OperationAttempt
+			require.NoError(t, fx.db.Where("operation_id = ?", tc.opID).First(&att).Error)
+			assert.Equal(t, int64(0), att.NextRunAt)
+			assert.Equal(t, AttemptSubmitUnknown, att.SubmitState)
+
+			var reconEvt OutboxEvent
+			require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", tc.opID, OutboxEventTypeReconciliationRequired).First(&reconEvt).Error)
+			var payload map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(reconEvt.Payload, &payload))
+			captured, ok := payload["captured_usage"].(map[string]any)
+			require.True(t, ok, "captured_usage must be preserved for op %d", tc.opID)
+			assert.Equal(t, tc.duration, captured["actual_duration_seconds"])
+			assert.Equal(t, []any{tc.url}, captured["output_urls"])
+		}
+	})
+}
+
+func TestBatch5A_LeaseExpiredOutboxDeadLetterConvergence(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Unix()
+	fx := setupVideoWorkerTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 3_000_000)
+
+	// 1. Lease-expired asset transfer dead-letter converges asset & operation delivery_state to transfer_failed.
+	assetJob, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "b5a-dlq-asset",
+		DurationSeconds: 5,
+	})
+	require.NoError(t, err)
+	require.NoError(t, fx.db.Model(&Operation{}).
+		Where("id = ?", assetJob.OperationID).
+		Updates(map[string]any{
+			"execution_state": ExecStateSucceeded,
+			"delivery_state":  DeliveryStateTransferring,
+		}).Error)
+	assetPubID, err := NewPublicID(PrefixAsset)
+	require.NoError(t, err)
+	asset := Asset{
+		PublicID:        assetPubID,
+		OrganizationID:  fx.org.ID,
+		ProjectID:       fx.project.ID,
+		Kind:            AssetKindOutput,
+		MimeType:        "video/mp4",
+		OriginalURL:     "https://cdn.example.com/dlq.mp4",
+		ValidationState: AssetValidationPending,
+		DeliveryState:   DeliveryStateTransferring,
+		Version:         1,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	require.NoError(t, fx.db.Create(&asset).Error)
+	require.NoError(t, NewAssetService(fx.db, nil, nil).AttachOperationAssetTx(fx.db, assetJob.OperationID, asset.ID, OperationAssetRoleOutput, 0, 0))
+	assetPayload, err := common.Marshal(assetTransferOutboxPayload{
+		AssetID:     asset.ID,
+		OperationID: assetJob.OperationID,
+		OriginalURL: asset.OriginalURL,
+	})
+	require.NoError(t, err)
+	assetEvt := OutboxEvent{
+		EventKey:      "b5a.dlq.asset",
+		AggregateType: "asset",
+		AggregateID:   asset.ID,
+		EventType:     OutboxEventTypeAssetTransfer,
+		Destination:   outboxDestinationInternal,
+		Payload:       string(assetPayload),
+		State:         OutboxStateProcessing,
+		Attempts:      5,
+		MaxAttempts:   5,
+		NextRunAt:     now - 10,
+		LeaseVersion:  6,
+		CreatedAt:     now - 600,
+		UpdatedAt:     now - 200,
+	}
+	require.NoError(t, fx.db.Create(&assetEvt).Error)
+
+	// 2. Lease-expired video cancel dead-letter escalates operation to outcome_unknown.
+	cancelJob, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "b5a-dlq-cancel",
+		DurationSeconds: 5,
+	})
+	require.NoError(t, err)
+	var cancelAtt OperationAttempt
+	require.NoError(t, fx.db.Where("operation_id = ?", cancelJob.OperationID).First(&cancelAtt).Error)
+	require.NoError(t, fx.db.Model(&Operation{}).
+		Where("id = ?", cancelJob.OperationID).
+		Update("execution_state", ExecStateCancelRequested).Error)
+	cancelPayload, err := common.Marshal(VideoJobCancelRequest{
+		OperationID:    cancelJob.OperationID,
+		AttemptID:      cancelAtt.ID,
+		OrganizationID: fx.org.ID,
+		ProjectID:      fx.project.ID,
+		ProviderTaskID: "prov_cancel_dlq",
+	})
+	require.NoError(t, err)
+	cancelEvt := OutboxEvent{
+		EventKey:      "b5a.dlq.cancel",
+		AggregateType: "operation",
+		AggregateID:   cancelJob.OperationID,
+		EventType:     OutboxEventTypeVideoJobCancel,
+		Destination:   outboxDestinationInternal,
+		Payload:       string(cancelPayload),
+		State:         OutboxStateProcessing,
+		Attempts:      5,
+		MaxAttempts:   5,
+		NextRunAt:     now - 10,
+		LeaseVersion:  6,
+		CreatedAt:     now - 600,
+		UpdatedAt:     now - 200,
+	}
+	require.NoError(t, fx.db.Create(&cancelEvt).Error)
+
+	// 3. Lease-expired fenced submitting video submit dead-letter escalates to outcome_unknown.
+	subJob, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "b5a-dlq-submitting",
+		DurationSeconds: 5,
+	})
+	require.NoError(t, err)
+	require.NoError(t, fx.db.Model(&OperationAttempt{}).
+		Where("operation_id = ?", subJob.OperationID).
+		Update("submit_state", AttemptSubmitSubmitting).Error)
+	require.NoError(t, fx.db.Model(&OutboxEvent{}).
+		Where("aggregate_id = ? AND event_type = ?", subJob.OperationID, OutboxEventTypeVideoJobSubmit).
+		Updates(map[string]any{
+			"state":         OutboxStateProcessing,
+			"attempts":      5,
+			"max_attempts":  5,
+			"next_run_at":   now - 10,
+			"lease_version": 6,
+		}).Error)
+
+	// 4. Lease-expired already-submitted video submit dead-letter must NOT clobber active polling op.
+	submittedJob, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+		Principal:       fx.principal,
+		ModelID:         fx.model.PublicModelID,
+		Operation:       OperationVideoGenerate,
+		IdempotencyKey:  "b5a-dlq-submitted",
+		DurationSeconds: 5,
+	})
+	require.NoError(t, err)
+	require.NoError(t, fx.db.Model(&Operation{}).
+		Where("id = ?", submittedJob.OperationID).
+		Update("execution_state", ExecStateRunning).Error)
+	require.NoError(t, fx.db.Model(&OperationAttempt{}).
+		Where("operation_id = ?", submittedJob.OperationID).
+		Updates(map[string]any{
+			"submit_state":     AttemptSubmitSubmitted,
+			"provider_task_id": "prov_active_poll",
+		}).Error)
+	require.NoError(t, fx.db.Model(&OutboxEvent{}).
+		Where("aggregate_id = ? AND event_type = ?", submittedJob.OperationID, OutboxEventTypeVideoJobSubmit).
+		Updates(map[string]any{
+			"state":         OutboxStateProcessing,
+			"attempts":      5,
+			"max_attempts":  5,
+			"next_run_at":   now - 10,
+			"lease_version": 6,
+		}).Error)
+
+	// Cancel original video submit events on assetJob and cancelJob so tick only exercises our DLQ rows.
+	require.NoError(t, fx.db.Model(&OutboxEvent{}).
+		Where("aggregate_id IN ? AND event_type = ?", []int64{assetJob.OperationID, cancelJob.OperationID}, OutboxEventTypeVideoJobSubmit).
+		Update("state", OutboxStateCompleted).Error)
+
+	// SQLite clamps workerRPCConcurrency to 1 (maxBatch=2), so two ticks drain all 4 DLQ events.
+	processed1, err := RunOutboxTick(ctx, fx.db, 20)
+	require.NoError(t, err)
+	processed2, err := RunOutboxTick(ctx, fx.db, 20)
+	require.NoError(t, err)
+	assert.Equal(t, 3, processed1+processed2)
+
+	var assetAfter Asset
+	require.NoError(t, fx.db.First(&assetAfter, asset.ID).Error)
+	assert.Equal(t, DeliveryStateTransferFailed, assetAfter.DeliveryState)
+	var assetOpAfter Operation
+	require.NoError(t, fx.db.First(&assetOpAfter, assetJob.OperationID).Error)
+	assert.Equal(t, DeliveryStateTransferFailed, assetOpAfter.DeliveryState)
+	var assetEvtAfter OutboxEvent
+	require.NoError(t, fx.db.First(&assetEvtAfter, assetEvt.ID).Error)
+	assert.Equal(t, OutboxStateDeadLetter, assetEvtAfter.State)
+
+	var cancelOpAfter Operation
+	require.NoError(t, fx.db.First(&cancelOpAfter, cancelJob.OperationID).Error)
+	assert.Equal(t, ExecStateOutcomeUnknown, cancelOpAfter.ExecutionState)
+	assert.Equal(t, FundingStateReserved, cancelOpAfter.FundingState)
+	var cancelEvtAfter OutboxEvent
+	require.NoError(t, fx.db.First(&cancelEvtAfter, cancelEvt.ID).Error)
+	assert.Equal(t, OutboxStateDeadLetter, cancelEvtAfter.State)
+
+	var subOpAfter Operation
+	require.NoError(t, fx.db.First(&subOpAfter, subJob.OperationID).Error)
+	assert.Equal(t, ExecStateOutcomeUnknown, subOpAfter.ExecutionState)
+	assert.Equal(t, FundingStateReserved, subOpAfter.FundingState)
+
+	var submittedOpAfter Operation
+	require.NoError(t, fx.db.First(&submittedOpAfter, submittedJob.OperationID).Error)
+	assert.Equal(t, ExecStateRunning, submittedOpAfter.ExecutionState)
+}
+
+func TestBatch5A_R2PostRPCRetryAndDurableDLQConvergence(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(func() {
+		SetDefaultImageJobExecutor(nil)
+		SetDefaultAudioJobExecutor(nil)
+	})
+
+	t.Run("expired_settle_ctx_refresh_on_image_and_audio_retry_failure", func(t *testing.T) {
+		prevTimeout := workerPostRPCSettleTimeout
+		prevDelay := workerPostRPCSettleRetryDelay
+		workerPostRPCSettleTimeout = 200 * time.Millisecond
+		workerPostRPCSettleRetryDelay = 250 * time.Millisecond
+		t.Cleanup(func() {
+			workerPostRPCSettleTimeout = prevTimeout
+			workerPostRPCSettleRetryDelay = prevDelay
+		})
+
+		imgFx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		SetDefaultImageJobExecutor(func(_ context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			return &ImageJobExecutionResult{HTTPStatus: 200, LatencyMs: -1, ActualImageCount: 1}, nil
+		})
+		imgAdm, err := imgFx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      imgFx.principal,
+			ModelID:        imgFx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("r2-img-ctx-refresh"),
+			IdempotencyKey: "r2-img-ctx-refresh",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+		processed, err := RunOutboxTick(ctx, imgFx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+
+		var imgOp Operation
+		require.NoError(t, imgFx.db.First(&imgOp, imgAdm.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, imgOp.ExecutionState)
+		assert.Equal(t, FundingStateReconciliationRequired, imgOp.FundingState)
+		var imgEvt OutboxEvent
+		require.NoError(t, imgFx.db.Where("aggregate_id = ? AND event_type = ?", imgAdm.Operation.ID, OutboxEventTypeImageJobExecute).First(&imgEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, imgEvt.State)
+
+		audFx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 500_000)
+		SetDefaultAudioJobExecutor(func(_ context.Context, _ AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			return &AudioJobExecutionResult{HTTPStatus: 200, LatencyMs: -1, ActualCharacters: 50}, nil
+		})
+		audAdm, err := audFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       audFx.principal,
+			ModelID:         audFx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("r2-aud-ctx-refresh"),
+			IdempotencyKey:  "r2-aud-ctx-refresh",
+			InputCharacters: 50,
+			Async:           true,
+		})
+		require.NoError(t, err)
+		audProcessed, err := RunOutboxTick(ctx, audFx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, audProcessed)
+
+		var audOp Operation
+		require.NoError(t, audFx.db.First(&audOp, audAdm.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, audOp.ExecutionState)
+		assert.Equal(t, FundingStateReconciliationRequired, audOp.FundingState)
+		var audEvt OutboxEvent
+		require.NoError(t, audFx.db.Where("aggregate_id = ? AND event_type = ?", audAdm.Operation.ID, OutboxEventTypeAudioJobExecute).First(&audEvt).Error)
+		assert.Equal(t, OutboxStateCompleted, audEvt.State)
+	})
+
+	t.Run("finalize_retry_and_diagnostic_persistence_on_image_and_audio", func(t *testing.T) {
+		prevDelay := workerPostRPCSettleRetryDelay
+		workerPostRPCSettleRetryDelay = 0
+		t.Cleanup(func() { workerPostRPCSettleRetryDelay = prevDelay })
+
+		injectReconFail := func(db *gorm.DB, name string, count *int) {
+			require.NoError(t, db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+				if evt, ok := tx.Statement.Dest.(*OutboxEvent); ok && evt.EventType == OutboxEventTypeReconciliationRequired {
+					*count++
+					tx.AddError(errors.New("injected recon outbox write failure"))
+				}
+			}))
+			t.Cleanup(func() { _ = db.Callback().Create().Remove(name) })
+		}
+
+		// Image: finalizePostRPCSettlementFailure retried once (2 attempts), combinedErr persisted, outbox failed.
+		imgFx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		imgAttempts := 0
+		injectReconFail(imgFx.db, "test:r2_img_recon_fail", &imgAttempts)
+		SetDefaultImageJobExecutor(func(_ context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			return &ImageJobExecutionResult{HTTPStatus: 200, LatencyMs: -1, ActualImageCount: 1}, nil
+		})
+		imgAdm, err := imgFx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      imgFx.principal,
+			ModelID:        imgFx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("r2-img-fin-retry"),
+			IdempotencyKey: "r2-img-fin-retry",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+		_, err = RunOutboxTick(ctx, imgFx.db, 20)
+		require.Error(t, err)
+		assert.Equal(t, 2, imgAttempts, "image finalize must retry once before persisting error")
+
+		var imgOp Operation
+		require.NoError(t, imgFx.db.First(&imgOp, imgAdm.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, imgOp.ExecutionState)
+		var imgAtt OperationAttempt
+		require.NoError(t, imgFx.db.Where("operation_id = ?", imgAdm.Operation.ID).First(&imgAtt).Error)
+		assert.Equal(t, AttemptSubmitUnknown, imgAtt.SubmitState)
+		assert.Contains(t, imgAtt.ErrorMessage, "finalize:")
+		assert.Contains(t, imgAtt.ErrorMessage, "injected recon outbox write failure")
+		var imgEvt OutboxEvent
+		require.NoError(t, imgFx.db.Where("aggregate_id = ? AND event_type = ?", imgAdm.Operation.ID, OutboxEventTypeImageJobExecute).First(&imgEvt).Error)
+		assert.Equal(t, OutboxStatePending, imgEvt.State)
+		assert.Contains(t, imgEvt.LastError, "finalize:")
+
+		// Audio: finalizePostRPCSettlementFailure retried once (2 attempts), combinedErr persisted, outbox failed.
+		audFx := setupAudioJobTestFixture(t, OperationAudioSynthesize, `u("characters") * 0.00002`, `u("characters") * 0.00001`, 500_000)
+		audAttempts := 0
+		injectReconFail(audFx.db, "test:r2_aud_recon_fail", &audAttempts)
+		SetDefaultAudioJobExecutor(func(_ context.Context, _ AudioJobExecutionRequest) (*AudioJobExecutionResult, error) {
+			return &AudioJobExecutionResult{HTTPStatus: 200, LatencyMs: -1, ActualCharacters: 60}, nil
+		})
+		audAdm, err := audFx.jobSvc.AdmitAudioOperation(ctx, AdmitAudioInput{
+			Principal:       audFx.principal,
+			ModelID:         audFx.model.PublicModelID,
+			Operation:       OperationAudioSynthesize,
+			PayloadHash:     SHA256Hex("r2-aud-fin-retry"),
+			IdempotencyKey:  "r2-aud-fin-retry",
+			InputCharacters: 60,
+			Async:           true,
+		})
+		require.NoError(t, err)
+		_, err = RunOutboxTick(ctx, audFx.db, 20)
+		require.Error(t, err)
+		assert.Equal(t, 2, audAttempts, "audio finalize must retry once before persisting error")
+
+		var audOp Operation
+		require.NoError(t, audFx.db.First(&audOp, audAdm.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, audOp.ExecutionState)
+		var audAtt OperationAttempt
+		require.NoError(t, audFx.db.Where("operation_id = ?", audAdm.Operation.ID).First(&audAtt).Error)
+		assert.Equal(t, AttemptSubmitUnknown, audAtt.SubmitState)
+		assert.Contains(t, audAtt.ErrorMessage, "finalize:")
+		assert.Contains(t, audAtt.ErrorMessage, "injected recon outbox write failure")
+		var audEvt OutboxEvent
+		require.NoError(t, audFx.db.Where("aggregate_id = ? AND event_type = ?", audAdm.Operation.ID, OutboxEventTypeAudioJobExecute).First(&audEvt).Error)
+		assert.Equal(t, OutboxStatePending, audEvt.State)
+		assert.Contains(t, audEvt.LastError, "finalize:")
+	})
+
+	t.Run("dead_letter_convergence_retries_on_transient_error_then_dead_letters", func(t *testing.T) {
+		now := time.Now().UTC().Unix()
+		fx := setupVideoWorkerTestFixture(t, `u("seconds") * 0.10`, `u("seconds") * 0.05`, 1_000_000)
+
+		job, err := fx.jobSvc.CreateJob(ctx, CreateJobInput{
+			Principal:       fx.principal,
+			ModelID:         fx.model.PublicModelID,
+			Operation:       OperationVideoGenerate,
+			IdempotencyKey:  "r2-dlq-retry-asset",
+			DurationSeconds: 5,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).
+			Where("aggregate_id = ? AND event_type = ?", job.OperationID, OutboxEventTypeVideoJobSubmit).
+			Update("state", OutboxStateCompleted).Error)
+		require.NoError(t, fx.db.Model(&Operation{}).
+			Where("id = ?", job.OperationID).
+			Updates(map[string]any{
+				"execution_state": ExecStateSucceeded,
+				"delivery_state":  DeliveryStateTransferring,
+			}).Error)
+
+		assetPubID, err := NewPublicID(PrefixAsset)
+		require.NoError(t, err)
+		asset := Asset{
+			PublicID:        assetPubID,
+			OrganizationID:  fx.org.ID,
+			ProjectID:       fx.project.ID,
+			Kind:            AssetKindOutput,
+			MimeType:        "video/mp4",
+			OriginalURL:     "https://cdn.example.com/r2-retry.mp4",
+			ValidationState: AssetValidationPending,
+			DeliveryState:   DeliveryStateTransferring,
+			Version:         1,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		require.NoError(t, fx.db.Create(&asset).Error)
+		require.NoError(t, NewAssetService(fx.db, nil, nil).AttachOperationAssetTx(fx.db, job.OperationID, asset.ID, OperationAssetRoleOutput, 0, 0))
+
+		payload, err := common.Marshal(assetTransferOutboxPayload{
+			AssetID:     asset.ID,
+			OperationID: job.OperationID,
+			OriginalURL: asset.OriginalURL,
+		})
+		require.NoError(t, err)
+		evt := OutboxEvent{
+			EventKey:      "r2.dlq.retry.asset",
+			AggregateType: "asset",
+			AggregateID:   asset.ID,
+			EventType:     OutboxEventTypeAssetTransfer,
+			Destination:   outboxDestinationInternal,
+			Payload:       string(payload),
+			State:         OutboxStateProcessing,
+			Attempts:      5,
+			MaxAttempts:   5,
+			NextRunAt:     now - 10,
+			LeaseVersion:  6,
+			CreatedAt:     now - 600,
+			UpdatedAt:     now - 200,
+		}
+		require.NoError(t, fx.db.Create(&evt).Error)
+
+		failAssetUpdate := true
+		const cbName = "test:r2_asset_update_fail"
+		require.NoError(t, fx.db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+			if failAssetUpdate && tx.Statement.Table == (Asset{}).TableName() {
+				tx.AddError(errors.New("transient asset db failure"))
+			}
+		}))
+		t.Cleanup(func() { _ = fx.db.Callback().Update().Remove(cbName) })
+
+		// Tick 1: convergence fails transiently -> event stays processing with attempts==max_attempts (NOT dead_letter).
+		processed1, err := RunOutboxTick(ctx, fx.db, 20)
+		require.Error(t, err)
+		assert.Equal(t, 0, processed1)
+
+		var evtAfter1 OutboxEvent
+		require.NoError(t, fx.db.First(&evtAfter1, evt.ID).Error)
+		assert.Equal(t, OutboxStateProcessing, evtAfter1.State)
+		assert.Equal(t, 5, evtAfter1.Attempts)
+		assert.Contains(t, evtAfter1.LastError, "transient asset db failure")
+		var assetAfter1 Asset
+		require.NoError(t, fx.db.First(&assetAfter1, asset.ID).Error)
+		assert.Equal(t, DeliveryStateTransferring, assetAfter1.DeliveryState)
+
+		// Tick 2: transient error cleared and retry backoff elapsed -> converges cleanly and transitions to dead_letter.
+		failAssetUpdate = false
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).Where("id = ?", evt.ID).Update("next_run_at", time.Now().UTC().Unix()-1).Error)
+
+		processed2, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed2)
+
+		var evtAfter2 OutboxEvent
+		require.NoError(t, fx.db.First(&evtAfter2, evt.ID).Error)
+		assert.Equal(t, OutboxStateDeadLetter, evtAfter2.State)
+		var assetAfter2 Asset
+		require.NoError(t, fx.db.First(&assetAfter2, asset.ID).Error)
+		assert.Equal(t, DeliveryStateTransferFailed, assetAfter2.DeliveryState)
+		var opAfter2 Operation
+		require.NoError(t, fx.db.First(&opAfter2, job.OperationID).Error)
+		assert.Equal(t, DeliveryStateTransferFailed, opAfter2.DeliveryState)
+	})
+
+	t.Run("dead_letter_pending_attempt_converges_and_blocks_submit_fence", func(t *testing.T) {
+		now := time.Now().UTC().Unix()
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+		execCalls := 0
+		SetDefaultImageJobExecutor(func(_ context.Context, _ ImageJobExecutionRequest) (*ImageJobExecutionResult, error) {
+			execCalls++
+			return &ImageJobExecutionResult{HTTPStatus: 200, ActualImageCount: 1}, nil
+		})
+
+		adm, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("r2-dlq-pending-fence"),
+			IdempotencyKey: "r2-dlq-pending-fence",
+			ImageCount:     1,
+			Async:          true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, fx.db.Model(&OutboxEvent{}).
+			Where("aggregate_id = ? AND event_type = ?", adm.Operation.ID, OutboxEventTypeImageJobExecute).
+			Updates(map[string]any{
+				"state":         OutboxStateProcessing,
+				"attempts":      5,
+				"max_attempts":  5,
+				"next_run_at":   now - 10,
+				"lease_version": 6,
+			}).Error)
+
+		processed, err := RunOutboxTick(ctx, fx.db, 20)
+		require.NoError(t, err)
+		assert.Equal(t, 1, processed)
+		assert.Equal(t, 0, execCalls)
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, adm.Operation.ID).Error)
+		assert.Equal(t, ExecStateOutcomeUnknown, op.ExecutionState)
+		assert.Equal(t, FundingStateReserved, op.FundingState)
+
+		var att OperationAttempt
+		require.NoError(t, fx.db.First(&att, adm.Attempt.ID).Error)
+		assert.Equal(t, AttemptSubmitUnknown, att.SubmitState)
+		assert.Equal(t, int64(0), att.NextRunAt)
+
+		var evt OutboxEvent
+		require.NoError(t, fx.db.Where("aggregate_id = ? AND event_type = ?", adm.Operation.ID, OutboxEventTypeImageJobExecute).First(&evt).Error)
+		assert.Equal(t, OutboxStateDeadLetter, evt.State)
+
+		// Subsequent pending -> submitting fence claim must match 0 rows.
+		claimRes := fx.db.Model(&OperationAttempt{}).
+			Where("id = ? AND operation_id = ? AND submit_state = ?", adm.Attempt.ID, adm.Operation.ID, AttemptSubmitPending).
+			Update("submit_state", AttemptSubmitSubmitting)
+		require.NoError(t, claimRes.Error)
+		assert.Equal(t, int64(0), claimRes.RowsAffected)
+	})
 }

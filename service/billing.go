@@ -25,6 +25,10 @@ const (
 // 会话已存在时（任务重试换到另一个渠道）把预扣补到 preConsumedQuota，
 // 和首次预扣一样必须由余额覆盖。
 func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	return PreConsumeBillingWithCappedPolicy(c, preConsumedQuota, relayInfo, CappedSubscriptionPolicy{})
+}
+
+func PreConsumeBillingWithCappedPolicy(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo, policy CappedSubscriptionPolicy) *types.NewAPIError {
 	if relayInfo != nil && relayInfo.QuotaClamp != nil {
 		return types.NewErrorWithStatusCode(
 			relayInfo.QuotaClamp,
@@ -51,7 +55,7 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 		}
 		return nil
 	}
-	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
+	session, apiErr := NewBillingSessionWithCappedPolicy(c, relayInfo, preConsumedQuota, policy)
 	if apiErr != nil {
 		return apiErr
 	}
@@ -157,7 +161,7 @@ func PanicSettlementQuota(relayInfo *relaycommon.RelayInfo) int {
 	if relayInfo.BillingSource == BillingSourceSubscription && textCompletionFormat(relayInfo.RelayFormat) {
 		if session, ok := relayInfo.Billing.(*BillingSession); ok {
 			session.mu.Lock()
-			quota := session.preConsumedQuota - session.extraReserved
+			quota := session.preConsumedQuota - session.extraReserved - session.subHoldExtra
 			session.mu.Unlock()
 			if quota < 0 {
 				return 0

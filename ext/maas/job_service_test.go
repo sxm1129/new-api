@@ -2,6 +2,7 @@ package maas
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -747,5 +748,99 @@ func TestMaaSJobServiceRegressions(t *testing.T) {
 		var opCount int64
 		require.NoError(t, fx.db.Model(&Operation{}).Count(&opCount).Error)
 		assert.Equal(t, int64(0), opCount)
+	})
+
+	t.Run("compensate_failed_admission_survives_canceled_caller_context", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("b5a-comp-canceled"),
+			IdempotencyKey: "b5a-comp-canceled",
+			ImageCount:     2,
+			Async:          true,
+		})
+		require.NoError(t, err)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		err = fx.jobSvc.compensateFailedAdmission(
+			canceledCtx,
+			fx.db,
+			&admitted.Operation,
+			"client_disconnected",
+			fmt.Sprintf("release:op:%d:canceled_ctx", admitted.Operation.ID),
+			"caller_canceled",
+		)
+		require.NoError(t, err)
+
+		var op Operation
+		require.NoError(t, fx.db.First(&op, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateFailed, op.ExecutionState)
+		assert.Equal(t, FundingStateReleased, op.FundingState)
+		assert.Equal(t, "client_disconnected", op.ErrorCode)
+
+		var idemCount int64
+		require.NoError(t, fx.db.Model(&IdempotencyKey{}).Where("operation_id = ?", admitted.Operation.ID).Count(&idemCount).Error)
+		assert.Equal(t, int64(0), idemCount)
+
+		acct, err := fx.ledgerSvc.GetAccountSummary(ctx, fx.org.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(500_000), acct.Account.AvailableQuota)
+		assert.Equal(t, int64(0), acct.Account.ReservedQuota)
+	})
+
+	t.Run("compensate_failed_admission_preserves_succeeded_operation_and_idempotency_key", func(t *testing.T) {
+		fx := setupImageJobTestFixture(t, `u("image_count") * 0.04`, `u("image_count") * 0.02`, 500_000)
+
+		admitted, err := fx.jobSvc.AdmitImageOperation(ctx, AdmitImageInput{
+			Principal:      fx.principal,
+			ModelID:        fx.model.PublicModelID,
+			Operation:      OperationImageGenerate,
+			PayloadHash:    SHA256Hex("r2-comp-terminal"),
+			IdempotencyKey: "r2-comp-terminal",
+			ImageCount:     1,
+		})
+		require.NoError(t, err)
+
+		_, err = fx.jobSvc.SettleImageOperation(ctx, SettleImageInput{
+			OrganizationID:   fx.org.ID,
+			OperationID:      admitted.Operation.ID,
+			AttemptID:        admitted.Attempt.ID,
+			HTTPStatus:       200,
+			ActualImageCount: 1,
+		})
+		require.NoError(t, err)
+
+		// Both release-error branch and compensation tx branch must leave succeeded op & idempotency key intact.
+		err = fx.jobSvc.compensateFailedAdmission(
+			ctx,
+			fx.db,
+			&admitted.Operation,
+			"late_cleanup_err",
+			fmt.Sprintf("release:op:%d:missing", admitted.Operation.ID),
+			"late_cleanup",
+		)
+		require.ErrorIs(t, err, ErrReconciliationRequired)
+
+		var opAfterRelErr Operation
+		require.NoError(t, fx.db.First(&opAfterRelErr, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateSucceeded, opAfterRelErr.ExecutionState)
+		assert.Equal(t, FundingStateSettled, opAfterRelErr.FundingState)
+
+		err = fx.jobSvc.compensateFailedAdmission(ctx, fx.db, &admitted.Operation, "late_cleanup_err", "", "")
+		require.NoError(t, err)
+
+		var opAfterTx Operation
+		require.NoError(t, fx.db.First(&opAfterTx, admitted.Operation.ID).Error)
+		assert.Equal(t, ExecStateSucceeded, opAfterTx.ExecutionState)
+		assert.Equal(t, FundingStateSettled, opAfterTx.FundingState)
+
+		var idemCount int64
+		require.NoError(t, fx.db.Model(&IdempotencyKey{}).Where("operation_id = ?", admitted.Operation.ID).Count(&idemCount).Error)
+		assert.Equal(t, int64(1), idemCount)
 	})
 }

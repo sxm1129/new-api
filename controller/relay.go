@@ -243,7 +243,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		activeModelName = relayInfo.OriginModelName
 		attemptSettled = false
 		service.AppendUsedChannel(c, channel.Id)
-		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+		if billingErr := relay.PrepareSelectedGroupBilling(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break
 		}

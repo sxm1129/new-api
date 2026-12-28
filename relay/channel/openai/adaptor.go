@@ -511,6 +511,9 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 				continue
 			}
 			for _, value := range values {
+				if strings.EqualFold(key, "stream") && strings.EqualFold(strings.TrimSpace(value), "true") && info != nil {
+					info.IsStream = true
+				}
 				writer.WriteField(key, value)
 				logger.LogDebug(c.Request.Context(), "--form '%s=\"%s\"'", key, value)
 			}

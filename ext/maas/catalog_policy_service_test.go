@@ -2098,3 +2098,117 @@ func TestUpdateBindingPublishedRevisionFingerprintProtection(t *testing.T) {
 	assert.Equal(t, int64(5000), updatedA.MaxCostPerOperation)
 	assert.Equal(t, BindingStatusDisabled, updatedA.Status)
 }
+
+func TestCatalogService_CreateBindingPublishedPricingEnforcement(t *testing.T) {
+	ctx := context.Background()
+	db, catalogSvc, _, _ := setupCatalogPolicyTestEnv(t)
+	pricingSvc := NewPricingService(db, func() time.Time { return time.Unix(testClockNow, 0).UTC() })
+
+	prod, err := catalogSvc.CreateProduct(ctx, CreateProductInput{
+		ProductKey:   "b5a-publish-lock-prod",
+		Name:         "Publish Lock Prod",
+		DeveloperKey: "acme",
+	})
+	require.NoError(t, err)
+	model, err := catalogSvc.CreateCatalogModel(ctx, CreateCatalogModelInput{
+		ProductID:     prod.ID,
+		PublicModelID: "acme/b5a-publish-lock-model",
+		Visibility:    VisibilityPublic,
+		Status:        CatalogStatusActive,
+	})
+	require.NoError(t, err)
+	rev, err := catalogSvc.CreateRevision(ctx, model.PublicID, CreateRevisionInput{
+		Revision:         "v1",
+		CapabilitySchema: videoDualScenarioSchema,
+		SchemaVersion:    1,
+	})
+	require.NoError(t, err)
+
+	saleRev, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindSale,
+		TargetType: PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "sale-v1",
+		Expression: `tier("base", p * 10 + c * 20)`,
+	})
+	require.NoError(t, err)
+	saleRev, err = pricingSvc.PublishPriceRevision(ctx, saleRev.PublicID, saleRev.Version)
+	require.NoError(t, err)
+
+	costOK, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindCost,
+		TargetType: PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "cost-ok",
+		Expression: `tier("base", p * 5 + c * 10)`,
+	})
+	require.NoError(t, err)
+	costOK, err = pricingSvc.PublishPriceRevision(ctx, costOK.PublicID, costOK.Version)
+	require.NoError(t, err)
+
+	costInverted, err := pricingSvc.CreatePriceRevision(ctx, CreatePriceRevisionInput{
+		Kind:       PriceKindCost,
+		TargetType: PriceTargetModelRevision,
+		TargetID:   rev.ID,
+		Revision:   "cost-inv",
+		Expression: `tier("base", p * 50 + c * 100)`,
+	})
+	require.NoError(t, err)
+	costInverted, err = pricingSvc.PublishPriceRevision(ctx, costInverted.PublicID, costInverted.Version)
+	require.NoError(t, err)
+
+	dualScenarios := []OperationScenario{
+		{Operation: OperationVideoGenerate, Scenario: "text_to_video"},
+		{Operation: OperationVideoGenerate, Scenario: "image_to_video"},
+	}
+	initialBinding, err := catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios:  dualScenarios,
+		ChannelID:           10,
+		UpstreamModel:       "up-valid",
+		Protocol:            "openai",
+		CostPriceRevisionID: costOK.ID,
+	})
+	require.NoError(t, err)
+
+	rev, err = catalogSvc.UpdateOrValidateRevision(ctx, rev.PublicID, UpdateRevisionInput{
+		SalePriceRevisionID: &saleRev.ID,
+		Validate:            true,
+		ExpectedVersion:     rev.Version,
+	})
+	require.NoError(t, err)
+	for _, sc := range dualScenarios {
+		insertSyntheticContractTestEvidence(t, db, *initialBinding, *rev, sc, testClockNow, testClockNow+86400)
+	}
+	rev, err = catalogSvc.PublishRevisionWithCAS(ctx, rev.PublicID, rev.Version)
+	require.NoError(t, err)
+	assert.Equal(t, RevisionLifecyclePublished, rev.Lifecycle)
+
+	// Published revision rejects missing cost price and inverted unsubsidized cost price inside tx.
+	_, err = catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios: []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		ChannelID:          11,
+		UpstreamModel:      "up-missing-cost",
+		Protocol:           "openai",
+	})
+	require.ErrorIs(t, err, ErrPublishPricingNotReady)
+
+	_, err = catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios:  []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "text_to_video"}},
+		ChannelID:           12,
+		UpstreamModel:       "up-inverted-cost",
+		Protocol:            "openai",
+		CostPriceRevisionID: costInverted.ID,
+	})
+	require.ErrorIs(t, err, ErrPriceInversion)
+
+	// Valid non-inverted binding succeeds on published revision.
+	okBinding, err := catalogSvc.CreateBinding(ctx, rev.PublicID, CreateBindingInput{
+		OperationScenarios:  []OperationScenario{{Operation: OperationVideoGenerate, Scenario: "image_to_video"}},
+		ChannelID:           13,
+		UpstreamModel:       "up-ok-2",
+		Protocol:            "openai",
+		CostPriceRevisionID: costOK.ID,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, costOK.ID, okBinding.CostPriceRevisionID)
+}

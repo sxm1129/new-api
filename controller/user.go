@@ -1055,6 +1055,9 @@ func DeleteUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := authz.ReloadPolicy(); err != nil {
+		common.SysError(common.LogText("failed to reload authz policy after hard deleting user %d: %v", originUser.Id, err))
+	}
 	recordManageAuditFor(c, originUser.Id, "user.delete", map[string]any{
 		"username":              originUser.Username,
 		"id":                    originUser.Id,

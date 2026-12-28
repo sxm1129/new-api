@@ -778,6 +778,43 @@ func TestLedgerSettleExpiredReservationCoversAndRecordsShortfall(t *testing.T) {
 	assert.Equal(t, int64(0), summary.Account.AvailableQuota)
 	assert.Equal(t, int64(0), summary.Account.ReservedQuota)
 
+	// 3. Expired reservation still enforces CaptureQuota <= ReservedQuota ceiling.
+	_, err = svc.Deposit(ctx, DepositInput{
+		BusinessKey:    "dep:exp:ceiling",
+		OrganizationID: org.ID,
+		AmountQuota:    1000,
+	})
+	require.NoError(t, err)
+	expCeilingRes, _, err := svc.ReserveFunds(ctx, ReserveFundsInput{
+		BusinessKey:    "res:exp:ceiling",
+		OrganizationID: org.ID,
+		OperationID:    7004,
+		AmountQuota:    200,
+		ExpiresAt:      clock.Unix() + 60,
+	})
+	require.NoError(t, err)
+	*clock = clock.Add(120 * time.Second)
+	expiredCount, err = svc.ExpireStaleReservations(ctx, 10)
+	require.NoError(t, err)
+	assert.Equal(t, 1, expiredCount)
+
+	_, _, _, err = svc.SettleReservation(ctx, SettleReservationInput{
+		BusinessKey:    "settle:exp:over-ceiling",
+		OrganizationID: org.ID,
+		ProjectID:      1,
+		OperationID:    7004,
+		CaptureQuota:   201,
+	})
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	var unchangedRes FundReservation
+	require.NoError(t, db.First(&unchangedRes, expCeilingRes.ID).Error)
+	assert.Equal(t, ReservationStateExpired, unchangedRes.State)
+	summary, err = svc.GetAccountSummary(ctx, org.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1000), summary.Account.AvailableQuota)
+	assert.Equal(t, int64(0), summary.Account.ReservedQuota)
+
 	recon, err := svc.ReconcileAccount(ctx, acct.ID)
 	require.NoError(t, err)
 	assert.False(t, recon.Drifted)

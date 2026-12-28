@@ -45,8 +45,14 @@ export function ProviderTable(props: ProviderTableProps) {
 
   const handleDelete = async () => {
     if (!deleteTarget) return
-    await deleteProvider.mutateAsync(deleteTarget.id)
-    setDeleteTarget(null)
+    try {
+      const res = await deleteProvider.mutateAsync(deleteTarget.id)
+      if (res.success) {
+        setDeleteTarget(null)
+      }
+    } catch {
+      // Handled by mutation onError callback.
+    }
   }
 
   return (
