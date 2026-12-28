@@ -919,7 +919,7 @@ func TestFinishResponsesWSBillingSettlesPanicAfterWrite(t *testing.T) {
 	}
 	require.True(t, info.HasSendResponse())
 	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
-	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	got := finishResponsesWSBilling(c, info, apiErr, "boom", true)
 	require.Equal(t, apiErr, got)
 	assert.Equal(t, 30, billing.settled)
 	assert.False(t, billing.refunded)
@@ -933,7 +933,7 @@ func TestFinishResponsesWSBillingRefundsPanicBeforeWrite(t *testing.T) {
 	info := &relaycommon.RelayInfo{Billing: billing, StartTime: time.Now()}
 	require.False(t, info.HasSendResponse())
 	apiErr := types.NewError(fmt.Errorf("panic"), types.ErrorCodeBadResponse)
-	got := finishResponsesWSBilling(c, info, apiErr, "boom")
+	got := finishResponsesWSBilling(c, info, apiErr, "boom", false)
 	require.Equal(t, apiErr, got)
 	assert.True(t, billing.refunded)
 	assert.Zero(t, billing.settled)

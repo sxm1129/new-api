@@ -1,10 +1,13 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
@@ -139,6 +142,9 @@ func TestGetFlowQuotaDataUsesQuotaDataRoleSpecificDimensions(t *testing.T) {
 
 func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	truncateTables(t)
+	enabled := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = enabled })
 	CacheQuotaDataLock.Lock()
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
@@ -180,7 +186,7 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 		TokenUsed: 10,
 	})
 
-	SaveQuotaDataCache()
+	saveQuotaDataCache(t.Context())
 
 	var rows []QuotaData
 	require.NoError(t, DB.Order("quota DESC").Find(&rows).Error)
@@ -199,24 +205,27 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 
 func TestSaveQuotaDataCacheSerializesConcurrentFlushes(t *testing.T) {
 	truncateTables(t)
+	enabled := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = enabled })
 	CacheQuotaDataLock.Lock()
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
 
-	firstQueryEntered := make(chan struct{})
-	releaseFirstQuery := make(chan struct{})
+	firstUpdateEntered := make(chan struct{})
+	releaseFirstUpdate := make(chan struct{})
 	var pauseOnce sync.Once
-	const callbackName = "test:pause_first_quota_data_query"
-	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+	const callbackName = "test:pause_first_quota_data_update"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Table == "quota_data" {
 			pauseOnce.Do(func() {
-				close(firstQueryEntered)
-				<-releaseFirstQuery
+				close(firstUpdateEntered)
+				<-releaseFirstUpdate
 			})
 		}
 	}))
 	t.Cleanup(func() {
-		_ = DB.Callback().Query().Remove(callbackName)
+		_ = DB.Callback().Update().Remove(callbackName)
 	})
 
 	LogQuotaData(QuotaDataLogParams{
@@ -236,7 +245,7 @@ func TestSaveQuotaDataCacheSerializesConcurrentFlushes(t *testing.T) {
 	wg.Go(func() {
 		SaveQuotaDataCache()
 	})
-	<-firstQueryEntered
+	<-firstUpdateEntered
 	assert.False(t, saveQuotaDataMu.TryLock(), "flush mutex must stay held across DB write")
 
 	LogQuotaData(QuotaDataLogParams{
@@ -263,7 +272,7 @@ func TestSaveQuotaDataCacheSerializesConcurrentFlushes(t *testing.T) {
 	default:
 	}
 
-	close(releaseFirstQuery)
+	close(releaseFirstUpdate)
 	wg.Wait()
 
 	var rows []QuotaData
@@ -274,20 +283,23 @@ func TestSaveQuotaDataCacheSerializesConcurrentFlushes(t *testing.T) {
 	assert.Equal(t, 60, rows[0].TokenUsed)
 }
 
-func TestSaveQuotaDataCacheSkipsCreateOnQueryError(t *testing.T) {
+func TestSaveQuotaDataCacheSkipsCreateOnUpdateError(t *testing.T) {
 	truncateTables(t)
+	enabled := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = enabled })
 	CacheQuotaDataLock.Lock()
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
 
-	const callbackName = "test:fail_quota_data_query"
-	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+	const callbackName = "test:fail_quota_data_update"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.Table == "quota_data" {
-			_ = tx.AddError(errors.New("forced query failure"))
+			_ = tx.AddError(errors.New("forced update failure"))
 		}
 	}))
 	t.Cleanup(func() {
-		_ = DB.Callback().Query().Remove(callbackName)
+		_ = DB.Callback().Update().Remove(callbackName)
 	})
 
 	LogQuotaData(QuotaDataLogParams{
@@ -301,7 +313,7 @@ func TestSaveQuotaDataCacheSkipsCreateOnQueryError(t *testing.T) {
 
 	SaveQuotaDataCache()
 
-	require.NoError(t, DB.Callback().Query().Remove(callbackName))
+	require.NoError(t, DB.Callback().Update().Remove(callbackName))
 	var count int64
 	require.NoError(t, DB.Model(&QuotaData{}).Count(&count).Error)
 	assert.Zero(t, count)
@@ -345,16 +357,62 @@ func TestQuotaDataUpdaterStartsStopsAndRestarts(t *testing.T) {
 		Quota:     10,
 	})
 
-	StartQuotaDataUpdater()
+	stop1 := StartQuotaDataUpdater()
 	<-flushed
-	StopQuotaDataUpdater()
+	require.NoError(t, stop1(t.Context()))
+	require.NoError(t, stop1(t.Context()))
 	StopQuotaDataUpdater()
 	assert.Equal(t, int32(1), flushes.Load())
 
-	StartQuotaDataUpdater()
-	StopQuotaDataUpdater()
+	stop2 := StartQuotaDataUpdater()
+	require.NoError(t, stop2(t.Context()))
 	quotaDataMu.Lock()
 	running := quotaDataRunning
 	quotaDataMu.Unlock()
 	assert.False(t, running)
+}
+
+func TestDashboardShutdownDuringPeriodicSave(t *testing.T) {
+	truncateTables(t)
+	enabled, interval := common.DataExportEnabled, common.DataExportInterval
+	common.DataExportEnabled, common.DataExportInterval = true, 1
+	t.Cleanup(func() {
+		common.DataExportEnabled, common.DataExportInterval = enabled, interval
+	})
+	db, err := DB.DB()
+	require.NoError(t, err)
+
+	for _, recoverDB := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			// Occupy the fixture's only connection before the first save.
+			conn, err := db.Conn(t.Context())
+			require.NoError(t, err)
+			params := QuotaDataLogParams{UserID: 1, ModelName: "test", CreatedAt: 3661, Quota: 100}
+			LogQuotaData(params)
+			stop := StartQuotaDataUpdater()
+			synctest.Wait()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if !recoverDB {
+				require.ErrorIs(t, stop(ctx), context.DeadlineExceeded)
+				synctest.Wait()
+				require.NoError(t, conn.Close())
+				return
+			}
+			// A request finishing during the write belongs to the final save.
+			params.Quota = 50
+			LogQuotaData(params)
+			require.NoError(t, conn.Close())
+			require.NoError(t, stop(ctx))
+		})
+		var rows []QuotaData
+		require.NoError(t, DB.Find(&rows).Error)
+		if recoverDB {
+			require.Len(t, rows, 1)
+			assert.Equal(t, 2, rows[0].Count)
+			assert.Equal(t, 150, rows[0].Quota)
+		} else {
+			assert.Empty(t, rows)
+		}
+	}
 }

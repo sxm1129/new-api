@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -42,6 +43,7 @@ import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
   SettingsForm,
@@ -178,7 +180,6 @@ type PerformanceStats = {
 export function PerformanceSection(props: Props) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
-  const [stats, setStats] = useState<PerformanceStats | null>(null)
   const [clearCacheDialogOpen, setClearCacheDialogOpen] = useState(false)
   const [clearingDiskCache, setClearingDiskCache] = useState(false)
   const clearCacheInFlightRef = useRef(false)
@@ -208,22 +209,15 @@ export function PerformanceSection(props: Props) {
     form.reset(buildFormDefaults(props.defaultValues))
   }, [props.defaultValues, form])
 
-  const fetchStats = useCallback(async () => {
-    try {
+  const { data: stats, refetch: fetchStats } = useQuery({
+    queryKey: ['performance-stats'],
+    queryFn: async (): Promise<PerformanceStats | null> => {
       const res = await api.get('/api/performance/stats')
-      if (res.data.success) {
-        setStats(res.data.data)
-      } else {
-        handleServerError(res.data)
-      }
-    } catch (error) {
-      handleServerError(error)
-    }
-  }, [])
-
-  useEffect(() => {
-    fetchStats()
-  }, [fetchStats])
+      return requireServerSuccess(res.data).data ?? null
+    },
+    gcTime: 0,
+    retry: false,
+  })
 
   const onSubmit = async (values: PerfFormValues) => {
     const normalized = normalizeFormValues(values)
@@ -263,7 +257,7 @@ export function PerformanceSection(props: Props) {
     clearCacheInFlightRef.current = true
     setClearingDiskCache(true)
     try {
-      const res = await api.delete('/api/performance/disk_cache')
+      const res = await api.post('/api/performance/disk_cache/clear')
       if (res.data.success) {
         toast.success(t('Disk cache cleared'))
         fetchStats()
@@ -307,11 +301,14 @@ export function PerformanceSection(props: Props) {
     }
   }
 
-  const diskEnabled = form.watch('performance_setting.disk_cache_enabled')
-  const monitorEnabled = form.watch('performance_setting.monitor_enabled')
-  const maxCacheSizeRaw = form.watch(
-    'performance_setting.disk_cache_max_size_mb'
-  )
+  const [diskEnabled, monitorEnabled, maxCacheSizeRaw] = useWatch({
+    control: form.control,
+    name: [
+      'performance_setting.disk_cache_enabled',
+      'performance_setting.monitor_enabled',
+      'performance_setting.disk_cache_max_size_mb',
+    ],
+  })
   const maxCacheSizeMb =
     typeof maxCacheSizeRaw === 'number'
       ? maxCacheSizeRaw
@@ -337,9 +334,9 @@ export function PerformanceSection(props: Props) {
   return (
     <SettingsSection title={t('Performance Settings')}>
       <Form {...form}>
-        <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
+        <SettingsForm onSubmit={(event) => form.handleSubmit(onSubmit)(event)}>
           <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
+            onSave={() => form.handleSubmit(onSubmit)()}
             isSaving={updateOption.isPending}
           />
           {/* Disk Cache Settings */}
@@ -557,7 +554,7 @@ export function PerformanceSection(props: Props) {
       <div className='space-y-4'>
         <div className='flex items-center gap-2'>
           <h4 className='font-medium'>{t('Performance Monitor')}</h4>
-          <Button variant='outline' size='sm' onClick={fetchStats}>
+          <Button variant='outline' size='sm' onClick={() => fetchStats()}>
             {t('Refresh Stats')}
           </Button>
           <Button

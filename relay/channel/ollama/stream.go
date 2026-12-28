@@ -313,9 +313,9 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		finishReason := chunk.DoneReason
 		if finishReason == "" {
-			finishReason = "stop"
+			finishReason = constant.FinishReasonStop
 		}
-		if toolCallIndex > 0 {
+		if toolCallIndex > 0 && finishReason == constant.FinishReasonStop {
 			finishReason = constant.FinishReasonToolCalls
 		}
 		// emit stop delta
@@ -511,9 +511,9 @@ func ollamaChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	content := aggContent.String()
 	finishReason := lastChunk.DoneReason
 	if finishReason == "" {
-		finishReason = "stop"
+		finishReason = constant.FinishReasonStop
 	}
-	if len(toolCalls) > 0 {
+	if len(toolCalls) > 0 && finishReason == constant.FinishReasonStop {
 		finishReason = constant.FinishReasonToolCalls
 	}
 

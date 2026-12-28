@@ -1,7 +1,7 @@
 package model
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -48,24 +48,27 @@ var (
 	quotaDataMu      sync.Mutex
 	quotaDataStopCh  chan struct{}
 	quotaDataDoneCh  chan struct{}
+	quotaDataCancel  context.CancelFunc
 	quotaDataRunning bool
 )
 
-func claimQuotaDataUpdater() (chan struct{}, chan struct{}, bool) {
+func claimQuotaDataUpdater() (context.Context, context.CancelFunc, chan struct{}, chan struct{}, bool) {
 	quotaDataMu.Lock()
 	defer quotaDataMu.Unlock()
 	if quotaDataRunning {
-		return nil, nil, false
+		return nil, nil, nil, nil, false
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	quotaDataStopCh = stopCh
 	quotaDataDoneCh = doneCh
+	quotaDataCancel = cancel
 	quotaDataRunning = true
-	return stopCh, doneCh, true
+	return ctx, cancel, stopCh, doneCh, true
 }
 
-func runClaimedQuotaDataUpdater(stopCh <-chan struct{}, doneCh chan struct{}) {
+func runClaimedQuotaDataUpdater(ctx context.Context, stopCh <-chan struct{}, doneCh chan struct{}) {
 	defer close(doneCh)
 	defer func() {
 		quotaDataMu.Lock()
@@ -75,30 +78,51 @@ func runClaimedQuotaDataUpdater(stopCh <-chan struct{}, doneCh chan struct{}) {
 		if quotaDataDoneCh == doneCh {
 			quotaDataDoneCh = nil
 		}
+		quotaDataCancel = nil
 		quotaDataRunning = false
 		quotaDataMu.Unlock()
 	}()
-	runQuotaDataUpdater(stopCh)
+	// Use one writer for periodic and final saves so a shutdown budget covers
+	// a write already running at SIGTERM, plus any entries added during it.
+	for {
+		saveQuotaDataCache(ctx)
+		select {
+		case <-stopCh:
+			saveQuotaDataCache(ctx)
+			return
+		case <-time.After(time.Duration(max(1, common.DataExportInterval)) * time.Minute):
+		}
+	}
 }
 
-// StartQuotaDataUpdater launches the periodic dashboard export goroutine if it
-// is not already running. Call StopQuotaDataUpdater during shutdown to wait for
-// any in-flight flush before closing the database.
-func StartQuotaDataUpdater() {
-	stopCh, doneCh, ok := claimQuotaDataUpdater()
+// StartQuotaDataUpdater uses one writer for periodic and final saves. Its
+// shutdown budget includes a write that was already running at SIGTERM.
+func StartQuotaDataUpdater() func(context.Context) error {
+	ctx, cancel, stopCh, doneCh, ok := claimQuotaDataUpdater()
 	if !ok {
-		return
+		return func(context.Context) error { return nil }
 	}
-	go runClaimedQuotaDataUpdater(stopCh, doneCh)
+	go runClaimedQuotaDataUpdater(ctx, stopCh, doneCh)
+	return func(deadline context.Context) error {
+		defer cancel()
+		quotaDataMu.Lock()
+		if quotaDataStopCh == stopCh {
+			close(stopCh)
+			quotaDataStopCh = nil
+		}
+		quotaDataMu.Unlock()
+		return common.WaitForShutdown(deadline, doneCh)
+	}
 }
 
 // UpdateQuotaData runs the dashboard export loop until StopQuotaDataUpdater is called.
 func UpdateQuotaData() {
-	stopCh, doneCh, ok := claimQuotaDataUpdater()
+	ctx, cancel, stopCh, doneCh, ok := claimQuotaDataUpdater()
 	if !ok {
 		return
 	}
-	runClaimedQuotaDataUpdater(stopCh, doneCh)
+	defer cancel()
+	runClaimedQuotaDataUpdater(ctx, stopCh, doneCh)
 }
 
 // StopQuotaDataUpdater signals the dashboard export loop to stop and waits
@@ -114,31 +138,6 @@ func StopQuotaDataUpdater() {
 	quotaDataMu.Unlock()
 	if doneCh != nil {
 		<-doneCh
-	}
-}
-
-func runQuotaDataUpdater(stopCh <-chan struct{}) {
-	for {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-		if common.DataExportEnabled {
-			common.SysLog(common.LogText("updating dashboard data..."))
-			SaveQuotaDataCache()
-		}
-		interval := time.Duration(common.DataExportInterval) * time.Minute
-		if interval <= 0 {
-			interval = time.Minute
-		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-stopCh:
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
 	}
 }
 
@@ -210,62 +209,53 @@ func LogQuotaData(params QuotaDataLogParams) {
 	logQuotaDataCache(quotaData)
 }
 
+// SaveQuotaDataCache flushes cached dashboard statistics to the database.
 func SaveQuotaDataCache() {
+	saveQuotaDataCache(context.Background())
+}
+
+func saveQuotaDataCache(ctx context.Context) {
+	if ctx.Err() != nil || !common.DataExportEnabled {
+		return
+	}
 	saveQuotaDataMu.Lock()
 	defer saveQuotaDataMu.Unlock()
 
+	// A blocked save must not hold up request completion during HTTP drain.
 	CacheQuotaDataLock.Lock()
-	snapshot := CacheQuotaData
+	pending := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
 
-	size := len(snapshot)
-	if size == 0 {
-		return
-	}
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
 	saved := 0
-	for _, quotaData := range snapshot {
-		quotaDataDB := &QuotaData{}
-		err := DB.Table("quota_data").
+	for _, quotaData := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		db := DB.WithContext(ctx)
+		// Each entry increments count, so an unchanged row cannot be a match.
+		result := db.Table("quota_data").
 			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
 				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			common.SysError(common.LogText("SaveQuotaDataCache query error: %s", err.Error()))
-			continue
+			Updates(map[string]any{
+				"count":                 gorm.Expr("count + ?", quotaData.Count),
+				"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
+				"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
+				"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
+				"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
+			})
+		if result.Error == nil && result.RowsAffected == 0 {
+			result = db.Table("quota_data").Create(quotaData)
 		}
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if createErr := DB.Table("quota_data").Create(quotaData).Error; createErr != nil {
-				common.SysError(common.LogText("SaveQuotaDataCache create error: %s", createErr.Error()))
-				continue
-			}
-			saved++
-			continue
-		}
-		if updateErr := increaseQuotaData(quotaData); updateErr != nil {
-			common.SysError(common.LogText("SaveQuotaDataCache update error: %s", updateErr.Error()))
+		if result.Error != nil {
+			common.SysError(common.LogText("failed to save dashboard data: %v", result.Error))
 			continue
 		}
 		saved++
 	}
-	common.SysLog(common.LogText("saved dashboard data, %d records", saved))
-}
-
-func increaseQuotaData(quotaData *QuotaData) error {
-	return DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-		Updates(map[string]any{
-			"count":                 gorm.Expr("count + ?", quotaData.Count),
-			"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
-			"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
-			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
-			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-		}).Error
+	if saved > 0 {
+		common.SysLog(common.LogText("saved dashboard data, %d records", saved))
+	}
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {

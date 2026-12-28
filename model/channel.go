@@ -534,28 +534,15 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 	return channels, err
 }
 
-func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	var channels []*Channel
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
+func ApplyChannelSearchFilter(query *gorm.DB, keyword, model string, tagMode bool) *gorm.DB {
 	baseURLCol := "`base_url`"
 	tagCol := "`tag`"
-	// 如果是 PostgreSQL，使用双引号
+	modelsCol := "`models`"
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		baseURLCol = `"base_url"`
 		tagCol = `"tag"`
+		modelsCol = `"models"`
 	}
-
-	order := resolveChannelSortOptions(idSort, sortOptions)
-
-	// A credential may be pasted here by mistake. Keep free text out of SQL logs.
-	baseQuery := DB.Session(&gorm.Session{Logger: gormlogger.Discard}).Model(&Channel{}).Omit("key")
-
 	escapeLike := func(s string) string {
 		s = strings.ReplaceAll(s, "!", "!!")
 		s = strings.ReplaceAll(s, "%", "!%")
@@ -564,15 +551,25 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	}
 	escapedKeyword := "%" + escapeLike(keyword) + "%"
 	escapedModel := "%" + escapeLike(model) + "%"
+	condition := "(id = ? OR name LIKE ? ESCAPE '!' OR " + tagCol + " LIKE ? ESCAPE '!' OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
+	// A credential may be pasted here by mistake. Keep free text out of SQL logs
+	// and never match against the stored channel key.
+	matches := query.Session(&gorm.Session{Logger: gormlogger.Discard}).
+		Where(condition, common.String2Int(keyword), escapedKeyword, escapedKeyword, escapedKeyword, escapedModel)
+	if !tagMode {
+		return matches
+	}
+	// A keyword or model match selects the tag, including its other channels in this group.
+	return query.Session(&gorm.Session{Logger: gormlogger.Discard}).
+		Where(tagCol+" IN (?)", matches.Select(tagCol).Where(tagCol+" IS NOT NULL AND "+tagCol+" != ''"))
+}
 
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? ESCAPE '!' OR " + tagCol + " LIKE ? ESCAPE '!' OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
-	args := []any{common.String2Int(keyword), escapedKeyword, escapedKeyword, escapedKeyword, escapedModel}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 执行查询
-	err := order.Apply(baseQuery).Find(&channels).Error
-	if err != nil {
+func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	var channels []*Channel
+	order := resolveChannelSortOptions(idSort, sortOptions)
+	baseQuery := ApplyChannelGroupFilter(DB.Session(&gorm.Session{Logger: gormlogger.Discard}).Model(&Channel{}).Omit("key"), group)
+	baseQuery = ApplyChannelSearchFilter(baseQuery, keyword, model, false)
+	if err := order.Apply(baseQuery).Find(&channels).Error; err != nil {
 		return nil, err
 	}
 	return channels, nil

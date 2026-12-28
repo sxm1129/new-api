@@ -231,6 +231,7 @@ func GetCandidateChannels(
 	filters []dto.ChannelFilter,
 	excludeChannelIDs map[int]struct{},
 ) ([]*Channel, error) {
+	retry = max(retry, 0)
 	if !common.MemoryCacheEnabled {
 		return GetCandidateChannelsDB(group, modelName, retry, filters, excludeChannelIDs)
 	}
@@ -277,6 +278,45 @@ func GetCandidateChannels(
 	if len(candidates) == 1 {
 		return candidates, nil
 	}
+	// When attempted channels are already excluded, use the highest remaining tier.
+	if excluding {
+		retry = 0
+	}
+	// Cached lists are maintained in descending priority order. Walk once to
+	// locate the retry-th distinct priority band without allocating or sorting.
+	sorted := true
+	var prevPriority int64
+	distinctCount := 0
+	bandStart, bandEnd := 0, 0
+	curStart := 0
+	for i, ch := range candidates {
+		priority := ch.GetPriority()
+		if i == 0 {
+			prevPriority = priority
+			distinctCount = 1
+			continue
+		}
+		if priority > prevPriority {
+			sorted = false
+			break
+		}
+		if priority == prevPriority {
+			continue
+		}
+		if distinctCount-1 == retry {
+			bandStart, bandEnd = curStart, i
+		}
+		prevPriority = priority
+		distinctCount++
+		curStart = i
+	}
+	if sorted {
+		if retry >= distinctCount-1 {
+			bandStart, bandEnd = curStart, len(candidates)
+		}
+		return candidates[bandStart:bandEnd], nil
+	}
+
 	priorities := make([]int64, 0, len(candidates))
 	for _, channel := range candidates {
 		priorities = append(priorities, channel.GetPriority())
@@ -285,11 +325,7 @@ func GetCandidateChannels(
 		return cmp.Compare(b, a)
 	})
 	priorities = slices.Compact(priorities)
-	// When attempted channels are already excluded, use the highest remaining tier.
-	if excluding {
-		retry = 0
-	}
-	targetPriority := priorities[max(0, min(retry, len(priorities)-1))]
+	targetPriority := priorities[min(retry, len(priorities)-1)]
 	return slices.DeleteFunc(candidates, func(channel *Channel) bool { return channel.GetPriority() != targetPriority }), nil
 }
 
@@ -351,7 +387,6 @@ func selectWeightedRandomChannel(targetChannels []*Channel) (*Channel, error) {
 	if len(targetChannels) == 1 {
 		return targetChannels[0], nil
 	}
-
 	return PickWeightedChannel(targetChannels)
 }
 

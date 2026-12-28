@@ -39,6 +39,21 @@ import (
 const responsesWSEventTypeResponseCreate = "response.create"
 const responsesWSWriteTimeout = 30 * time.Second
 
+// responsesWSEventStartsOutput reports whether an upstream Responses
+// WebSocket event starts the response's output rather than only announcing
+// its lifecycle. The created/in-progress events arrive before prefill completes
+// and must not be recorded as TTFT-like first response time.
+func responsesWSEventStartsOutput(eventType string) bool {
+	switch eventType {
+	case "", "error",
+		"response.created", "response.in_progress",
+		"response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		return false
+	default:
+		return true
+	}
+}
+
 // ResponsesWSRequestRunner executes the existing authentication and rate-limit
 // middleware around one complete request, without a second HTTP connection.
 type ResponsesWSRequestRunner func(*http.Request, string, func(*gin.Context) *types.NewAPIError) *types.NewAPIError
@@ -84,10 +99,11 @@ type responsesWSControl struct {
 // Only the request worker reads or changes billing state. Socket readers pass
 // bounded messages to it; cancellation never performs an independent refund.
 type responsesWSCallState struct {
-	inbox    chan responsesWSMessage
-	controls chan responsesWSControl
-	done     chan struct{}
-	terminal *responsesWSMessage
+	inbox           chan responsesWSMessage
+	controls        chan responsesWSControl
+	done            chan struct{}
+	terminal        *responsesWSMessage
+	sentClientFrame bool
 	// rollbackUndelivered reverses a settlement when the terminal frame, and
 	// no earlier frame, fails to reach the client.
 	rollbackUndelivered func()
@@ -261,7 +277,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		// A panic inside PrepareRequestBilling can happen after pre-consume
 		// and before billingPrepared is set. Refund that hold too.
 		if info != nil && info.Billing != nil && (billingPrepared || recovered != nil) {
-			apiErr = finishResponsesWSBilling(c, info, apiErr, recovered)
+			apiErr = finishResponsesWSBilling(c, info, apiErr, recovered, state.sentClientFrame)
 		}
 		// The request plugins' report hooks get the response once it settled.
 		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, cmp.Or(apiErr, stopErr))
@@ -426,7 +442,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			s.shutdown(websocket.CloseInternalServerErr, "")
 			return
 		}
-		info.SetFirstResponseTime()
+		state.sentClientFrame = true
+		var envelope struct {
+			Type string `json:"type"`
+		}
+		if info.IsFirstResponsePending() && common.Unmarshal(message, &envelope) == nil && responsesWSEventStartsOutput(envelope.Type) {
+			info.SetFirstResponseTime()
+		}
 	})
 	// terminalOf is the event that ends the response for the client: the
 	// reply check reads the rest of the text first, and a response it
@@ -523,7 +545,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 							s.shutdown(websocket.CloseInternalServerErr, "")
 						} else {
-							info.SetFirstResponseTime()
+							state.sentClientFrame = true
 						}
 						// Only a control error in this stream resolves its pending control.
 						if controlError {
@@ -574,10 +596,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						responseID = event.Response.ID
 					}
 				}
+				if info.IsFirstResponsePending() && responsesWSEventStartsOutput(event.Type) {
+					info.SetFirstResponseTime()
+				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 			}
-			switch event.Type {
-			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+			if event.IsTerminal() {
 				if event.Response != nil {
 					s.lastResponseID = event.Response.ID
 				}
@@ -595,7 +619,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
 				} else {
-					info.SetFirstResponseTime()
+					state.sentClientFrame = true
 				}
 			}
 			if accepted && pendingControl != nil {
@@ -958,11 +982,11 @@ func responsesWSRepeatsLastResponse(responseID, lastResponseID string) bool {
 // finishResponsesWSBilling refunds a call that never reached the client.
 // A panic after a successful write settles the pre-consume instead, matching
 // the HTTP panic path. A settled session is left alone.
-func finishResponsesWSBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError, recovered any) *types.NewAPIError {
+func finishResponsesWSBilling(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError, recovered any, sentClientFrame bool) *types.NewAPIError {
 	if info == nil || info.Billing == nil {
 		return apiErr
 	}
-	if recovered != nil && info.HasSendResponse() && info.Billing.NeedsRefund() {
+	if recovered != nil && (sentClientFrame || info.HasSendResponse()) && info.Billing.NeedsRefund() {
 		if err := service.SettleBilling(c, info, service.PanicSettlementQuota(info)); err != nil {
 			common.SysError(common.LogText("settle responses websocket billing after panic: %s", err.Error()))
 		}
@@ -975,7 +999,7 @@ func finishResponsesWSBilling(c *gin.Context, info *relaycommon.RelayInfo, apiEr
 // that is the first frame. Earlier frames already reached the client, so a
 // later write failure keeps that settlement.
 func (s *responsesWSSession) armUndeliveredTerminalRollback(state *responsesWSCallState, info *relaycommon.RelayInfo) {
-	if state == nil || info == nil || info.HasSendResponse() || info.Billing == nil {
+	if state == nil || info == nil || state.sentClientFrame || info.HasSendResponse() || info.Billing == nil {
 		return
 	}
 	billing := info.Billing

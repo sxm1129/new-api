@@ -189,6 +189,7 @@ func PostSetup(c *gin.Context) {
 	markSystemSetup()
 
 	// Save operation modes to database for persistence (also updates in-memory flags under OptionMapRWMutex).
+	// UpdateOption compares the previous self-use mode to refresh cached prices.
 	err = model.UpdateOption("SelfUseModeEnabled", boolToString(req.SelfUseModeEnabled))
 	if err != nil {
 		common.ApiErrorT(c, "Failed to save the self-use mode setting: {{error}}", map[string]any{"error": err.Error()})

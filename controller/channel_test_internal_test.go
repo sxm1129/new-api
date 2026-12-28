@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -90,6 +92,74 @@ func TestChannelTestFailureKeepsUpstreamDetailsPrivate(t *testing.T) {
 			assert.ErrorContains(t, err, "private-marker", "health rules still see the original error")
 			assert.NotContains(t, logs.String(), "private-marker")
 			assert.JSONEq(t, fmt.Sprintf(`{"success":false,"message":"Failed to test channel","message_key":"Failed to test channel","time":1.25,"error_code":%q,"request_id":"request-1"}`, tc.code), recorder.Body.String())
+		})
+	}
+}
+
+func TestChannelTagPagination(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			channels := []model.Channel{
+				{Id: 1, Tag: new("b"), Name: "hit-b", Models: "target", Group: "vip", Type: 1},
+				{Id: 2, Tag: new("a"), Name: "hit-a", Models: "target", Group: "default,vip", Type: 1},
+				{Id: 3, Tag: new("a"), Name: "sibling", Models: "other", Group: "vip", Type: 1},
+				{Id: 4, Tag: new("a"), Name: "another type", Group: "vip", Type: 2},
+				{Id: 5, Tag: new("a"), Name: "another group", Group: "default", Type: 1},
+				{Id: 6, Tag: new("0-disabled"), Name: "hit-disabled", Models: "target", Group: "vip", Type: 1, Status: common.ChannelStatusAutoDisabled},
+				{Id: 7, Tag: new("0-other"), Name: "hit-other", Models: "target", Group: "vip", Type: 2},
+				{Id: 8, Tag: new("c"), Name: "hit-c", Models: "other", Group: "vip", Type: 1},
+				{Id: 9, Tag: new(""), Name: "hit-empty", Models: "target", Group: "vip", Type: 1},
+				{Id: 10, Name: "hit-untagged", Models: "target", Group: "vip", Type: 1},
+			}
+			require.NoError(t, db.Create(&channels).Error)
+
+			const filters = "group=vip&status=enabled&type=1&sort_by=id"
+			const search = "/api/channel/search?model=target&" + filters
+			const tags = search + "&tag_mode=true&page_size=1"
+			tagCounts := map[int]int{1: 3, 2: 2}
+			for _, tc := range []struct {
+				name    string
+				handler gin.HandlerFunc
+				method  string
+				path    string
+				body    any
+				total   int
+				ids     []int
+				counts  map[int]int
+			}{
+				{"list", GetAllChannels, http.MethodGet, "/api/channel/?" + filters + "&tag_mode=true&page_size=1", nil, 3, []int{3, 2}, map[int]int{1: 6, 2: 2}},
+				{"first tag", SearchChannels, http.MethodPost, tags + "&p=1", map[string]string{"keyword": "hit"}, 2, []int{3, 2}, tagCounts},
+				{"second tag", SearchChannels, http.MethodPost, tags + "&p=2", map[string]string{"keyword": "hit"}, 2, []int{1}, tagCounts},
+				{"past last tag", SearchChannels, http.MethodPost, tags + "&p=3", map[string]string{"keyword": "hit"}, 2, []int{}, tagCounts},
+				{"overflowing offset", SearchChannels, http.MethodPost, fmt.Sprintf("%s&tag_mode=true&page_size=2&p=%d", search, math.MaxInt), map[string]string{"keyword": "hit"}, 2, []int{}, tagCounts},
+				{"no matches", SearchChannels, http.MethodPost, "/api/channel/search?tag_mode=true", map[string]string{"keyword": "missing"}, 0, []int{}, map[int]int{}},
+				{"sort within tags", SearchChannels, http.MethodPost, search + "&tag_mode=true&page_size=2&sort_order=asc", map[string]string{"keyword": "hit"}, 2, []int{2, 3, 1}, tagCounts},
+				{"individual channels", SearchChannels, http.MethodPost, search + "&page_size=1&p=2", map[string]string{"keyword": "hit"}, 4, []int{9}, map[int]int{1: 4, 2: 1}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var result struct {
+						Success bool
+						Data    struct {
+							Total      int
+							Items      []model.Channel
+							TypeCounts map[int]int `json:"type_counts"`
+						}
+					}
+					recorder := modelManagementRequest(t, tc.handler, tc.method, tc.path, tc.body, &result)
+					require.True(t, result.Success, recorder.Body.String())
+					assert.Equal(t, tc.total, result.Data.Total)
+					ids := make([]int, len(result.Data.Items))
+					for i, item := range result.Data.Items {
+						ids[i] = item.Id
+					}
+					assert.Equal(t, tc.ids, ids)
+					assert.Equal(t, tc.counts, result.Data.TypeCounts)
+				})
+			}
 		})
 	}
 }
