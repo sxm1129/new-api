@@ -273,7 +273,7 @@ function requestBody(config, input) {
 // one hook call.
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_FETCHES = 4;
-const encoder = new TextEncoder();
+const encoder = new globalThis.TextEncoder();
 
 // textInputs returns the inputs of the moderation requests that check texts,
 // at most maxRequests of them, or null when they need more. Texts that fit

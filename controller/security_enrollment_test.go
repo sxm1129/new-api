@@ -76,7 +76,7 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 	var version string
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database: %s %s", dialect, version)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}, &model.SystemTask{}))
 	require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}))
 	model.DB, model.LOG_DB = db, logDB
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -1880,4 +1880,145 @@ func TestSecurityEnrollmentRejectsChangedFirstFactorPolicy(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSecurityProofIsNotConsumedBeforeChannelOrTwoFAChecks(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "channel-key-step-up")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 123, Name: "first", Key: "first-channel-secret", Type: 1, Status: 1}).Error)
+
+	channelProof := func(t *testing.T, channelID int) string {
+		t.Helper()
+		context, err := common.Marshal(service.ChannelKeyReadContext{ChannelID: channelID})
+		require.NoError(t, err)
+		return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{
+			Scope: service.VerificationScopeChannelKeyRead, Context: context,
+		}, service.VerificationMethodTwoFA)
+	}
+	callKey := func(t *testing.T, channelID int, proof string) *httptest.ResponseRecorder {
+		t.Helper()
+		router := gin.New()
+		router.POST("/api/channel/:id/key", func(c *gin.Context) {
+			c.Set("id", identity.UserID)
+			c.Set("role", common.RoleRootUser)
+			c.Set("session_id", identity.SessionID)
+			c.Set("auth_version", identity.UserAuthVersion)
+			c.Set("session_version", identity.SessionVersion)
+		}, middleware.SecureVerificationRequired(), GetChannelKey)
+		request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/channel/%d/key", channelID), nil)
+		request.Header.Set("X-Security-Proof", proof)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	t.Run("missing channel keeps the proof for that channel", func(t *testing.T) {
+		proof := channelProof(t, 999)
+		missing := callKey(t, 999, proof)
+		assert.Contains(t, missing.Body.String(), "Channel does not exist")
+		assert.NotContains(t, missing.Body.String(), "channel-secret")
+		require.NoError(t, model.DB.Create(&model.Channel{Id: 999, Name: "later", Key: "later-channel-secret", Type: 1, Status: 1}).Error)
+		opened := callKey(t, 999, proof)
+		assert.Equal(t, http.StatusOK, opened.Code)
+		assert.Contains(t, opened.Body.String(), "later-channel-secret")
+		replay := callKey(t, 999, proof)
+		assert.Contains(t, replay.Body.String(), "SECURITY_PROOF_CONSUMED")
+		other := channelProof(t, 123)
+		mismatch := callKey(t, 999, other)
+		assert.Contains(t, mismatch.Body.String(), "SECURITY_PROOF_CONTEXT_MISMATCH")
+		assert.NotContains(t, mismatch.Body.String(), "channel-secret")
+		matched := callKey(t, 123, other)
+		assert.Contains(t, matched.Body.String(), "first-channel-secret")
+	})
+
+	t.Run("demoted caller keeps the proof", func(t *testing.T) {
+		proof := channelProof(t, 123)
+		require.NoError(t, model.DB.Model(user).Update("role", common.RoleCommonUser).Error)
+		denied := callKey(t, 123, proof)
+		assert.Contains(t, denied.Body.String(), "Unauthorized, insufficient privileges")
+		assert.NotContains(t, denied.Body.String(), "first-channel-secret")
+		require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+		require.NoError(t, model.PublishUserAuthCache(user.Id))
+		opened := callKey(t, 123, proof)
+		assert.Contains(t, opened.Body.String(), "first-channel-secret")
+	})
+
+	t.Run("disabled target 2FA keeps the admin proof", func(t *testing.T) {
+		_, operator, target := setupAdminUserTest(t)
+		context, err := common.Marshal(service.AdminUserContext{UserID: target.Id})
+		require.NoError(t, err)
+		proof := issueSecurityEnrollmentProof(t, operator, service.VerificationOperation{
+			Scope: service.VerificationScopeAdminUserTwoFADisable, Context: context,
+		}, service.VerificationMethodPassword)
+		params := gin.Params{{Key: "id", Value: strconv.Itoa(target.Id)}}
+		denied := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", proof, operator, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, denied.Body.String(), "Two-factor authentication is not enabled.")
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: target.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+		disabled := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", proof, operator, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, disabled.Body.String(), `"success":true`)
+		factor, err := model.GetTwoFAByUserId(target.Id)
+		require.NoError(t, err)
+		assert.True(t, factor == nil || !factor.IsEnabled)
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: target.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+		replay := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", proof, operator, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, replay.Body.String(), "SECURITY_PROOF_CONSUMED")
+		factor, err = model.GetTwoFAByUserId(target.Id)
+		require.NoError(t, err)
+		require.NotNil(t, factor)
+		assert.True(t, factor.IsEnabled)
+	})
+
+	t.Run("demoted admin keeps the disable proof", func(t *testing.T) {
+		operator, operatorIdentity, target := setupAdminUserTest(t)
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: target.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+		context, err := common.Marshal(service.AdminUserContext{UserID: target.Id})
+		require.NoError(t, err)
+		proof := issueSecurityEnrollmentProof(t, operatorIdentity, service.VerificationOperation{
+			Scope: service.VerificationScopeAdminUserTwoFADisable, Context: context,
+		}, service.VerificationMethodPassword)
+		require.NoError(t, model.DB.Model(operator).Update("role", common.RoleCommonUser).Error)
+		params := gin.Params{{Key: "id", Value: strconv.Itoa(target.Id)}}
+		denied := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", proof, operatorIdentity, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, denied.Body.String(), "No permission to change the 2FA settings of users at the same or higher level")
+		factor, err := model.GetTwoFAByUserId(target.Id)
+		require.NoError(t, err)
+		require.NotNil(t, factor)
+		assert.True(t, factor.IsEnabled)
+		require.NoError(t, model.DB.Model(operator).Update("role", common.RoleRootUser).Error)
+		otherContext, err := common.Marshal(service.AdminUserContext{UserID: operator.Id})
+		require.NoError(t, err)
+		otherProof := issueSecurityEnrollmentProof(t, operatorIdentity, service.VerificationOperation{
+			Scope: service.VerificationScopeAdminUserTwoFADisable, Context: otherContext,
+		}, service.VerificationMethodPassword)
+		mismatch := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", otherProof, operatorIdentity, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, mismatch.Body.String(), "SECURITY_PROOF_CONTEXT_MISMATCH")
+		factor, err = model.GetTwoFAByUserId(target.Id)
+		require.NoError(t, err)
+		require.NotNil(t, factor)
+		assert.True(t, factor.IsEnabled)
+		disabled := adminUserRequest(http.MethodDelete, "/api/user/:id/2fa", "", proof, operatorIdentity, common.RoleRootUser, params, AdminDisable2FA)
+		assert.Contains(t, disabled.Body.String(), `"success":true`)
+	})
+
+	t.Run("self disable waits until 2FA is enabled", func(t *testing.T) {
+		owner, ownerIdentity := setupSecurityEnrollmentTest(t)
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: owner.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+		proof := issueSecurityEnrollmentProof(t, ownerIdentity, service.VerificationOperation{Scope: service.VerificationScopeTwoFADisable}, service.VerificationMethodTwoFA)
+		require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", owner.Id).Update("is_enabled", false).Error)
+		denied := securityEnrollmentRequest(http.MethodPost, "/api/user/2fa/disable", `{}`, proof, ownerIdentity, Disable2FA)
+		assert.Contains(t, denied.Body.String(), "Two-factor authentication is not enabled.")
+		require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", owner.Id).Update("is_enabled", true).Error)
+		disabled := securityEnrollmentRequest(http.MethodPost, "/api/user/2fa/disable", `{}`, proof, ownerIdentity, Disable2FA)
+		assert.Contains(t, disabled.Body.String(), `"success":true`)
+		factor, err := model.GetTwoFAByUserId(owner.Id)
+		require.NoError(t, err)
+		assert.True(t, factor == nil || !factor.IsEnabled)
+	})
 }

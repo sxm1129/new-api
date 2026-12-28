@@ -120,6 +120,8 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
           continue
         }
         for (const plugin of props.plugins) {
+          // Keep the retired Sora plugin available when editing existing channels.
+          if (props.isCreating && plugin.key === 'sora') continue
           entries.push({
             id: `plugin:${plugin.key}`,
             label: plugin.name,
@@ -133,9 +135,12 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
           })
         }
       } else if (filter !== 'plugin') {
-        // Keep legacy Zhipu available when editing existing channels.
+        // Keep retired provider APIs available when editing existing channels.
         if (props.isCreating && option.value === 16) continue
-        if (props.isCreating && option.value === 7) continue
+        if (props.isCreating && option.value === 15) continue
+        if (props.isCreating && option.value === 31) continue
+        if (props.isCreating && option.value === 44) continue
+        if (props.isCreating && option.value === 55) continue
         if (replacedTypes.has(option.value)) continue
         const isCustom =
           option.value === 8 || option.value === CHANNEL_TYPE_ADVANCED_CUSTOM
@@ -149,7 +154,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
         const extensions = getChannelPluginExtensions(
           option.value,
           availablePlugins
-        )
+        ).filter((plugin) => !(props.isCreating && plugin.key === 'sora'))
         const extensionSummary = extensions
           .map((plugin) =>
             [

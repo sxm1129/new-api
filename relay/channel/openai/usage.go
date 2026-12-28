@@ -8,7 +8,7 @@ import (
 )
 
 func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, responseBody []byte) {
-	if info == nil || usage == nil {
+	if info == nil || !info.HasChannelMeta() || usage == nil {
 		return
 	}
 
@@ -41,10 +41,21 @@ func applyUsagePostProcessing(info *relaycommon.RelayInfo, usage *dto.Usage, res
 				usage.PromptTokensDetails.CachedTokens = usage.PromptCacheHitTokens
 			}
 		}
-	case constant.ChannelTypeOpenAI:
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeNewAPI, constant.ChannelTypeTencent, constant.ChannelType360:
 		if usage.PromptTokensDetails.CachedTokens == 0 {
-			if cachedTokens, ok := extractLlamaCachedTokensFromBody(responseBody); ok {
+			if usage.InputTokensDetails != nil && usage.InputTokensDetails.CachedTokens > 0 {
+				usage.PromptTokensDetails.CachedTokens = usage.InputTokensDetails.CachedTokens
+			} else if usage.PromptCacheHitTokens > 0 {
+				usage.PromptTokensDetails.CachedTokens = usage.PromptCacheHitTokens
+			} else if cachedTokens, ok := extractCachedTokensFromBody(responseBody); ok && cachedTokens > 0 {
 				usage.PromptTokensDetails.CachedTokens = cachedTokens
+			} else if cachedTokens, ok := extractLlamaCachedTokensFromBody(responseBody); ok {
+				usage.PromptTokensDetails.CachedTokens = cachedTokens
+			}
+		}
+		if usage.PromptTokensDetails.CacheCreationTokensTotal() == 0 {
+			if createTokens, ok := extractCacheCreationTokensFromBody(responseBody); ok && createTokens > 0 {
+				usage.PromptTokensDetails.CachedCreationTokens = createTokens
 			}
 		}
 	}
@@ -60,8 +71,12 @@ func extractCachedTokensFromBody(body []byte) (int, bool) {
 			PromptTokensDetails struct {
 				CachedTokens *int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
+			InputTokensDetails struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
 			CachedTokens         *int `json:"cached_tokens"`
 			PromptCacheHitTokens *int `json:"prompt_cache_hit_tokens"`
+			CacheReadInputTokens *int `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	}
 
@@ -69,14 +84,38 @@ func extractCachedTokensFromBody(body []byte) (int, bool) {
 		return 0, false
 	}
 
-	if payload.Usage.PromptTokensDetails.CachedTokens != nil {
+	if payload.Usage.PromptTokensDetails.CachedTokens != nil && *payload.Usage.PromptTokensDetails.CachedTokens > 0 {
 		return *payload.Usage.PromptTokensDetails.CachedTokens, true
 	}
-	if payload.Usage.CachedTokens != nil {
+	if payload.Usage.InputTokensDetails.CachedTokens != nil && *payload.Usage.InputTokensDetails.CachedTokens > 0 {
+		return *payload.Usage.InputTokensDetails.CachedTokens, true
+	}
+	if payload.Usage.CachedTokens != nil && *payload.Usage.CachedTokens > 0 {
 		return *payload.Usage.CachedTokens, true
 	}
-	if payload.Usage.PromptCacheHitTokens != nil {
+	if payload.Usage.PromptCacheHitTokens != nil && *payload.Usage.PromptCacheHitTokens > 0 {
 		return *payload.Usage.PromptCacheHitTokens, true
+	}
+	if payload.Usage.CacheReadInputTokens != nil && *payload.Usage.CacheReadInputTokens > 0 {
+		return *payload.Usage.CacheReadInputTokens, true
+	}
+	return 0, false
+}
+
+func extractCacheCreationTokensFromBody(body []byte) (int, bool) {
+	if len(body) == 0 {
+		return 0, false
+	}
+	var payload struct {
+		Usage struct {
+			CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := common.Unmarshal(body, &payload); err != nil {
+		return 0, false
+	}
+	if payload.Usage.CacheCreationInputTokens != nil && *payload.Usage.CacheCreationInputTokens > 0 {
+		return *payload.Usage.CacheCreationInputTokens, true
 	}
 	return 0, false
 }
@@ -126,7 +165,7 @@ func extractLlamaCachedTokensFromBody(body []byte) (int, bool) {
 		return 0, false
 	}
 
-	if payload.Timings.CachedTokens == nil {
+	if payload.Timings.CachedTokens == nil || *payload.Timings.CachedTokens <= 0 {
 		return 0, false
 	}
 	return *payload.Timings.CachedTokens, true

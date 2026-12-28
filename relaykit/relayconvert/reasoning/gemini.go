@@ -33,7 +33,7 @@ type geminiCapabilities struct {
 }
 
 func geminiCapabilitiesFor(model string) geminiCapabilities {
-	model = strings.ToLower(model)
+	model = strings.ToLower(lastModelPathSegment(model))
 	switch {
 	case strings.HasPrefix(model, "gemini-2.5-flash-native-audio"),
 		strings.HasPrefix(model, "gemini-live-2.5-flash-preview-native-audio"):
@@ -213,7 +213,7 @@ func RenderGemini(model string, intent Intent, maxOutputTokens *uint, adapterBud
 }
 
 func geminiDefaultEffort(model string) Effort {
-	model = strings.ToLower(model)
+	model = strings.ToLower(lastModelPathSegment(model))
 	switch {
 	case strings.HasPrefix(model, "gemini-4-argon-cyber-permissive"):
 		return EffortHigh
@@ -407,7 +407,7 @@ func ResolveGeminiDefault(model string, intent Intent) Intent {
 	}
 	capabilities := geminiCapabilitiesFor(model)
 	if capabilities.kind == geminiThinkingBudget {
-		if strings.HasPrefix(strings.ToLower(model), "gemini-2.5-flash-lite") {
+		if strings.HasPrefix(strings.ToLower(lastModelPathSegment(model)), "gemini-2.5-flash-lite") {
 			budget := 0
 			intent.Mode = ModeDisabled
 			intent.Effort = EffortNone
@@ -499,7 +499,7 @@ func gemini25BudgetForEffort(effort Effort, maxBudget int) int {
 }
 
 func geminiLevelForEffort(model string, effort Effort) (string, error) {
-	model = strings.ToLower(model)
+	model = strings.ToLower(lastModelPathSegment(model))
 	switch {
 	case strings.HasPrefix(model, "gemini-3.1-flash-image"),
 		strings.HasPrefix(model, "gemini-3.1-flash-lite-image"):

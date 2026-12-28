@@ -20,6 +20,7 @@ import i18next from 'i18next'
 import { useState, useCallback } from 'react'
 import { toast } from 'sonner'
 
+import { openExternalUrlWithStatus } from '@/lib/dom-utils'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { requestWaffoPayment, isApiSuccess } from '../api'
@@ -68,9 +69,19 @@ export function useWaffoPayment() {
           const paymentUrl = getPaymentUrl(response.data)
 
           if (paymentUrl) {
-            window.open(paymentUrl, '_blank')
-            toast.success(i18next.t('Redirecting to payment page...'))
-            return true
+            const status = openExternalUrlWithStatus(paymentUrl)
+            if (status === 'opened') {
+              toast.success(i18next.t('Redirecting to payment page...'))
+              return true
+            }
+            toast.error(
+              status === 'blocked'
+                ? i18next.t(
+                    'Popup blocked. Please allow popups and try again.'
+                  )
+                : i18next.t('Payment request failed')
+            )
+            return false
           }
         }
 

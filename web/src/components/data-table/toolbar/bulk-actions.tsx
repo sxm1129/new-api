@@ -48,12 +48,10 @@ type DataTableBulkActionsProps<TData> = {
  * @param {React.ReactNode} props.children The action buttons to be rendered inside the toolbar.
  * @returns {React.ReactNode | null} The rendered component or null if no rows are selected.
  */
-export function DataTableBulkActions<TData>({
-  table,
-  entityName,
-  placement = 'floating',
-  children,
-}: DataTableBulkActionsProps<TData>): React.ReactNode | null {
+export function DataTableBulkActions<TData>(
+  props: DataTableBulkActionsProps<TData>
+): React.ReactNode | null {
+  const { table, placement = 'floating', children } = props
   const { t } = useTranslation()
   const selectedRows = table.getFilteredSelectedRowModel().rows
   const selectedCount = selectedRows.length
@@ -63,7 +61,11 @@ export function DataTableBulkActions<TData>({
 
   useLayoutEffect(() => {
     buttonsRef.current = toolbarRef.current
-      ? [...toolbarRef.current.querySelectorAll('button')]
+      ? [
+          ...toolbarRef.current.querySelectorAll<HTMLButtonElement>(
+            'button:not(:disabled):not([aria-disabled="true"])'
+          ),
+        ]
       : []
   })
 
@@ -81,7 +83,7 @@ export function DataTableBulkActions<TData>({
       const timer = setTimeout(() => setAnnouncement(''), 3000)
       return () => clearTimeout(timer)
     }
-  }, [selectedCount, entityName, t])
+  }, [selectedCount, t])
 
   const handleClearSelection = () => {
     table.resetRowSelection()
@@ -98,14 +100,15 @@ export function DataTableBulkActions<TData>({
     switch (event.key) {
       case 'ArrowRight': {
         event.preventDefault()
-        const nextIndex = (currentIndex + 1) % buttons.length
+        const nextIndex =
+          currentIndex < 0 ? 0 : (currentIndex + 1) % buttons.length
         buttons[nextIndex]?.focus()
         break
       }
       case 'ArrowLeft': {
         event.preventDefault()
         const prevIndex =
-          currentIndex === 0 ? buttons.length - 1 : currentIndex - 1
+          currentIndex <= 0 ? buttons.length - 1 : currentIndex - 1
         buttons[prevIndex]?.focus()
         break
       }
@@ -217,7 +220,7 @@ export function DataTableBulkActions<TData>({
           />
 
           <div
-            className='flex items-center gap-x-1 text-sm'
+            className='flex items-center gap-x-1.5 text-sm'
             id='bulk-actions-description'
           >
             <Badge
@@ -226,12 +229,10 @@ export function DataTableBulkActions<TData>({
               aria-label={t('{{count}} selected', { count: selectedCount })}
             >
               {selectedCount}
-            </Badge>{' '}
+            </Badge>
             <span className='hidden sm:inline'>
-              {entityName}
-              {selectedCount > 1 && /^[a-z]+$/i.test(entityName) ? 's' : ''}
-            </span>{' '}
-            {t('selected')}
+              {t('{{count}} selected', { count: selectedCount })}
+            </span>
           </div>
 
           <Separator

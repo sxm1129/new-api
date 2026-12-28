@@ -3,6 +3,8 @@
 
 # Errors returned to AI clients
 common.database_error: "資料庫出錯，請聯繫管理員"
+asset.cleanup_failed: "清除本機素材綁定失敗，請重試。"
+common.json_object_required: "JSON 請求主體必須是物件"
 auth.user_banned: "使用者已被封禁"
 token.get_info_failed: "獲取令牌資訊失敗，請稍後重試"
 token.invalid: "無效的令牌"
@@ -41,6 +43,7 @@ relay.group_saturated: "目前分組負載已飽和，請稍後再試，或升�
 relay.group_upstream_saturated: "目前分組上游負載已飽和，請稍後再試"
 relay.retry_get_channel_failed: "獲取分組 {{.Group}} 下模型 {{.Model}} 的可用管道失敗（retry）：{{.Error}}"
 relay.retry_no_available_channel: "分組 {{.Group}} 下模型 {{.Model}} 的可用管道不存在（retry）"
+relay.video_model_chat_unsupported: "模型 {{.Model}} 只支援影片生成，不支援聊天補全。請使用影片介面。"
 relay.access_token_unsupported: "暫不支援使用 access token"
 relay.request_rejected: "請求被策略拒絕"
 relay.request_plugin_failed: "請求處理插件執行失敗"

@@ -41,14 +41,21 @@ import { useTranslation } from 'react-i18next'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { getUserGroups, getUserModels } from '../api'
+import { getPlaygroundCapabilities, getUserGroups, getUserModels } from '../api'
 import {
   getGroupFallback,
   getModelFallback,
   getOptionLoadErrorMessage,
   shouldClearModelForGroup,
 } from '../lib'
-import type { GroupOption, ModelOption, PlaygroundConfig } from '../types'
+import type {
+  GroupOption,
+  ModelOption,
+  PlaygroundConfig,
+  PlaygroundModelCapability,
+} from '../types'
+
+const EMPTY_CAPABILITIES: PlaygroundModelCapability[] = []
 
 type UsePlaygroundOptionsParams = {
   currentGroup: string
@@ -80,6 +87,14 @@ export function usePlaygroundOptions({
     queryFn: async () =>
       requireServerSuccess(await getUserModels(currentGroup)),
     enabled: currentGroup !== '',
+  })
+
+  const { data: capabilitiesData } = useQuery({
+    queryKey: ['playground-capabilities', currentGroup],
+    queryFn: () => getPlaygroundCapabilities(currentGroup),
+    enabled: currentGroup !== '',
+    retry: false,
+    meta: { errorToast: false },
   })
 
   const {
@@ -119,7 +134,16 @@ export function usePlaygroundOptions({
     if (!modelsData) return
 
     setModels(modelsData)
-    const fallback = getModelFallback(modelsData, currentModel)
+  }, [modelsData, setModels])
+
+  useEffect(() => {
+    if (!modelsData || capabilitiesData === undefined) return
+
+    const fallback = getModelFallback(
+      modelsData,
+      currentModel,
+      capabilitiesData
+    )
 
     if (fallback) {
       updateConfig('model', fallback)
@@ -129,7 +153,7 @@ export function usePlaygroundOptions({
     if (shouldClearModelForGroup(modelsData, currentModel)) {
       updateConfig('model', '')
     }
-  }, [modelsData, currentModel, setModels, updateConfig])
+  }, [modelsData, capabilitiesData, currentModel, updateConfig])
 
   useEffect(() => {
     if (!groupsData) return
@@ -144,5 +168,6 @@ export function usePlaygroundOptions({
 
   return {
     isLoadingModels,
+    capabilities: capabilitiesData ?? EMPTY_CAPABILITIES,
   }
 }

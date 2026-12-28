@@ -86,6 +86,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
 				if protocolContext, valid := protocolValue.(pluginruntime.ProtocolRequestContext); valid {
+					if info != nil && info.UpstreamModelName != "" && info.UpstreamModelName != pinned.Model {
+						protocolContext.UpstreamModel = info.UpstreamModelName
+					}
 					if pinned.Protocol == pluginruntime.ProtocolOpenAIImage {
 						var err error
 						protocolContext, err = applyImageProtocolParamOverride(protocolContext, info)
@@ -158,7 +161,11 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if request, exists := c.Get("task_request"); !exists || refreshed && isBasicTaskRequest(request) {
-		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "image_to_video"); taskErr != nil {
+		defaultAction := info.Action
+		if strings.TrimSpace(defaultAction) == "" {
+			defaultAction = constant.TaskActionImageToVideo
+		}
+		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, defaultAction); taskErr != nil {
 			return taskErr
 		}
 	}
@@ -244,6 +251,9 @@ func (a *TaskAdaptor) AdjustBillingOnSubmit(info *relaycommon.RelayInfo, taskDat
 }
 
 func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, result *relaycommon.TaskInfo) int {
+	if (task != nil && task.Status == model.TaskStatusFailure) || (result != nil && model.TaskStatus(result.Status) == model.TaskStatusFailure) {
+		return 0
+	}
 	if !a.hasHook(context.Background(), "extractUsageOnComplete") {
 		return 0
 	}
@@ -259,11 +269,20 @@ func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, result *relaycom
 	return 0
 }
 
+// RequiresProtectedTaskTransport applies to all JavaScript task adaptors,
+// including built-in channels backed by a task plugin.
+func (a *TaskAdaptor) RequiresProtectedTaskTransport(target, base string) bool {
+	return !pluginruntime.SameHTTPOrigin(target, base)
+}
+
 func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	if a.submit == nil {
 		return "", fmt.Errorf("plugin submit request was not built")
 	}
 	requestURL := a.submit.URL
+	if err := service.ValidatePluginRequestURL(requestURL, info.ChannelBaseUrl, info.ChannelSetting.Proxy, info.ChannelSetting, a.plugin.Meta.AllowedHosts); err != nil {
+		return "", err
+	}
 	if a.credential != nil && len(a.credential.Query) > 0 {
 		target, err := url.Parse(requestURL)
 		if err != nil {
@@ -272,7 +291,7 @@ func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, erro
 		applyTaskCredential(a.credential, target, http.Header{})
 		requestURL = target.String()
 	}
-	return requestURL, pluginruntime.ValidateRequestURL(requestURL, info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts)
+	return requestURL, nil
 }
 
 func (a *TaskAdaptor) BuildRequestHeader(_ *gin.Context, req *http.Request, _ *relaycommon.RelayInfo) error {
@@ -713,8 +732,29 @@ func (a *TaskAdaptor) hookFetcher(baseURL, proxy string) pluginruntime.Fetcher {
 	return service.PluginFetcher(a.plugin, baseURL, proxy, a.channelSetting())
 }
 
+// Redirects may leave and return to the administrator's base. Re-evaluate
+// the transport per hop without changing either shared client.
+type taskQueryTransport struct {
+	baseURL string
+	base    http.RoundTripper
+}
+
+func (tr taskQueryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if pluginruntime.SameHTTPOrigin(req.URL.String(), tr.baseURL) {
+		return tr.base.RoundTrip(req)
+	}
+	protected := service.GetSSRFProtectedHTTPClient()
+	if protected == nil || protected.Transport == nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("protected HTTP client unavailable")
+	}
+	return protected.Transport.RoundTrip(req)
+}
+
 func (a *TaskAdaptor) doFetchDescriptor(baseURL, key, proxy string, descriptor requestDescriptor) (*http.Response, error) {
-	if err := pluginruntime.ValidateRequestURL(descriptor.URL, baseURL, a.plugin.Meta.AllowedHosts); err != nil {
+	if err := service.ValidatePluginRequestURL(descriptor.URL, baseURL, proxy, a.channelSetting(), a.plugin.Meta.AllowedHosts); err != nil {
 		return nil, err
 	}
 	credential, err := a.parseTaskCredential(a.channelType(), key)
@@ -762,6 +802,11 @@ func (a *TaskAdaptor) doFetchDescriptor(baseURL, key, proxy string, descriptor r
 	// Clients are cached across channels. Keep the redirect policy and its
 	// credential state local to this query, while reusing the transport.
 	queryClient := *client
+	baseTransport := client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	queryClient.Transport = taskQueryTransport{baseURL: baseURL, base: baseTransport}
 	credentialsStripped := false
 	var redirectPolicyErr error
 	queryClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -801,6 +846,16 @@ func (a *TaskAdaptor) doFetchDescriptor(baseURL, key, proxy string, descriptor r
 				if values, ok := req.Header[name]; ok {
 					next.Header[name] = slices.Clone(values)
 				}
+			}
+		}
+		if !pluginruntime.SameHTTPOrigin(next.URL.String(), baseURL) {
+			if credentialsStripped {
+				redirectPolicyErr = service.ValidatePluginCrossOriginURL(next.URL.String(), proxy)
+			} else {
+				redirectPolicyErr = service.ValidatePluginRequestURL(next.URL.String(), baseURL, proxy, a.channelSetting(), a.plugin.Meta.AllowedHosts)
+			}
+			if redirectPolicyErr != nil {
+				return redirectPolicyErr
 			}
 		}
 		if client.CheckRedirect != nil {
@@ -893,7 +948,7 @@ func (a *TaskAdaptor) ParseBatchResult(tasks []*model.Task, resp *http.Response,
 				info.PluginState = pluginState
 			}
 		}
-		if hasCompletionUsage {
+		if model.TaskStatus(info.Status) == model.TaskStatusSuccess && hasCompletionUsage {
 			usageBody := item.Data
 			if usageBody == nil {
 				usageBody = jsonValue(item)
@@ -969,9 +1024,10 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			result.PluginState = pluginState
 		}
 	}
+	taskStatus := model.TaskStatus(result.Status)
 	// The raw polling response only exists at this boundary. Capture upstream
 	// units here so the host settlement path can consume them from TaskInfo.
-	if a.hasHook(context.Background(), "extractUsageOnComplete") {
+	if taskStatus == model.TaskStatusSuccess && a.hasHook(context.Background(), "extractUsageOnComplete") {
 		facts, rejected, hookErr := a.callCompletionUsage(context.Background(), ctx, jsonValue(result), input)
 		if hookErr == nil && rejected == nil {
 			upstreamModel, _ := ctx["upstreamModel"].(string)
@@ -979,7 +1035,6 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			a.applyCompletionUsageFacts(result, facts, upstreamModel, originModel)
 		}
 	}
-	taskStatus := model.TaskStatus(result.Status)
 	logger.LogDebug(
 		context.Background(),
 		"task_plugin subsystem=adaptor event=parse_task_complete plugin=%q terminal=%t body_bytes=%d elapsed_ms=%d",
@@ -1280,6 +1335,7 @@ func taskArtifactContext(task *model.Task) (map[string]any, error) {
 	}
 	return map[string]any{
 		"taskId":          task.TaskID,
+		"upstreamTaskId":  task.GetUpstreamTaskID(),
 		"status":          string(task.Status),
 		"action":          task.Action,
 		"data":            data,
@@ -1483,7 +1539,7 @@ func (a *TaskAdaptor) buildSubmit(c *gin.Context, info *relaycommon.RelayInfo) (
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=empty_url", a.plugin.Meta.Key)
 		return nil, fmt.Errorf("plugin returned an empty submit URL")
 	}
-	if err = pluginruntime.ValidateRequestURL(descriptor.URL, info.ChannelBaseUrl, a.plugin.Meta.AllowedHosts); err != nil {
+	if err = service.ValidatePluginRequestURL(descriptor.URL, info.ChannelBaseUrl, info.ChannelSetting.Proxy, info.ChannelSetting, a.plugin.Meta.AllowedHosts); err != nil {
 		logger.LogDebug(c, "task_plugin subsystem=adaptor event=build_submit_failed plugin=%q stage=validate_url reason=url_not_allowed", a.plugin.Meta.Key)
 		return nil, err
 	}
@@ -1770,6 +1826,9 @@ func (a *TaskAdaptor) validatedCompletionUsageFacts(facts any, models ...string)
 			validated[key] = float64(common.QuotaFromFloat(number))
 		default:
 			if number, numeric := usageNumber(value); numeric {
+				if err := validateUsageNumberLimit(number, relaycommon.MaxTaskDurationSeconds); err != nil {
+					return nil, err
+				}
 				validated[key] = number
 			}
 		}

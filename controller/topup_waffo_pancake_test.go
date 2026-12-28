@@ -2,10 +2,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -13,8 +16,11 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/waffo-com/waffo-go/config"
+	"github.com/waffo-com/waffo-go/core"
 	"gorm.io/gorm"
 )
 
@@ -100,6 +106,447 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 	}
 }
 
+func TestIsWaffoAmountTooLow(t *testing.T) {
+	assert.True(t, isWaffoAmountTooLow(0.009, "USD"))
+	assert.False(t, isWaffoAmountTooLow(0.01, "USD"))
+	assert.True(t, isWaffoAmountTooLow(0.4, "JPY"))
+	assert.False(t, isWaffoAmountTooLow(0.5, "JPY"))
+}
+
+func TestWaffoPaidCoversOrderUsesOrderAmountAndCurrency(t *testing.T) {
+	previousCurrency := setting.WaffoCurrency
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	setting.WaffoCurrency = "USD"
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		setting.WaffoCurrency = previousCurrency
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 10, TradeNo: "waffo-cover", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+
+	covered, err := waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderAmount: "10.00", FinalDealAmount: "1.00",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: "10", FinalDealAmount: "10000",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "10.00", FinalDealAmount: "1.00",
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "1.00", FinalDealAmount: "10000",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+
+	// Whole-number paid string must not round down a non-zero-decimal USD order.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 1.49, TradeNo: "waffo-usd-round", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-usd-round", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "1",
+	})
+	require.NoError(t, err)
+	assert.False(t, covered)
+
+	// Zero-decimal currency orders use scale 0.
+	setting.WaffoCurrency = "JPY"
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 150, TradeNo: "waffo-jpy", Amount: 100,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-jpy", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: "150",
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+	assert.Equal(t, "150", formatWaffoAmount(150, "jpy"))
+
+	// Half-way rounding must match model.PaidAmountCovers (half-away-from-zero).
+	setting.WaffoCurrency = "USD"
+	assert.Equal(t, "2.63", formatWaffoAmount(2.625, "USD"))
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 2.625, TradeNo: "waffo-usd-half", Amount: 3,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-usd-half", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: formatWaffoAmount(2.625, "USD"),
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+
+	setting.WaffoCurrency = " jpy "
+	assert.Equal(t, "JPY", getWaffoCurrency())
+	assert.Equal(t, "151", formatWaffoAmount(150.5, getWaffoCurrency()))
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: 1, Money: 150.5, TradeNo: "waffo-jpy-half", Amount: 1,
+		PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending,
+	}).Error)
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-jpy-half", &core.PaymentNotificationResult{
+		OrderCurrency: "JPY", OrderAmount: formatWaffoAmount(150.5, getWaffoCurrency()),
+	})
+	require.NoError(t, err)
+	assert.True(t, covered)
+
+	setting.WaffoCurrency = "   "
+	assert.Equal(t, "USD", getWaffoCurrency())
+
+	// RequestWaffoAmount formats with the configured currency scale and rounding.
+	origUnitPrice, origMinTopUp := setting.WaffoUnitPrice, setting.WaffoMinTopUp
+	origDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
+	origRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		setting.WaffoUnitPrice = origUnitPrice
+		setting.WaffoMinTopUp = origMinTopUp
+		operation_setting.GetGeneralSetting().QuotaDisplayType = origDisplayType
+		common.RedisEnabled = origRedis
+	})
+	setting.WaffoCurrency = " jpy "
+	setting.WaffoUnitPrice = 150.5
+	setting.WaffoMinTopUp = 1
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	common.RedisEnabled = false
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "waffo_user", Group: "default", Status: common.UserStatusEnabled}).Error)
+	amountRec := httptest.NewRecorder()
+	amountCtx, _ := gin.CreateTestContext(amountRec)
+	amountCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/waffo/amount", strings.NewReader(`{"amount":1}`))
+	amountCtx.Request.Header.Set("Content-Type", "application/json")
+	amountCtx.Set("id", 1)
+	RequestWaffoAmount(amountCtx)
+	require.Equal(t, http.StatusOK, amountRec.Code)
+	assert.Contains(t, amountRec.Body.String(), `"data":"151"`)
+
+	setting.WaffoCurrency = "USD"
+
+	// Transient DB lookup errors return an error so handleWaffoPayment replies 500
+	// instead of reporting an underpayment.
+	const callbackName = "waffo-test:fail-query"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		tx.AddError(errors.New("db unavailable"))
+	}))
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove(callbackName)
+	})
+	covered, err = waffoPaidCoversOrder(ctx, "waffo-cover", &core.PaymentNotificationResult{
+		OrderCurrency: "USD", OrderAmount: "10.00",
+	})
+	require.Error(t, err)
+	assert.False(t, covered)
+
+	errRecorder := httptest.NewRecorder()
+	errCtx, _ := gin.CreateTestContext(errRecorder)
+	errCtx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+	handleWaffoPayment(errCtx, nil, &core.PaymentNotificationResult{
+		OrderStatus: "PAY_SUCCESS", MerchantOrderID: "waffo-cover",
+		OrderCurrency: "USD", OrderAmount: "10.00",
+	})
+	assert.Equal(t, http.StatusInternalServerError, errRecorder.Code)
+	assert.NotContains(t, errRecorder.Body.String(), "paid amount does not cover the order")
+}
+
+func TestWaffoIntermediateStatusKeepsOrderPending(t *testing.T) {
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	order := model.TopUp{
+		UserId:          901,
+		Amount:          10,
+		Money:           10,
+		TradeNo:         "waffo-intermediate",
+		PaymentProvider: model.PaymentProviderWaffo,
+		Status:          common.TopUpStatusPending,
+	}
+	require.NoError(t, db.Create(&order).Error)
+	wh := core.NewWebhookHandler(&config.WaffoConfig{PrivateKey: ""})
+
+	for _, status := range []string{
+		core.OrderStatusPayInProgress,
+		core.OrderStatusAuthorizationRequired,
+		core.OrderStatusAuthedWaitingCapture,
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+		handleWaffoPayment(c, wh, &core.PaymentNotificationResult{
+			OrderStatus:     status,
+			MerchantOrderID: order.TradeNo,
+		})
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var reloaded model.TopUp
+		require.NoError(t, db.First(&reloaded, order.Id).Error)
+		assert.Equal(t, common.TopUpStatusPending, reloaded.Status, "status %s must not close order", status)
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/waffo/webhook", nil)
+	handleWaffoPayment(c, wh, &core.PaymentNotificationResult{
+		OrderStatus:     core.OrderStatusOrderClose,
+		MerchantOrderID: order.TradeNo,
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var reloaded model.TopUp
+	require.NoError(t, db.First(&reloaded, order.Id).Error)
+	assert.Equal(t, common.TopUpStatusFailed, reloaded.Status)
+}
+
+func TestWaffoPancakeWebhookRejectsNonUSDCurrency(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	originalMerchantID := setting.WaffoPancakeMerchantID
+	originalPrivateKey := setting.WaffoPancakePrivateKey
+	originalProductID := setting.WaffoPancakeProductID
+	originalVerify := verifyConfiguredWaffoPancakeWebhook
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	setting.WaffoPancakeMerchantID = "merchant"
+	setting.WaffoPancakePrivateKey = "private"
+	setting.WaffoPancakeProductID = "product"
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	model.DB, model.LOG_DB = db, db
+	t.Cleanup(func() {
+		setting.WaffoPancakeMerchantID = originalMerchantID
+		setting.WaffoPancakePrivateKey = originalPrivateKey
+		setting.WaffoPancakeProductID = originalProductID
+		verifyConfiguredWaffoPancakeWebhook = originalVerify
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	const userID = 801
+	require.NoError(t, db.Create(&model.User{
+		Id: userID, Username: "pancake-currency", Status: common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId: userID, Money: 9.99, Amount: 100, TradeNo: "pancake-jpy",
+		PaymentProvider: model.PaymentProviderWaffoPancake, Status: common.TopUpStatusPending,
+	}).Error)
+	event := &service.WaffoPancakeWebhookEvent{
+		ID: "evt_jpy", EventType: "order.completed", Mode: "test",
+		Data: service.WaffoPancakeWebhookData{
+			OrderID: "ORD_jpy", OrderMerchantExternalID: "pancake-jpy",
+			MerchantProvidedBuyerIdentity: service.WaffoPancakeBuyerIdentityFromUserID(userID),
+			Currency:                      "JPY", Amount: "100",
+		},
+	}
+	verifyConfiguredWaffoPancakeWebhook = func(string, string) (*service.WaffoPancakeWebhookEvent, error) {
+		return event, nil
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Params = gin.Params{{Key: "env", Value: "test"}}
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo-pancake/webhook/test", strings.NewReader(`{}`))
+	ctx.Request.Header.Set("X-Waffo-Signature", "t=1,v1=test")
+	WaffoPancakeWebhook(ctx)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Equal(t, "currency", recorder.Body.String())
+	stored, err := model.GetTopUpByTradeNo("pancake-jpy")
+	require.NoError(t, err)
+	assert.Equal(t, common.TopUpStatusPending, stored.Status)
+}
+
+func TestWaffoPancakeWebhook_DatabaseErrorIsNotOrderNotFound(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+
+	originalMerchantID := setting.WaffoPancakeMerchantID
+	originalPrivateKey := setting.WaffoPancakePrivateKey
+	originalProductID := setting.WaffoPancakeProductID
+	originalVerify := verifyConfiguredWaffoPancakeWebhook
+	originalDB := model.DB
+	originalLogDB := model.LOG_DB
+	setting.WaffoPancakeMerchantID = "merchant"
+	setting.WaffoPancakePrivateKey = "private"
+	setting.WaffoPancakeProductID = "product"
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+	model.DB = db
+	model.LOG_DB = db
+
+	t.Cleanup(func() {
+		setting.WaffoPancakeMerchantID = originalMerchantID
+		setting.WaffoPancakePrivateKey = originalPrivateKey
+		setting.WaffoPancakeProductID = originalProductID
+		verifyConfiguredWaffoPancakeWebhook = originalVerify
+		model.DB = originalDB
+		model.LOG_DB = originalLogDB
+		sqlDB, dbErr := db.DB()
+		if dbErr == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+
+	const userID = 701
+	require.NoError(t, db.Create(&model.User{
+		Id:       userID,
+		Username: "waffo_pancake_webhook",
+		Quota:    0,
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	gin.SetMode(gin.TestMode)
+	var event *service.WaffoPancakeWebhookEvent
+	verifyConfiguredWaffoPancakeWebhook = func(payload string, signatureHeader string) (*service.WaffoPancakeWebhookEvent, error) {
+		return event, nil
+	}
+
+	post := func(tradeNo string) *httptest.ResponseRecorder {
+		t.Helper()
+		event = &service.WaffoPancakeWebhookEvent{
+			ID:        "evt_" + tradeNo,
+			EventType: "order.completed",
+			Mode:      "test",
+			Data: service.WaffoPancakeWebhookData{
+				OrderID:                       "ORD_" + tradeNo,
+				OrderMerchantExternalID:       tradeNo,
+				MerchantProvidedBuyerIdentity: service.WaffoPancakeBuyerIdentityFromUserID(userID),
+			},
+		}
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Params = gin.Params{{Key: "env", Value: "test"}}
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/waffo-pancake/webhook/test", strings.NewReader(`{}`))
+		ctx.Request.Header.Set("X-Waffo-Signature", "t=1,v1=test")
+		WaffoPancakeWebhook(ctx)
+		return recorder
+	}
+
+	failQueries := func(t *testing.T) func() {
+		t.Helper()
+		const callbackName = "waffo-pancake-test:fail-query"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+			tx.AddError(errors.New("dial tcp: connect: connection refused"))
+		}))
+		stopped := false
+		stop := func() {
+			if stopped {
+				return
+			}
+			stopped = true
+			require.NoError(t, db.Callback().Query().Remove(callbackName))
+		}
+		t.Cleanup(stop)
+		return stop
+	}
+
+	assertQuotaUnchanged := func(t *testing.T) {
+		t.Helper()
+		var user model.User
+		require.NoError(t, db.Select("quota").First(&user, userID).Error)
+		assert.Equal(t, 0, user.Quota)
+	}
+
+	t.Run("top-up database error returns 5xx and leaves the order pending", func(t *testing.T) {
+		const tradeNo = "waffo-pancake-db-error"
+		require.NoError(t, db.Create(&model.TopUp{
+			UserId:          userID,
+			Amount:          2,
+			Money:           9.99,
+			TradeNo:         tradeNo,
+			PaymentMethod:   model.PaymentMethodWaffoPancake,
+			PaymentProvider: model.PaymentProviderWaffoPancake,
+			Status:          common.TopUpStatusPending,
+			CreateTime:      time.Now().Unix(),
+		}).Error)
+		stopFailingQueries := failQueries(t)
+		rec := post(tradeNo)
+		stopFailingQueries()
+		require.NotEqual(t, http.StatusOK, rec.Code)
+		require.GreaterOrEqual(t, rec.Code, 500)
+		require.Less(t, rec.Code, 600)
+
+		var topUp model.TopUp
+		require.NoError(t, db.Where("trade_no = ?", tradeNo).First(&topUp).Error)
+		assert.Equal(t, common.TopUpStatusPending, topUp.Status)
+		assertQuotaUnchanged(t)
+	})
+
+	t.Run("missing top-up returns 200 and does not credit quota", func(t *testing.T) {
+		rec := post("waffo-pancake-missing")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "OK", rec.Body.String())
+		assertQuotaUnchanged(t)
+
+		var count int64
+		require.NoError(t, db.Model(&model.TopUp{}).Where("trade_no = ?", "waffo-pancake-missing").Count(&count).Error)
+		assert.Zero(t, count)
+	})
+
+	t.Run("subscription database error returns 5xx and leaves the order pending", func(t *testing.T) {
+		const tradeNo = "WAFFO_PANCAKE_SUB-db-error"
+		require.NoError(t, db.Create(&model.SubscriptionOrder{
+			UserId:          userID,
+			PlanId:          1,
+			Money:           9.99,
+			TradeNo:         tradeNo,
+			PaymentMethod:   model.PaymentMethodWaffoPancake,
+			PaymentProvider: model.PaymentProviderWaffoPancake,
+			Status:          common.TopUpStatusPending,
+			CreateTime:      time.Now().Unix(),
+		}).Error)
+		stopFailingQueries := failQueries(t)
+		rec := post(tradeNo)
+		stopFailingQueries()
+		require.NotEqual(t, http.StatusOK, rec.Code)
+		require.GreaterOrEqual(t, rec.Code, 500)
+		require.Less(t, rec.Code, 600)
+
+		var order model.SubscriptionOrder
+		require.NoError(t, db.Where("trade_no = ?", tradeNo).First(&order).Error)
+		assert.Equal(t, common.TopUpStatusPending, order.Status)
+		assertQuotaUnchanged(t)
+
+		var subscriptions int64
+		require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", userID).Count(&subscriptions).Error)
+		assert.Zero(t, subscriptions)
+	})
+
+	t.Run("missing subscription returns 200 and does not credit quota", func(t *testing.T) {
+		const tradeNo = "WAFFO_PANCAKE_SUB-missing"
+		rec := post(tradeNo)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "OK", rec.Body.String())
+		assertQuotaUnchanged(t)
+
+		var subscriptions int64
+		require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", userID).Count(&subscriptions).Error)
+		assert.Zero(t, subscriptions)
+	})
+}
+
 func TestPancakeOrderLookupRetry(t *testing.T) {
 	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
 	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
@@ -135,7 +582,12 @@ func TestPancakeOrderLookupRetry(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
 		event := &service.WaffoPancakeWebhookEvent{
 			EventType: "order.completed",
-			Data:      service.WaffoPancakeWebhookData{OrderMerchantExternalID: tradeNo, MerchantProvidedBuyerIdentity: identity},
+			Data: service.WaffoPancakeWebhookData{
+				OrderMerchantExternalID:       tradeNo,
+				MerchantProvidedBuyerIdentity: identity,
+				Currency:                      "USD",
+				Amount:                        "2.00",
+			},
 		}
 		handleWaffoPancakeOrderCompleted(c, event, []byte("{}"))
 		return w.Code

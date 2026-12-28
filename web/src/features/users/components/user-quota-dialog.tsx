@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -40,49 +40,84 @@ interface UserQuotaDialogProps {
   onSuccess: () => void
 }
 
+const STRICT_DECIMAL_RE = /^-?\d+(\.\d+)?$/
+
 export function UserQuotaDialog(props: UserQuotaDialogProps) {
   const { t } = useTranslation()
+  const [trackedUserId, setTrackedUserId] = useState(props.userId)
   const [mode, setMode] = useState<QuotaAdjustMode>('add')
   const [amount, setAmount] = useState('')
   const [loading, setLoading] = useState(false)
+  const submittingRef = useRef(false)
+
+  if (trackedUserId !== props.userId) {
+    setTrackedUserId(props.userId)
+    setAmount('')
+    setMode('add')
+  }
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
 
-  const amountValue = Number.parseFloat(amount) || 0
-  const quotaValue = parseQuotaFromDollars(Math.abs(amountValue))
+  const trimmedAmount = amount.trim()
+  const parsedAmount = STRICT_DECIMAL_RE.test(trimmedAmount)
+    ? Number(trimmedAmount)
+    : Number.NaN
+  const computedQuota = Number.isFinite(parsedAmount)
+    ? parseQuotaFromDollars(parsedAmount)
+    : Number.NaN
+
+  let validationError: string | null = null
+  if (trimmedAmount !== '') {
+    if (!Number.isFinite(parsedAmount) || !Number.isSafeInteger(computedQuota)) {
+      validationError = t('Please enter a valid number')
+    } else if (tokensOnly && !Number.isInteger(parsedAmount)) {
+      validationError = t('Amount must be a whole number')
+    } else if (mode !== 'override' && (parsedAmount <= 0 || computedQuota <= 0)) {
+      validationError = t('Amount must be greater than 0')
+    }
+  }
+
+  const canSubmit = trimmedAmount !== '' && validationError === null
 
   const getPreviewText = () => {
     const current = props.currentQuota
-    const val = quotaValue
+    if (!canSubmit) {
+      return `${t('Current quota')}: ${formatQuota(current)}`
+    }
     switch (mode) {
       case 'add':
-        return `${t('Current quota')}: ${formatQuota(current)}  +${formatQuota(val)} = ${formatQuota(current + val)}`
+        return `${t('Current quota')}: ${formatQuota(current)}  +${formatQuota(computedQuota)} = ${formatQuota(current + computedQuota)}`
       case 'subtract':
-        return `${t('Current quota')}: ${formatQuota(current)}  -${formatQuota(val)} = ${formatQuota(current - val)}`
-      case 'override': {
-        const overrideQuota = parseQuotaFromDollars(amountValue)
-        return `${t('Current quota')}: ${formatQuota(current)} → ${formatQuota(overrideQuota)}`
-      }
+        return `${t('Current quota')}: ${formatQuota(current)}  -${formatQuota(computedQuota)} = ${formatQuota(current - computedQuota)}`
+      case 'override':
+        return `${t('Current quota')}: ${formatQuota(current)} → ${formatQuota(computedQuota)}`
       default:
         return ''
     }
   }
 
-  const handleConfirm = async () => {
-    if (!amount && mode !== 'override') return
-    if (quotaValue <= 0 && mode !== 'override') return
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (loading && !nextOpen) return
+    if (!nextOpen) {
+      setAmount('')
+      setMode('add')
+    }
+    props.onOpenChange(nextOpen)
+  }
 
+  const handleConfirm = async () => {
+    if (submittingRef.current || loading || !canSubmit) return
+
+    submittingRef.current = true
     setLoading(true)
     try {
-      const value =
-        mode === 'override' ? parseQuotaFromDollars(amountValue) : quotaValue
       const result = await adjustUserQuota({
         id: props.userId,
         action: 'add_quota',
         mode,
-        value: mode === 'override' ? value : Math.abs(value),
+        value: computedQuota,
       })
       if (result.success) {
         toast.success(t('Quota adjusted successfully'))
@@ -96,14 +131,13 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     } catch (e: unknown) {
       handleServerError(e, t('Failed to adjust quota'))
     } finally {
+      submittingRef.current = false
       setLoading(false)
     }
   }
 
   const handleCancel = () => {
-    setAmount('')
-    setMode('add')
-    props.onOpenChange(false)
+    handleOpenChange(false)
   }
 
   const placeholder = tokensOnly
@@ -113,17 +147,17 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   return (
     <Dialog
       open={props.open}
-      onOpenChange={props.onOpenChange}
+      onOpenChange={handleOpenChange}
       title={t('Adjust Quota')}
       description={t('Select an operation mode and enter the amount')}
       contentHeight='auto'
       bodyClassName='space-y-4'
       footer={
         <>
-          <Button variant='outline' onClick={handleCancel}>
+          <Button variant='outline' onClick={handleCancel} disabled={loading}>
             {t('Cancel')}
           </Button>
-          <Button onClick={handleConfirm} disabled={loading}>
+          <Button onClick={handleConfirm} disabled={loading || !canSubmit}>
             {loading ? t('Processing...') : t('Confirm')}
           </Button>
         </>
@@ -141,6 +175,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
                 type='button'
                 variant='outline'
                 size='sm'
+                disabled={loading}
                 className={cn(
                   mode === m &&
                     'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground'
@@ -159,20 +194,25 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
         </div>
 
         <div className='space-y-2'>
-          <Label>
+          <Label htmlFor='user-quota-adjust-amount'>
             {t('Amount')} ({currencyLabel})
           </Label>
           <Input
-            type='number'
-            step={tokensOnly ? 1 : 0.000001}
-            min={mode === 'override' ? undefined : 0}
+            id='user-quota-adjust-amount'
+            type='text'
+            inputMode={tokensOnly ? 'numeric' : 'decimal'}
             placeholder={placeholder}
             value={amount}
+            disabled={loading}
+            aria-invalid={validationError !== null}
             onChange={(e) => setAmount(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') handleConfirm()
+              if (e.key === 'Enter') void handleConfirm()
             }}
           />
+          {validationError && (
+            <p className='text-destructive text-xs'>{validationError}</p>
+          )}
         </div>
       </div>
     </Dialog>

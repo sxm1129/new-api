@@ -24,8 +24,8 @@ const OMNI_USAGE_SCHEMA = {
   },
 };
 // Input and text output are only known on completion, which reports them.
-function omniUsageFacts(seconds, resolution) {
-  return { input_tokens: 0, output_tokens: 0, video_tokens: seconds * OMNI_VIDEO_TOKENS_PER_SECOND[resolution] };
+function omniUsageFacts(seconds, videoResolution) {
+  return { input_tokens: 0, output_tokens: 0, video_tokens: seconds * OMNI_VIDEO_TOKENS_PER_SECOND[videoResolution] };
 }
 
 export const meta = {
@@ -215,7 +215,7 @@ function isInteraction(body) {
 // step holds it inline (data) or at a Cloud Storage uri. Like an inline Veo
 // video, the stored interaction keeps its media type only, so the path
 // addresses the bytes for a download that fetches the interaction again.
-function omniVideo(body) {
+function omniVideo(body, requirePayload) {
   const steps = Array.isArray(body.steps) ? body.steps : [];
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -223,7 +223,9 @@ function omniVideo(body) {
     for (let j = 0; j < step.content.length; j++) {
       const part = step.content[j];
       if (!plainObject(part) || part.type !== "video") continue;
-      return { path: ["steps", i, "content", j, "data"], mimeType: trimmed(part.mime_type) || "video/mp4", uri: trimmed(part.uri) };
+      const uri = trimmed(part.uri);
+      if (requirePayload && !uri && !trimmed(part.data)) continue;
+      return { path: ["steps", i, "content", j, "data"], mimeType: trimmed(part.mime_type) || "video/mp4", uri: uri };
     }
   }
   return null;
@@ -239,7 +241,7 @@ function omniTaskResult(body) {
     return { status: "FAILURE", progress: "100%", reason: reason || status };
   }
   if (status !== "completed") return { status: "UNKNOWN", reason: "unrecognized interaction state" };
-  const video = omniVideo(body);
+  const video = omniVideo(body, true);
   if (!video) return { status: "FAILURE", progress: "100%", reason: "interaction completed without a video" };
   const result = { status: "SUCCESS", progress: "100%" };
   if (video.uri) result.remoteUrl = video.uri;
@@ -475,19 +477,30 @@ export function extractUsage(ctx) {
     generate_audio: metadata.generateAudio !== false,
   };
 }
+function parseOptionalNonNegativeNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : NaN;
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  }
+  return NaN;
+}
+
 // Facts Vertex does not report are omitted so the host keeps the submit estimate.
 export function extractUsageOnComplete(ctx, _result, body) {
   if (!ctx || !omniModel(ctx)) return null;
   const usage = plainObject(body && body.usage);
   if (!usage) return null;
   const facts = {};
-  const inputTokens = Number(usage.total_input_tokens);
+  const inputTokens = parseOptionalNonNegativeNumber(usage.total_input_tokens);
   if (Number.isFinite(inputTokens)) facts.input_tokens = inputTokens;
-  let textTokens = Number(usage.total_thought_tokens);
+  const rawThought = parseOptionalNonNegativeNumber(usage.total_thought_tokens);
+  let textTokens = Number.isFinite(rawThought) ? rawThought : NaN;
   let videoTokens = NaN;
   for (const item of Array.isArray(usage.output_tokens_by_modality) ? usage.output_tokens_by_modality : []) {
     const entry = plainObject(item) || {};
-    const tokens = Number(entry.tokens) || 0;
+    const tokens = parseOptionalNonNegativeNumber(entry.tokens);
+    if (!Number.isFinite(tokens)) continue;
     const modality = trimmed(entry.modality).toLowerCase();
     if (modality === "video" || modality === "audio") videoTokens = (videoTokens || 0) + tokens;
     else textTokens = (textTokens || 0) + tokens;
@@ -508,8 +521,23 @@ export function parseTaskResult(ctx, body) {
   // unrecognized.
   if (!body || typeof body !== "object" || !String(body.name || "").trim()) return { status: "UNKNOWN", reason: "unrecognized operation state" };
   if (body.done !== true) return { status: "IN_PROGRESS", progress: "50%" };
+  const video = firstVideo(body);
+  const gcsUri = trimmed(video.gcsUri);
+  // A downstream New API gateway strips bytesBase64Encoded from stored inline
+  // operations and keeps mimeType so the caller fetches the artifact endpoint.
+  const hasInlineVideo = Boolean(trimmed(video.bytesBase64Encoded)) || (viaGateway(ctx) && Boolean(trimmed(video.mimeType)));
+  if (!gcsUri && !hasInlineVideo) {
+    const response = plainObject(body.response) || {};
+    const reasons = Array.isArray(response.raiMediaFilteredReasons)
+      ? response.raiMediaFilteredReasons.map(trimmed).filter(Boolean)
+      : [];
+    const filteredCount = Number(response.raiMediaFilteredCount);
+    let reason = "video operation completed without a video";
+    if (reasons.length) reason = reasons.join("; ");
+    else if (Number.isFinite(filteredCount) && filteredCount > 0) reason = "video operation filtered by RAI (" + filteredCount + ")";
+    return { status: "FAILURE", progress: "100%", reason: reason };
+  }
   const result = { status: "SUCCESS", progress: "100%" };
-  const gcsUri = trimmed(firstVideo(body).gcsUri);
   if (gcsUri) result.remoteUrl = gcsUri;
   return result;
 }

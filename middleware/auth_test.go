@@ -1,10 +1,12 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -664,4 +667,199 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTokenAuthStripsQueryKey(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+
+	user := createMiddlewarePATUser(t, "gemini-query-user", "gemini-query-pat")
+	const rawKey = "geminiquerykey0123456789abcdefghijklmnopqrstuv"
+	require.NoError(t, model.DB.Create(&model.Token{
+		UserId: user.Id, Key: rawKey, Name: "gemini key", Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, UnlimitedQuota: true,
+	}).Error)
+
+	tests := []struct {
+		name           string
+		target         string
+		wantStatus     int
+		wantRawQuery   string
+		wantRequestURI string
+	}{
+		{
+			name:           "valid key stripped and other query preserved",
+			target:         "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-" + rawKey + "&alt=sse",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+		},
+		{
+			name:           "only key query stripped completely",
+			target:         "/v1beta/models/gemini-2.5-flash:generateContent?key=sk-" + rawKey,
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:generateContent",
+		},
+		{
+			name:           "multiple and percent-encoded key params stripped",
+			target:         "/v1/models/gemini-2.5-flash:generateContent?%6bey=sk-" + rawKey + "&key=sk-second&alt=sse",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1/models/gemini-2.5-flash:generateContent?alt=sse",
+		},
+		{
+			name:           "invalid key still stripped before abort",
+			target:         "/v1beta/models/gemini-2.5-flash:generateContent?key=sk-invalid-secret&alt=sse",
+			wantStatus:     http.StatusUnauthorized,
+			wantRawQuery:   "alt=sse",
+			wantRequestURI: "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+		},
+		{
+			name:           "v1 engines path strips valid query key",
+			target:         "/v1/engines/text-embedding-004/embeddings?key=sk-" + rawKey + "&foo=bar",
+			wantStatus:     http.StatusOK,
+			wantRawQuery:   "foo=bar",
+			wantRequestURI: "/v1/engines/text-embedding-004/embeddings?foo=bar",
+		},
+		{
+			name:           "v1 engines path strips uppercase malformed query key before abort",
+			target:         "/v1/engines/text-embedding-004/embeddings?KEY=sk-invalid%ZZ&foo=bar",
+			wantStatus:     http.StatusUnauthorized,
+			wantRawQuery:   "foo=bar",
+			wantRequestURI: "/v1/engines/text-embedding-004/embeddings?foo=bar",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotRawQuery, gotRequestURI string
+			router := gin.New()
+			capture := func(c *gin.Context) {
+				gotRawQuery = c.Request.URL.RawQuery
+				gotRequestURI = c.Request.RequestURI
+				c.Status(http.StatusOK)
+			}
+			router.POST("/v1beta/models/*action", TokenAuth(), capture)
+			router.POST("/v1/models/*action", TokenAuth(), capture)
+			router.POST("/v1/engines/:model/embeddings", TokenAuth(), capture)
+
+			req := httptest.NewRequest(http.MethodPost, tt.target, nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantRawQuery, req.URL.RawQuery)
+			assert.Equal(t, tt.wantRequestURI, req.RequestURI)
+			assert.NotContains(t, req.URL.RawQuery, "sk-")
+			assert.NotContains(t, req.RequestURI, "sk-")
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, tt.wantRawQuery, gotRawQuery)
+				assert.Equal(t, tt.wantRequestURI, gotRequestURI)
+			}
+		})
+	}
+}
+
+func TestGetModelRequestMultipartAudioSpeech(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	require.NoError(t, mw.WriteField("model", "indextts-2.5"))
+	require.NoError(t, mw.WriteField("text", "hello"))
+	require.NoError(t, mw.Close())
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", bytes.NewReader(body.Bytes()))
+	c.Request.Header.Set("Content-Type", mw.FormDataContentType())
+
+	modelReq, shouldSelect, err := getModelRequest(c)
+	require.NoError(t, err)
+	assert.True(t, shouldSelect)
+	require.NotNil(t, modelReq)
+	assert.Equal(t, "indextts-2.5", modelReq.Model)
+}
+
+func TestDashboardAuthContextSetsUsingGroupFromUserGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	setDashboardAuthContext(c, &model.UserBase{Id: 7, Username: "staff-user", Group: "staff"}, service.AuthIdentity{}, false)
+	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
+	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+}
+
+func TestHasEffectiveScopeAndPermission(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	assert.False(t, HasEffectiveScope(nil, "option:write"))
+	assert.False(t, HasEffectivePermission(nil, authz.ChannelRead))
+
+	newCtx := func(userID, role int, usePAT, legacy bool, scopes []string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("id", userID)
+		c.Set("role", role)
+		c.Set("use_access_token", usePAT)
+		c.Set("access_token_legacy", legacy)
+		c.Set("access_token_scopes", scopes)
+		return c
+	}
+
+	// Browser session and legacy PAT are unconstrained by scoped PAT grants.
+	browserRoot := newCtx(1, common.RoleRootUser, false, false, nil)
+	assert.True(t, HasEffectiveScope(browserRoot, "option:write"))
+	assert.False(t, HasEffectiveScope(browserRoot, ""))
+	assert.True(t, HasEffectivePermission(browserRoot, authz.ChannelSensitiveWrite))
+
+	legacyRoot := newCtx(1, common.RoleRootUser, true, true, nil)
+	assert.True(t, HasEffectiveScope(legacyRoot, "option:write"))
+	assert.True(t, HasEffectivePermission(legacyRoot, authz.ChannelSensitiveWrite))
+
+	// Scoped PAT Root is restricted to granted scopes and fails closed on unknown permissions.
+	scopedRoot := newCtx(1, common.RoleRootUser, true, false, []string{"channel:read"})
+	assert.True(t, HasEffectiveScope(scopedRoot, "channel:read"))
+	assert.False(t, HasEffectiveScope(scopedRoot, "option:write"))
+	assert.True(t, HasEffectivePermission(scopedRoot, authz.ChannelRead))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.ChannelSensitiveWrite))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.Permission{Resource: "unknown", Action: "write"}))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.Permission{}))
+
+	// Scoped PAT Admin still requires the underlying Casbin grant even if scope string is present.
+	scopedAdmin := newCtx(2, common.RoleAdminUser, true, false, []string{"channel:read", "channel:sensitive_write"})
+	assert.True(t, HasEffectivePermission(scopedAdmin, authz.ChannelRead))
+	assert.False(t, HasEffectivePermission(scopedAdmin, authz.ChannelSensitiveWrite))
+
+	// RequirePermission enforces effective PAT scope as well as Casbin role.
+	for _, tc := range []struct {
+		name       string
+		scopes     []string
+		wantStatus int
+	}{
+		{"scoped PAT missing permission scope", []string{"channel:read"}, http.StatusForbidden},
+		{"scoped PAT with matching permission scope", []string{"channel:sensitive_write"}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", nil)
+			c.Set("id", 1)
+			c.Set("role", common.RoleRootUser)
+			c.Set("use_access_token", true)
+			c.Set("access_token_legacy", false)
+			c.Set("access_token_scopes", tc.scopes)
+			RequirePermission(authz.ChannelSensitiveWrite)(c)
+			if !c.IsAborted() {
+				c.Status(http.StatusOK)
+			}
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+		})
+	}
 }

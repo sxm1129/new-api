@@ -1015,3 +1015,278 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+func TestUpdateTokenOmittedRemainQuotaKeepsConsumedValue(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 201, Username: "quota-keep-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-keep", "quota-keep-key")
+	token.UnlimitedQuota = false
+	token.RemainQuota = 40
+	require.NoError(t, db.Save(token).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-keep-renamed",
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, db.First(&updated, token.Id).Error)
+	assert.Equal(t, "quota-keep-renamed", updated.Name)
+	assert.Equal(t, 40, updated.RemainQuota)
+}
+
+func TestUpdateTokenExplicitRemainQuotaStillWrites(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 202, Username: "quota-write-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-write", "quota-write-key")
+	token.UnlimitedQuota = false
+	token.RemainQuota = 40
+	require.NoError(t, db.Save(token).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-write",
+		"remain_quota":    80,
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, db.First(&updated, token.Id).Error)
+	assert.Equal(t, 80, updated.RemainQuota)
+}
+
+func TestUpdateTokenUnlimitedToggleValidatesStoredRemainQuotaAndOmitsColumn(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 203, Username: "quota-bounds-user", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+	token := seedToken(t, db, user.Id, "quota-bounds", "quota-bounds-key")
+	token.UnlimitedQuota = true
+	token.RemainQuota = -50
+	require.NoError(t, db.Save(token).Error)
+
+	// Toggling unlimited_quota true -> false without remain_quota rejects negative stored quota.
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", map[string]any{
+		"id":              token.Id,
+		"name":            "quota-bounds",
+		"expired_time":    -1,
+		"unlimited_quota": false,
+		"group":           "default",
+	}, user.Id)
+	UpdateToken(ctx)
+	assert.False(t, decodeAPIResponse(t, recorder).Success)
+
+	// UpdateFields(false) preserves concurrent DB remain_quota deductions.
+	token.UnlimitedQuota = false
+	token.RemainQuota = 100
+	require.NoError(t, db.Save(token).Error)
+	staleCopy := *token
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("remain_quota", 70).Error)
+	staleCopy.Name = "concurrent-rename"
+	require.NoError(t, staleCopy.UpdateFields(false))
+
+	var reloaded model.Token
+	require.NoError(t, db.First(&reloaded, token.Id).Error)
+	assert.Equal(t, "concurrent-rename", reloaded.Name)
+	assert.Equal(t, 70, reloaded.RemainQuota)
+}
+
+func runTokenStatusFilterTest(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	userID := 301
+
+	tEnabled := seedToken(t, db, userID, "prod-key-enabled", "key-enabled-1")
+	tDisabled := seedToken(t, db, userID, "prod-key-disabled", "key-disabled-2")
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", tDisabled.Id).Update("status", common.TokenStatusDisabled).Error)
+	tExpired := seedToken(t, db, userID, "staging-key-expired", "key-expired-3")
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", tExpired.Id).Update("status", common.TokenStatusExpired).Error)
+
+	// 1. GET /api/token/?status=2 filters disabled tokens and reports filtered total.
+	ctx, rec := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10&status=2", nil, userID)
+	GetAllTokens(ctx)
+	resp := decodeAPIResponse(t, rec)
+	require.True(t, resp.Success)
+	var page struct {
+		Items []tokenResponseItem `json:"items"`
+		Total int                 `json:"total"`
+	}
+	require.NoError(t, common.Unmarshal(resp.Data, &page))
+	assert.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, tDisabled.Id, page.Items[0].ID)
+
+	// 2. GET /api/token/search?keyword=%prod%&status=1 filters both keyword and status.
+	ctxSearch, recSearch := newAuthenticatedContext(t, http.MethodGet, "/api/token/search?keyword=%25prod%25&status=1&p=1&size=10", nil, userID)
+	SearchTokens(ctxSearch)
+	respSearch := decodeAPIResponse(t, recSearch)
+	require.True(t, respSearch.Success)
+	page.Items = nil
+	page.Total = 0
+	require.NoError(t, common.Unmarshal(respSearch.Data, &page))
+	assert.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, tEnabled.Id, page.Items[0].ID)
+
+	// 3. Invalid status is rejected on both list and search endpoints.
+	for _, target := range []string{"/api/token/?status=abc", "/api/token/?status=99", "/api/token/search?status=0"} {
+		cBad, rBad := newAuthenticatedContext(t, http.MethodGet, target, nil, userID)
+		if strings.Contains(target, "/search") {
+			SearchTokens(cBad)
+		} else {
+			GetAllTokens(cBad)
+		}
+		assert.False(t, decodeAPIResponse(t, rBad).Success, target)
+	}
+}
+
+func TestGetAllTokensAndSearchTokensFilterByStatus(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	runTokenStatusFilterTest(t, db)
+}
+
+func TestGetAllTokensAndSearchTokensFilterByStatusMySQL(t *testing.T) {
+	dsn := os.Getenv("TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_MYSQL_DSN to run mysql token status filter test")
+	}
+	db, _ := openTokenControllerExternalDB(t, "mysql", dsn)
+	require.NoError(t, db.Migrator().DropTable(&model.Token{}))
+	migrateTokenControllerTestDB(t, db)
+	runTokenStatusFilterTest(t, db)
+}
+
+func TestGetAllTokensAndSearchTokensFilterByStatusPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run postgres token status filter test")
+	}
+	db, _ := openTokenControllerExternalDB(t, "postgres", dsn)
+	require.NoError(t, db.Migrator().DropTable(&model.Token{}))
+	migrateTokenControllerTestDB(t, db)
+	runTokenStatusFilterTest(t, db)
+}
+
+func TestUpdateTokenAutoEnablesReplenishedOrExtendedStatus(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	user := &model.User{Id: 350, Username: "token-auto-enable", Password: "password", Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(user).Error)
+
+	now := common.GetTimestamp()
+	future := now + 3600
+	past := now - 3600
+
+	cases := []struct {
+		name              string
+		initialStatus     int
+		initialQuota      int
+		initialUnlimited  bool
+		initialExpired    int64
+		payload           map[string]any
+		wantStatus        int
+		wantStatusChanged bool
+	}{
+		{
+			name:             "exhausted replenished auto-enables",
+			initialStatus:    common.TokenStatusExhausted,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   -1,
+			payload: map[string]any{
+				"name":            "replenished-token",
+				"remain_quota":    500,
+				"expired_time":    -1,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusEnabled,
+			wantStatusChanged: true,
+		},
+		{
+			name:             "expired extended auto-enables",
+			initialStatus:    common.TokenStatusExpired,
+			initialQuota:     200,
+			initialUnlimited: false,
+			initialExpired:   past,
+			payload: map[string]any{
+				"name":            "extended-token",
+				"expired_time":    future,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusEnabled,
+			wantStatusChanged: true,
+		},
+		{
+			name:             "exhausted but still expired stays non-enabled",
+			initialStatus:    common.TokenStatusExhausted,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   past,
+			payload: map[string]any{
+				"name":            "still-expired-token",
+				"remain_quota":    500,
+				"expired_time":    past,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusExhausted,
+			wantStatusChanged: false,
+		},
+		{
+			name:             "manually disabled stays disabled",
+			initialStatus:    common.TokenStatusDisabled,
+			initialQuota:     0,
+			initialUnlimited: false,
+			initialExpired:   -1,
+			payload: map[string]any{
+				"name":            "disabled-token",
+				"remain_quota":    500,
+				"expired_time":    -1,
+				"unlimited_quota": false,
+				"group":           "default",
+			},
+			wantStatus:        common.TokenStatusDisabled,
+			wantStatusChanged: false,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := seedToken(t, db, user.Id, fmt.Sprintf("tok-%d", i), fmt.Sprintf("raw-auto-status-key-%d", i))
+			tok.Status = tc.initialStatus
+			tok.RemainQuota = tc.initialQuota
+			tok.UnlimitedQuota = tc.initialUnlimited
+			tok.ExpiredTime = tc.initialExpired
+			require.NoError(t, db.Model(tok).Select("status", "remain_quota", "unlimited_quota", "expired_time").Updates(tok).Error)
+
+			body := maps.Clone(tc.payload)
+			body["id"] = tok.Id
+			ctx, rec := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, user.Id)
+			UpdateToken(ctx)
+			resp := decodeAPIResponse(t, rec)
+			require.True(t, resp.Success, rec.Body.String())
+
+			var updated model.Token
+			require.NoError(t, db.First(&updated, tok.Id).Error)
+			assert.Equal(t, tc.wantStatus, updated.Status)
+
+			auditParams := tokenAuditParams(ctx)
+			changedFields, _ := auditParams["changed_fields"].([]string)
+			assert.Equal(t, tc.wantStatusChanged, slices.Contains(changedFields, "status"))
+		})
+	}
+}

@@ -55,6 +55,17 @@ describe('legacy frontend route migration', () => {
     )
   })
 
+  test('removes channel free text before either authentication or search', () => {
+    for (const path of ['/console/channel', '/channels/']) {
+      expect(
+        resolveLegacyRoute(
+          `${path}?filter=marker&keyword=marker&filter=other&model=gpt#list`
+        )
+      ).toBe('/channels?model=gpt#list')
+    }
+    expect(resolveLegacyRoute('/channels?model=gpt#list')).toBeNull()
+  })
+
   test('maps legacy settings tabs and retains unrelated parameters', () => {
     const settingsTabs = {
       operation: '/system-settings/operations/behavior',

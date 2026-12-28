@@ -1,20 +1,39 @@
 package common
 
-import "github.com/QuantumNous/new-api/constant"
+import (
+	"strings"
+
+	"github.com/QuantumNous/new-api/constant"
+)
 
 // GetEndpointTypesByChannelType 获取渠道最优先端点类型（所有的渠道都支持 OpenAI 端点）
 func GetEndpointTypesByChannelType(channelType int, modelName string) []constant.EndpointType {
 	// The DeepSeek Search and Fetch routing names serve only their endpoint.
-	switch modelName {
+	switch strings.ToLower(modelName) {
 	case constant.DeepSeekSearchModel:
 		return []constant.EndpointType{constant.EndpointTypeDeepSeekToolsSearch}
 	case constant.DeepSeekFetchModel:
 		return []constant.EndpointType{constant.EndpointTypeDeepSeekToolsFetch}
 	}
+	if IsRerankModel(modelName) {
+		return []constant.EndpointType{constant.EndpointTypeJinaRerank}
+	}
+	if IsEmbeddingModel(modelName) {
+		return []constant.EndpointType{constant.EndpointTypeEmbeddings}
+	}
 	var endpointTypes []constant.EndpointType
 	switch channelType {
 	case constant.ChannelTypeJina:
-		endpointTypes = []constant.EndpointType{constant.EndpointTypeJinaRerank}
+		folded := strings.ToLower(modelName)
+		if strings.Contains(folded, "rerank") {
+			endpointTypes = []constant.EndpointType{constant.EndpointTypeJinaRerank}
+		} else {
+			endpointTypes = []constant.EndpointType{constant.EndpointTypeEmbeddings}
+		}
+	case constant.ChannelTypeMokaAI:
+		endpointTypes = []constant.EndpointType{constant.EndpointTypeEmbeddings}
+	case constant.ChannelTypeJimeng:
+		endpointTypes = []constant.EndpointType{constant.EndpointTypeImageGeneration}
 	//case constant.ChannelTypeMidjourney, constant.ChannelTypeMidjourneyPlus:
 	//	endpointTypes = []constant.EndpointType{constant.EndpointTypeMidjourney}
 	//case constant.ChannelTypeSunoAPI:

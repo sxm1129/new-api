@@ -144,3 +144,31 @@ func TestWalletQuotaFromDecimalStrict(t *testing.T) {
 	assert.Equal(t, "WalletQuotaFromDecimal", clamp.Op)
 	assert.Equal(t, QuotaClampOverflow, clamp.Kind)
 }
+
+func TestQuotaClampAuditMapSerializesNonFiniteOriginals(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		input    float64
+		wantKind QuotaClampKind
+		wantOrig any
+	}{
+		{name: "NaN", input: math.NaN(), wantKind: QuotaClampNaN, wantOrig: "NaN"},
+		{name: "+Inf", input: math.Inf(1), wantKind: QuotaClampOverflow, wantOrig: "+Inf"},
+		{name: "-Inf", input: math.Inf(-1), wantKind: QuotaClampUnderflow, wantOrig: "-Inf"},
+		{name: "finite overflow", input: overflowingProduct, wantKind: QuotaClampOverflow, wantOrig: overflowingProduct},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, clamp := QuotaFromFloatChecked(tc.input)
+			require.NotNil(t, clamp)
+			assert.Equal(t, tc.wantKind, clamp.Kind)
+
+			audit := clamp.AuditMap()
+			require.NotNil(t, audit)
+			assert.Equal(t, tc.wantOrig, audit["original"])
+
+			encoded, err := Marshal(audit)
+			require.NoError(t, err, "AuditMap must always be JSON-marshalable")
+			assert.NotEmpty(t, encoded)
+		})
+	}
+}

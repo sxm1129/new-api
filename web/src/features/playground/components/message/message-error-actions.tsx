@@ -23,6 +23,7 @@ import { MessageActionButton } from './message-action-button'
 
 type MessageErrorActionsProps = {
   disabled?: boolean
+  retryDisabled?: boolean
   onDelete?: () => void
   onEditPrompt?: () => void
   onRetry?: () => void
@@ -30,6 +31,7 @@ type MessageErrorActionsProps = {
 
 export function MessageErrorActions({
   disabled = false,
+  retryDisabled,
   onDelete,
   onEditPrompt,
   onRetry,
@@ -44,7 +46,7 @@ export function MessageErrorActions({
     <div className='flex flex-wrap items-center gap-0.5 pt-2'>
       {onRetry && (
         <MessageActionButton
-          disabled={disabled}
+          disabled={retryDisabled ?? disabled}
           icon={RefreshCw}
           label={t('Retry')}
           onClick={onRetry}

@@ -19,10 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
+  Boxes,
+  Building2,
   ClipboardList,
   CreditCard,
   FileText,
   FlaskConical,
+  GitBranch,
   Key,
   LayoutDashboard,
   ListTodo,
@@ -41,7 +44,14 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  canReadMaaSBilling,
+  canReadMaaSCatalog,
+} from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +61,17 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  const maasAdminPermission =
+    !canReadMaaSCatalog(user) && canReadMaaSBilling(user)
+      ? {
+          resource: ADMIN_PERMISSION_RESOURCES.MAAS_BILLING,
+          action: ADMIN_PERMISSION_ACTIONS.READ,
+        }
+      : {
+          resource: ADMIN_PERMISSION_RESOURCES.MAAS_CATALOG,
+          action: ADMIN_PERMISSION_ACTIONS.READ,
+        }
 
   return {
     navGroups: [
@@ -106,6 +127,16 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             configUrls: ['/usage-logs/drawing', '/usage-logs/task'],
             icon: ListTodo,
           },
+          {
+            title: t('MaaS Workspace'),
+            url: '/maas',
+            icon: Building2,
+          },
+          {
+            title: t('MaaS Catalog'),
+            url: '/maas/catalog',
+            icon: Boxes,
+          },
         ],
       },
       {
@@ -137,11 +168,21 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.CHANNEL,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('Models'),
             url: '/models/metadata',
             icon: Box,
+          },
+          {
+            title: t('MaaS Catalog Admin'),
+            url: '/maas-admin',
+            icon: GitBranch,
+            requiredPermission: maasAdminPermission,
           },
           {
             title: t('Users'),

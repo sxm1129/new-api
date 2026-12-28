@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -9,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -30,26 +32,26 @@ type TieredResultWrapper = billingexpr.TieredResult
 // costs a fixed multiple of the short write price: it is billed in cc, or in
 // p when cc has no price either.
 func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVars map[string]bool) billingexpr.TokenParams {
-	p := float64(usage.PromptTokens)
-	c := float64(usage.CompletionTokens)
-	cr := float64(usage.PromptTokensDetails.CachedTokens)
-	cc := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
+	p := max(float64(usage.PromptTokens), 0)
+	c := max(float64(usage.CompletionTokens), 0)
+	cr := max(float64(usage.PromptTokensDetails.CachedTokens), 0)
+	cc := max(float64(usage.PromptTokensDetails.CacheCreationTokensTotal()), 0)
 	cc1h := float64(0)
 	cc12h := float64(0)
 
-	if usage.UsageSemantic == "anthropic" {
+	if usage.UsageSemantic == "anthropic" || usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0 {
 		// Upstreams may report the cache-write total without a full 5m/1h
 		// split; the unlabelled remainder is billed as 5m writes.
 		split5m, split1h := relayconvert.NormalizeCacheCreationSplit(
-			usage.PromptTokensDetails.CacheCreationTokensTotal(),
-			usage.ClaudeCacheCreation5mTokens,
-			usage.ClaudeCacheCreation1hTokens,
+			max(usage.PromptTokensDetails.CacheCreationTokensTotal(), 0),
+			max(usage.ClaudeCacheCreation5mTokens, 0),
+			max(usage.ClaudeCacheCreation1hTokens, 0),
 		)
-		cc = float64(split5m)
-		cc1h = float64(split1h)
+		cc = max(float64(split5m), 0)
+		cc1h = max(float64(split1h), 0)
 	}
 
-	img := float64(usage.PromptTokensDetails.ImageTokens)
+	img := max(float64(usage.PromptTokensDetails.ImageTokens), 0)
 	imgCR := float64(0)
 	if usedVars["img_cr"] && !isClaudeUsageSemantic {
 		details := usage.PromptTokensDetails.CachedTokensDetails
@@ -81,9 +83,9 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 			}
 		}
 	}
-	ai := float64(usage.PromptTokensDetails.AudioTokens)
-	imgO := float64(usage.CompletionTokenDetails.ImageTokens)
-	ao := float64(usage.CompletionTokenDetails.AudioTokens)
+	ai := max(float64(usage.PromptTokensDetails.AudioTokens), 0)
+	imgO := max(float64(usage.CompletionTokenDetails.ImageTokens), 0)
+	ao := max(float64(usage.CompletionTokenDetails.AudioTokens), 0)
 
 	// len = total input context length for tier condition evaluation.
 	// Non-Claude: prompt_tokens already includes everything.
@@ -111,12 +113,24 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cr"] {
 			p -= cr
 		}
-		// prompt_tokens counts every cache write once. A 12h write without
-		// its own price joins cc at twice its count; ccTokens keeps the real
-		// count that cc takes out of p, and an unpriced cc leaves p the extra.
-		cc12h = float64(usage.PromptTokensDetails.CacheWrite12hTokens())
-		cc -= cc12h
+		// prompt_tokens counts every cache write once. Long-lived writes (1h/12h)
+		// without their own price join cc at their multiplier; ccTokens keeps the
+		// real count that cc takes out of p, and an unpriced cc leaves p the extra.
+		cc12h = max(float64(usage.PromptTokensDetails.CacheWrite12hTokens()), 0)
+		if cc >= cc12h {
+			cc -= cc12h
+		} else {
+			cc12h = cc
+			cc = 0
+		}
 		ccTokens := cc
+		if usedVars["cc1h"] {
+			p -= cc1h
+		} else {
+			ccTokens += cc1h
+			cc += cc1h * hosttypes.ClaudeCacheCreation1hMultiplier
+			cc1h = 0
+		}
 		if usedVars["cc12h"] {
 			p -= cc12h
 		} else {
@@ -129,9 +143,6 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		} else {
 			p += cc - ccTokens
 			cc = 0
-		}
-		if usedVars["cc1h"] {
-			p -= cc1h
 		}
 		if usedVars["img"] {
 			p -= img
@@ -151,13 +162,18 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	}
 
 	// OpenAI cache-write usage reports unadjusted prefix counts, so cr + cc can
-	// exceed the prompt and drive the remainder negative. Clamp at zero.
-	if p < 0 {
-		p = 0
-	}
-	if c < 0 {
-		c = 0
-	}
+	// exceed the prompt and drive the remainder negative. Clamp every category at zero.
+	p = max(p, 0)
+	c = max(c, 0)
+	cr = max(cr, 0)
+	cc = max(cc, 0)
+	cc1h = max(cc1h, 0)
+	cc12h = max(cc12h, 0)
+	img = max(img, 0)
+	imgCR = max(imgCR, 0)
+	ai = max(ai, 0)
+	imgO = max(imgO, 0)
+	ao = max(ao, 0)
 
 	return billingexpr.TokenParams{
 		P:     p,
@@ -173,6 +189,31 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		AI:    ai,
 		AO:    ao,
 	}
+}
+
+// realtimeTieredTokenParams prices realtime usage with the same rule as text:
+// audio stays inside p/c unless the expression prices ai/ao on its own.
+// A detail count larger than the aggregate is folded in first, so an
+// audio-only report with input_tokens == 0 is not settled as zero.
+func realtimeTieredTokenParams(usage *dto.RealtimeUsage, usedVars map[string]bool) billingexpr.TokenParams {
+	if usage == nil {
+		return billingexpr.TokenParams{}
+	}
+	fullIn := usage.InputTokens
+	if detail := usage.InputTokenDetails.TextTokens + usage.InputTokenDetails.AudioTokens + usage.InputTokenDetails.ImageTokens; detail > fullIn {
+		fullIn = detail
+	}
+	fullOut := usage.OutputTokens
+	if detail := usage.OutputTokenDetails.TextTokens + usage.OutputTokenDetails.AudioTokens + usage.OutputTokenDetails.ImageTokens; detail > fullOut {
+		fullOut = detail
+	}
+	mapped := &dto.Usage{
+		PromptTokens:           fullIn,
+		CompletionTokens:       fullOut,
+		PromptTokensDetails:    usage.InputTokenDetails.Clone(),
+		CompletionTokenDetails: usage.OutputTokenDetails,
+	}
+	return BuildTieredTokenParams(mapped, false, usedVars)
 }
 
 func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.BillingSnapshot, error) {
@@ -204,6 +245,17 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 // estimate before sending. If the initial group was free and skipped
 // pre-consume, switching to a paid group creates the session at that point.
 func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	return PrepareTieredBillingForSelectedGroupWithCappedPolicy(c, relayInfo, nil)
+}
+
+// PrepareTieredBillingForSelectedGroupWithCappedPolicy mirrors
+// PrepareTieredBillingForSelectedGroup and invokes policyFn (after refreshing
+// the selected group's ratio and target quota) when starting a billing session
+// after a free initial group.
+func PrepareTieredBillingForSelectedGroupWithCappedPolicy(c *gin.Context, relayInfo *relaycommon.RelayInfo, policyFn func() CappedSubscriptionPolicy) *types.NewAPIError {
+	if relayInfo == nil || (c != nil && HasMaaSAdmittedOperation(c)) {
+		return nil
+	}
 	snap, err := refreshTieredBillingGroup(relayInfo)
 	if err != nil {
 		return types.NewErrorWithStatusCode(
@@ -213,14 +265,54 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 			types.ErrOptionWithSkipRetry(),
 		)
 	}
-	if snap == nil {
-		return nil
-	}
-	if snap.GroupRatio == 0 {
-		// Paid-to-free keeps FreeModel as-is: FreeModel means "pre-consume was
-		// skipped", which is not true once a session exists, and settlement
-		// already yields 0 for a zero group ratio.
-		return nil
+	var targetQuota int
+	if snap != nil {
+		if snap.GroupRatio == 0 {
+			// Paid-to-free keeps FreeModel as-is: FreeModel means "pre-consume was
+			// skipped", which is not true once a session exists, and settlement
+			// already yields 0 for a zero group ratio.
+			return nil
+		}
+		targetQuota = snap.EstimatedQuotaAfterGroup
+		relayInfo.PriceData.QuotaToPreConsume = targetQuota
+	} else {
+		if _, isImage := relayInfo.Request.(*dto.ImageRequest); isImage {
+			return nil
+		}
+		groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+		if groupRatio == 0 {
+			return nil
+		}
+		enableFreePreConsume := operation_setting.GetQuotaSetting().EnableFreeModelPreConsume
+		if relayInfo.PriceData.UsePrice {
+			if relayInfo.PriceData.ModelPrice == 0 && !enableFreePreConsume {
+				return nil
+			}
+			targetQuota, err = common.QuotaFromFloatStrict(
+				relayInfo.PriceData.ApplyOtherRatiosToFloat(relayInfo.PriceData.ModelPrice * common.QuotaPerUnit * groupRatio),
+			)
+		} else {
+			if relayInfo.PriceData.ModelRatio == 0 && !enableFreePreConsume {
+				return nil
+			}
+			var mult float64
+			mult, err = operation_setting.InputPreConsumeMultiplier()
+			if err == nil {
+				preConsumedTokens := float64(relayInfo.GetEstimatePromptTokens()) * mult
+				targetQuota, err = common.QuotaFromFloatStrict(
+					relayInfo.PriceData.ApplyOtherRatiosToFloat(preConsumedTokens * relayInfo.PriceData.ModelRatio * groupRatio),
+				)
+			}
+		}
+		if err != nil {
+			return types.NewErrorWithStatusCode(
+				err,
+				types.ErrorCodeModelPriceError,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		relayInfo.PriceData.QuotaToPreConsume = targetQuota
 	}
 
 	// The selected group is paid; clear a FreeModel flag frozen when the
@@ -228,10 +320,23 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 	relayInfo.PriceData.FreeModel = false
 
 	if relayInfo.Billing == nil {
-		return PreConsumeBilling(c, snap.EstimatedQuotaAfterGroup, relayInfo)
+		var policy CappedSubscriptionPolicy
+		if policyFn != nil {
+			policy = policyFn()
+		}
+		return PreConsumeBillingWithCappedPolicy(c, targetQuota, relayInfo, policy)
 	}
-	if err := relayInfo.Billing.Reserve(snap.EstimatedQuotaAfterGroup); err != nil {
-		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	if err := relayInfo.Billing.Reserve(targetQuota); err != nil {
+		var apiErr *types.NewAPIError
+		if errors.As(err, &apiErr) {
+			return apiErr
+		}
+		return types.NewErrorWithStatusCode(
+			err,
+			types.ErrorCodeInsufficientUserQuota,
+			http.StatusForbidden,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
 	return nil

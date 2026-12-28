@@ -27,7 +27,42 @@ const (
 type batchRow struct{ kind, id int }
 type batchDelta struct{ quota, used, requests int }
 
+var batchHooksMu sync.RWMutex
+
+// Optional extension seams (ext/scale) for sharded batch SQL / durable ledger.
+var BatchRecordHook func(type_ int, id int, value int) bool
+var BatchFlushHook func(stores []map[int]int) bool
+var BatchDrainHook func()
+
+// SetBatchHooks atomically replaces the optional batch-updater hooks and
+// returns a restore function that reverts them safely under batchHooksMu.
+func SetBatchHooks(record func(type_ int, id int, value int) bool, flush func(stores []map[int]int) bool, drain func()) func() {
+	batchHooksMu.Lock()
+	prevRecord, prevFlush, prevDrain := BatchRecordHook, BatchFlushHook, BatchDrainHook
+	BatchRecordHook, BatchFlushHook, BatchDrainHook = record, flush, drain
+	batchHooksMu.Unlock()
+	return func() {
+		batchHooksMu.Lock()
+		BatchRecordHook, BatchFlushHook, BatchDrainHook = prevRecord, prevFlush, prevDrain
+		batchHooksMu.Unlock()
+	}
+}
+
+// FlushBatchUpdate synchronously drains all pending in-memory quota deltas.
+func FlushBatchUpdate() {
+	batchHooksMu.RLock()
+	drain := BatchDrainHook
+	batchHooksMu.RUnlock()
+	if drain != nil {
+		drain()
+	}
+	if retryErr, commitErr := flushBatch(context.Background()); retryErr != nil || commitErr != nil {
+		common.SysError(common.LogText("batch update failed: %v", errors.Join(retryErr, commitErr)))
+	}
+}
+
 var (
+	batchFlushMu      sync.Mutex
 	batchUpdateMu     sync.Mutex
 	batchUpdateStores = make(map[batchRow]batchDelta)
 	writingBatch      map[batchRow]batchDelta
@@ -80,6 +115,12 @@ func addNewRecord(kind, id, value int) {
 	if value == 0 {
 		return
 	}
+	batchHooksMu.RLock()
+	recordHook := BatchRecordHook
+	batchHooksMu.RUnlock()
+	if recordHook != nil && recordHook(kind, id, value) {
+		return
+	}
 	row := batchRow{kind, id}
 	delta := batchDelta{quota: value}
 	switch kind {
@@ -119,6 +160,12 @@ func sumBatchDelta(kind, id, old, value int) int {
 // Only rolled-back rows rejoin the queue. Keep an uncertain commit visible
 // even when every retryable row eventually succeeds.
 func drainBatch(ctx context.Context) error {
+	batchHooksMu.RLock()
+	drain := BatchDrainHook
+	batchHooksMu.RUnlock()
+	if drain != nil {
+		drain()
+	}
 	var uncertain error
 	backoff := 200 * time.Millisecond
 	for {
@@ -144,6 +191,11 @@ func flushBatch(ctx context.Context) (retryErr, commitErr error) {
 	if err := ctx.Err(); err != nil {
 		return err, nil
 	}
+	batchFlushMu.Lock()
+	defer batchFlushMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err, nil
+	}
 	batchUpdateMu.Lock()
 	if len(batchUpdateStores) == 0 {
 		batchUpdateMu.Unlock()
@@ -154,6 +206,44 @@ func flushBatch(ctx context.Context) (retryErr, commitErr error) {
 	batchGeneration++
 	batchUpdateStores = make(map[batchRow]batchDelta)
 	batchUpdateMu.Unlock()
+
+	batchHooksMu.RLock()
+	flushHook := BatchFlushHook
+	batchHooksMu.RUnlock()
+	if flushHook != nil {
+		stores := make([]map[int]int, BatchUpdateTypeCount)
+		for i := range BatchUpdateTypeCount {
+			stores[i] = make(map[int]int)
+		}
+		for row, delta := range rows {
+			switch row.kind {
+			case BatchUpdateTypeUserQuota:
+				if delta.quota != 0 {
+					stores[BatchUpdateTypeUserQuota][row.id] = delta.quota
+				}
+				if delta.used != 0 {
+					stores[BatchUpdateTypeUsedQuota][row.id] = delta.used
+				}
+				if delta.requests != 0 {
+					stores[BatchUpdateTypeRequestCount][row.id] = delta.requests
+				}
+			case BatchUpdateTypeTokenQuota:
+				if delta.quota != 0 {
+					stores[BatchUpdateTypeTokenQuota][row.id] = delta.quota
+				}
+			case BatchUpdateTypeChannelUsedQuota:
+				if delta.quota != 0 {
+					stores[BatchUpdateTypeChannelUsedQuota][row.id] = delta.quota
+				}
+			}
+		}
+		if flushHook(stores) {
+			batchUpdateMu.Lock()
+			writingBatch = nil
+			batchUpdateMu.Unlock()
+			return nil, nil
+		}
+	}
 
 	// Propagate cancellation through BEGIN and UPDATE only. A cancelled
 	// transaction context can otherwise roll back a row just before COMMIT.

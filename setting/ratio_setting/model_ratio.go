@@ -5,10 +5,38 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/types"
 )
+
+func lookupConfiguredValue[V any](store *types.RWMap[string, V], name string) (V, string, bool) {
+	if value, ok := store.Get(name); ok {
+		return value, name, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	var matched V
+	matchedName := ""
+	found := 0
+	for key, value := range store.ReadAll() {
+		if jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = value
+		matchedName = key
+		found++
+		if found > 1 {
+			var zero V
+			return zero, name, false
+		}
+	}
+	if found == 1 {
+		return matched, matchedName, true
+	}
+	var zero V
+	return zero, name, false
+}
 
 // from songquanpeng/one-api
 const (
@@ -304,21 +332,30 @@ var defaultModelPrice = map[string]float64{
 }
 
 var defaultAudioRatio = map[string]float64{
-	"gpt-4o-audio-preview":         16,
-	"gpt-4o-mini-audio-preview":    66.67,
-	"gpt-4o-realtime-preview":      8,
-	"gpt-4o-mini-realtime-preview": 16.67,
-	"gpt-4o-mini-tts":              25,
+	"gpt-4o-audio-preview":                    16,
+	"gpt-4o-audio-preview-2024-10-01":         16,
+	"gpt-4o-mini-audio-preview":               66.67,
+	"gpt-4o-realtime-preview":                 8,
+	"gpt-4o-realtime-preview-2024-10-01":      8,
+	"gpt-4o-realtime-preview-2024-12-17":      8,
+	"gpt-4o-mini-realtime-preview":            16.67,
+	"gpt-4o-mini-realtime-preview-2024-12-17": 16.67,
+	"gpt-4o-mini-tts":                         25,
 }
 
 var defaultAudioCompletionRatio = map[string]float64{
-	"gpt-4o-realtime":      2,
-	"gpt-4o-mini-realtime": 2,
-	"gpt-4o-mini-tts":      1,
-	"tts-1":                0,
-	"tts-1-hd":             0,
-	"tts-1-1106":           0,
-	"tts-1-hd-1106":        0,
+	"gpt-4o-realtime":                         2,
+	"gpt-4o-realtime-preview":                 2,
+	"gpt-4o-realtime-preview-2024-10-01":      2,
+	"gpt-4o-realtime-preview-2024-12-17":      2,
+	"gpt-4o-mini-realtime":                    2,
+	"gpt-4o-mini-realtime-preview":            2,
+	"gpt-4o-mini-realtime-preview-2024-12-17": 2,
+	"gpt-4o-mini-tts":                         1,
+	"tts-1":                                   0,
+	"tts-1-hd":                                0,
+	"tts-1-1106":                              0,
+	"tts-1-hd-1106":                           0,
 }
 
 var modelPriceMap = types.NewRWMap[string, float64]()
@@ -360,7 +397,7 @@ func UpdateModelPriceByJSONString(jsonStr string) error {
 func GetModelPrice(name string, printErr bool) (float64, bool) {
 	name = FormatMatchingModelName(name)
 
-	if price, ok := modelPriceMap.Get(name); ok {
+	if price, _, ok := lookupConfiguredValue(modelPriceMap, name); ok {
 		return price, true
 	}
 
@@ -385,11 +422,11 @@ func handleThinkingBudgetModel(name, prefix, wildcard string) string {
 func GetModelRatio(name string) (float64, bool, string) {
 	name = FormatMatchingModelName(name)
 
-	ratio, ok := modelRatioMap.Get(name)
+	ratio, matched, ok := lookupConfiguredValue(modelRatioMap, name)
 	if !ok {
 		return 37.5, operation_setting.SelfUseModeEnabled, name
 	}
-	return ratio, true, name
+	return ratio, true, matched
 }
 
 func DefaultModelRatio2JSONString() string {
@@ -445,7 +482,8 @@ type CompletionRatioInfo struct {
 func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
 	var configured *float64
-	if ratio, ok := completionRatioMap.Get(name); ok {
+	if ratio, matched, ok := lookupConfiguredValue(completionRatioMap, name); ok {
+		name = matched
 		configured = &ratio
 	}
 	return ResolveCompletionRatio(name, configured)
@@ -455,6 +493,7 @@ func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 // configuration snapshot or draft without consulting mutable saved settings.
 func ResolveCompletionRatio(name string, configured *float64) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
+	name = jsplugin.ASCIIFold(name)
 	if strings.Contains(name, "/") && configured != nil {
 		return CompletionRatioInfo{Ratio: *configured}
 	}
@@ -588,13 +627,13 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 		}
 	}
 	// hint 只给官方上4倍率，由于开源模型供应商自行定价，不对其进行补全倍率进行强制对齐
-	if strings.HasPrefix(name, "ERNIE-Speed-") {
+	if strings.HasPrefix(name, "ernie-speed-") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Lite-") {
+	} else if strings.HasPrefix(name, "ernie-lite-") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Character") {
+	} else if strings.HasPrefix(name, "ernie-character") {
 		return 2, true
-	} else if strings.HasPrefix(name, "ERNIE-Functions") {
+	} else if strings.HasPrefix(name, "ernie-functions") {
 		return 2, true
 	}
 	switch name {
@@ -608,32 +647,79 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 	return 1, false
 }
 
-func GetAudioRatio(name string) float64 {
+func AudioFamilyFallbackName(name string) string {
+	folded := jsplugin.ASCIIFold(name)
+	switch {
+	case strings.HasPrefix(folded, "gpt-4o-mini-realtime-preview"):
+		return "gpt-4o-mini-realtime-preview"
+	case strings.HasPrefix(folded, "gpt-4o-realtime-preview"):
+		return "gpt-4o-realtime-preview"
+	case strings.HasPrefix(folded, "gpt-4o-mini-audio-preview"):
+		return "gpt-4o-mini-audio-preview"
+	case strings.HasPrefix(folded, "gpt-4o-audio-preview"):
+		return "gpt-4o-audio-preview"
+	default:
+		return name
+	}
+}
+
+func lookupAudioConfiguredValue(store *types.RWMap[string, float64], name string) (float64, bool) {
 	name = FormatMatchingModelName(name)
-	if ratio, ok := audioRatioMap.Get(name); ok {
+	if ratio, _, ok := lookupConfiguredValue(store, name); ok {
+		return ratio, true
+	}
+	if fallback := AudioFamilyFallbackName(name); fallback != name {
+		if ratio, _, ok := lookupConfiguredValue(store, fallback); ok {
+			return ratio, true
+		}
+	}
+	return 0, false
+}
+
+func GetAudioRatio(name string) float64 {
+	if ratio, ok := lookupAudioConfiguredValue(audioRatioMap, name); ok {
 		return ratio
 	}
 	return 1
 }
 
 func GetAudioCompletionRatio(name string) float64 {
-	name = FormatMatchingModelName(name)
-	if ratio, ok := audioCompletionRatioMap.Get(name); ok {
+	if ratio, ok := lookupAudioConfiguredValue(audioCompletionRatioMap, name); ok {
 		return ratio
+	}
+	name = FormatMatchingModelName(name)
+	switch AudioFamilyFallbackName(name) {
+	case "gpt-4o-realtime-preview":
+		if ratio, _, ok := lookupConfiguredValue(audioCompletionRatioMap, "gpt-4o-realtime"); ok {
+			return ratio
+		}
+	case "gpt-4o-mini-realtime-preview":
+		if ratio, _, ok := lookupConfiguredValue(audioCompletionRatioMap, "gpt-4o-mini-realtime"); ok {
+			return ratio
+		}
 	}
 	return 1
 }
 
 func ContainsAudioRatio(name string) bool {
-	name = FormatMatchingModelName(name)
-	_, ok := audioRatioMap.Get(name)
+	_, ok := lookupAudioConfiguredValue(audioRatioMap, name)
 	return ok
 }
 
 func ContainsAudioCompletionRatio(name string) bool {
+	if _, ok := lookupAudioConfiguredValue(audioCompletionRatioMap, name); ok {
+		return true
+	}
 	name = FormatMatchingModelName(name)
-	_, ok := audioCompletionRatioMap.Get(name)
-	return ok
+	switch AudioFamilyFallbackName(name) {
+	case "gpt-4o-realtime-preview":
+		_, _, ok := lookupConfiguredValue(audioCompletionRatioMap, "gpt-4o-realtime")
+		return ok
+	case "gpt-4o-mini-realtime-preview":
+		_, _, ok := lookupConfiguredValue(audioCompletionRatioMap, "gpt-4o-mini-realtime")
+		return ok
+	}
+	return false
 }
 
 func ModelRatio2JSONString() string {
@@ -658,7 +744,7 @@ func UpdateImageRatioByJSONString(jsonStr string) error {
 const DefaultImageRatio = 1.0
 
 func GetImageRatio(name string) (float64, bool) {
-	ratio, ok := imageRatioMap.Get(name)
+	ratio, _, ok := lookupConfiguredValue(imageRatioMap, name)
 	if !ok {
 		return DefaultImageRatio, false
 	}
@@ -716,25 +802,66 @@ func RoutingMatchModelName(name string) string {
 // after wildcard normalization. Self-use fallback does not count.
 func HasConfiguredModelRatio(name string) bool {
 	name = FormatMatchingModelName(name)
-	_, ok := modelRatioMap.Get(name)
+	_, _, ok := lookupConfiguredValue(modelRatioMap, name)
 	return ok
+}
+
+// IsDefaultModelRatioValue reports whether ratio equals the built-in default
+// for name without reading the process-global modelRatioMap.
+func IsDefaultModelRatioValue(name string, ratio float64) bool {
+	formatted := FormatMatchingModelName(name)
+	def, _, found := lookupDefaultRatio(formatted)
+	return found && ratio == def
+}
+
+// IsUnchangedDefaultModelRatio reports whether the configured ratio is still
+// the built-in default. A newly introduced billing expression can then take
+// over without treating that leftover default as an administrator override.
+func IsUnchangedDefaultModelRatio(name string) bool {
+	formatted := FormatMatchingModelName(name)
+	current, matched, ok := lookupConfiguredValue(modelRatioMap, formatted)
+	if !ok {
+		return false
+	}
+	if def, exists := defaultModelRatio[matched]; exists {
+		return current == def
+	}
+	return IsDefaultModelRatioValue(formatted, current)
+}
+
+func lookupDefaultRatio(name string) (float64, string, bool) {
+	if value, ok := defaultModelRatio[name]; ok {
+		return value, name, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	for key, value := range defaultModelRatio {
+		if jsplugin.ASCIIFold(key) == folded {
+			return value, key, true
+		}
+	}
+	return 0, name, false
 }
 
 // 转换模型名，减少渠道必须配置各种带参数模型
 func FormatMatchingModelName(name string) string {
-	if strings.HasPrefix(name, "gemini-2.5-flash-lite") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-flash-lite", "gemini-2.5-flash-lite-thinking-*")
-	} else if strings.HasPrefix(name, "gemini-2.5-flash") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-flash", "gemini-2.5-flash-thinking-*")
-	} else if strings.HasPrefix(name, "gemini-2.5-pro") {
-		name = handleThinkingBudgetModel(name, "gemini-2.5-pro", "gemini-2.5-pro-thinking-*")
+	folded := jsplugin.ASCIIFold(name)
+	matched := folded
+	if strings.HasPrefix(folded, "gemini-2.5-flash-lite") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-flash-lite", "gemini-2.5-flash-lite-thinking-*")
+	} else if strings.HasPrefix(folded, "gemini-2.5-flash") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-flash", "gemini-2.5-flash-thinking-*")
+	} else if strings.HasPrefix(folded, "gemini-2.5-pro") {
+		matched = handleThinkingBudgetModel(folded, "gemini-2.5-pro", "gemini-2.5-pro-thinking-*")
 	}
 
-	if strings.HasPrefix(name, "gpt-4-gizmo") {
-		name = "gpt-4-gizmo-*"
+	if strings.HasPrefix(folded, "gpt-4-gizmo") {
+		matched = "gpt-4-gizmo-*"
 	}
-	if strings.HasPrefix(name, "gpt-4o-gizmo") {
-		name = "gpt-4o-gizmo-*"
+	if strings.HasPrefix(folded, "gpt-4o-gizmo") {
+		matched = "gpt-4o-gizmo-*"
+	}
+	if matched != folded {
+		return matched
 	}
 	return name
 }

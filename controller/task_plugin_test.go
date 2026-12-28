@@ -37,7 +37,7 @@ func setupTaskPluginControllerTest(t *testing.T) {
 	originalDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.TaskPlugin{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Option{}))
+	require.NoError(t, database.AutoMigrate(&model.TaskPlugin{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Option{}, &model.SystemTask{}))
 	model.DB = database
 	t.Cleanup(func() { model.DB = originalDB })
 }
@@ -341,7 +341,7 @@ export function parseTaskResult() { return {}; }
 // truncated. Set TEST_TASK_DB_DIALECT plus TEST_MYSQL_DSN or TEST_POSTGRES_DSN
 // to run the same contract against a real MySQL or PostgreSQL server.
 func TestTaskPluginSourceAboveMySQLTextLimitRoundTrips(t *testing.T) {
-	database, _ := openTaskDialectDatabase(t, &model.TaskPlugin{})
+	database, _ := openTaskDialectDatabase(t, &model.TaskPlugin{}, &model.SystemTask{})
 	originalDB := model.DB
 	model.DB = database
 	t.Cleanup(func() { model.DB = originalDB })
@@ -2364,4 +2364,30 @@ func TestUploadTaskPluginAppliesMarketplaceKeyRulesAndCountsCommunityInstalls(t 
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"key": "alice_foo", "version": "1.0.0", "gateway": gateway, "path": "/api/v1/community/installs"}, count)
 	assert.Regexp(t, `^[0-9a-f]{64}$`, gateway)
+}
+
+func TestTaskPluginOptionsIncludeRelayOnlyModels(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/task_plugin_options", nil)
+	GetTaskPluginOptions(context)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			Key    string   `json:"key"`
+			Models []string `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	got := map[string][]string{}
+	for _, option := range response.Data {
+		got[option.Key] = option.Models
+	}
+	require.Contains(t, got["h100-cluster"], "flux3")
+	require.Contains(t, got["h100-cluster"], "ltx-2.3")
+	require.Contains(t, got["dashscope-extra"], "cosyvoice-v3.5-flash")
+	require.Contains(t, got["dashscope-extra"], "tripo-h3.1")
 }

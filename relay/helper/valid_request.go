@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +15,34 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
 )
+
+var openAIImageMultipartScalarKeys = []string{
+	"model",
+	"n",
+	"parameters",
+	"quality",
+	"size",
+	"response_format",
+	"stream",
+	"background",
+	"output_format",
+	"moderation",
+	"input_fidelity",
+}
+
+func hasZeroMaxTokens(values ...*uint) bool {
+	for _, v := range values {
+		if v != nil && *v == 0 {
+			return true
+		}
+	}
+	return false
+}
 
 func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dto.Request, err error) {
 	relayMode := relayconstant.Path2RelayMode(c.Request.URL.Path)
@@ -26,9 +51,10 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 	case types.RelayFormatOpenAI:
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
-		if strings.Contains(c.Request.URL.Path, ":embedContent") {
+		action := relayconstant.GeminiAction(c.Request.URL.Path)
+		if action == "embedcontent" {
 			request, err = GetAndValidateGeminiEmbeddingRequest(c)
-		} else if strings.Contains(c.Request.URL.Path, ":batchEmbedContents") {
+		} else if action == "batchembedcontents" {
 			request, err = GetAndValidateGeminiBatchEmbeddingRequest(c)
 		} else {
 			request, err = GetAndValidateGeminiRequest(c)
@@ -62,9 +88,33 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 
 func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, error) {
 	audioRequest := &dto.AudioRequest{}
-	err := common.UnmarshalBodyReusableNoCopy(c, audioRequest)
-	if err != nil {
-		return nil, err
+	if relayMode == relayconstant.RelayModeAudioSpeech &&
+		c != nil && c.Request != nil &&
+		strings.Contains(strings.ToLower(c.Request.Header.Get("Content-Type")), "multipart/form-data") {
+		form, err := common.ParseMultipartFormReusable(c)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse audio speech form request: %w", err)
+		}
+		defer form.RemoveAll()
+		formData := url.Values(form.Value)
+		audioRequest.Model = formData.Get("model")
+		audioRequest.Input = cmp.Or(formData.Get("input"), formData.Get("text"))
+		audioRequest.Voice = formData.Get("voice")
+		audioRequest.ResponseFormat = formData.Get("response_format")
+		audioRequest.Instructions = formData.Get("instructions")
+		audioRequest.StreamFormat = formData.Get("stream_format")
+		if speedValue := strings.TrimSpace(formData.Get("speed")); speedValue != "" {
+			speed, err := strconv.ParseFloat(speedValue, 64)
+			if err != nil || math.IsNaN(speed) || math.IsInf(speed, 0) {
+				return nil, fmt.Errorf("invalid speed value: %q", speedValue)
+			}
+			audioRequest.Speed = &speed
+		}
+	} else {
+		err := common.UnmarshalBodyReusableNoCopy(c, audioRequest)
+		if err != nil {
+			return nil, err
+		}
 	}
 	switch relayMode {
 	case relayconstant.RelayModeAudioSpeech:
@@ -90,7 +140,7 @@ func GetAndValidateRerankRequest(c *gin.Context) (*dto.RerankRequest, error) {
 		return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
-	if rerankRequest.Query == "" {
+	if rerankRequest == nil || rerankRequest.Query == "" {
 		return nil, types.NewError(fmt.Errorf("query is empty"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 	if len(rerankRequest.Documents) == 0 {
@@ -107,7 +157,7 @@ func GetAndValidateEmbeddingRequest(c *gin.Context, relayMode int) (*dto.Embeddi
 		return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
-	if embeddingRequest.Input == nil {
+	if embeddingRequest == nil || embeddingRequest.Input == nil {
 		return nil, fmt.Errorf("input is empty")
 	}
 	if relayMode == relayconstant.RelayModeModerations && embeddingRequest.Model == "" {
@@ -146,8 +196,14 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if request.Input == nil {
 		return nil, errors.New("input is required")
 	}
-	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
+	if ExceedsMaxTokensLimit(request.MaxOutputTokens) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(request.MaxOutputTokens)) {
 		return nil, errors.New("max_output_tokens is invalid")
+	}
+	if request.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.MaxOutputTokens = common.GetPointer(bounded)
+		}
 	}
 	return request, nil
 }
@@ -214,6 +270,11 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			form, err := common.ParseMultipartFormReusable(c)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse image edit form request: %w", err)
+			}
+			for _, key := range openAIImageMultipartScalarKeys {
+				if len(form.Value[key]) > 1 {
+					return nil, fmt.Errorf("duplicate multipart form field %q", key)
+				}
 			}
 			formData := url.Values(form.Value)
 			c.Request.MultipartForm = form
@@ -324,8 +385,18 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
-	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
+	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxTokensToSample)) {
 		return nil, errors.New("max_tokens is invalid")
+	}
+	if textRequest.MaxTokens == nil {
+		if service.HasMaaSAdmittedOperation(c) && textRequest.MaxTokensToSample != nil && *textRequest.MaxTokensToSample > 0 {
+			textRequest.MaxTokens = common.GetPointer(*textRequest.MaxTokensToSample)
+		} else if textRequest.MaxTokensToSample == nil {
+			if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+				textRequest.MaxTokens = common.GetPointer(bounded)
+			}
+		}
 	}
 
 	//if textRequest.Stream {
@@ -349,8 +420,21 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		textRequest.Model = c.Param("model")
 	}
 
-	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxCompletionTokens) {
+	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxCompletionTokens) ||
+		(service.HasMaaSAdmittedOperation(c) && hasZeroMaxTokens(textRequest.MaxTokens, textRequest.MaxCompletionTokens)) {
 		return nil, errors.New("max_tokens is invalid")
+	}
+	if service.HasMaaSAdmittedOperation(c) && textRequest.N != nil && (*textRequest.N <= 0 || *textRequest.N > 16) {
+		return nil, errors.New("n must be an integer between 1 and 16")
+	}
+	if textRequest.N != nil && (*textRequest.N <= 0 || *textRequest.N > dto.MaxImageN) {
+		return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
+	}
+	if (relayMode == relayconstant.RelayModeChatCompletions || relayMode == relayconstant.RelayModeCompletions) &&
+		textRequest.MaxTokens == nil && textRequest.MaxCompletionTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			textRequest.MaxTokens = common.GetPointer(bounded)
+		}
 	}
 	if ExceedsMaxTokensLimit(textRequest.MinTokens) {
 		return nil, errors.New("min_tokens is invalid")
@@ -407,6 +491,14 @@ func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error)
 	}
 	if ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
 		return nil, errors.New("maxOutputTokens is invalid")
+	}
+	if count := request.GenerationConfig.CandidateCount; count != nil && (*count < 1 || *count > dto.MaxGeminiCandidateCount) {
+		return nil, fmt.Errorf("candidateCount must be an integer between 1 and %d", dto.MaxGeminiCandidateCount)
+	}
+	if request.GenerationConfig.MaxOutputTokens == nil {
+		if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+			request.GenerationConfig.MaxOutputTokens = common.GetPointer(bounded)
+		}
 	}
 
 	//if c.Query("alt") == "sse" {

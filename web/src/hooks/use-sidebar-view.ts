@@ -27,6 +27,7 @@ import type {
   SidebarBadges,
 } from '@/components/layout/types'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -49,27 +50,49 @@ const ROOT_VIEW_KEY = '__root'
  * — those filters target known dashboard URLs only, and gating is
  * already enforced at the route level (`beforeLoad` redirects).
  */
-export function useSidebarView(): ResolvedSidebarView {
-  const { t } = useTranslation()
-  const pathname = useLocation({ select: (l) => l.pathname })
-  const userRole = useAuthStore((s) => s.auth.user?.role)
+export function useRootNavGroups(): {
+  navGroups: NavGroup[]
+  badges: SidebarBadges
+} {
+  const user = useAuthStore((s) => s.auth.user)
   const modelPricingBadge = useModelPricingIssueBadge()
-  const badges: SidebarBadges = { modelPricing: modelPricingBadge }
+  const badges = useMemo<SidebarBadges>(
+    () => ({ modelPricing: modelPricingBadge }),
+    [modelPricingBadge]
+  )
   const rootSidebarData = useSidebarData(badges)
   const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
 
-  const rootNavGroups = useMemo<NavGroup[]>(() => {
-    const role = userRole ?? ROLE.GUEST
+  const navGroups = useMemo<NavGroup[]>(() => {
+    const role = user?.role ?? ROLE.GUEST
     const isAdmin = role >= ROLE.ADMIN
     return configFilteredRoot
-      .filter((group) => (group.id === 'admin' ? isAdmin : true))
       .map((group) => {
-        const items = group.items.filter(
-          (item) => item.requiredRole === undefined || role >= item.requiredRole
-        )
+        const items = group.items.filter((item) => {
+          if (item.requiredPermission) {
+            return hasPermission(
+              user,
+              item.requiredPermission.resource,
+              item.requiredPermission.action
+            )
+          }
+          if (group.id === 'admin' && !isAdmin) {
+            return false
+          }
+          return item.requiredRole === undefined || role >= item.requiredRole
+        })
         return items.length === group.items.length ? group : { ...group, items }
       })
-  }, [configFilteredRoot, userRole])
+      .filter((group) => group.items.length > 0)
+  }, [configFilteredRoot, user])
+
+  return { navGroups, badges }
+}
+
+export function useSidebarView(): ResolvedSidebarView {
+  const { t } = useTranslation()
+  const pathname = useLocation({ select: (l) => l.pathname })
+  const { navGroups: rootNavGroups, badges } = useRootNavGroups()
 
   const view = resolveSidebarView(pathname)
 

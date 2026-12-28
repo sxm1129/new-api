@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -167,6 +168,10 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid Discovery URL. Only http and https are supported")
 		return
 	}
+	if err := service.ValidateSSRFProtectedFetchURL(targetURL); err != nil {
+		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": "request rejected"})
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
@@ -178,9 +183,10 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	}
 	httpReq.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := service.GetSSRFProtectedHTTPClient()
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		common.SysError(common.LogText("FetchCustomOAuthDiscovery failed: %s", err.Error()))
 		common.ApiErrorT(c, "Unable to connect to {{provider}} server, please try again later", providerParams("OIDC"))
 		return
 	}
@@ -192,7 +198,7 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	}
 
 	var discovery map[string]any
-	if err = common.DecodeJson(resp.Body, &discovery); err != nil {
+	if err = common.DecodeJson(io.LimitReader(resp.Body, 1<<20), &discovery); err != nil {
 		common.ApiErrorT(c, "Failed to parse the Discovery configuration: {{error}}", map[string]any{"error": common.PublicError(err).Error()})
 		return
 	}
@@ -270,11 +276,11 @@ type UpdateCustomOAuthProviderRequest struct {
 	AuthorizationEndpoint string  `json:"authorization_endpoint"`
 	TokenEndpoint         string  `json:"token_endpoint"`
 	UserInfoEndpoint      string  `json:"user_info_endpoint"`
-	Scopes                string  `json:"scopes"`
+	Scopes                *string `json:"scopes"` // Optional: if nil, keep existing
 	UserIdField           string  `json:"user_id_field"`
-	UsernameField         string  `json:"username_field"`
-	DisplayNameField      string  `json:"display_name_field"`
-	EmailField            string  `json:"email_field"`
+	UsernameField         *string `json:"username_field"`        // Optional: if nil, keep existing
+	DisplayNameField      *string `json:"display_name_field"`    // Optional: if nil, keep existing
+	EmailField            *string `json:"email_field"`           // Optional: if nil, keep existing
 	WellKnown             *string `json:"well_known"`            // Optional: if nil, keep existing
 	AuthStyle             *int    `json:"auth_style"`            // Optional: if nil, keep existing
 	AccessPolicy          *string `json:"access_policy"`         // Optional: if nil, keep existing
@@ -346,20 +352,20 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 	if req.UserInfoEndpoint != "" {
 		provider.UserInfoEndpoint = req.UserInfoEndpoint
 	}
-	if req.Scopes != "" {
-		provider.Scopes = req.Scopes
+	if req.Scopes != nil {
+		provider.Scopes = *req.Scopes
 	}
 	if req.UserIdField != "" {
 		provider.UserIdField = req.UserIdField
 	}
-	if req.UsernameField != "" {
-		provider.UsernameField = req.UsernameField
+	if req.UsernameField != nil {
+		provider.UsernameField = *req.UsernameField
 	}
-	if req.DisplayNameField != "" {
-		provider.DisplayNameField = req.DisplayNameField
+	if req.DisplayNameField != nil {
+		provider.DisplayNameField = *req.DisplayNameField
 	}
-	if req.EmailField != "" {
-		provider.EmailField = req.EmailField
+	if req.EmailField != nil {
+		provider.EmailField = *req.EmailField
 	}
 	if req.WellKnown != nil {
 		provider.WellKnown = *req.WellKnown

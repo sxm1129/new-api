@@ -18,8 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
 
+import { systemUpdateChecksEnabled } from '@/features/system-update/api'
+import { getCurrentSystemVersion } from '@/features/system-update/releases'
 import { SystemUpdateAction } from '@/features/system-update/system-update-action'
 import { useStatus } from '@/hooks/use-status'
+import { DEFAULT_SYSTEM_VERSION } from '@/lib/constants'
 import { formatTimestamp } from '@/lib/format'
 
 import { SettingsSection } from '../components/settings-section'
@@ -35,7 +38,10 @@ export function UpdateCheckerSection(props: UpdateCheckerSectionProps) {
   const uptime = props.startTime
     ? formatTimestamp(props.startTime)
     : t('Unknown')
-  const version = status?.version || props.currentVersion || t('Unknown')
+  const version = status?.version?.trim() || props.currentVersion
+  const versionLabel = systemUpdateChecksEnabled()
+    ? getCurrentSystemVersion(version) || t('Unknown version')
+    : version || DEFAULT_SYSTEM_VERSION
 
   return (
     <SettingsSection title={t('System maintenance')}>
@@ -45,7 +51,9 @@ export function UpdateCheckerSection(props: UpdateCheckerSectionProps) {
             <div className='text-muted-foreground text-sm'>
               {t('Current version')}
             </div>
-            <div className='text-lg font-semibold break-all'>{version}</div>
+            <div className='text-lg font-semibold break-all'>
+              {versionLabel}
+            </div>
           </div>
           <div className='rounded-lg border p-4'>
             <div className='text-muted-foreground text-sm'>

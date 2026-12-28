@@ -22,6 +22,7 @@ import { toast } from 'sonner'
 
 import { clearAuthentication } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import { buildOAuthAuthorizationUrl } from '@/lib/oauth'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { createServerError } from '@/lib/server-error-message'
 
@@ -30,7 +31,6 @@ import {
   buildGitHubOAuthUrl,
   buildDiscordOAuthUrl,
   buildOIDCOAuthUrl,
-  buildLinuxDOOAuthUrl,
 } from '../lib/oauth'
 import { rememberOAuthLoginRedirect } from '../lib/oauth-callback-mode'
 import type { SystemStatus, CustomOAuthProviderInfo } from '../types'
@@ -159,7 +159,7 @@ export function useOAuthLogin(
       const state = await createOAuthFlow('linuxdo', 'login')
       rememberOAuthLoginRedirect(state, redirectTo)
 
-      const url = buildLinuxDOOAuthUrl(status.linuxdo_client_id, state)
+      const url = buildOAuthAuthorizationUrl('linuxdo', state, status)
       window.open(url, '_self')
     } catch (error) {
       handleServerError(

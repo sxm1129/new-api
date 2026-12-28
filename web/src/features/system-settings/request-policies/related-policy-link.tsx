@@ -34,7 +34,11 @@ export function ChannelHealthSource(props: { autoBan: boolean }) {
       requireServerSuccess(await getChannelOps(props.autoBan)),
     retry: false,
     staleTime: 60000,
-    meta: { errorToast: false },
+    meta: {
+      channelRead: true,
+      redirectOnServerError: false,
+      errorToast: false,
+    },
   })
   const policy = query.data?.data?.request_policy
   return (

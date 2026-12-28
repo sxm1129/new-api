@@ -1,11 +1,13 @@
 package xai
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -36,12 +38,19 @@ func streamResponseXAI2OpenAI(xAIResp *dto.ChatCompletionsStreamResponse, usage 
 }
 
 func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	usage := &dto.Usage{}
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var containStreamUsage bool
+	var hasDeliveredOutput bool
+	var writeErr error
 
 	helper.SetEventStreamHeaders(c)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var xAIResp *dto.ChatCompletionsStreamResponse
@@ -53,31 +62,98 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 		openai.ObserveChatStreamOutcome(info, data)
 		// 把 xAI 的usage转换为 OpenAI 的usage
+		frameUsage := *usage
 		if xAIResp.Usage != nil {
-			containStreamUsage = true
-			usage.PromptTokens = xAIResp.Usage.PromptTokens
-			usage.TotalTokens = xAIResp.Usage.TotalTokens
-			usage.CompletionTokens = usage.TotalTokens - usage.PromptTokens
-			usage.PromptTokensDetails = xAIResp.Usage.PromptTokensDetails
-			usage.CompletionTokenDetails = xAIResp.Usage.CompletionTokenDetails
+			frameUsage.PromptTokens = xAIResp.Usage.PromptTokens
+			frameUsage.TotalTokens = xAIResp.Usage.TotalTokens
+			frameUsage.CompletionTokens = max(frameUsage.TotalTokens-frameUsage.PromptTokens, 0)
+			frameUsage.PromptTokensDetails = xAIResp.Usage.PromptTokensDetails
+			frameUsage.CompletionTokenDetails = xAIResp.Usage.CompletionTokenDetails
 		}
-
-		openaiResponse := streamResponseXAI2OpenAI(xAIResp, usage)
-		_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
+		openaiResponse := streamResponseXAI2OpenAI(xAIResp, &frameUsage)
 		if err := helper.ObjectData(c, openaiResponse); err != nil {
 			common.SysLog(err.Error())
-			sr.Error(err)
+			writeErr = err
+			info.Generation.DownstreamStopped = true
+			sr.Stop(err)
+			return
+		}
+		*usage = frameUsage
+		if xAIResp.Usage != nil {
+			containStreamUsage = true
+		}
+		if openaiResponse != nil {
+			for _, choice := range openaiResponse.Choices {
+				if choice.Delta.GetContentString() != "" ||
+					choice.Delta.GetReasoningContent() != "" ||
+					len(choice.Delta.ToolCalls) > 0 ||
+					len(choice.Delta.Annotations) > 0 {
+					hasDeliveredOutput = true
+				}
+				if choice.FinishReason != nil && *choice.FinishReason != "" {
+					info.StreamStatus.MarkCompleted()
+				}
+			}
+			_ = openai.ProcessStreamResponse(*openaiResponse, &responseTextBuilder, &toolCount)
 		}
 	})
 
-	info.StreamStatus.RequireTerminal()
+	if info.StreamStatus != nil {
+		info.StreamStatus.RequireTerminal()
+	}
+	if c != nil && info.StreamStatus != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
+	clientGone := reqCtxErr != nil || (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone)
+	wasCutOff := info.StreamStatus != nil && info.StreamStatus.CutOff()
+	responseFailed := info.StreamStatus != nil && info.StreamStatus.ResponseFailed()
+	hasErrors := info.StreamStatus != nil && info.StreamStatus.HasErrors()
+	handlerStopped := info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonHandlerStop
+	failed := wasCutOff || responseFailed || hasErrors || handlerStopped
+	if clientGone || failed {
+		if info.StreamStatus != nil {
+			info.StreamStatus.MarkResponseFailed()
+		}
+		if !hasDeliveredOutput {
+			if clientGone {
+				if reqCtxErr == nil {
+					reqCtxErr = errors.New("client disconnected before response output")
+				}
+				return nil, types.NewError(reqCtxErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if writeErr != nil {
+				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			cutOffErr := helper.UpstreamStreamCutOffError()
+			// When NoChargeEmptyFailure is off and headers/events were already sent on a
+			// bare upstream cut-off, emit a protocol error and return usage so settlement
+			// charges upstream prompt tokens instead of unconditionally refunding.
+			if info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure &&
+				helper.ResponseBodyStarted(c) && wasCutOff && !responseFailed && !hasErrors && !handlerStopped {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, cutOffErr)
+				if !containStreamUsage {
+					usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+					usage.CompletionTokens += toolCount * 7
+				}
+				return usage, nil
+			}
+			return nil, cutOffErr
+		}
+	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
 	}
-
-	helper.Done(c)
-	service.CloseResponseBodyGracefully(resp)
+	if clientGone || writeErr != nil {
+		return usage, nil
+	}
+	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
+		return nil, helper.UpstreamStreamCutOffError()
+	}
 	return usage, nil
 }
 
@@ -95,8 +171,8 @@ func xAIHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response
 	}
 	openai.ObserveChatOutcome(c, info, responseBody, xaiResponse.Choices, xaiResponse.Usage)
 	if xaiResponse.Usage != nil {
-		xaiResponse.Usage.CompletionTokens = xaiResponse.Usage.TotalTokens - xaiResponse.Usage.PromptTokens
-		xaiResponse.Usage.CompletionTokenDetails.TextTokens = xaiResponse.Usage.CompletionTokens - xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens
+		xaiResponse.Usage.CompletionTokens = max(xaiResponse.Usage.TotalTokens-xaiResponse.Usage.PromptTokens, 0)
+		xaiResponse.Usage.CompletionTokenDetails.TextTokens = max(xaiResponse.Usage.CompletionTokens-xaiResponse.Usage.CompletionTokenDetails.ReasoningTokens, 0)
 	}
 
 	// new body

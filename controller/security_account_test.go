@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -905,4 +906,52 @@ func TestSecurityAccountUnbindPreservesUsableLoginMethod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func postPasswordLogin(username, password string) *httptest.ResponseRecorder {
+	body := `{"username":"` + username + `","password":"` + password + `"}`
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	Login(ctx)
+	return response
+}
+
+func TestPasswordLoginUsesOneMessageForMissingAndWrongPassword(t *testing.T) {
+	_, _ = setupSecurityEnrollmentTest(t)
+	missing := postPasswordLogin("missing-user", "enrollment-password")
+	wrong := postPasswordLogin("enrollment-user", "wrong-password")
+	assert.JSONEq(t, missing.Body.String(), wrong.Body.String())
+	assert.Contains(t, missing.Body.String(), "Username or password is incorrect, or user has been banned")
+	assert.NotContains(t, missing.Body.String(), "missing-user")
+	assert.NotContains(t, wrong.Body.String(), "enrollment-user")
+}
+
+func TestPasswordLoginHidesUserLookupFailureAfterValidPassword(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	loaded := model.User{Username: user.Username, Password: "enrollment-password"}
+	require.NoError(t, loaded.ValidateAndFill())
+
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close())
+
+	var logs bytes.Buffer
+	previousWriter, previousErrorWriter := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = &logs, &logs
+	t.Cleanup(func() {
+		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
+	})
+
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/login", nil)
+	setupLoginAtAuthVersion(&loaded, loaded.AuthVersion, ctx)
+
+	assert.NotContains(t, response.Body.String(), "database is closed")
+	assert.NotContains(t, response.Body.String(), "enrollment-password")
+	assert.Contains(t, response.Body.String(), "Database error, please contact the administrator")
+	assert.Contains(t, logs.String(), "database is closed")
+	assert.NotContains(t, logs.String(), "enrollment-password")
 }

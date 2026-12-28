@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 )
@@ -46,6 +47,15 @@ const (
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
 	verificationScopeAdminUserPrefix       = "admin.user."
+	// MaaS high-risk step-up scopes (session-only; PATs are explicitly rejected).
+	VerificationScopeMaaSOrgTransferOwnership      = "maas.org.transfer_ownership"
+	VerificationScopeMaaSKeyCreate                 = "maas.key.create"
+	VerificationScopeMaaSCatalogPublish            = "maas.catalog.publish"
+	VerificationScopeMaaSBillingDeposit            = "maas.billing.deposit"
+	VerificationScopeMaaSBillingPricePublish       = "maas.billing.price.publish"
+	VerificationScopeMaaSBillingOperationReconcile = "maas.billing.operation.reconcile"
+	VerificationScopeMaaSBillingVendorApprove      = "maas.billing.vendor.approve"
+	VerificationScopeMaaSBillingMigrate            = "maas.billing.migrate"
 )
 
 // adminUserManageActions are the ManageUser actions that change a user's
@@ -122,6 +132,46 @@ type AccessTokenUpdateContext struct {
 type AccessTokenRevokeContext struct {
 	TokenID int  `json:"token_id,omitempty"`
 	Legacy  bool `json:"legacy,omitempty"`
+}
+
+type MaaSOrgTransferOwnershipContext struct {
+	OrganizationID string `json:"organization_id"`
+	TargetUserID   int    `json:"target_user_id"`
+}
+
+type MaaSKeyCreateContext struct {
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name,omitempty"`
+}
+
+type MaaSCatalogPublishContext struct {
+	RevisionID string `json:"revision_id"`
+}
+
+type MaaSBillingDepositContext struct {
+	OrganizationID string `json:"organization_id"`
+	AmountQuota    int64  `json:"amount_quota"`
+}
+
+type MaaSBillingPricePublishContext struct {
+	PriceRevisionID string `json:"price_revision_id"`
+}
+
+type MaaSBillingOperationReconcileContext struct {
+	OperationID string `json:"operation_id"`
+	Decision    string `json:"decision"`
+}
+
+type MaaSBillingVendorApproveContext struct {
+	ItemID   string `json:"item_id"`
+	Decision string `json:"decision"`
+}
+
+type MaaSBillingMigrateContext struct {
+	OrganizationID string `json:"organization_id"`
+	AmountQuota    int64  `json:"amount_quota"`
+	LegacyUserID   int64  `json:"legacy_user_id"`
+	FundingSource  string `json:"funding_source"`
 }
 
 const (
@@ -259,6 +309,113 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
+	case VerificationScopeMaaSOrgTransferOwnership:
+		var context MaaSOrgTransferOwnershipContext
+		if len(fields) != 2 || fields["organization_id"] == nil || fields["target_user_id"] == nil ||
+			common.Unmarshal(fields["organization_id"], &context.OrganizationID) != nil ||
+			common.Unmarshal(fields["target_user_id"], &context.TargetUserID) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.OrganizationID = strings.TrimSpace(context.OrganizationID)
+		if context.OrganizationID == "" || context.TargetUserID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSKeyCreate:
+		var context MaaSKeyCreateContext
+		if (len(fields) != 1 && len(fields) != 2) || fields["project_id"] == nil ||
+			common.Unmarshal(fields["project_id"], &context.ProjectID) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if len(fields) == 2 {
+			if fields["name"] == nil || common.GetJsonType(fields["name"]) != "string" ||
+				common.Unmarshal(fields["name"], &context.Name) != nil {
+				return VerificationBinding{}, ErrVerificationContextInvalid
+			}
+			context.Name = strings.TrimSpace(context.Name)
+		}
+		context.ProjectID = strings.TrimSpace(context.ProjectID)
+		if context.ProjectID == "" {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSCatalogPublish:
+		var context MaaSCatalogPublishContext
+		if len(fields) != 1 || fields["revision_id"] == nil ||
+			common.Unmarshal(fields["revision_id"], &context.RevisionID) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.RevisionID = strings.TrimSpace(context.RevisionID)
+		if context.RevisionID == "" {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSBillingDeposit:
+		var context MaaSBillingDepositContext
+		if len(fields) != 2 || fields["organization_id"] == nil || fields["amount_quota"] == nil ||
+			common.Unmarshal(fields["organization_id"], &context.OrganizationID) != nil ||
+			common.Unmarshal(fields["amount_quota"], &context.AmountQuota) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.OrganizationID = strings.TrimSpace(context.OrganizationID)
+		if context.OrganizationID == "" || context.AmountQuota <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSBillingPricePublish:
+		var context MaaSBillingPricePublishContext
+		if len(fields) != 1 || fields["price_revision_id"] == nil ||
+			common.Unmarshal(fields["price_revision_id"], &context.PriceRevisionID) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.PriceRevisionID = strings.TrimSpace(context.PriceRevisionID)
+		if context.PriceRevisionID == "" {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSBillingOperationReconcile:
+		var context MaaSBillingOperationReconcileContext
+		if len(fields) != 2 || fields["operation_id"] == nil || fields["decision"] == nil ||
+			common.Unmarshal(fields["operation_id"], &context.OperationID) != nil ||
+			common.Unmarshal(fields["decision"], &context.Decision) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.OperationID = strings.TrimSpace(context.OperationID)
+		context.Decision = strings.TrimSpace(context.Decision)
+		if context.OperationID == "" || (context.Decision != "confirm_failed_release" && context.Decision != "confirm_succeeded_settle") {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSBillingVendorApprove:
+		var context MaaSBillingVendorApproveContext
+		if len(fields) != 2 || fields["item_id"] == nil || fields["decision"] == nil ||
+			common.Unmarshal(fields["item_id"], &context.ItemID) != nil ||
+			common.Unmarshal(fields["decision"], &context.Decision) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.ItemID = strings.TrimSpace(context.ItemID)
+		context.Decision = strings.TrimSpace(context.Decision)
+		if context.ItemID == "" || (context.Decision != "approve" && context.Decision != "reject") {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeMaaSBillingMigrate:
+		var context MaaSBillingMigrateContext
+		if len(fields) != 4 || fields["organization_id"] == nil || fields["amount_quota"] == nil ||
+			fields["legacy_user_id"] == nil || fields["funding_source"] == nil ||
+			common.Unmarshal(fields["organization_id"], &context.OrganizationID) != nil ||
+			common.Unmarshal(fields["amount_quota"], &context.AmountQuota) != nil ||
+			common.Unmarshal(fields["legacy_user_id"], &context.LegacyUserID) != nil ||
+			common.Unmarshal(fields["funding_source"], &context.FundingSource) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.OrganizationID = strings.TrimSpace(context.OrganizationID)
+		context.FundingSource = strings.TrimSpace(context.FundingSource)
+		if context.OrganizationID == "" || context.AmountQuota <= 0 || context.LegacyUserID <= 0 ||
+			(context.FundingSource != "legacy_paid" && context.FundingSource != "legacy_grant") {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
 	case VerificationScopePasskeyRegister, VerificationScopePasskeyDelete, VerificationScopeTwoFASetup,
 		VerificationScopeTwoFADisable, VerificationScopeTwoFABackupCodes,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete:
@@ -330,7 +487,10 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+		VerificationScopeMaaSOrgTransferOwnership, VerificationScopeMaaSKeyCreate, VerificationScopeMaaSCatalogPublish,
+		VerificationScopeMaaSBillingDeposit, VerificationScopeMaaSBillingPricePublish, VerificationScopeMaaSBillingOperationReconcile,
+		VerificationScopeMaaSBillingVendorApprove, VerificationScopeMaaSBillingMigrate:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -381,6 +541,24 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
 		return nil, ErrVerificationForbidden
 	}
+	if scope == VerificationScopeMaaSCatalogPublish && !authz.Can(identity.UserID, state.Role, authz.MaaSCatalogPublish) {
+		return nil, ErrVerificationForbidden
+	}
+	if scope == VerificationScopeMaaSBillingDeposit && !authz.Can(identity.UserID, state.Role, authz.MaaSBillingWrite) {
+		return nil, ErrVerificationForbidden
+	}
+	if scope == VerificationScopeMaaSBillingPricePublish && !authz.Can(identity.UserID, state.Role, authz.MaaSBillingPublish) {
+		return nil, ErrVerificationForbidden
+	}
+	if scope == VerificationScopeMaaSBillingOperationReconcile && !authz.Can(identity.UserID, state.Role, authz.MaaSBillingWrite) {
+		return nil, ErrVerificationForbidden
+	}
+	if scope == VerificationScopeMaaSBillingVendorApprove && !authz.Can(identity.UserID, state.Role, authz.MaaSBillingWrite) {
+		return nil, ErrVerificationForbidden
+	}
+	if scope == VerificationScopeMaaSBillingMigrate && !authz.Can(identity.UserID, state.Role, authz.MaaSBillingWrite) {
+		return nil, ErrVerificationForbidden
+	}
 	if err := requireAccessTokenVerificationScope(identity, scope); err != nil {
 		return nil, err
 	}
@@ -395,7 +573,10 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear,
+				VerificationScopeMaaSOrgTransferOwnership, VerificationScopeMaaSKeyCreate, VerificationScopeMaaSCatalogPublish,
+				VerificationScopeMaaSBillingDeposit, VerificationScopeMaaSBillingPricePublish, VerificationScopeMaaSBillingOperationReconcile,
+				VerificationScopeMaaSBillingVendorApprove, VerificationScopeMaaSBillingMigrate:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

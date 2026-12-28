@@ -701,4 +701,66 @@ describe('metadata sync preview', () => {
     expect(post).not.toHaveBeenCalled()
     client.clear()
   })
+
+  it('displays the matched upstream model name for normalized aliases', async () => {
+    const normalizedPreview: MetadataSyncPreview = {
+      ...preview,
+      candidates: [
+        {
+          model_name: 'claude-opus-4.6',
+          matched_upstream_name: 'claude-opus-4-6',
+          scope: 'site',
+          kind: 'create',
+          record_version: 'claude-v1',
+          fields: [
+            { field: 'description', local: '', upstream: 'Claude Opus 4.6' },
+          ],
+        },
+        {
+          model_name: 'exact-model',
+          scope: 'site',
+          kind: 'create',
+          record_version: 'exact-v1',
+          fields: [{ field: 'description', local: '', upstream: 'Exact' }],
+        },
+      ],
+    }
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: normalizedPreview },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <SyncWizardDialog open onOpenChange={() => {}} />
+      </QueryClientProvider>
+    )
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: 'Load metadata preview' }))
+    expect(
+      await screen.findByText('Matched from claude-opus-4-6')
+    ).toBeVisible()
+    expect(
+      screen.queryByText('Matched from exact-model')
+    ).not.toBeInTheDocument()
+
+    // Searching by upstream alias locates the normalized site model and keeps badge in Step 2
+    const user = userEvent.setup()
+    await user.type(
+      screen.getByRole('textbox', { name: 'Search models' }),
+      'claude-opus-4-6'
+    )
+    expect(screen.getByText('claude-opus-4.6')).toBeVisible()
+    expect(screen.queryByText('exact-model')).not.toBeInTheDocument()
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Select claude-opus-4.6' })
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Preview selected changes' })
+    )
+    expect(screen.getByText('Matched from claude-opus-4-6')).toBeVisible()
+    client.clear()
+  })
 })

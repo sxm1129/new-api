@@ -7,7 +7,10 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
 )
@@ -110,6 +113,7 @@ func CreateModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	m.ModelName = strings.TrimSpace(m.ModelName)
 	if m.ModelName == "" {
 		common.ApiErrorT(c, "Model name cannot be empty")
 		return
@@ -162,7 +166,8 @@ func UpdateModelMeta(c *gin.Context) {
 		}
 		model.BumpSyncTopic(model.SyncTopicModels)
 	} else {
-		if strings.TrimSpace(m.ModelName) == "" {
+		m.ModelName = strings.TrimSpace(m.ModelName)
+		if m.ModelName == "" {
 			common.ApiErrorT(c, "Model name cannot be empty")
 			return
 		}
@@ -189,6 +194,29 @@ func UpdateModelMeta(c *gin.Context) {
 	common.ApiSuccess(c, &m)
 }
 
+func enforceModelDeletePermissions(c *gin.Context, removeFromChannels, removePricing bool) bool {
+	if removePricing {
+		if c.GetInt("role") != common.RoleRootUser {
+			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+			return false
+		}
+		if !middleware.HasEffectiveScope(c, "option:write") {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": "option:write"}), gin.H{"code": "ACCESS_TOKEN_SCOPE_DENIED"})
+			return false
+		}
+	}
+	if removeFromChannels && !middleware.HasEffectivePermission(c, authz.ChannelWrite) {
+		scope := service.AccessTokenScopeOf(authz.ChannelWrite)
+		if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") && !middleware.HasEffectiveScope(c, scope) {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": scope}), gin.H{"code": "ACCESS_TOKEN_SCOPE_DENIED"})
+			return false
+		}
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return false
+	}
+	return true
+}
+
 // DeleteModelMeta 删除模型
 func DeleteModelMeta(c *gin.Context) {
 	idStr := c.Param("id")
@@ -207,8 +235,7 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if removePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+	if !enforceModelDeletePermissions(c, removeFromChannels, removePricing) {
 		return
 	}
 	result, err := model.DeleteModelMetadata([]int{id}, removeFromChannels, removePricing)
@@ -225,21 +252,37 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		ModelIDs           []int `json:"model_ids"`
 		RemoveFromChannels bool  `json:"remove_from_channels"`
 		RemovePricing      bool  `json:"remove_pricing"`
+		OnlyUnused         bool  `json:"only_unused"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+	if !enforceModelDeletePermissions(c, request.RemoveFromChannels, request.RemovePricing) {
 		return
 	}
-	result, err := model.DeleteModelMetadata(request.ModelIDs, request.RemoveFromChannels, request.RemovePricing)
+	result, err := model.DeleteModelMetadataWithOptions(request.ModelIDs, request.RemoveFromChannels, request.RemovePricing, request.OnlyUnused)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAudit(c, "model.delete_batch", map[string]any{"model_ids": request.ModelIDs, "remove_from_channels": request.RemoveFromChannels, "remove_pricing": request.RemovePricing, "updated_channels": result.UpdatedChannels})
+	recordManageAudit(c, "model.delete_batch", map[string]any{"model_ids": request.ModelIDs, "remove_from_channels": request.RemoveFromChannels, "remove_pricing": request.RemovePricing, "only_unused": request.OnlyUnused, "updated_channels": result.UpdatedChannels})
+	common.ApiSuccess(c, result)
+}
+
+// GetUnusedModels lists exact-match metadata records that are not referenced by
+// any channel (including disabled channels) for safe cleanup preview.
+func GetUnusedModels(c *gin.Context) {
+	includeLocked, err := strconv.ParseBool(c.DefaultQuery("include_locked", "false"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid include_locked parameter"})
+		return
+	}
+	result, err := model.ListUnusedModelMetadata(includeLocked)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	common.ApiSuccess(c, result)
 }
 

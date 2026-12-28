@@ -128,7 +128,6 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
             />
           )
         },
-        filterFn: (row, id, value) => value.includes(String(row.getValue(id))),
         size: 120,
         meta: { mobileBadge: true },
       },

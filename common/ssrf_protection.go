@@ -3,6 +3,7 @@ package common
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -201,15 +202,44 @@ func (p *SSRFProtection) isAllowedPort(port int) bool {
 	return slices.Contains(p.AllowedPorts, port)
 }
 
-// isDomainWhitelisted 检查域名是否在白名单中
+func normalizeSSRFDomain(domain string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+func parseSSRFIPLiteral(host string) net.IP {
+	trimmed := strings.TrimSpace(host)
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		trimmed = trimmed[1 : len(trimmed)-1]
+	}
+	if trimmed == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return net.IP(addr.Unmap().AsSlice())
+	}
+	trimmed = strings.TrimRight(trimmed, ".")
+	if trimmed == "" {
+		return nil
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return nil
+	}
+	return net.IP(addr.Unmap().AsSlice())
+}
+
+// isDomainListed reports whether domain matches any exact or wildcard entry in list.
 func isDomainListed(domain string, list []string) bool {
 	if len(list) == 0 {
 		return false
 	}
 
-	domain = strings.ToLower(domain)
+	domain = normalizeSSRFDomain(domain)
+	if domain == "" {
+		return false
+	}
 	for _, item := range list {
-		item = strings.ToLower(strings.TrimSpace(item))
+		item = normalizeSSRFDomain(item)
 		if item == "" {
 			continue
 		}
@@ -218,8 +248,7 @@ func isDomainListed(domain string, list []string) bool {
 			return true
 		}
 		// 通配符匹配 (*.example.com)
-		if after, ok := strings.CutPrefix(item, "*."); ok {
-			suffix := after
+		if suffix, ok := strings.CutPrefix(item, "*."); ok {
 			if strings.HasSuffix(domain, "."+suffix) || domain == suffix {
 				return true
 			}
@@ -229,7 +258,11 @@ func isDomainListed(domain string, list []string) bool {
 }
 
 func (p *SSRFProtection) isDomainAllowed(domain string) bool {
-	listed := isDomainListed(domain, p.DomainList)
+	normalized := normalizeSSRFDomain(domain)
+	if normalized == "" {
+		return false
+	}
+	listed := isDomainListed(normalized, p.DomainList)
 	if p.DomainFilterMode { // 白名单
 		return listed
 	}
@@ -295,7 +328,7 @@ func (p *SSRFProtection) ValidateNetworkTarget(host string, port int) error {
 		return fmt.Errorf("port %d is not allowed", port)
 	}
 
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseSSRFIPLiteral(host); ip != nil {
 		if !p.IsIPAccessAllowed(ip) {
 			return p.ipAccessError("", ip)
 		}
@@ -355,7 +388,7 @@ func (p *SSRFProtection) ValidateURL(urlStr string) error {
 	}
 
 	// 如果 host 是 IP，或未启用对域名应用 IP 过滤，则到此通过。
-	if net.ParseIP(host) != nil || !p.ApplyIPFilterForDomain {
+	if parseSSRFIPLiteral(host) != nil || !p.ApplyIPFilterForDomain {
 		return nil
 	}
 

@@ -44,27 +44,81 @@ func SanitizeURLForLog(rawURL string) string {
 
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL
-	}
-
-	query := parsedURL.Query()
-	if len(query) == 0 {
-		return rawURL
-	}
-
-	changed := false
-	for key := range query {
-		if isSensitiveURLQueryKey(key) {
-			query.Set(key, "***masked***")
-			changed = true
+		base, rest, hasQuery := strings.Cut(rawURL, "?")
+		if !hasQuery {
+			return rawURL
 		}
+		rawQuery, fragment, hasFragment := strings.Cut(rest, "#")
+		sanitizedQuery, changed := sanitizeRawQueryForLog(rawQuery)
+		if !changed {
+			return rawURL
+		}
+		if hasFragment {
+			return base + "?" + sanitizedQuery + "#" + fragment
+		}
+		return base + "?" + sanitizedQuery
 	}
+	if parsedURL.RawQuery == "" {
+		return rawURL
+	}
+
+	sanitizedQuery, changed := sanitizeRawQueryForLog(parsedURL.RawQuery)
 	if !changed {
 		return rawURL
 	}
 
-	parsedURL.RawQuery = query.Encode()
+	parsedURL.RawQuery = sanitizedQuery
 	return parsedURL.String()
+}
+
+func sanitizeRawQueryForLog(rawQuery string) (string, bool) {
+	if rawQuery == "" {
+		return "", false
+	}
+	if values, err := url.ParseQuery(rawQuery); err == nil {
+		changed := false
+		for key := range values {
+			if isSensitiveURLQueryKey(key) {
+				values.Set(key, "***masked***")
+				changed = true
+			}
+		}
+		if !changed {
+			return rawQuery, false
+		}
+		return values.Encode(), true
+	}
+	changed := false
+	maskedValue := url.QueryEscape("***masked***")
+	seenMasked := make(map[string]struct{})
+	kept := make([]string, 0)
+	for part := range strings.SplitSeq(rawQuery, "&") {
+		if part == "" {
+			continue
+		}
+		rawName, _, _ := strings.Cut(part, "=")
+		name, decodeErr := url.QueryUnescape(rawName)
+		if (decodeErr == nil && isSensitiveURLQueryKey(name)) || isSensitiveURLQueryKey(rawName) {
+			escapedName := rawName
+			dedupKey := strings.ToLower(rawName)
+			if decodeErr == nil {
+				escapedName = url.QueryEscape(name)
+				dedupKey = strings.ToLower(name)
+			}
+			changed = true
+			if _, dup := seenMasked[dedupKey]; dup {
+				continue
+			}
+			seenMasked[dedupKey] = struct{}{}
+			kept = append(kept, escapedName+"="+maskedValue)
+			continue
+		}
+		kept = append(kept, part)
+	}
+	if !changed {
+		return rawQuery, false
+	}
+	return strings.Join(kept, "&"), true
 }
 
 func isSensitiveURLQueryKey(key string) bool {

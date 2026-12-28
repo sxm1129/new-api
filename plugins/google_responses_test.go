@@ -181,3 +181,49 @@ func TestGoogleThroughNewAPIGateway(t *testing.T) {
 		}
 	})
 }
+
+func TestGoogleTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("google")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "google"})
+	require.NoError(t, err)
+	parse := func(body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+	operation := func(done any, uri string) map[string]any {
+		body := map[string]any{"name": "operations/abc"}
+		if done != nil {
+			body["done"] = done
+		}
+		if uri != "" {
+			body["response"] = map[string]any{"generateVideoResponse": map[string]any{"generatedSamples": []any{map[string]any{"video": map[string]any{"uri": uri}}}}}
+		}
+		return body
+	}
+
+	t.Run("an unfinished operation stays in progress", func(t *testing.T) {
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"name": "operations/abc"})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(operation(false, "https://generativelanguage.example/v.mp4"))["status"])
+	})
+	t.Run("done without a video uri is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(operation(true, ""))["status"])
+		assert.Equal(t, "FAILURE", parse(operation(true, "  "))["status"])
+		submitted, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{}, map[string]any{"body": operation(true, "")})
+		require.NoError(t, err)
+		assert.Equal(t, "FAILURE", alibabaObject(t, submitted)["immediate"].(map[string]any)["status"])
+	})
+	t.Run("done with a video uri stays success", func(t *testing.T) {
+		const uri = "https://generativelanguage.example/v1beta/files/f1:download?alt=media"
+		got := parse(operation(true, uri))
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, uri, got["remoteUrl"])
+		submitted, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{}, map[string]any{"body": operation(true, uri)})
+		require.NoError(t, err)
+		immediate := alibabaObject(t, submitted)["immediate"].(map[string]any)
+		assert.Equal(t, "SUCCESS", immediate["status"])
+		assert.Equal(t, uri, immediate["remoteUrl"])
+	})
+}

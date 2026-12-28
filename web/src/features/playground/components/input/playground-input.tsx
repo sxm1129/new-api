@@ -41,6 +41,7 @@ interface PlaygroundInputProps {
   onSubmit: (text: string) => void
   onStop?: () => void
   disabled?: boolean
+  isChatUnsupported?: boolean
   isGenerating?: boolean
   models: ModelOption[]
   modelValue: string
@@ -67,6 +68,7 @@ export function PlaygroundInput({
   onSubmit,
   onStop,
   disabled,
+  isChatUnsupported = false,
   isGenerating,
   models,
   modelValue,
@@ -85,6 +87,7 @@ export function PlaygroundInput({
   const [text, setText] = useState('')
 
   const handleSubmit = (message: PromptInputMessage) => {
+    if (isChatUnsupported) return
     const submittableText = getSubmittableInputText(message, disabled)
 
     if (!submittableText) return
@@ -116,6 +119,7 @@ export function PlaygroundInput({
             disabled={disabled}
             groups={groups}
             groupValue={groupValue}
+            isChatUnsupported={isChatUnsupported}
             isGenerating={isGenerating}
             isModelLoading={isModelLoading}
             models={models}

@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -103,7 +103,7 @@ export function PrefillGroupFormDrawer({
     defaultValues: DEFAULT_FORM_VALUES,
   })
 
-  const selectedType = form.watch('type')
+  const selectedType = useWatch({ control: form.control, name: 'type' })
 
   useEffect(() => {
     if (open) {
@@ -168,7 +168,7 @@ export function PrefillGroupFormDrawer({
 
       if (response.success) {
         toast.success(
-          isEdit ? 'Prefill group updated' : 'Prefill group created'
+          isEdit ? t('Prefill group updated') : t('Prefill group created')
         )
         queryClient.invalidateQueries({
           queryKey: prefillGroupsQueryKeys.lists(),
@@ -276,18 +276,18 @@ export function PrefillGroupFormDrawer({
                 name='type'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Group Type</FormLabel>
+                    <FormLabel>{t('Group Type')}</FormLabel>
                     <Select
                       items={PREFILL_GROUP_TYPES.map((type) => ({
                         value: type.value,
                         label: (
                           <div className='flex flex-col text-left'>
-                            <span className='font-medium'>{type.label}</span>
+                            <span className='font-medium'>{t(type.label)}</span>
                             <span
                               data-prefill-description
                               className='text-muted-foreground text-xs'
                             >
-                              {type.description}
+                              {t(type.description)}
                             </span>
                           </div>
                         ),
@@ -309,13 +309,13 @@ export function PrefillGroupFormDrawer({
                             <SelectItem key={type.value} value={type.value}>
                               <div className='flex flex-col text-left'>
                                 <span className='font-medium'>
-                                  {type.label}
+                                  {t(type.label)}
                                 </span>
                                 <span
                                   data-prefill-description
                                   className='text-muted-foreground text-xs'
                                 >
-                                  {type.description}
+                                  {t(type.description)}
                                 </span>
                               </div>
                             </SelectItem>
@@ -335,7 +335,7 @@ export function PrefillGroupFormDrawer({
                 <div className='flex items-center gap-2'>
                   <h4 className='text-sm font-medium'>{t('Project')}</h4>
                   <StatusBadge
-                    label={meta.label}
+                    label={t(meta.label)}
                     variant={meta.badge}
                     size='sm'
                     copyable={false}

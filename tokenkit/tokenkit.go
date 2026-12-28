@@ -46,12 +46,37 @@ func ModelFamily(model string) Family {
 }
 
 func isOpenAITextModel(model string) bool {
-	for _, marker := range []string{"gpt-", "o1", "o3", "o4", "chatgpt"} {
-		if strings.Contains(model, marker) {
+	if strings.Contains(model, "gpt-") || strings.Contains(model, "chatgpt") {
+		return true
+	}
+	for _, marker := range []string{"o1", "o3", "o4"} {
+		if hasModelToken(model, marker) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasModelToken(model, token string) bool {
+	for start := 0; start < len(model); {
+		idx := strings.Index(model[start:], token)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(token)
+		leftOK := pos == 0 || !isASCIIAlphaNum(model[pos-1])
+		rightOK := end == len(model) || !isASCIIAlphaNum(model[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 // claudeUsesOpus47Tokenizer reports whether a lower-cased Claude model name uses

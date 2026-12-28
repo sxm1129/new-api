@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link, createFileRoute, redirect } from '@tanstack/react-router'
-import { Loader2, MessageCircleWarning } from 'lucide-react'
+import { ExternalLink, Loader2, MessageCircleWarning } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -50,28 +50,39 @@ function ChatRouteComponent() {
   }, [chatId, chatPresets])
 
   const isWebLink = preset?.type === 'web'
-
-  const requiresActiveKey = useMemo(() => {
-    if (!preset || !isWebLink) return false
-    return chatLinkRequiresApiKey(preset.url ?? '')
+  // Resolve the fallback from the original preset, never from a URL containing
+  // the user's key. The sandboxed frame cannot use origin-bound storage or media.
+  const chatOrigin = useMemo(() => {
+    if (!preset || !isWebLink) return ''
+    try {
+      const url = new URL(preset.url)
+      if (url.username || url.password || url.host.includes('{')) return ''
+      return url.origin
+    } catch {
+      return ''
+    }
   }, [isWebLink, preset])
+
+  const requiresActiveKey = Boolean(
+    preset && chatOrigin && chatLinkRequiresApiKey(preset.url)
+  )
 
   const {
     data: activeKey,
     isPending,
     isError,
     error,
-  } = useActiveChatKey(Boolean(preset && requiresActiveKey))
+  } = useActiveChatKey(requiresActiveKey)
 
   const iframeSrc = useMemo(() => {
-    if (!preset || !isWebLink) return ''
+    if (!preset || !chatOrigin) return ''
     if (requiresActiveKey && !activeKey) return ''
     return resolveChatUrl({
       template: preset.url,
       apiKey: requiresActiveKey ? activeKey : undefined,
       serverAddress,
     })
-  }, [activeKey, isWebLink, preset, requiresActiveKey, serverAddress])
+  }, [activeKey, chatOrigin, preset, requiresActiveKey, serverAddress])
 
   if (!preset) {
     return (
@@ -154,12 +165,27 @@ function ChatRouteComponent() {
   }
 
   return (
-    <iframe
-      src={iframeSrc}
-      key={iframeSrc}
-      className='h-full w-full border-0'
-      allow='camera; microphone'
-      title={`Chat preset: ${preset.name}`}
-    />
+    <div className='flex h-full min-h-0 flex-col'>
+      <Button
+        role='link'
+        variant='ghost'
+        size='sm'
+        className='self-end'
+        render={
+          <a href={chatOrigin} target='_blank' rel='noopener noreferrer' />
+        }
+      >
+        <ExternalLink aria-hidden='true' />
+        {t('Open in new tab')}
+      </Button>
+      <iframe
+        src={iframeSrc}
+        key={iframeSrc}
+        className='min-h-0 w-full flex-1 border-0'
+        sandbox='allow-scripts allow-forms allow-popups'
+        referrerPolicy='no-referrer'
+        title={`Chat preset: ${preset.name}`}
+      />
+    </div>
   )
 }

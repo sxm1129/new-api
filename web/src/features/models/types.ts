@@ -186,6 +186,7 @@ export type MetadataSyncValues = {
 }
 export type MetadataSyncCandidate = {
   model_name: string
+  matched_upstream_name?: string
   kind:
     | 'create'
     | 'update'
@@ -247,6 +248,30 @@ export interface MissingModelsResponse {
   success: boolean
   message?: string
   data?: string[]
+}
+
+export interface UnusedModelItem {
+  id: number
+  model_name: string
+  vendor_id: number
+  vendor_name?: string
+  icon?: string
+  sync_official: number
+  status: number
+  updated_time: number
+}
+
+export interface UnusedModelsResult {
+  items: UnusedModelItem[]
+  total: number
+  locked_skipped: number
+  rule_skipped: number
+}
+
+export interface UnusedModelsResponse {
+  success: boolean
+  message?: string
+  data?: UnusedModelsResult
 }
 
 export type ModelSquareUsage = {

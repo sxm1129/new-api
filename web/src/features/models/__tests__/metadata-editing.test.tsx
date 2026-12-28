@@ -59,6 +59,11 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
+function emptyVendorList(url: string) {
+  if (url !== '/api/vendors/') throw new Error(`Unexpected GET ${url}`)
+  return { data: { success: true, data: { items: [] } } }
+}
+
 function renderModelActions(currentModel: Model = model, role = 100) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role })
   const client = new QueryClient({
@@ -99,7 +104,7 @@ describe('model pricing entry', () => {
           },
         }
       }
-      return { data: { success: true, data: { items: [] } } }
+      return emptyVendorList(url)
     })
     const put = vi.spyOn(api, 'put')
     const save = vi.spyOn(api, 'post').mockImplementation(async () => {
@@ -144,6 +149,7 @@ describe('model pricing entry', () => {
       )
     ).toBeVisible()
     expect(get).not.toHaveBeenCalledWith('/api/models/0')
+    expect(get.mock.calls.map(([url]) => url)).not.toContain('/api/option/')
     expect(save.mock.calls.map(([url]) => url)).toEqual([
       '/api/option/model_pricing',
     ])
@@ -178,7 +184,7 @@ describe('model pricing entry', () => {
           },
         }
       }
-      return { data: { success: true, data: { items: [] } } }
+      return emptyVendorList(url)
     })
     const client = renderModelActions()
     const user = userEvent.setup()
@@ -225,14 +231,15 @@ describe('model pricing entry', () => {
   })
 
   it('does not expose a pricing shortcut to an ordinary administrator', () => {
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { items: [] } },
-    })
+    const get = vi
+      .spyOn(api, 'get')
+      .mockImplementation(async (url) => emptyVendorList(url))
     const client = renderModelActions(model, 10)
     expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible()
     expect(
       screen.queryByRole('button', { name: 'Pricing' })
     ).not.toBeInTheDocument()
+    expect(get.mock.calls.map(([url]) => url)).not.toContain('/api/option/')
     client.clear()
   })
 
@@ -265,7 +272,7 @@ describe('model pricing entry', () => {
           },
         }
       }
-      return { data: { success: true, data: { items: [] } } }
+      return emptyVendorList(url)
     })
     const client = renderModelActions(matchedModel)
     const user = userEvent.setup()

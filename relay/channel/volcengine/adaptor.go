@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	channelconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -38,12 +39,26 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
-	if _, ok := channelconstant.ChannelSpecialBases[info.ChannelBaseUrl]; ok {
-		adaptor := claude.Adaptor{}
-		return adaptor.ConvertClaudeRequest(c, info, req)
+	if info != nil && info.HasChannelMeta() {
+		if _, ok := channelconstant.ChannelSpecialBases[info.ChannelBaseUrl]; ok {
+			adaptor := claude.Adaptor{}
+			return adaptor.ConvertClaudeRequest(c, info, req)
+		}
 	}
 	adaptor := openai.Adaptor{}
-	return adaptor.ConvertClaudeRequest(c, info, req)
+	converted, err := adaptor.ConvertClaudeRequest(c, info, req)
+	if err != nil {
+		return nil, err
+	}
+	if aiRequest, ok := converted.(*dto.GeneralOpenAIRequest); ok && aiRequest != nil {
+		if info != nil && info.HasChannelMeta() && info.SupportStreamOptions && info.IsStream {
+			aiRequest.StreamOptions = &dto.StreamOptions{
+				IncludeUsage: common.GetPointer(true),
+			}
+		}
+		return a.ConvertOpenAIRequest(c, info, aiRequest)
+	}
+	return converted, nil
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
@@ -61,6 +76,11 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	encoding := mapEncoding(request.ResponseFormat)
 
 	c.Set(contextKeyResponseFormat, encoding)
+
+	modelName := strings.TrimSpace(request.Model)
+	if modelName == "" {
+		modelName = info.OriginModelName
+	}
 
 	volcRequest := VolcengineTTSRequest{
 		App: VolcengineTTSApp{
@@ -81,23 +101,64 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 			ReqID:     generateRequestID(),
 			Text:      request.Input,
 			Operation: "submit",
-			Model:     info.OriginModelName,
+			Model:     modelName,
 		},
 	}
 
-	if len(request.Metadata) > 0 {
-		if err = json.Unmarshal(request.Metadata, &volcRequest); err != nil {
+	protectedApp := volcRequest.App
+	protectedText := volcRequest.Request.Text
+	protectedModel := volcRequest.Request.Model
+	protectedOperation := volcRequest.Request.Operation
+
+	if trimmedMeta := bytes.TrimSpace(request.Metadata); len(trimmedMeta) > 0 && !bytes.Equal(trimmedMeta, []byte("null")) {
+		var metaMap map[string]common.RawMessage
+		if err = common.Unmarshal(trimmedMeta, &metaMap); err != nil {
 			return nil, fmt.Errorf("error unmarshalling metadata to volcengine request: %w", err)
+		}
+		for k, rawVal := range metaMap {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "app", "text", "model", "operation":
+				return nil, fmt.Errorf("metadata must not specify protected field %q", k)
+			case "request":
+				trimmedReq := bytes.TrimSpace(rawVal)
+				if len(trimmedReq) > 0 && !bytes.Equal(trimmedReq, []byte("null")) {
+					var reqMap map[string]common.RawMessage
+					if err = common.Unmarshal(trimmedReq, &reqMap); err != nil {
+						return nil, fmt.Errorf("error unmarshalling metadata.request: %w", err)
+					}
+					for rk := range reqMap {
+						switch strings.ToLower(strings.TrimSpace(rk)) {
+						case "text", "model", "operation":
+							return nil, fmt.Errorf("metadata.request must not specify protected field %q", rk)
+						}
+					}
+				}
+			}
+		}
+		if err = common.Unmarshal(trimmedMeta, &volcRequest); err != nil {
+			return nil, fmt.Errorf("error unmarshalling metadata to volcengine request: %w", err)
+		}
+		if volcRequest.App != protectedApp ||
+			volcRequest.Request.Text != protectedText ||
+			volcRequest.Request.Model != protectedModel ||
+			volcRequest.Request.Operation != protectedOperation {
+			volcRequest.App = protectedApp
+			volcRequest.Request.Text = protectedText
+			volcRequest.Request.Model = protectedModel
+			volcRequest.Request.Operation = protectedOperation
+			return nil, errors.New("metadata must not overwrite protected volcengine fields")
 		}
 	}
 
 	c.Set(contextKeyTTSRequest, volcRequest)
 
-	if volcRequest.Request.Operation == "submit" {
-		info.IsStream = true
+	baseUrl := ""
+	if info.HasChannelMeta() {
+		baseUrl = info.ChannelBaseUrl
 	}
+	info.IsStream = volcRequest.Request.Operation == "submit" && isVolcengineTTSWebSocketURL(baseUrl)
 
-	jsonData, err := json.Marshal(volcRequest)
+	jsonData, err := common.Marshal(volcRequest)
 	if err != nil {
 		return nil, fmt.Errorf("error marshalling volcengine request: %w", err)
 	}
@@ -237,7 +298,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	baseUrl := info.ChannelBaseUrl
+	baseUrl := strings.TrimSpace(info.ChannelBaseUrl)
 	if baseUrl == "" {
 		baseUrl = channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine)
 	}
@@ -248,7 +309,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		if hasSpecialPlan && specialPlan.ClaudeBaseURL != "" {
 			return fmt.Sprintf("%s/v1/messages", specialPlan.ClaudeBaseURL), nil
 		}
-		if strings.HasPrefix(info.UpstreamModelName, "bot") {
+		if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "bot") {
 			return fmt.Sprintf("%s/api/v3/bots/chat/completions", baseUrl), nil
 		}
 		return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
@@ -258,7 +319,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			if hasSpecialPlan && specialPlan.OpenAIBaseURL != "" {
 				return fmt.Sprintf("%s/chat/completions", specialPlan.OpenAIBaseURL), nil
 			}
-			if strings.HasPrefix(info.UpstreamModelName, "bot") {
+			if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "bot") {
 				return fmt.Sprintf("%s/api/v3/bots/chat/completions", baseUrl), nil
 			}
 			return fmt.Sprintf("%s/api/v3/chat/completions", baseUrl), nil
@@ -274,10 +335,16 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		case constant.RelayModeResponses:
 			return fmt.Sprintf("%s/api/v3/responses", baseUrl), nil
 		case constant.RelayModeAudioSpeech:
-			if baseUrl == channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine) {
+			trimmedBase := strings.TrimRight(strings.TrimSpace(baseUrl), "/")
+			defaultBase := strings.TrimRight(channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine), "/")
+			if trimmedBase == defaultBase {
 				return "wss://openspeech.bytedance.com/api/v1/tts/ws_binary", nil
 			}
-			return fmt.Sprintf("%s/v1/audio/speech", baseUrl), nil
+			lower := strings.ToLower(trimmedBase)
+			if strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://") {
+				return trimmedBase, nil
+			}
+			return fmt.Sprintf("%s/v1/audio/speech", trimmedBase), nil
 		default:
 		}
 	}
@@ -307,10 +374,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, errors.New("request is nil")
 	}
 
-	if !model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) &&
+	if info != nil && info.HasChannelMeta() &&
+		!model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) &&
 		!model_setting.ShouldPreserveThinkingSuffix(info.UpstreamModelName) &&
-		strings.HasSuffix(info.UpstreamModelName, "-thinking") &&
-		strings.HasPrefix(info.UpstreamModelName, "deepseek") {
+		strings.HasSuffix(strings.ToLower(info.UpstreamModelName), "-thinking") &&
+		strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "deepseek") {
 		info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-thinking")
 		request.Model = info.UpstreamModelName
 		request.THINKING = json.RawMessage(`{"type": "enabled"}`)
@@ -330,17 +398,26 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	return request, nil
 }
 
+func isVolcengineTTSWebSocketURL(baseUrl string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(baseUrl), "/")
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://") {
+		return true
+	}
+	return trimmed == strings.TrimRight(channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine), "/")
+}
+
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	if info.RelayMode == constant.RelayModeAudioSpeech {
-		baseUrl := info.ChannelBaseUrl
-		if baseUrl == "" {
-			baseUrl = channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine)
+		baseUrl := ""
+		if info.HasChannelMeta() {
+			baseUrl = info.ChannelBaseUrl
 		}
-
-		if baseUrl == channelconstant.GetChannelBaseURL(channelconstant.ChannelTypeVolcEngine) {
-			if info.IsStream {
-				return nil, nil
-			}
+		if isVolcengineTTSWebSocketURL(baseUrl) && info.IsStream {
+			return nil, nil
 		}
 	}
 	return channel.DoApiRequest(a, c, info, requestBody)
@@ -356,7 +433,14 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 
 	if info.RelayMode == constant.RelayModeAudioSpeech {
 		encoding := mapEncoding(c.GetString(contextKeyResponseFormat))
-		if info.IsStream {
+		baseUrl := ""
+		if info.HasChannelMeta() {
+			baseUrl = info.ChannelBaseUrl
+		}
+		if info.IsStream && isVolcengineTTSWebSocketURL(baseUrl) {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			volcRequestInterface, exists := c.Get(contextKeyTTSRequest)
 			if !exists {
 				return nil, types.NewErrorWithStatusCode(

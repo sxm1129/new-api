@@ -418,3 +418,31 @@ func TestViduNativeBodies(t *testing.T) {
 		assert.Equal(t, map[string]any{"id": "task_pub", "state": "created", "err_code": "", "credits": float64(40), "creations": []any{}}, decodePluginValue(t, value))
 	})
 }
+
+func TestViduTerminalSuccessWithoutDownloadURL(t *testing.T) {
+	source, err := builtinplugins.Source("vidu")
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "vidu"})
+	require.NoError(t, err)
+	parse := func(body map[string]any) map[string]any {
+		t.Helper()
+		value, err := plugin.Engine.Call(t.Context(), "parseTaskResult", map[string]any{}, body)
+		require.NoError(t, err)
+		return alibabaObject(t, value)
+	}
+
+	t.Run("an unfinished task stays unfinished", func(t *testing.T) {
+		assert.Equal(t, "SUBMITTED", parse(map[string]any{"state": "created"})["status"])
+		assert.Equal(t, "SUBMITTED", parse(map[string]any{"state": "queueing"})["status"])
+		assert.Equal(t, "IN_PROGRESS", parse(map[string]any{"state": "processing"})["status"])
+	})
+	t.Run("success without a video url is not success", func(t *testing.T) {
+		assert.Equal(t, "FAILURE", parse(map[string]any{"state": "success"})["status"])
+		assert.Equal(t, "FAILURE", parse(map[string]any{"state": "success", "creations": []any{map[string]any{"id": "c1", "url": "  "}}})["status"])
+	})
+	t.Run("success with a video url stays success", func(t *testing.T) {
+		got := parse(map[string]any{"state": "success", "creations": []any{map[string]any{"id": "c1", "url": "https://cdn.example/v.mp4"}}})
+		assert.Equal(t, "SUCCESS", got["status"])
+		assert.Equal(t, "https://cdn.example/v.mp4", got["url"])
+	})
+}

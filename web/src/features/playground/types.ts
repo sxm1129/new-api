@@ -145,6 +145,13 @@ export interface ModelOption {
   value: string
 }
 
+export interface PlaygroundModelCapability {
+  model: string
+  operations: string[]
+  available: boolean
+  reason_code?: string
+}
+
 export interface GroupOption {
   label: string
   value: string

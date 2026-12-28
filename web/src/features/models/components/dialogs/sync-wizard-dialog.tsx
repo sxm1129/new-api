@@ -160,7 +160,8 @@ export function SyncWizardDialog(props: {
     return (preview?.candidates ?? []).filter(
       (item) =>
         (scope === 'catalog' || item.scope === 'site') &&
-        item.model_name.toLowerCase().includes(keyword)
+        (item.model_name.toLowerCase().includes(keyword) ||
+          (item.matched_upstream_name ?? '').toLowerCase().includes(keyword))
     )
   }, [preview, scope, search])
   const syncableCandidates = useMemo(
@@ -609,9 +610,19 @@ export function SyncWizardDialog(props: {
                     id: 'name',
                     header: t('Model'),
                     cell: (item) => (
-                      <span className='block max-w-64 font-mono text-sm break-all whitespace-normal'>
-                        {item.model_name}
-                      </span>
+                      <div className='max-w-64 space-y-1'>
+                        <span className='block font-mono text-sm break-all whitespace-normal'>
+                          {item.model_name}
+                        </span>
+                        {item.matched_upstream_name &&
+                          item.matched_upstream_name !== item.model_name && (
+                            <span className='text-muted-foreground block font-mono text-xs break-all whitespace-normal'>
+                              {t('Matched from {{name}}', {
+                                name: item.matched_upstream_name,
+                              })}
+                            </span>
+                          )}
+                      </div>
                     ),
                   },
                   {
@@ -702,9 +713,19 @@ export function SyncWizardDialog(props: {
           </div>
           {selected.map((item) => (
             <section key={item.model_name} className='space-y-2'>
-              <h3 className='font-mono text-sm font-semibold break-all'>
-                {item.model_name} · {t(REASON_LABELS[item.kind])}
-              </h3>
+              <div className='space-y-0.5'>
+                <h3 className='font-mono text-sm font-semibold break-all'>
+                  {item.model_name} · {t(REASON_LABELS[item.kind])}
+                </h3>
+                {item.matched_upstream_name &&
+                  item.matched_upstream_name !== item.model_name && (
+                    <p className='text-muted-foreground font-mono text-xs break-all'>
+                      {t('Matched from {{name}}', {
+                        name: item.matched_upstream_name,
+                      })}
+                    </p>
+                  )}
+              </div>
               <StaticDataTable
                 data={item.fields}
                 columns={[
@@ -785,9 +806,26 @@ export function SyncWizardDialog(props: {
               {
                 id: 'model',
                 header: t('Model'),
-                cell: (item) => (
-                  <span className='font-mono text-sm'>{item.model_name}</span>
-                ),
+                cell: (item) => {
+                  const candidate = preview?.candidates.find(
+                    (c) => c.model_name === item.model_name
+                  )
+                  return (
+                    <div className='space-y-0.5'>
+                      <span className='block font-mono text-sm'>
+                        {item.model_name}
+                      </span>
+                      {candidate?.matched_upstream_name &&
+                        candidate.matched_upstream_name !== item.model_name && (
+                          <span className='text-muted-foreground block font-mono text-xs'>
+                            {t('Matched from {{name}}', {
+                              name: candidate.matched_upstream_name,
+                            })}
+                          </span>
+                        )}
+                    </div>
+                  )
+                },
               },
               {
                 id: 'action',

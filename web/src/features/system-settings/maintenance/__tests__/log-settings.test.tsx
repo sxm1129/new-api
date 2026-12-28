@@ -213,6 +213,40 @@ test('the task retention saves whole days and rejects less than one day', async 
   })
 })
 
+test('server log cleanup confirmation prevents double-submit and closes on completion', async () => {
+  const user = userEvent.setup()
+  let resolvePost!: (value: unknown) => void
+  const postSpy = vi.spyOn(api, 'post').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolvePost = resolve
+      })
+  )
+  await renderSettings()
+
+  const trigger = await screen.findByRole('button', {
+    name: 'Clean Up Log Files',
+  })
+  await user.click(trigger)
+  const confirmBtn = await screen.findByRole('button', {
+    name: 'Confirm Cleanup',
+  })
+  await user.click(confirmBtn)
+
+  await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1))
+  const busyConfirm = screen.getByRole('button', { name: 'Cleaning...' })
+  expect(busyConfirm).toBeDisabled()
+  await user.click(busyConfirm)
+  expect(postSpy).toHaveBeenCalledTimes(1)
+
+  resolvePost({
+    data: { success: true, data: { deleted_count: 2, freed_bytes: 2048 } },
+  })
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+})
+
 test('cleans up server log files only after confirmation and refreshes the file count', async () => {
   const user = userEvent.setup()
   const post = vi.spyOn(api, 'post').mockResolvedValue({

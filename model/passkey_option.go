@@ -97,8 +97,27 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
 	values = maps.Clone(values)
+	hasAutoGroupOption := false
+	for key := range values {
+		if isAutoGroupConsistencyOption(key) {
+			hasAutoGroupOption = true
+			break
+		}
+	}
+	if hasAutoGroupOption {
+		autoGroupOptionMutex.Lock()
+		defer autoGroupOptionMutex.Unlock()
+	}
 	for key, value := range values {
+		if isAutoGroupConsistencyOption(key) {
+			continue
+		}
 		if err := validateOptionValue(key, value); err != nil {
+			return nil, err
+		}
+	}
+	if hasAutoGroupOption {
+		if err := validateAutoGroupOptions(values); err != nil {
 			return nil, err
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -91,13 +90,20 @@ func streamResponseTencent2OpenAI(TencentResponse *TencentChatResponse) *dto.Cha
 }
 
 func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var responseText strings.Builder
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 
 	helper.SetEventStreamHeaders(c)
+	sawTerminal := false
+	hasDeliveredOutput := false
+	var writeErr error
 
 	for scanner.Scan() {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			break
+		}
 		data := scanner.Text()
 		if len(data) < 5 || !strings.HasPrefix(data, "data:") {
 			continue
@@ -112,35 +118,83 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		}
 
 		response := streamResponseTencent2OpenAI(&tencentResponse)
-		if len(response.Choices) != 0 {
-			responseText.WriteString(response.Choices[0].Delta.GetContentString())
-		}
-
 		err = helper.ObjectData(c, response)
 		if err != nil {
 			common.SysLog(err.Error())
+			writeErr = err
+			break
+		}
+		if len(response.Choices) != 0 {
+			if delta := response.Choices[0].Delta.GetContentString(); delta != "" {
+				responseText.WriteString(delta)
+				hasDeliveredOutput = true
+				info.SetFirstResponseTime()
+			}
+			if response.Choices[0].FinishReason != nil {
+				sawTerminal = true
+			}
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		common.SysLog(common.LogText("error reading stream: %s", err.Error()))
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		common.SysLog(common.LogText("error reading stream: %s", scanErr.Error()))
+	}
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	}
 
-	helper.Done(c)
+	var reqCtxErr error
+	if c != nil && c.Request != nil {
+		reqCtxErr = c.Request.Context().Err()
+	}
+	clientGone := reqCtxErr != nil
+	if clientGone {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, reqCtxErr)
+	} else if sawTerminal && writeErr == nil && scanErr == nil {
+		info.StreamStatus.MarkCompleted()
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	} else if writeErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, writeErr)
+	} else if scanErr != nil {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
 
-	service.CloseResponseBodyGracefully(resp)
+	if clientGone || writeErr != nil || scanErr != nil || !sawTerminal {
+		info.StreamStatus.MarkResponseFailed()
+		if !hasDeliveredOutput {
+			if clientGone {
+				return nil, types.NewError(reqCtxErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if writeErr != nil {
+				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if !clientGone && writeErr == nil {
+			helper.EndOpenAIStream(c, info, scanErr)
+		}
+		return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
+	}
 
+	helper.EndOpenAIStream(c, info, nil)
 	return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
 }
 
 func tencentHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var tencentSb TencentChatResponseSB
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &tencentSb)
+	err = common.Unmarshal(responseBody, &tencentSb)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -193,7 +247,7 @@ func getTencentSign(req TencentChatRequest, adaptor *Adaptor, secId, secKey stri
 	canonicalHeaders := fmt.Sprintf("content-type:%s\nhost:%s\nx-tc-action:%s\n",
 		"application/json", host, strings.ToLower(adaptor.Action))
 	signedHeaders := "content-type;host;x-tc-action"
-	payload, _ := json.Marshal(req)
+	payload, _ := common.Marshal(req)
 	hashedRequestPayload := sha256hex(string(payload))
 	canonicalRequest := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
 		httpRequestMethod,

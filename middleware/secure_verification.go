@@ -9,7 +9,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // SecureVerificationRequired protects channel key disclosure. Other sensitive
@@ -19,6 +21,11 @@ func SecureVerificationRequired() gin.HandlerFunc {
 		channelID, err := strconv.Atoi(c.Param("id"))
 		if err != nil || channelID <= 0 {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "code": "SECURITY_CONTEXT_INVALID", "message": service.ErrVerificationContextInvalid.Error()})
+			return
+		}
+		// Existence and the caller's current permission are confirmed immediately
+		// before the one-time proof is consumed. A failure leaves the proof usable.
+		if !channelKeyStepUpReady(c, channelID) {
 			return
 		}
 		context, err := common.Marshal(service.ChannelKeyReadContext{ChannelID: channelID})
@@ -32,6 +39,36 @@ func SecureVerificationRequired() gin.HandlerFunc {
 		c.Set("secure_verified", true)
 		c.Next()
 	}
+}
+
+func channelKeyStepUpReady(c *gin.Context, channelID int) bool {
+	if _, err := model.GetChannelById(channelID, false); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Channel does not exist")
+		} else {
+			common.SysError(common.LogText("failed to get channel by id: %s", err.Error()))
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to fetch channel. Please try again later"))
+		}
+		c.Abort()
+		return false
+	}
+	user, err := model.GetUserById(c.GetInt("id"), false)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		} else {
+			common.SysError(common.LogText("failed to load channel key caller: %s", err.Error()))
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to fetch channel. Please try again later"))
+		}
+		c.Abort()
+		return false
+	}
+	if user.Status != common.UserStatusEnabled || user.Role < common.RoleRootUser || !authz.Can(user.Id, user.Role, authz.ChannelSecretView) {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		c.Abort()
+		return false
+	}
+	return true
 }
 
 // RequireSecurityProof validates a proof against the authenticated dashboard

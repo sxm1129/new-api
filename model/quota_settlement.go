@@ -102,18 +102,25 @@ func settlementTransaction(apply func(*gorm.DB) error) error {
 
 // SettleWalletQuota charges the full difference, including wallet arrears.
 func SettleWalletQuota(userID, delta int, token *SettlementToken) error {
+	return DefaultQuotaWrites.SettleWalletQuota(userID, delta, token)
+}
+
+// SettleWalletQuota applies the wallet and token settlement using the caller's
+// write mode. DirectQuotaWrites commits synchronously in SQL even when ordinary
+// usage writes are batched.
+func (mode QuotaWriteMode) SettleWalletQuota(userID, delta int, token *SettlementToken) error {
 	if delta == 0 {
 		return nil
 	}
 	if delta < -common.MaxWalletQuota {
 		return ErrWalletQuotaLimitExceeded
 	}
-	return settleQuota(int64(delta), token, userID, nil)
+	return settleQuota(mode, int64(delta), token, userID, nil)
 }
 
 // settleQuota applies the funding adjustment (a wallet or a subscription)
 // and the token adjustment together. A positive delta is a charge.
-func settleQuota(delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
+func settleQuota(mode QuotaWriteMode, delta int64, token *SettlementToken, walletID int, subscription func(*gorm.DB) error) error {
 	if token != nil && (token.ID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota) {
 		return errors.New("invalid token settlement")
 	}
@@ -122,22 +129,42 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	}
 	// Keep batch mode on the existing queues. An instance owns only its
 	// own queue and must never reconstruct a Redis balance from that queue.
-	if common.BatchUpdateEnabled {
+	// Update or rehydrate Redis before queueing to SQL so a concurrent flush
+	// cannot commit this delta before a miss-triggered hydration reads SQL.
+	if mode.batched() {
 		if subscription == nil {
-			addNewRecord(BatchUpdateTypeUserQuota, walletID, -int(delta))
-			if err := cacheDecrUserQuota(walletID, delta); err != nil {
-				common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, err))
+			if common.RedisEnabled {
+				result, err := cacheApplyUserQuotaDelta(walletID, -delta)
+				if err == nil && result == cacheQuotaMiss {
+					if _, hydrateErr := GetUserCache(walletID); hydrateErr == nil {
+						_, err = cacheApplyUserQuotaDelta(walletID, -delta)
+					} else if !errors.Is(hydrateErr, gorm.ErrRecordNotFound) {
+						err = hydrateErr
+					}
+				}
+				if err != nil {
+					common.SysError(common.LogText("failed to sync settlement for user %d: %s", walletID, err))
+				}
 			}
+			addNewRecord(BatchUpdateTypeUserQuota, walletID, -int(delta))
 		} else if err := settlementTransaction(subscription); err != nil {
 			return err
 		}
 		if token != nil {
-			addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -int(delta))
 			if common.RedisEnabled {
-				if _, err := cacheApplyTokenQuotaDelta(token.ID, token.Key, -delta); err != nil {
+				result, err := cacheApplyTokenBatchQuotaDelta(token.ID, token.Key, -delta)
+				if err == nil && result == cacheQuotaMiss && token.Key != "" {
+					if _, hydrateErr := GetTokenByKey(token.Key, false); hydrateErr == nil {
+						_, err = cacheApplyTokenBatchQuotaDelta(token.ID, token.Key, -delta)
+					} else if !errors.Is(hydrateErr, gorm.ErrRecordNotFound) {
+						err = hydrateErr
+					}
+				}
+				if err != nil {
 					common.SysError(common.LogText("failed to sync settlement for token %d: %s", token.ID, err))
 				}
 			}
+			addNewRecord(BatchUpdateTypeTokenQuota, token.ID, -int(delta))
 		}
 		return nil
 	}

@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { cn } from '@/lib/utils'
 
+import { withOccurrenceKeys } from '../constants'
 import { IconCard } from './icon-card'
 
 interface ScrollingIconsProps {
@@ -37,6 +38,8 @@ export function ScrollingIcons({
   const animationClass =
     direction === 'up' ? 'animate-scroll-up' : 'animate-scroll-down'
 
+  const cards = withOccurrenceKeys(icons)
+
   return (
     <div
       className={cn(
@@ -46,14 +49,14 @@ export function ScrollingIcons({
     >
       <div className={cn('flex flex-col gap-5', animationClass)}>
         {/* First set */}
-        {icons.map((iconName, i) => (
-          <IconCard key={`${direction}-1-${i}`} iconName={iconName} />
+        {cards.map((card) => (
+          <IconCard key={card.key} iconName={card.value} />
         ))}
         {/* Duplicate set for seamless loop */}
-        {icons.map((iconName, i) => (
+        {cards.map((card) => (
           <IconCard
-            key={`${direction}-2-${i}`}
-            iconName={iconName}
+            key={`repeat:${card.key}`}
+            iconName={card.value}
             className='aria-hidden'
           />
         ))}

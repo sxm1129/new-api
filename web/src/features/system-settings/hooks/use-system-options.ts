@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { t } from 'i18next'
 
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -25,7 +26,20 @@ import { getSystemOptions } from '../api'
 export function useSystemOptions(enabled = true) {
   return useQuery({
     queryKey: ['system-options'],
-    queryFn: async () => requireServerSuccess(await getSystemOptions()),
+    queryFn: async () => {
+      const response = requireServerSuccess(await getSystemOptions())
+      if (
+        response?.success !== true ||
+        !Array.isArray(response.data) ||
+        response.data.some(
+          (option) =>
+            typeof option?.key !== 'string' || typeof option.value !== 'string'
+        )
+      ) {
+        throw new Error(t('Failed to load settings'))
+      }
+      return response
+    },
     staleTime: 5 * 60 * 1000,
     enabled,
   })

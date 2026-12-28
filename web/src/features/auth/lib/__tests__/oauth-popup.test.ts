@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { afterEach, expect, it, vi } from 'vitest'
 
+import {
+  buildDiscordOAuthUrl,
+  buildLinuxDOOAuthUrl,
+  buildOAuthAuthorizationUrl,
+} from '@/lib/oauth'
 import { AuthOperationError } from '@/lib/secure-verification'
 
 import { OAUTH_POPUP_CALLBACK_MESSAGE } from '../../constants'
@@ -211,6 +216,56 @@ it('reports a blocked popup without starting authorization', async () => {
     })
   ).rejects.toThrow('OAuth pop-up was blocked')
   expect(prepare).not.toHaveBeenCalled()
+})
+
+it('decodes Discord scope to "identify openid" for login and verification', () => {
+  const loginURL = buildDiscordOAuthUrl('discord-client', 'login-state')
+  const verificationURL = buildOAuthAuthorizationUrl(
+    'discord',
+    'verify-state',
+    {
+      discord_client_id: 'discord-client',
+    }
+  )
+
+  for (const authorizationURL of [loginURL, verificationURL]) {
+    expect(new URL(authorizationURL).searchParams.get('scope')).toBe(
+      'identify openid'
+    )
+    expect(authorizationURL).toContain('identify%20openid')
+    expect(authorizationURL).not.toContain('identify%2Bopenid')
+  }
+})
+
+it('sends the configured LinuxDO callback when the browser origin is http', () => {
+  const loginURL = buildLinuxDOOAuthUrl(
+    'linuxdo-client',
+    'login-state',
+    'https://gateway.example.com'
+  )
+  const verificationURL = buildOAuthAuthorizationUrl(
+    'linuxdo',
+    'verify-state',
+    {
+      linuxdo_client_id: 'linuxdo-client',
+      server_address: 'https://gateway.example.com',
+    }
+  )
+
+  for (const authorizationURL of [loginURL, verificationURL]) {
+    expect(new URL(authorizationURL).searchParams.get('redirect_uri')).toBe(
+      'https://gateway.example.com/oauth/linuxdo'
+    )
+    expect(authorizationURL).not.toContain('/api/oauth/linuxdo')
+    expect(authorizationURL).not.toContain(window.location.origin)
+  }
+})
+
+it('uses the browser origin when LinuxDO has no absolute server address', () => {
+  const authorizationURL = buildLinuxDOOAuthUrl('linuxdo-client', 'login-state', '')
+  expect(new URL(authorizationURL).searchParams.get('redirect_uri')).toBe(
+    `${window.location.origin}/oauth/linuxdo`
+  )
 })
 
 it('times out an unfinished authorization and clears its listeners and timers', async () => {

@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -28,10 +29,12 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -63,11 +66,21 @@ type Adaptor struct {
 	tools map[string]int
 	// prepared is set once prepareKey ran for the request.
 	prepared bool
+	// overrideURL records an absolute URL selected by convertRequest/prepareRequest.
+	overrideURL string
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.Adaptor.Init(info)
-	a.credential, a.prepared = nil, false
+	a.plugin = nil
+	a.route, a.credential, a.prepared = dto.AdvancedCustomRoute{}, nil, false
+	a.headerEffects = nil
+	a.contentType = ""
+	a.bodySHA256 = ""
+	a.config = nil
+	a.token = nil
+	a.tools = nil
+	a.overrideURL = ""
 	credential, ok := jsplugin.ParseCredential(info.ApiKey)
 	if !ok {
 		return
@@ -185,12 +198,83 @@ func (a *Adaptor) prepareKey(c *gin.Context, info *relaycommon.RelayInfo) error 
 	return a.useToken(c, info)
 }
 
+func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
+	if a.isPluginRoute(c, info) && !isMultipartRequest(c) {
+		if rawBody, ok := readRawJSONObjectWithModel(c, cmp.Or(request.Model, info.GetUpstreamModelName())); ok {
+			return rawBody, nil
+		}
+	}
+	return a.Adaptor.ConvertImageRequest(c, info, request)
+}
+
+func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
+	if a.isPluginRoute(c, info) && info.RelayMode == relayconstant.RelayModeAudioSpeech {
+		if isMultipartRequest(c) {
+			return http.NoBody, nil
+		}
+		if rawBody, ok := readRawJSONObjectWithModel(c, cmp.Or(request.Model, info.GetUpstreamModelName())); ok {
+			patched, err := common.Marshal(rawBody)
+			if err == nil {
+				return bytes.NewReader(patched), nil
+			}
+		}
+	}
+	return a.Adaptor.ConvertAudioRequest(c, info, request)
+}
+
+func (a *Adaptor) isPluginRoute(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c == nil || info == nil {
+		return false
+	}
+	if a.plugin == nil {
+		if err := a.bind(c, info); err != nil {
+			return false
+		}
+	}
+	_, pluginRoute := jsplugin.SplitProviderConverter(a.route.Converter)
+	return pluginRoute
+}
+
+func isMultipartRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(c.GetHeader("Content-Type")), "multipart/form-data")
+}
+
+func readRawJSONObjectWithModel(c *gin.Context, model string) (map[string]json.RawMessage, bool) {
+	if c == nil || c.Request == nil {
+		return nil, false
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, false
+	}
+	raw, err := storage.Bytes()
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, false
+	}
+	var payload map[string]json.RawMessage
+	if err := common.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return nil, false
+	}
+	if model != "" {
+		encodedModel, err := common.Marshal(model)
+		if err != nil {
+			return nil, false
+		}
+		payload["model"] = json.RawMessage(encodedModel)
+	}
+	return payload, true
+}
+
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	if err := a.prepareKey(c, info); err != nil {
 		return nil, err
 	}
 	_, pluginRoute := jsplugin.SplitProviderConverter(a.route.Converter)
-	formRequest := advancedcustom.UsesFormRequest(c, info)
+	formRequest := advancedcustom.UsesFormRequest(c, info) ||
+		(pluginRoute && info.RelayMode == relayconstant.RelayModeAudioSpeech && isMultipartRequest(c))
 	// A plugin route converts a form too; other routes send it as it came.
 	bodyless := (formRequest && !pluginRoute) || info.RelayMode == relayconstant.RelayModeRealtime
 	if bodyless || (!pluginRoute && !a.canRenew() && !a.plugin.HasProviderHook("prepareRequest") && !a.plugin.HasProviderHook("signRequest")) {
@@ -283,23 +367,32 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // tool calls the plugin counted, which replace the handler's count of the
 // same tools.
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	if resp != nil {
+		stripInternalBillingHeaders(resp.Header)
+	}
 	usage, err := a.Adaptor.DoResponse(c, resp, info)
-	for name, count := range a.tools {
-		info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
+	if err == nil || info.SendResponseCount > 0 {
+		for name, count := range a.tools {
+			info.SetBillableToolCount(name, min(count, relaycommon.MaxBillableToolCallCount))
+		}
 	}
 	return usage, err
 }
 
 // addTools adds the tool calls of one hook result.
 func (a *Adaptor) addTools(tools map[string]int) {
+	addToolCounts(&a.tools, tools)
+}
+
+func addToolCounts(dst *map[string]int, tools map[string]int) {
 	if len(tools) == 0 {
 		return
 	}
-	if a.tools == nil {
-		a.tools = make(map[string]int, len(tools))
+	if *dst == nil {
+		*dst = make(map[string]int, len(tools))
 	}
 	for name, count := range tools {
-		a.tools[name] = min(a.tools[name]+count, relaycommon.MaxBillableToolCallCount)
+		(*dst)[name] = min((*dst)[name]+count, relaycommon.MaxBillableToolCallCount)
 	}
 }
 
@@ -402,11 +495,27 @@ func copyFile(target io.Writer, header *multipart.FileHeader) error {
 	return err
 }
 
-// fileMarker is a {"$file": ref, "encoding": ...} object of a JSON body, by
-// its byte range.
+// fileMarker is a {"$file": ref, "encoding": ..., "mimeType"?: ...} object of a
+// JSON body, by its byte range.
 type fileMarker struct {
-	start, end    int
-	ref, encoding string
+	start, end              int
+	ref, encoding, mimeType string
+}
+
+func isValidDataURLMimeType(raw string) bool {
+	major, minor, ok := strings.Cut(raw, "/")
+	if !ok || major == "" || minor == "" || strings.Contains(minor, "/") {
+		return false
+	}
+	for _, part := range []string{major, minor} {
+		for i := range len(part) {
+			ch := part[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '+' || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // replaceFileMarkers replaces each $file marker of a JSON body with the
@@ -436,7 +545,8 @@ func replaceFileMarkers(body []byte, files map[string]*multipart.FileHeader) ([]
 		}
 		prefixes[index] = []byte(`"`)
 		if marker.encoding == "dataUrl" {
-			quoted, err := common.Marshal("data:" + cmp.Or(header.Header.Get("Content-Type"), "application/octet-stream") + ";base64,")
+			contentType := cmp.Or(marker.mimeType, header.Header.Get("Content-Type"), "application/octet-stream")
+			quoted, err := common.Marshal("data:" + contentType + ";base64,")
 			if err != nil {
 				return nil, err
 			}
@@ -471,7 +581,7 @@ func replaceFileMarkers(body []byte, files map[string]*multipart.FileHeader) ([]
 func fileMarkers(value gjson.Result, markers []fileMarker) ([]fileMarker, error) {
 	if value.IsObject() {
 		members := 0
-		var ref, encoding gjson.Result
+		var ref, encoding, mimeType gjson.Result
 		value.ForEach(func(key, member gjson.Result) bool {
 			members++
 			switch key.String() {
@@ -479,14 +589,25 @@ func fileMarkers(value gjson.Result, markers []fileMarker) ([]fileMarker, error)
 				ref = member
 			case "encoding":
 				encoding = member
+			case "mimeType":
+				mimeType = member
 			}
 			return true
 		})
 		if ref.Exists() {
-			if members != 2 || ref.Type != gjson.String || ref.Str == "" || encoding.Type != gjson.String || (encoding.Str != "base64" && encoding.Str != "dataUrl") {
+			allowedMembers := 2
+			resolvedMime := ""
+			if mimeType.Exists() {
+				allowedMembers = 3
+				if encoding.Str != "dataUrl" || mimeType.Type != gjson.String || !isValidDataURLMimeType(mimeType.Str) {
+					return nil, errors.New(`a $file marker mimeType must be a valid MIME type with encoding "dataUrl"`)
+				}
+				resolvedMime = strings.ToLower(mimeType.Str)
+			}
+			if members != allowedMembers || ref.Type != gjson.String || ref.Str == "" || encoding.Type != gjson.String || (encoding.Str != "base64" && encoding.Str != "dataUrl") {
 				return nil, errors.New(`a $file marker must be {"$file": "<client file>", "encoding": "base64" or "dataUrl"}`)
 			}
-			return append(markers, fileMarker{start: value.Index, end: value.Index + len(value.Raw), ref: ref.Str, encoding: encoding.Str}), nil
+			return append(markers, fileMarker{start: value.Index, end: value.Index + len(value.Raw), ref: ref.Str, encoding: encoding.Str, mimeType: resolvedMime}), nil
 		}
 	}
 	var err error
@@ -529,6 +650,9 @@ func (a *Adaptor) bind(c *gin.Context, info *relaycommon.RelayInfo) error {
 	path, _, _ = strings.Cut(path, "?")
 	path = common.NormalizeRelayPath(path)
 	route, ok := a.plugin.Meta.ChannelRelayRoute(info.ChannelOtherSettings.PluginRoutes, path, info.OriginModelName)
+	if !ok && info.UpstreamModelName != "" && info.UpstreamModelName != info.OriginModelName {
+		route, ok = a.plugin.Meta.ChannelRelayRoute(info.ChannelOtherSettings.PluginRoutes, path, info.UpstreamModelName)
+	}
 	if !ok {
 		return fmt.Errorf("plugin %s has no relay route for %s and model %s", a.plugin.Meta.Key, path, info.OriginModelName)
 	}
@@ -659,13 +783,80 @@ func (a *Adaptor) renew(c *gin.Context, info *relaycommon.RelayInfo) error {
 // send relays the body over the matched route. A credential line is no API
 // key, so {api_key} in header overrides is empty while the request is built.
 func (a *Adaptor) send(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (any, error) {
-	if a.credential == nil {
-		return a.Adaptor.DoRequestWith(a, c, info, body)
+	if a.credential != nil {
+		line := info.ApiKey
+		info.ApiKey = ""
+		defer func() { info.ApiKey = line }()
 	}
-	line := info.ApiKey
-	info.ApiKey = ""
-	defer func() { info.ApiKey = line }()
-	return a.Adaptor.DoRequestWith(a, c, info, body)
+	if info.RelayMode != relayconstant.RelayModeRealtime {
+		resolvedURL, crossOrigin, allowCredentials, err := a.resolveTargetURL(info)
+		if err != nil {
+			return nil, fmt.Errorf("get request url failed: %w", err)
+		}
+		if crossOrigin {
+			return a.sendCrossOrigin(c, info, body, resolvedURL, allowCredentials)
+		}
+	}
+	resp, err := a.Adaptor.DoRequestWith(a, c, info, body)
+	if httpResp, ok := resp.(*http.Response); ok && httpResp != nil {
+		stripInternalBillingHeaders(httpResp.Header)
+	}
+	return resp, err
+}
+
+func (a *Adaptor) sendCrossOrigin(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader, requestURL string, allowCredentials bool) (any, error) {
+	method := http.MethodPost
+	if c != nil && c.Request != nil && c.Request.Method != "" {
+		method = c.Request.Method
+	}
+	req, err := http.NewRequest(method, requestURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("new request failed: %w", err)
+	}
+	channel.ApplyUpstreamBodyMetadata(req, body)
+	headers := req.Header
+	if allowCredentials {
+		if err = a.SetupRequestHeader(c, &headers, info); err != nil {
+			return nil, fmt.Errorf("setup request header failed: %w", err)
+		}
+		if err = channel.ApplyHeaderOverride(info, c, req); err != nil {
+			return nil, err
+		}
+		if err = a.sign(c.Request.Context(), info, req.Method, req.URL, req.Header); err != nil {
+			return nil, fmt.Errorf("sign request failed: %w", err)
+		}
+	} else {
+		if c != nil && c.Request != nil {
+			channel.SetupApiRequestHeader(info, c, &headers)
+		}
+		if len(a.headerEffects) > 0 {
+			_, patched, patchErr := requestpatch.Apply(nil, headers, a.headerEffects, a.protectedHeader)
+			if patchErr != nil {
+				return nil, fmt.Errorf("setup request header failed: %w", patchErr)
+			}
+			clear(headers)
+			maps.Copy(headers, patched)
+		}
+		if a.contentType != "" {
+			headers.Set("Content-Type", a.contentType)
+		}
+		stripAnonymousCredentials(headers)
+	}
+	if info.IsStream && c != nil {
+		helper.SetEventStreamHeaders(c)
+		generalSettings := operation_setting.GetGeneralSetting()
+		if generalSettings.PingIntervalEnabled && !info.DisablePing {
+			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
+			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
+			defer stopPinger()
+		}
+	}
+	resp, err := a.doCrossOriginStepRequest(c, req, info)
+	if err != nil {
+		return nil, err
+	}
+	stripInternalBillingHeaders(resp.Header)
+	return resp, nil
 }
 
 // protectedHeader reports the headers a header.patch effect must not touch
@@ -814,4 +1005,13 @@ func upstreamErrorResponse(upstreamErr *jsplugin.UpstreamError, upstreamStatus i
 	}
 }
 
-var _ channel.RequestSigner = (*Adaptor)(nil)
+// IsCrossOriginCredentialAllowed reports whether targetURL may receive
+// channel credentials for a cross-origin request (such as DoWssRequest).
+func (a *Adaptor) IsCrossOriginCredentialAllowed(targetURL, baseURL string) bool {
+	return a.isCredentialTargetAllowed(targetURL, baseURL)
+}
+
+var (
+	_ channel.RequestSigner                = (*Adaptor)(nil)
+	_ channel.CrossOriginCredentialChecker = (*Adaptor)(nil)
+)

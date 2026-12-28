@@ -16,11 +16,49 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { GroupOption, ModelOption } from '../../types'
+import type {
+  GroupOption,
+  ModelOption,
+  PlaygroundModelCapability,
+} from '../../types'
+
+const CHAT_OPERATION = 'chat'
+
+function asciiFold(value: string): string {
+  return value.replaceAll(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32)
+  )
+}
+
+export function isModelChatUnsupported(
+  modelName: string,
+  capabilities?: PlaygroundModelCapability[]
+): boolean {
+  if (!modelName || !capabilities || capabilities.length === 0) {
+    return false
+  }
+
+  const foldedName = asciiFold(modelName)
+  const matches = capabilities.filter(
+    (cap) =>
+      typeof cap?.model === 'string' &&
+      asciiFold(cap.model) === foldedName &&
+      Array.isArray(cap.operations)
+  )
+  if (matches.length === 0) {
+    return false
+  }
+
+  return matches.every(
+    (cap) =>
+      cap.operations.length > 0 && !cap.operations.includes(CHAT_OPERATION)
+  )
+}
 
 export function getModelFallback(
   models: ModelOption[],
-  currentModel: string
+  currentModel: string,
+  capabilities?: PlaygroundModelCapability[]
 ): string | null {
   const hasCurrentModel = models.some((model) => model.value === currentModel)
 
@@ -28,7 +66,10 @@ export function getModelFallback(
     return null
   }
 
-  return models[0].value
+  return (
+    models.find((model) => !isModelChatUnsupported(model.value, capabilities))
+      ?.value ?? models[0].value
+  )
 }
 
 export function shouldClearModelForGroup(

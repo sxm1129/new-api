@@ -110,7 +110,9 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 			t.Cleanup(func() { assert.NoError(t, db.Unscoped().Delete(&token).Error) })
 			_, err = GetTokenByKey(token.Key, false)
 			require.NoError(t, err)
-			quotaResult, err = cacheTryReserveTokenQuota(token.Id, token.Key, 70)
+			// Simulate an in-flight reservation on an older gateway.
+			require.NoError(t, common.RDB.HDel(t.Context(), getTokenCacheKey(token.Key), "QuotaSnapshot").Err())
+			quotaResult, _, err = cacheTryReserveTokenQuota(token.Id, token.Key, 70)
 			require.NoError(t, err)
 			require.Equal(t, cacheQuotaOK, quotaResult)
 
@@ -228,7 +230,7 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 					done <- err
 				}()
 				<-snapshotRead
-				result, err := cacheTryReserveTokenQuota(token.Id, token.Key, 10)
+				result, _, err := cacheTryReserveTokenQuota(token.Id, token.Key, 10)
 				require.NoError(t, err)
 				require.Equal(t, cacheQuotaOK, result)
 				releaseRepair <- struct{}{}

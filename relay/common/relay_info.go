@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,7 +115,11 @@ type RelayInfo struct {
 	FirstResponseTime time.Time
 	isFirstResponse   bool
 	//SendLastReasoningResponse bool
-	IsStream               bool
+	IsStream bool
+	// UpstreamRequestWritten is set once an image, audio, or speech body has
+	// been read by the outbound transport. Channel retry stops after that.
+	UpstreamRequestWritten bool
+	cancelUpstream         context.CancelFunc
 	IsGeminiBatchEmbedding bool
 	IsPlayground           bool
 	UsePrice               bool
@@ -252,6 +257,13 @@ type RelayInfo struct {
 	// upstream that bills page fetches under its own price list; empty keeps
 	// the protocol default web_fetch.
 	WebFetchBillingKey string
+	// PluginTTSBillableChars, PluginSTTDurationSeconds, and PluginSTT*Tokens carry
+	// plugin-computed audio billing quantities in-process from providerplugin to
+	// OpenAI audio handlers so billing metadata never travels through untrusted HTTP headers.
+	PluginTTSBillableChars   int
+	PluginSTTDurationSeconds float64
+	PluginSTTInputTokens     int
+	PluginSTTOutputTokens    int
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
@@ -261,6 +273,11 @@ type RelayInfo struct {
 	// PerformanceBusinessRejection records upstream moderation or refusal.
 	// Both settlement and health classification use the same observation.
 	PerformanceBusinessRejection bool
+
+	// GatewayCompletionCeiling is the max-token ceiling this gateway wrote
+	// because the client omitted one. Passthrough must not treat it as a
+	// client declaration. Zero means the client sent the value, or none.
+	GatewayCompletionCeiling int
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
@@ -379,13 +396,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		channelMeta.ChannelOtherSettings = channelOtherSettings
 	}
 
-	if (channelType == constant.ChannelTypeAdvancedCustom || providerPlugin) &&
-		!channelMeta.ChannelSetting.PassThroughBodyEnabled &&
-		c.Request != nil && c.Request.URL != nil {
-		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(common.NormalizeRelayPath(c.Request.URL.Path), info.OriginModelName)
-		if matched && route.PassThroughBodyEnabled {
-			channelMeta.ChannelSetting.PassThroughBodyEnabled = true
-		}
+	if resolveRoutePassThroughBodyEnabled(c, info, channelType, providerPlugin, channelMeta.UpstreamModelName, channelMeta.ChannelSetting, channelMeta.ChannelOtherSettings) {
+		channelMeta.ChannelSetting.PassThroughBodyEnabled = true
 	}
 
 	if streamSupportedChannels[channelMeta.ChannelType] || providerPlugin {
@@ -401,6 +413,10 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.VendorToolUsage = nil
 	info.WebSearchBillingKey = ""
 	info.WebFetchBillingKey = ""
+	info.PluginTTSBillableChars = 0
+	info.PluginSTTDurationSeconds = 0
+	info.PluginSTTInputTokens = 0
+	info.PluginSTTOutputTokens = 0
 	if info.requestInferredToolKey != "" && info.ResponsesUsageInfo != nil {
 		delete(info.ResponsesUsageInfo.BuiltInTools, info.requestInferredToolKey)
 	}
@@ -420,6 +436,44 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	}
 }
 
+// ResolvePassThroughBodyEnabled checks channel- and AdvancedCustom route-level
+// pass-through flags without mutating RelayInfo, so pre-consume checks before
+// InitChannelMeta match the outbound body behavior.
+func ResolvePassThroughBodyEnabled(c *gin.Context, info *RelayInfo) bool {
+	if c == nil {
+		return false
+	}
+	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+	pinnedProvider, _ := common.GetContextKey(c, constant.ContextKeyProviderPlugin)
+	providerPlugin := pinnedProvider != nil && channelType == constant.ChannelTypeTaskPlugin
+	upstreamModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	other, _ := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+	if setting.PassThroughBodyEnabled {
+		return true
+	}
+	return resolveRoutePassThroughBodyEnabled(c, info, channelType, providerPlugin, upstreamModel, setting, other)
+}
+
+func resolveRoutePassThroughBodyEnabled(c *gin.Context, info *RelayInfo, channelType int, providerPlugin bool, upstreamModel string, setting dto.ChannelSettings, other dto.ChannelOtherSettings) bool {
+	if (channelType != constant.ChannelTypeAdvancedCustom && !providerPlugin) ||
+		setting.PassThroughBodyEnabled ||
+		c == nil || c.Request == nil || c.Request.URL == nil || info == nil {
+		return false
+	}
+	requestPath := common.NormalizeRelayPath(c.Request.URL.Path)
+	route, matched := other.AdvancedCustom.MatchPathForModel(requestPath, info.OriginModelName)
+	if !matched && upstreamModel != "" && upstreamModel != info.OriginModelName {
+		route, matched = other.AdvancedCustom.MatchPathForModel(requestPath, upstreamModel)
+	}
+	if !matched {
+		if mapped := resolveMappedModelForRoute(c.GetString("model_mapping"), info.OriginModelName); mapped != "" && mapped != info.OriginModelName {
+			route, matched = other.AdvancedCustom.MatchPathForModel(requestPath, mapped)
+		}
+	}
+	return matched && route.PassThroughBodyEnabled
+}
+
 func (info *RelayInfo) ToString() string {
 	if info == nil {
 		return "RelayInfo<nil>"
@@ -432,7 +486,7 @@ func (info *RelayInfo) ToString() string {
 	fmt.Fprintf(b, "RelayMode: %d, ", info.RelayMode)
 	fmt.Fprintf(b, "IsStream: %t, ", info.IsStream)
 	fmt.Fprintf(b, "IsPlayground: %t, ", info.IsPlayground)
-	fmt.Fprintf(b, "RequestURLPath: %q, ", info.RequestURLPath)
+	fmt.Fprintf(b, "RequestURLPath: %q, ", SanitizeURLForLog(info.RequestURLPath))
 	fmt.Fprintf(b, "OriginModelName: %q, ", info.OriginModelName)
 	if info.BillingModelName != "" && info.BillingModelName != info.OriginModelName {
 		fmt.Fprintf(b, "BillingModelName: %q, ", info.BillingModelName)
@@ -525,6 +579,53 @@ var streamSupportedChannels = map[int]bool{
 	constant.ChannelTypeSGLang:         true,
 	constant.ChannelTypeOpenCode:       true,
 	constant.ChannelTypeTencent:        true,
+	constant.ChannelType360:            true,
+	// OpenRouter accepts stream_options and always returns usage; the
+	// include_usage flag is deprecated and ignored. Xinference reads
+	// stream_options.include_usage and emits the final usage chunk.
+	constant.ChannelTypeOpenRouter: true,
+	constant.ChannelTypeXinference: true,
+}
+
+func ChannelSupportsStreamOptions(channelType int) bool {
+	return streamSupportedChannels[channelType]
+}
+
+// NonIdempotentUpstream reports image, audio, and speech posts that must not
+// be submitted twice after the body has been written.
+func (info *RelayInfo) NonIdempotentUpstream() bool {
+	if info == nil {
+		return false
+	}
+	switch info.RelayMode {
+	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits,
+		relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranslation,
+		relayconstant.RelayModeAudioTranscription:
+		return true
+	default:
+		return false
+	}
+}
+
+// SetUpstreamCancel replaces the cancel func of the in-flight upstream call.
+func (info *RelayInfo) SetUpstreamCancel(cancel context.CancelFunc) {
+	if info == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	info.CancelUpstreamRequest()
+	info.cancelUpstream = cancel
+}
+
+// CancelUpstreamRequest aborts the in-flight upstream call, if one is open.
+func (info *RelayInfo) CancelUpstreamRequest() {
+	if info == nil || info.cancelUpstream == nil {
+		return
+	}
+	info.cancelUpstream()
+	info.cancelUpstream = nil
 }
 
 func GenRelayInfoWs(c *gin.Context, ws *websocket.Conn) *RelayInfo {
@@ -1299,6 +1400,12 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 	return doc.Set(path, value)
 }
 
+// MarkResponseFailed marks the stream outcome as failed while preserving any
+// structured error details already recorded on the StreamStatus.
+func (s *StreamStatus) MarkResponseFailed() {
+	s.MarkFailed("", "", 0)
+}
+
 // RemoveDisabledFields 从请求 JSON 数据中移除渠道设置中禁用的字段
 // service_tier: 服务层级字段，可能导致额外计费（OpenAI、Claude、Responses API 支持）
 // inference_geo: Claude 数据驻留推理区域字段（仅 Claude 支持，默认过滤）
@@ -1307,7 +1414,18 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
 func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, channelPassThroughEnabled bool) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled {
+	return RemoveDisabledFieldsWithPassThrough(
+		jsonData,
+		channelOtherSettings,
+		model_setting.GetGlobalSettings().PassThroughRequestEnabled || channelPassThroughEnabled,
+	)
+}
+
+// RemoveDisabledFieldsWithPassThrough applies disabled-field filtering using the
+// caller's effective pass-through state (for example, false on MaaS-admitted operations
+// even when global or channel pass-through flags are configured).
+func RemoveDisabledFieldsWithPassThrough(jsonData []byte, channelOtherSettings dto.ChannelOtherSettings, passThroughEnabled bool) ([]byte, error) {
+	if passThroughEnabled {
 		return jsonData, nil
 	}
 	if !hasRemovableDisabledField(jsonData, channelOtherSettings) {
@@ -1423,4 +1541,78 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 		}
 	}
 	return doc.Bytes(), nil
+}
+
+// resolveMappedModelForRoute walks a channel's JSON model_mapping the same way
+// model.FollowChannelModelMapping and helper.ModelMappedHelper do: exact key
+// first, then unambiguous ASCII case-fold, then @modifier base fallback, with
+// visited-set cycle detection.
+func resolveMappedModelForRoute(rawMap, start string) string {
+	if rawMap == "" || rawMap == "{}" || start == "" {
+		return ""
+	}
+	var mapping map[string]string
+	if err := common.UnmarshalJsonStr(rawMap, &mapping); err != nil || len(mapping) == 0 {
+		return ""
+	}
+	asciiFold := func(s string) string {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := range len(s) {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+		}
+		return b.String()
+	}
+	lookup := func(name string) (string, bool) {
+		if mapped, ok := mapping[name]; ok {
+			return mapped, mapped != ""
+		}
+		folded := asciiFold(name)
+		matched := ""
+		found := 0
+		for key, mapped := range mapping {
+			if mapped == "" || asciiFold(key) != folded {
+				continue
+			}
+			matched = mapped
+			found++
+			if found > 1 {
+				return "", false
+			}
+		}
+		return matched, found == 1
+	}
+	current := start
+	visited := map[string]bool{current: true}
+	for {
+		mapped, exists := lookup(current)
+		hopKey := current
+		if !exists || mapped == "" {
+			baseModel := kitreasoning.ParseModelModifiers(current).Base
+			if baseModel == "" || baseModel == current {
+				return current
+			}
+			mapped, exists = lookup(baseModel)
+			if !exists || mapped == "" {
+				return current
+			}
+			hopKey = baseModel
+			visited[baseModel] = true
+		}
+		if visited[mapped] {
+			if mapped == current {
+				return current
+			}
+			if mapped == hopKey {
+				return hopKey
+			}
+			return ""
+		}
+		visited[mapped] = true
+		current = mapped
+	}
 }

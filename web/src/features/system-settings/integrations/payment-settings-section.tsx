@@ -431,6 +431,7 @@ export function PaymentSettingsSection({
   }, [defaultsSignature, form])
 
   const onSubmit = async (values: PaymentFormValues) => {
+    if (!complianceConfirmed) return
     const sanitized = {
       PayAddress: removeTrailingSlash(values.PayAddress),
       EpayId: values.EpayId.trim(),
@@ -758,21 +759,24 @@ export function PaymentSettingsSection({
       return
     }
 
+    if (hasWaffoPancakeChanges) {
+      if (!sanitized.WaffoPancakeMerchantID) {
+        toast.error(t('Merchant ID is required'))
+        return
+      }
+      if (!waffoPancakeSelection.storeID || !waffoPancakeSelection.productID) {
+        toast.error(
+          t('Pick or create both a store and a product before saving.')
+        )
+        return
+      }
+    }
+
     for (const update of updates) {
       await updateOption.mutateAsync(update)
     }
 
     if (!hasWaffoPancakeChanges) {
-      return
-    }
-
-    if (!sanitized.WaffoPancakeMerchantID) {
-      toast.error(t('Merchant ID is required'))
-      return
-    }
-
-    if (!waffoPancakeSelection.storeID || !waffoPancakeSelection.productID) {
-      toast.error(t('Pick or create both a store and a product before saving.'))
       return
     }
 
@@ -916,11 +920,17 @@ export function PaymentSettingsSection({
             'gap-y-8',
             !complianceConfirmed && 'pointer-events-none opacity-40'
           )}
+          aria-disabled={!complianceConfirmed}
           data-no-autosubmit='true'
         >
+          <fieldset
+            disabled={!complianceConfirmed}
+            className='m-0 min-w-0 border-0 p-0'
+          >
           <SettingsPageFormActions
             onSave={form.handleSubmit(onSubmit)}
             isSaving={updateOption.isPending || isSubmitting}
+            isSaveDisabled={!complianceConfirmed}
             saveLabel='Save all settings'
           />
           <Tabs defaultValue='general' className='min-w-0'>
@@ -1762,6 +1772,7 @@ export function PaymentSettingsSection({
               />
             </TabsContent>
           </Tabs>
+          </fieldset>
         </SettingsForm>
       </Form>
     </SettingsSection>

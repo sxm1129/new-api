@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -45,6 +46,14 @@ var claudeModelMap = map[string]string{
 	"claude-opus-4-6":            "claude-opus-4-6",
 	"claude-opus-4-7":            "claude-opus-4-7",
 	"claude-opus-4-8":            "claude-opus-4-8",
+}
+
+func lookupClaudeModelMap(name string) (string, bool) {
+	if mapped, ok := claudeModelMap[name]; ok {
+		return mapped, true
+	}
+	mapped, ok := claudeModelMap[strings.ToLower(name)]
+	return mapped, ok
 }
 
 const anthropicVersion = "vertex-2023-10-16"
@@ -98,7 +107,7 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	if _, err := claudeAdaptor.ConvertClaudeRequest(c, info, request); err != nil {
 		return nil, err
 	}
-	if v, ok := claudeModelMap[info.UpstreamModelName]; ok {
+	if v, ok := lookupClaudeModelMap(info.UpstreamModelName); ok {
 		c.Set("request_model", v)
 	} else {
 		c.Set("request_model", request.Model)
@@ -125,11 +134,12 @@ func (a *Adaptor) OutboundImageCount(body []byte) (*uint, error) {
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
-	if strings.HasPrefix(info.UpstreamModelName, "claude") {
+	upstreamModel := strings.ToLower(info.UpstreamModelName)
+	if strings.HasPrefix(upstreamModel, "claude") {
 		a.RequestMode = RequestModeClaude
-	} else if strings.Contains(info.UpstreamModelName, "llama") ||
+	} else if strings.Contains(upstreamModel, "llama") ||
 		// open source models
-		strings.Contains(info.UpstreamModelName, "-maas") {
+		strings.Contains(upstreamModel, "-maas") {
 		a.RequestMode = RequestModeOpenSource
 	} else {
 		a.RequestMode = RequestModeGemini
@@ -194,7 +204,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			suffix = "generateContent"
 		}
 
-		if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 			suffix = "predict"
 		}
 		return a.getRequestUrl(info, info.UpstreamModelName, suffix)
@@ -205,7 +215,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			suffix = "rawPredict"
 		}
 		model := info.UpstreamModelName
-		if v, ok := claudeModelMap[info.UpstreamModelName]; ok {
+		if v, ok := lookupClaudeModelMap(info.UpstreamModelName); ok {
 			model = v
 		}
 		return a.getRequestUrl(info, model, suffix)
@@ -227,7 +237,7 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	if a.AccountCredentials.ProjectID != "" {
 		req.Set("x-goog-user-project", a.AccountCredentials.ProjectID)
 	}
-	if strings.Contains(info.UpstreamModelName, "claude") {
+	if strings.Contains(strings.ToLower(info.UpstreamModelName), "claude") {
 		claude.CommonClaudeHeadersOperation(c, req, info)
 	}
 	return nil
@@ -237,7 +247,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	if a.RequestMode == RequestModeGemini && strings.HasPrefix(info.UpstreamModelName, "imagen") {
+	if a.RequestMode == RequestModeGemini && strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 		prompt := ""
 		for _, m := range request.Messages {
 			if m.Role == "user" {
@@ -262,7 +272,15 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			N:      lo.ToPtr(uint(1)),
 			Size:   "1024x1024",
 		}
-		if request.N != nil && *request.N > 0 {
+		if request.N != nil {
+			if *request.N < 1 || *request.N > dto.MaxImageN {
+				return nil, types.NewError(
+					fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN),
+					types.ErrorCodeInvalidRequest,
+					types.ErrOptionWithStatusCode(http.StatusBadRequest),
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
 			imgReq.N = lo.ToPtr(uint(*request.N))
 		}
 		if request.Size != "" {
@@ -271,8 +289,26 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		if len(request.ExtraBody) > 0 {
 			var extra map[string]any
 			if err := common.Unmarshal(request.ExtraBody, &extra); err == nil {
-				if n, ok := extra["n"].(float64); ok && n > 0 {
-					imgReq.N = lo.ToPtr(uint(n))
+				if rawN, exists := extra["n"]; exists && rawN != nil {
+					nFloat, ok := rawN.(float64)
+					if !ok || math.IsNaN(nFloat) || math.IsInf(nFloat, 0) || nFloat != math.Trunc(nFloat) || nFloat < 1 || nFloat > float64(dto.MaxImageN) {
+						return nil, types.NewError(
+							fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN),
+							types.ErrorCodeInvalidRequest,
+							types.ErrOptionWithStatusCode(http.StatusBadRequest),
+							types.ErrOptionWithSkipRetry(),
+						)
+					}
+					nUint := uint(int(nFloat))
+					if service.HasMaaSAdmittedOperation(c) && nUint > *imgReq.N {
+						return nil, types.NewError(
+							errors.New("extra_body.n cannot exceed top-level n on MaaS requests"),
+							types.ErrorCodeInvalidRequest,
+							types.ErrOptionWithStatusCode(http.StatusBadRequest),
+							types.ErrOptionWithSkipRetry(),
+						)
+					}
+					imgReq.N = lo.ToPtr(nUint)
 				}
 				if size, ok := extra["size"].(string); ok {
 					imgReq.Size = size
@@ -299,6 +335,27 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		claudeReq, ok := result.Value.(*dto.ClaudeRequest)
 		if !ok {
 			return nil, fmt.Errorf("expected Anthropic Messages request, got %T", result.Value)
+		}
+		if claudeReq.MaxTokens == nil {
+			if bounded, ok := service.MaaSBoundedMaxTokens(c); ok {
+				claudeReq.MaxTokens = &bounded
+			}
+		}
+		if perChoiceCap, ok := service.MaaSPerChoiceMaxTokens(c); ok && (claudeReq.MaxTokens == nil || *claudeReq.MaxTokens > perChoiceCap) {
+			if claudeReq.Thinking != nil && claudeReq.Thinking.Type == "enabled" && perChoiceCap <= 1024 {
+				return nil, types.NewError(
+					errors.New("max_tokens must be greater than 1024 when thinking is enabled"),
+					types.ErrorCodeInvalidRequest,
+					types.ErrOptionWithStatusCode(http.StatusBadRequest),
+					types.ErrOptionWithSkipRetry(),
+				)
+			}
+			capCopy := perChoiceCap
+			claudeReq.MaxTokens = &capCopy
+			if claudeReq.Thinking != nil && claudeReq.Thinking.BudgetTokens != nil && uint(*claudeReq.Thinking.BudgetTokens) >= perChoiceCap {
+				adjusted := int(perChoiceCap) - 1
+				claudeReq.Thinking.BudgetTokens = &adjusted
+			}
 		}
 		vertexClaudeReq := copyRequest(claudeReq, anthropicVersion)
 		c.Set("request_model", claudeReq.Model)
@@ -365,7 +422,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 			if info.RelayMode == constant.RelayModeGemini {
 				return gemini.GeminiTextGenerationHandler(c, info, resp)
 			} else {
-				if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+				if strings.HasPrefix(strings.ToLower(info.UpstreamModelName), "imagen") {
 					return gemini.GeminiImageHandler(c, info, resp)
 				}
 				return gemini.GeminiChatHandler(c, info, resp)
@@ -378,18 +435,25 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 }
 
 func (a *Adaptor) GetModelList() []string {
-	var modelList []string
-	for i, s := range ModelList {
-		modelList = append(modelList, s)
-		ModelList[i] = s
+	modelList := append([]string(nil), ModelList...)
+	for _, name := range claude.ModelList {
+		// Vertex publisher IDs do not accept gateway reasoning aliases.
+		if strings.HasSuffix(name, "-max") || strings.HasSuffix(name, "-xhigh") ||
+			strings.HasSuffix(name, "-high") || strings.HasSuffix(name, "-medium") ||
+			strings.HasSuffix(name, "-low") || strings.HasSuffix(name, "-thinking") {
+			continue
+		}
+		modelList = append(modelList, name)
 	}
-	for i, s := range claude.ModelList {
-		modelList = append(modelList, s)
-		claude.ModelList[i] = s
-	}
-	for i, s := range gemini.ModelList {
-		modelList = append(modelList, s)
-		gemini.ModelList[i] = s
+	for _, name := range gemini.ModelList {
+		// Vertex retired gemini-2.5-flash-lite on 2026-10-20; Gemini API still serves it.
+		if name == "gemini-2.5-flash-lite" {
+			continue
+		}
+		if strings.HasPrefix(name, "gemini-embedding") {
+			continue
+		}
+		modelList = append(modelList, name)
 	}
 	return modelList
 }

@@ -13,7 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedKeys = []string{"alibaba", "chemcloud-video", "doubao", "google", "hailuo", "jimeng", "kling", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+
+// Built-in media task/provider plugins that expose OpenAI image/video, audio relay,
+// or dedicated native routes without claiming openai_responses.
+var customMediaPluginKeys = []string{"dashscope-extra", "h100-cluster", "linkmodel", "qihu360-media", "shanhai-wan", "visionular"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -161,9 +165,9 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 			actualKeys = append(actualKeys, entry.Name())
 		}
 	}
-	// Every other directory holds a request processing plugin, which has no
-	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	// Every other directory holds either a custom media plugin or a request
+	// processing plugin.
+	allKeys := slices.Concat(expectedKeys, customMediaPluginKeys, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
 
@@ -237,6 +241,36 @@ func TestBuiltInRequestPluginsExportTheirStageHooks(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "image/svg+xml", mediaType)
 			assert.NotEmpty(t, data)
+		})
+	}
+}
+
+func TestBuiltInVideoDecodersRejectMalformedMetadataWithoutExposingInput(t *testing.T) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	require.NotNil(t, generation)
+	for _, tc := range []struct{ key, model string }{
+		{"alibaba", "wan2.2-t2v-plus"},
+		{"doubao", "doubao-seedance-2-0-260128"},
+		{"hailuo", "MiniMax-Hailuo-2.3"},
+		{"jimeng", "jimeng_vgfm_t2v_l20"},
+		{"kling", "kling-v3"},
+		{"sora", "sora-2-pro"},
+		{"vidu", "viduq2-turbo"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			plugin, found := generation.Get(tc.key)
+			require.True(t, found)
+			_, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+				"model": tc.model,
+				"body": map[string]any{
+					"kind":   "multipart",
+					"fields": map[string][]string{"metadata": {"private-metadata"}},
+				},
+			})
+			var hookErr *jsplugin.HookError
+			require.ErrorAs(t, err, &hookErr)
+			assert.Equal(t, "metadata must be a JSON object string", hookErr.Message)
+			assert.NotContains(t, err.Error(), "private-metadata")
 		})
 	}
 }

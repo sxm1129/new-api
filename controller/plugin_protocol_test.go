@@ -2026,6 +2026,19 @@ func TestImageProtocolOverridesPreservePluginJSONOrder(t *testing.T) {
 	assert.Equal(t, `{"model":"image-model","prompt":"a cat","metadata":{"zeta":1,"alpha":2},"response_format":"b64_json"}`, string(raw))
 }
 
+func TestImagePollingRecoversAfterUncertainTerminalWrite(t *testing.T) {
+	db := setupTaskSettlementDatabase(t)
+	task := &model.Task{TaskID: "recover-image", UserId: 3, Status: model.TaskStatusInProgress}
+	require.NoError(t, db.Create(task).Error)
+	task.PrivateData.FinalBilling = &model.TaskFinalBilling{State: "pending"}
+	completed := model.Task{ID: task.ID, Status: model.TaskStatusSuccess}
+	completed.SetData(map[string]any{"images": []string{"result"}})
+	require.NoError(t, db.Model(&completed).Select("status", "data").Updates(&completed).Error)
+	require.NoError(t, pollTaskPluginImageTask(t.Context(), task))
+	assert.EqualValues(t, model.TaskStatusSuccess, task.Status)
+	assert.JSONEq(t, `{"images":["result"]}`, string(task.Data))
+}
+
 // An asynchronous vendor task is polled inside the request until it is
 // terminal; a failure and the protocol timeout become OpenAI error envelopes
 // while the durable task stays with the background poller.
@@ -2182,4 +2195,145 @@ func TestServeTaskPluginImageProtocolDisconnectDuringSubmissionKeepsDurableSettl
 	assert.Zero(t, polls, "an immediate result is never polled")
 	assert.False(t, c.Writer.Written())
 	assert.Empty(t, recorder.Body.String())
+}
+
+func TestServeTaskPluginProtocolsReReadPinnedEndpointAfterCrossPluginFailover(t *testing.T) {
+	t.Run("openai_image uses winning failover plugin for platform check and render", func(t *testing.T) {
+		initial := imageProtocolTestEndpoint(t)
+		const winnerSource = `
+export const meta = {
+  apiVersion: 1, key: "image-failover-winner", name: "Winner", version: "1.0.0", author: { name: "Test" },
+  models: ["image-model"],
+  fetchMode: "per_task",
+  protocols: [{ name: "openai_image" }],
+};
+export const protocols = {
+  openai_image: {
+    decodeRequest() { return { model: "image-model" }; },
+    render(req, task) {
+      return { data: [{ url: task.url, revised_prompt: "rendered-by-winner" }] };
+    },
+  },
+};
+export function buildSubmitRequest() { return { url: "https://example.com", method: "POST", body: {} }; }
+export function parseSubmitResponse() { return { taskId: "1" }; }
+export function buildQueryRequest() { return { url: "https://example.com" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+`
+		reg := pluginruntime.NewRegistry()
+		winnerPlugin, err := reg.Register(winnerSource, pluginruntime.Options{})
+		require.NoError(t, err)
+		winner := pluginruntime.PinnedEndpoint{
+			Plugin:   winnerPlugin,
+			Protocol: pluginruntime.ProtocolOpenAIImage,
+			Model:    "image-model",
+		}
+
+		c, recorder := newImageProtocolTestContext("")
+		c.Set(pluginruntime.ContextKeyPinnedEndpoint, initial)
+		deps := pluginProtocolTestDeps()
+		deps.submit = func(c *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, winner)
+			return &taskSubmissionOutcome{
+				Task: &model.Task{
+					TaskID:   "task_img_failover",
+					Platform: constant.TaskPlatform(winnerPlugin.Meta.Key),
+					Status:   model.TaskStatusSuccess,
+					Data:     []byte(`{"url":"https://winner.example/out.png"}`),
+				},
+				RelayInfo: info,
+			}, nil
+		}
+
+		serveTaskPluginImageProtocol(c, initial, deps)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "rendered-by-winner")
+	})
+
+	t.Run("openai_responses uses winning failover plugin for platform check and observation", func(t *testing.T) {
+		const responsesSourceTemplate = `
+export const meta = {
+  apiVersion: 1, key: %q, name: "Resp", version: "1.0.0", author: { name: "Test" },
+  models: ["resp-model"],
+  fetchMode: "per_task",
+  protocols: [{ name: "openai_responses", supports: ["sync"] }],
+};
+export const protocols = {
+  openai_responses: {
+    decodeRequest() { return { model: "resp-model" }; },
+    renderFinal(req, task) {
+      return {
+        output: [{
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: %q, annotations: [], logprobs: [] }]
+        }]
+      };
+    },
+  },
+};
+export function buildSubmitRequest() { return { url: "https://example.com", method: "POST", body: {} }; }
+export function parseSubmitResponse() { return { taskId: "1" }; }
+export function buildQueryRequest() { return { url: "https://example.com" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+`
+		reg := pluginruntime.NewRegistry()
+		initialPlugin, err := reg.Register(fmt.Sprintf(responsesSourceTemplate, "resp-initial", "from-initial"), pluginruntime.Options{})
+		require.NoError(t, err)
+		winnerPlugin, err := reg.Register(fmt.Sprintf(responsesSourceTemplate, "resp-winner", "from-winner"), pluginruntime.Options{})
+		require.NoError(t, err)
+
+		initial := pluginruntime.PinnedEndpoint{
+			Generation: reg.Generation(),
+			Plugin:     initialPlugin,
+			Protocol:   "openai_responses",
+			Model:      "resp-model",
+		}
+		winner := pluginruntime.PinnedEndpoint{
+			Generation: reg.Generation(),
+			Plugin:     winnerPlugin,
+			Protocol:   "openai_responses",
+			Model:      "resp-model",
+		}
+
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"resp-model"}`))
+		c.Set("id", 7)
+		c.Set("token_id", 11)
+		c.Set("resolved_task_model", "resp-model")
+		c.Set(pluginruntime.ContextKeyPinnedEndpoint, initial)
+		c.Set(pluginruntime.ContextKeyProtocolRequest, pluginruntime.ProtocolRequestContext{
+			Protocol: "openai_responses",
+			Stream:   false,
+		})
+
+		deps := pluginProtocolTestDeps()
+		deps.submit = func(c *gin.Context, info *relaycommon.RelayInfo) (*taskSubmissionOutcome, *dto.TaskError) {
+			c.Set(pluginruntime.ContextKeyPinnedEndpoint, winner)
+			return &taskSubmissionOutcome{
+				Task: &model.Task{
+					TaskID:   "task_resp_failover",
+					UserId:   info.UserId,
+					Platform: constant.TaskPlatform(winnerPlugin.Meta.Key),
+					Status:   model.TaskStatusSuccess,
+				},
+				RelayInfo: info,
+			}, nil
+		}
+		deps.loadTask = func(_ context.Context, userID int, platform constant.TaskPlatform, taskID string) (*model.Task, bool, error) {
+			assert.Equal(t, constant.TaskPlatform(winnerPlugin.Meta.Key), platform)
+			return &model.Task{
+				TaskID:   taskID,
+				UserId:   userID,
+				Platform: platform,
+				Status:   model.TaskStatusSuccess,
+			}, true, nil
+		}
+
+		serveTaskPluginProtocol(c, initial, deps)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "from-winner")
+	})
 }

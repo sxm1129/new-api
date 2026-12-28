@@ -1,7 +1,9 @@
 package service
 
 import (
+	"crypto/subtle"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,8 +28,27 @@ func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channe
 	return channel.Status != common.ChannelStatusEnabled, channel
 }
 
+func afterChannelAutoDisabled(channelId int, channelName, usingKey, reason string) *model.Channel {
+	closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelId)
+	if closeWebSockets {
+		CloseActiveWebSocketsForChannel(channelId, ChannelDisabledCloseReason)
+	}
+	params := map[string]any{"Name": channelName, "Id": channelId, "Reason": reason}
+	NotifyChannelWatchers(formatNotifyType(channelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
+		return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
+	})
+	if common.IsMasterNode && channel != nil {
+		scheduledPlugins.disabled(channel, usingKey, time.Now())
+	}
+	return channel
+}
+
 // disable & notify
 func DisableChannel(channelError types.ChannelError, reason string) {
+	disableChannel(channelError, reason, isAccountLevelDisableReason(reason))
+}
+
+func disableChannel(channelError types.ChannelError, reason string, accountLevel bool) {
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
@@ -38,16 +59,99 @@ func DisableChannel(channelError types.ChannelError, reason string) {
 
 	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
-		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
-		if closeWebSockets {
-			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
+		channel := afterChannelAutoDisabled(channelError.ChannelId, channelError.ChannelName, channelError.UsingKey, reason)
+		if accountLevel && channel != nil && (channel.Status != common.ChannelStatusEnabled || (channel.ChannelInfo.IsMultiKey && strings.TrimSpace(channelError.UsingKey) != "")) {
+			disableLinkedSplitTierChannels(channel, channelError.UsingKey, reason)
 		}
-		params := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reason}
-		NotifyChannelWatchers(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
-			return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
-		})
-		if common.IsMasterNode && channel != nil {
-			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
+	}
+}
+
+var explicitAccountStatusCodeRe = regexp.MustCompile(`\b(?:status[_\s-]*code\s*[:=]\s*|status\s+code\s+|http(?:/[0-9.]+)?\s+)(?:401|402)\b`)
+
+func isAccountLevelDisableReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	if explicitAccountStatusCodeRe.MatchString(lower) {
+		return true
+	}
+	accountKeywords := []string{
+		"insufficient_balance",
+		"insufficient balance",
+		"insufficient_quota",
+		"insufficient quota",
+		"exceeded your current quota",
+		"out of credit",
+		"credit balance",
+		"payment required",
+		"arrears",
+		"overdue",
+		"account_deactivated",
+		"account disabled",
+		"invalid_api_key",
+		"invalid api key",
+		"authentication_error",
+		"authentication failed",
+		"余额不足",
+		"欠费",
+		"余额已用尽",
+	}
+	for _, kw := range accountKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func disableLinkedSplitTierChannels(source *model.Channel, usingKey string, reason string) {
+	if source == nil {
+		return
+	}
+	tag := strings.TrimSpace(source.GetTag())
+	if tag == "" {
+		return
+	}
+	failedKey := strings.TrimSpace(usingKey)
+	if failedKey == "" && !source.ChannelInfo.IsMultiKey {
+		failedKey = strings.TrimSpace(source.Key)
+	}
+	if failedKey == "" {
+		return
+	}
+	siblings, err := model.GetChannelsByTag(tag, false, true)
+	if err != nil {
+		common.SysError(common.LogText("failed to list linked split-tier channels for tag %q triggered by channel #%d: %v", tag, source.Id, err))
+		return
+	}
+	siblingReason := fmt.Sprintf("linked tag %s disabled by channel #%d: %s", tag, source.Id, reason)
+	for _, sibling := range siblings {
+		if sibling == nil || sibling.Id == source.Id || sibling.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if sibling.AutoBan != nil && !sibling.GetAutoBan() {
+			continue
+		}
+		matched := false
+		siblingUsingKey := ""
+		if !sibling.ChannelInfo.IsMultiKey {
+			matched = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(sibling.Key)), []byte(failedKey)) == 1
+		} else {
+			for _, k := range sibling.GetKeys() {
+				if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(k)), []byte(failedKey)) == 1 {
+					matched = true
+					siblingUsingKey = k
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		if model.UpdateChannelStatus(sibling.Id, siblingUsingKey, common.ChannelStatusAutoDisabled, siblingReason) {
+			afterChannelAutoDisabled(sibling.Id, sibling.Name, siblingUsingKey, siblingReason)
+			common.SysLog(common.LogText("cascade disabled linked split-tier channel %q (#%d) under tag %q triggered by channel #%d, reason: %s", sibling.Name, sibling.Id, tag, source.Id, common.LocalLogPreview(reason)))
 		}
 	}
 }

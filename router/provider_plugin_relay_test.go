@@ -71,8 +71,23 @@ type fakeUpstream struct {
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
 	t.Helper()
+	return startFakeUpstream(t, httptest.NewServer)
+}
+
+func newTLSUpstream(t *testing.T) *fakeUpstream {
+	t.Helper()
+	server := startFakeUpstream(t, httptest.NewTLSServer)
+	client := service.GetSSRFProtectedHTTPClient()
+	previous := client.Transport
+	client.Transport = server.Client().Transport
+	t.Cleanup(func() { client.Transport = previous })
+	return server
+}
+
+func startFakeUpstream(t *testing.T, start func(http.Handler) *httptest.Server) *fakeUpstream {
+	t.Helper()
 	upstream := &fakeUpstream{respond: func(w http.ResponseWriter, _ int, request capturedRequest) { writeChat(w, request) }}
-	upstream.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream.Server = start(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		request := capturedRequest{Method: r.Method, URL: r.URL.String(), Header: r.Header.Clone(), Body: string(body)}
 		upstream.mu.Lock()
@@ -135,7 +150,7 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	require.NoError(t, i18n.Init())
 	ratio_setting.InitRatioSettings()
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.Task{}, &model.QuotaData{},
-		&model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.UserAccessToken{}))
+		&model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.UserAccessToken{}, &model.VolcAssetCredential{}))
 	previousMemory, previousLog, previousBatch, previousTimeout := common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout
 	common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout = true, true, false, 30
 	t.Cleanup(func() {

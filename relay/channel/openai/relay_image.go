@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -40,7 +41,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	info.UpdateImageCount(OpenAIImageResponseCount(responseBody))
 
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
@@ -50,7 +51,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	return &usageResp.Usage, nil
 }
 
-// openaiImageResponseCount counts billable images in an OpenAI-format image
+// OpenAIImageResponseCount counts billable images in an OpenAI-format image
 // response body. An object-shaped data is one image when it carries url or
 // b64_json. For arrays the count is the larger of the url-bearing and the
 // b64_json-bearing entry counts: a standard response uses one response_format
@@ -58,7 +59,7 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 // entry and a b64_json entry bills once, and entries without any image payload
 // bill nothing. A zero result leaves the requested quantity in place because
 // UpdateImageCount ignores non-positive counts.
-func openaiImageResponseCount(responseBody []byte) int64 {
+func OpenAIImageResponseCount(responseBody []byte) int64 {
 	data := ojson.GetBytesNoCopy(responseBody, "data")
 	if data.IsObject() {
 		if openaiImageDataHasField(data, "url") || openaiImageDataHasField(data, "b64_json") {
@@ -141,13 +142,16 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	usage := &dto.Usage{}
 	var lastStreamData []byte
 	var completedImages int64
+	hasUpstreamError := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		raw := common.StringToByteSlice(data)
 		lastStreamData = raw
 		if isOpenAIImageStreamErrorEvent(raw) {
 			// Record the error as a soft error; the scanner drives the final
-			// EndReason. HasErrors() flags the failure for logging/handling.
+			// EndReason. hasUpstreamError separates upstream error events from
+			// client write failures so client aborts cannot trigger a refund.
+			hasUpstreamError = true
 			sr.Error(fmt.Errorf("%s", extractOpenAIImageStreamErrorMessage(raw)))
 		}
 		var chunk struct {
@@ -164,6 +168,11 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			}
 		}
 		if err := writeOpenaiImageStreamChunk(c, raw); err != nil {
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+				sr.Stop(nil)
+				return
+			}
 			sr.Stop(err)
 		}
 	})
@@ -183,6 +192,28 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	// guard only blocks lowering the charge: if completed events already
 	// exceed the recorded n, bill the higher actual count regardless.
 	if info.StreamStatus != nil {
+		if completedImages > 0 {
+			info.StreamStatus.MarkCompleted()
+		}
+		info.StreamStatus.RequireTerminal()
+		streamCutOff := info.StreamStatus.CutOff()
+		if completedImages == 0 && (hasUpstreamError || streamCutOff) {
+			if streamCutOff && !hasUpstreamError && !helper.ResponseBodyStarted(c) {
+				info.StreamStatus.MarkFailed("upstream_stream_cutoff", "upstream_error", http.StatusBadGateway)
+				if c != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+				}
+				return nil, helper.UpstreamStreamCutOffError()
+			}
+			info.StreamStatus.MarkFailed("upstream_error", "upstream_error", http.StatusBadGateway)
+			if streamCutOff && !hasUpstreamError && helper.ResponseBodyStarted(c) {
+				helper.WriteStreamProtocolError(c, types.RelayFormatOpenAIResponses, helper.UpstreamStreamCutOffError())
+			}
+			usage = &dto.Usage{}
+		}
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
 		upstreamFinished := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone ||
 			info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF
 		if upstreamFinished || completedImages > int64(info.RequestedImageCount()) {
@@ -207,10 +238,10 @@ func writeOpenaiImageStreamChunk(c *gin.Context, data []byte) error {
 }
 
 // isOpenAIImageStreamErrorEvent detects upstream error chunks by JSON content
-// only ("type" of error/upstream_error, or a non-empty "error" field). The SSE
-// "event:" line is not available here: StreamScannerHandler delivers only the
-// "data:" payload. A payload carrying just a "message" key is deliberately NOT
-// treated as an error to avoid false positives.
+// only ("type" of error/upstream_error, or a non-empty, non-null "error" field).
+// The SSE "event:" line is not available here: StreamScannerHandler delivers
+// only the "data:" payload. A payload carrying just a "message" key is
+// deliberately NOT treated as an error to avoid false positives.
 func isOpenAIImageStreamErrorEvent(data []byte) bool {
 	if !json.Valid(data) {
 		return false
@@ -223,7 +254,26 @@ func isOpenAIImageStreamErrorEvent(data []byte) bool {
 		return false
 	}
 	payloadType := strings.ToLower(strings.TrimSpace(payload.Type))
-	return payloadType == "error" || payloadType == "upstream_error" || len(payload.Error) > 0
+	if payloadType == "error" || payloadType == "upstream_error" {
+		return true
+	}
+	trimmedErr := strings.TrimSpace(string(payload.Error))
+	if trimmedErr == "" || trimmedErr == "null" || trimmedErr == "{}" {
+		return false
+	}
+	if trimmedErr[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := common.Unmarshal(payload.Error, &obj); err == nil {
+			return len(obj) > 0
+		}
+	}
+	if trimmedErr[0] == '"' {
+		var msg string
+		if err := common.Unmarshal(payload.Error, &msg); err == nil {
+			return strings.TrimSpace(msg) != ""
+		}
+	}
+	return true
 }
 
 func extractOpenAIImageStreamErrorMessage(data []byte) string {
@@ -277,7 +327,7 @@ func openaiImageJSONAsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo,
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 
-	info.UpdateImageCount(openaiImageResponseCount(responseBody))
+	info.UpdateImageCount(OpenAIImageResponseCount(responseBody))
 
 	helper.SetEventStreamHeaders(c)
 	c.Status(http.StatusOK)

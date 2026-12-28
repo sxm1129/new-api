@@ -51,6 +51,12 @@ import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { getUserModels } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { MOTION_TRANSITION } from '@/lib/motion'
@@ -480,6 +486,16 @@ export function OverviewDashboard() {
   const remainQuota = Number(user?.quota ?? 0)
   const usedQuota = Number(user?.used_quota ?? 0)
   const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  const canReadChannels = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+  const isKeysVisible = useIsSidebarModuleVisible('/keys')
+  const isWalletVisible = useIsSidebarModuleVisible('/wallet')
+  const isPlaygroundVisible = useIsSidebarModuleVisible('/playground')
+  const isChannelsVisible = useIsSidebarModuleVisible('/channels')
+  const isLogsVisible = useIsSidebarModuleVisible('/usage-logs')
 
   const apiKeysQuery = useQuery({
     queryKey: ['dashboard', 'overview', 'api-keys'],
@@ -504,68 +520,84 @@ export function OverviewDashboard() {
     [apiKeysQuery.data]
   )
 
-  const startSteps = useMemo<StartStep[]>(
-    () => [
-      {
+  const startSteps = useMemo<StartStep[]>(() => {
+    const steps: StartStep[] = []
+    if (isKeysVisible) {
+      steps.push({
         title: t('Create API Key'),
         description: t('Create a key for your app or service'),
         to: '/keys',
         icon: KeyRound,
         completed: Boolean(preferredKey),
-      },
-      {
+      })
+    }
+    if (isWalletVisible) {
+      steps.push({
         title: t('Add credits'),
         description: t('Keep enough balance before production traffic'),
         to: '/wallet',
         icon: CreditCard,
         completed: remainQuota > 0 || usedQuota > 0,
-      },
-      {
+      })
+    }
+    if (isPlaygroundVisible) {
+      steps.push({
         title: t('Send a request'),
         description: t('Verify routing with Playground or your client'),
         to: '/playground',
         icon: TerminalSquare,
         completed: requestCount > 0,
-      },
-    ],
-    [preferredKey, remainQuota, requestCount, t, usedQuota]
-  )
+      })
+    }
+    return steps
+  }, [
+    isKeysVisible,
+    isPlaygroundVisible,
+    isWalletVisible,
+    preferredKey,
+    remainQuota,
+    requestCount,
+    t,
+    usedQuota,
+  ])
 
-  const quickActions = useMemo<QuickAction[]>(
-    () => [
-      {
+  const quickActions = useMemo<QuickAction[]>(() => {
+    const actions: QuickAction[] = []
+    if (isKeysVisible) {
+      actions.push({
         title: t('API Keys'),
         description: t('Create a key for your app or service'),
         to: '/keys',
         icon: KeyRound,
-      },
-      {
+      })
+    }
+    if (canReadChannels && isChannelsVisible) {
+      actions.push({
         title: t('Channels'),
         description: t('Configure upstream providers and routing.'),
         to: '/channels',
         icon: RadioTower,
         adminOnly: true,
-      },
-      {
+      })
+    }
+    if (isLogsVisible) {
+      actions.push({
         title: t('Usage Logs'),
         description: t('Inspect requests, errors, and billing details'),
         to: '/usage-logs',
         icon: FileText,
-      },
-      {
-        title: t('Pricing'),
-        description: t('Review model rates before scaling traffic'),
-        to: '/pricing',
-        icon: BookOpen,
-      },
-    ],
-    [t]
-  )
+      })
+    }
+    actions.push({
+      title: t('Pricing'),
+      description: t('Review model rates before scaling traffic'),
+      to: '/pricing',
+      icon: BookOpen,
+    })
+    return actions
+  }, [canReadChannels, isChannelsVisible, isKeysVisible, isLogsVisible, t])
 
-  const visibleQuickActions = useMemo(
-    () => quickActions.filter((action) => !action.adminOnly || isAdmin),
-    [isAdmin, quickActions]
-  )
+  const visibleQuickActions = quickActions
 
   const heroSignals = useMemo<HeroSignal[]>(
     () => [
@@ -631,19 +663,21 @@ export function OverviewDashboard() {
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Overview')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        {setupStatusReady && setupComplete && (
-          <Button
-            ref={setupGuideToggleRef}
-            variant='ghost'
-            size='sm'
-            className='text-muted-foreground hover:text-foreground h-auto min-h-7 max-w-[60vw] whitespace-normal'
-            aria-expanded={setupGuideExpanded}
-            aria-controls={setupGuideId}
-            onClick={handleSetupGuideToggle}
-          >
-            {t('Setup guide')}
-          </Button>
-        )}
+        {setupStatusReady &&
+          setupComplete &&
+          (startSteps.length > 0 || visibleQuickActions.length > 0) && (
+            <Button
+              ref={setupGuideToggleRef}
+              variant='ghost'
+              size='sm'
+              className='text-muted-foreground hover:text-foreground h-auto min-h-7 max-w-[60vw] whitespace-normal'
+              aria-expanded={setupGuideExpanded}
+              aria-controls={setupGuideId}
+              onClick={handleSetupGuideToggle}
+            >
+              {t('Setup guide')}
+            </Button>
+          )}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='flex flex-col gap-4'>
@@ -684,23 +718,27 @@ export function OverviewDashboard() {
                               <ChevronUp data-icon='inline-start' />
                               {t('Hide setup guide')}
                             </Button>
-                            <Button size='sm' render={<Link to='/keys' />}>
-                              <KeyRound data-icon='inline-start' />
-                              {t('Create API Key')}
-                            </Button>
+                            {isKeysVisible && (
+                              <Button size='sm' render={<Link to='/keys' />}>
+                                <KeyRound data-icon='inline-start' />
+                                {t('Create API Key')}
+                              </Button>
+                            )}
                           </div>
                         </div>
 
-                        <ol className='bg-background/45 rounded-2xl border p-2 backdrop-blur'>
-                          {startSteps.map((step, index) => (
-                            <StartStepItem
-                              key={step.title}
-                              step={step}
-                              index={index}
-                              isLast={index === startSteps.length - 1}
-                            />
-                          ))}
-                        </ol>
+                        {startSteps.length > 0 && (
+                          <ol className='bg-background/45 rounded-2xl border p-2 backdrop-blur'>
+                            {startSteps.map((step, index) => (
+                              <StartStepItem
+                                key={step.title}
+                                step={step}
+                                index={index}
+                                isLast={index === startSteps.length - 1}
+                              />
+                            ))}
+                          </ol>
+                        )}
                       </div>
 
                       <RequestPreview
@@ -739,8 +777,8 @@ export function OverviewDashboard() {
                   <div className='relative flex flex-wrap items-center justify-between gap-3'>
                     <div className='flex min-w-0 items-center gap-3'>
                       <span className='bg-background/70 flex size-9 shrink-0 items-center justify-center rounded-xl border shadow-xs'>
-                        <Check
-                          className='text-success size-4'
+                        <ListChecks
+                          className='text-primary size-4'
                           aria-hidden='true'
                         />
                       </span>

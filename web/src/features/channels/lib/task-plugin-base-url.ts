@@ -79,19 +79,30 @@ function normalizeBaseUrlValue(value: string | undefined): string {
 /**
  * Decides what the Base URL field should become when the bound task plugin
  * changes. The plugin default is written only when the field is empty or still
- * holds the previous plugin's default, so a value the administrator typed by
- * hand survives switching plugins. Returns null when nothing should change.
+ * holds the previous plugin's default, and cleared to '' when switching to a
+ * plugin with no default while the field still holds the previous default, so
+ * a value the administrator typed by hand always survives switching plugins.
+ * Returns null when nothing should change.
  */
 export function nextTaskPluginBaseUrl(
   currentValue: string | undefined,
   previousDefault: string | undefined,
   nextDefault: string | undefined
 ): string | null {
-  if (!nextDefault) return null
   const current = normalizeBaseUrlValue(currentValue)
-  if (current && current !== normalizeBaseUrlValue(previousDefault)) {
+  const prevDefault = normalizeBaseUrlValue(previousDefault)
+  const targetDefault = normalizeBaseUrlValue(nextDefault)
+
+  if (!nextDefault || !targetDefault) {
+    if (current && prevDefault && current === prevDefault) {
+      return ''
+    }
     return null
   }
-  if (current === normalizeBaseUrlValue(nextDefault)) return null
+
+  if (current && current !== prevDefault) {
+    return null
+  }
+  if (current === targetDefault) return null
   return nextDefault
 }

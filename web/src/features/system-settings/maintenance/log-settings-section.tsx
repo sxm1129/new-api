@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useId, useMemo } from 'react'
+import { useEffect, useId, useMemo, useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -96,9 +96,18 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
     defaultValues: formDefaults,
   })
 
+  const baselineRef = useRef(props.defaultValues)
+  const baselineSerializedRef = useRef(JSON.stringify(props.defaultValues))
+  const isSavingRef = useRef(false)
+
   useEffect(() => {
+    if (isSavingRef.current) return
+    const serialized = JSON.stringify(props.defaultValues)
+    if (serialized === baselineSerializedRef.current) return
+    baselineRef.current = props.defaultValues
+    baselineSerializedRef.current = serialized
     form.reset(formDefaults)
-  }, [formDefaults, form])
+  }, [formDefaults, form, props.defaultValues])
 
   const onSubmit = async (values: LogSettingsFormValues) => {
     const changes = [
@@ -113,9 +122,16 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
         values.system_task_setting.retention_days,
       ],
     ] as const
-    for (const [key, value] of changes) {
-      if (value === props.defaultValues[key]) continue
-      await updateOption.mutateAsync({ key, value })
+    isSavingRef.current = true
+    try {
+      for (const [key, value] of changes) {
+        if (value === baselineRef.current[key]) continue
+        await updateOption.mutateAsync({ key, value })
+        baselineRef.current = { ...baselineRef.current, [key]: value }
+        baselineSerializedRef.current = JSON.stringify(baselineRef.current)
+      }
+    } finally {
+      isSavingRef.current = false
     }
   }
 

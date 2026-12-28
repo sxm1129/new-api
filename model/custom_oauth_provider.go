@@ -110,7 +110,7 @@ func GetCustomOAuthProviderBySlug(slug string) (*CustomOAuthProvider, error) {
 // reload covers the providers, so the sync topic bumps in the same
 // transaction: a change other nodes never learn of is not stored either.
 func CreateCustomOAuthProvider(provider *CustomOAuthProvider) error {
-	if err := validateCustomOAuthProvider(provider); err != nil {
+	if err := validateCustomOAuthProvider(provider, true); err != nil {
 		return err
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
@@ -124,7 +124,7 @@ func CreateCustomOAuthProvider(provider *CustomOAuthProvider) error {
 // UpdateCustomOAuthProvider updates an existing custom OAuth provider, with
 // its sync topic bump in the same transaction.
 func UpdateCustomOAuthProvider(provider *CustomOAuthProvider) error {
-	if err := validateCustomOAuthProvider(provider); err != nil {
+	if err := validateCustomOAuthProvider(provider, false); err != nil {
 		return err
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
@@ -167,7 +167,7 @@ func IsSlugTaken(slug string, excludeId int) bool {
 }
 
 // validateCustomOAuthProvider validates a custom OAuth provider configuration
-func validateCustomOAuthProvider(provider *CustomOAuthProvider) error {
+func validateCustomOAuthProvider(provider *CustomOAuthProvider, applyOptionalDefaults bool) error {
 	if provider.Name == "" {
 		return errors.New("provider name is required")
 	}
@@ -199,21 +199,24 @@ func validateCustomOAuthProvider(provider *CustomOAuthProvider) error {
 		return errors.New("user info endpoint is required")
 	}
 
-	// Set defaults for field mappings if empty
+	// Set defaults for required user_id_field always; optional fields only get
+	// defaults on create so updates can explicitly clear them to "".
 	if provider.UserIdField == "" {
 		provider.UserIdField = "sub"
 	}
-	if provider.UsernameField == "" {
-		provider.UsernameField = "preferred_username"
-	}
-	if provider.DisplayNameField == "" {
-		provider.DisplayNameField = "name"
-	}
-	if provider.EmailField == "" {
-		provider.EmailField = "email"
-	}
-	if provider.Scopes == "" {
-		provider.Scopes = "openid profile email"
+	if applyOptionalDefaults {
+		if provider.UsernameField == "" {
+			provider.UsernameField = "preferred_username"
+		}
+		if provider.DisplayNameField == "" {
+			provider.DisplayNameField = "name"
+		}
+		if provider.EmailField == "" {
+			provider.EmailField = "email"
+		}
+		if provider.Scopes == "" {
+			provider.Scopes = "openid profile email"
+		}
 	}
 	if strings.TrimSpace(provider.AccessPolicy) != "" {
 		var policy accessPolicyPayload

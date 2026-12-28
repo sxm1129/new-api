@@ -142,3 +142,24 @@ func Path2RelayModeMidjourney(path string) int {
 	}
 	return relayMode
 }
+
+// GeminiAction extracts the lowercased action suffix after the final ':' in the
+// last path segment of a Gemini URL, ignoring any query string.
+func GeminiAction(rawPath string) string {
+	path, _, _ := strings.Cut(rawPath, "?")
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		path = path[idx+1:]
+	}
+	idx := strings.LastIndex(path, ":")
+	if idx < 0 {
+		return ""
+	}
+	return strings.ToLower(path[idx+1:])
+}
+
+// IsGeminiEmbeddingPath reports whether rawPath targets a native Gemini
+// embedding action (:embedContent or :batchEmbedContents), case-insensitively.
+func IsGeminiEmbeddingPath(rawPath string) bool {
+	action := GeminiAction(rawPath)
+	return action == "embedcontent" || action == "batchembedcontents"
+}

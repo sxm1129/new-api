@@ -2,12 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="referrer" content="strict-origin" />
+    <!-- Clean legacy search URLs before analytics or the router can read them. -->
+    <script>
+      if (/^\/(channels|console\/channel)\/*$/.test(location.pathname)) {
+        const url = new URL(location.href)
+        // Snapshot the keys before deleting so adjacent entries aren't skipped.
+        for (const key of [...url.searchParams.keys()]) {
+          if (/^(filter|keyword)$/iu.test(key)) url.searchParams.delete(key)
+        }
+        if (url.href !== location.href) {
+          history.replaceState(history.state, '', url)
+        }
+      }
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="google" content="notranslate" />
 
     <!-- Primary Meta Tags -->
-    <title>New API</title>
-    <meta name="title" content="New API" />
+    <title>LFMaas</title>
+    <meta name="title" content="LFMaas" />
     <meta
       name="description"
       content="Unified AI API gateway and admin dashboard."

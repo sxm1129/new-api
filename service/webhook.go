@@ -54,6 +54,11 @@ func SendWebhookNotify(webhookURL string, secret string, data dto.Notify) error 
 		return fmt.Errorf("failed to marshal webhook payload: %v", err)
 	}
 
+	// SSRF防护：Worker 与直连模式均须先校验目标 URL
+	if err := ValidateSSRFProtectedFetchURL(webhookURL); err != nil {
+		return fmt.Errorf("request reject: %v", err)
+	}
+
 	// 创建 HTTP 请求
 	var req *http.Request
 	var resp *http.Response
@@ -70,11 +75,10 @@ func SendWebhookNotify(webhookURL string, secret string, data dto.Notify) error 
 			Body: payloadBytes,
 		}
 
-		// 如果有secret，添加签名到headers
+		// 如果有secret，仅添加 HMAC 签名到请求头，禁止将密钥作为 Bearer token 外发
 		if secret != "" {
 			signature := generateSignature(secret, payloadBytes)
 			workerReq.Headers["X-Webhook-Signature"] = signature
-			workerReq.Headers["Authorization"] = "Bearer " + secret
 		}
 
 		resp, err = DoWorkerRequest(workerReq)
@@ -88,11 +92,6 @@ func SendWebhookNotify(webhookURL string, secret string, data dto.Notify) error 
 			return fmt.Errorf("webhook request failed with status code: %d", resp.StatusCode)
 		}
 	} else {
-		// SSRF防护：验证Webhook URL（非Worker模式）
-		if err := ValidateSSRFProtectedFetchURL(webhookURL); err != nil {
-			return fmt.Errorf("request reject: %v", err)
-		}
-
 		req, err = http.NewRequest(http.MethodPost, webhookURL, bytes.NewBuffer(payloadBytes))
 		if err != nil {
 			return fmt.Errorf("failed to create webhook request: %v", err)

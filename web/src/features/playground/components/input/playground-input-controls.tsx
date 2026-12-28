@@ -22,6 +22,12 @@ import { useTranslation } from 'react-i18next'
 
 import { PromptInputButton } from '@/components/ai-elements/prompt-input'
 import { ModelGroupSelector } from '@/components/model-group-selector'
+import { Badge } from '@/components/ui/badge'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 import { getInputControlState } from '../../lib'
 import type { GroupOption, ModelOption } from '../../types'
@@ -30,6 +36,7 @@ type PlaygroundInputControlsProps = {
   disabled?: boolean
   groups: GroupOption[]
   groupValue: string
+  isChatUnsupported?: boolean
   isGenerating?: boolean
   isModelLoading?: boolean
   models: ModelOption[]
@@ -45,6 +52,7 @@ export function PlaygroundInputControls({
   disabled,
   groups,
   groupValue,
+  isChatUnsupported = false,
   isGenerating,
   isModelLoading = false,
   models,
@@ -61,11 +69,32 @@ export function PlaygroundInputControls({
       disabled,
       groups,
       hasStopHandler: Boolean(onStop),
+      isChatUnsupported,
       isGenerating,
       isModelLoading,
       models,
       text,
     })
+
+  const renderCapabilityWarning = () =>
+    isChatUnsupported ? (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Badge className='shrink-0' tabIndex={0} variant='warning'>
+              {t('No chat')}
+            </Badge>
+          }
+        />
+        <TooltipContent>
+          <p>
+            {t(
+              'This model does not support chat completions. Select a chat model to send messages.'
+            )}
+          </p>
+        </TooltipContent>
+      </Tooltip>
+    ) : null
 
   const renderSelector = () => (
     <ModelGroupSelector
@@ -105,7 +134,8 @@ export function PlaygroundInputControls({
 
   return (
     <div className='flex w-full flex-col gap-2.5 md:flex-row md:items-center md:justify-between'>
-      <div className='flex min-w-0 items-center justify-end md:hidden'>
+      <div className='flex min-w-0 items-center justify-end gap-1.5 md:hidden'>
+        {renderCapabilityWarning()}
         {renderSelector()}
       </div>
 
@@ -117,6 +147,7 @@ export function PlaygroundInputControls({
       </div>
 
       <div className='hidden min-w-0 items-center gap-2 md:flex'>
+        {renderCapabilityWarning()}
         {renderSelector()}
         {renderSubmitButton()}
       </div>

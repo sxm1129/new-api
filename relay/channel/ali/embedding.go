@@ -20,6 +20,7 @@ import (
 // compatible mode; they only work on the native multimodal-embedding endpoint.
 // Matching the name families also covers dated snapshots.
 func isMultimodalEmbeddingModel(model string) bool {
+	model = strings.ToLower(model)
 	return strings.Contains(model, "vl-embedding") ||
 		strings.Contains(model, "embedding-vision") ||
 		strings.HasPrefix(model, "multimodal-embedding")

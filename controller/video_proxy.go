@@ -233,7 +233,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 		}
 	}
 	if trustedOrigin == nil {
-		if err := validateTaskMediaURL(rawURL, proxy); err != nil {
+		if err := validateTaskMediaURL(rawURL, ""); err != nil {
 			return &taskMediaProxyError{
 				status: http.StatusBadGateway, code: "artifact_request_rejected",
 				message: "Artifact request was rejected", err: err,
@@ -242,8 +242,19 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 
 	client := service.GetSSRFProtectedHTTPClient()
-	if trustedOrigin != nil || proxy != "" {
+	// Route through the channel proxy only for trusted channel-origin URLs so
+	// untrusted external ResultURLs do not route through operator-configured
+	// channel proxies (env forward proxies are governed by GetSSRFProtectedHTTPClient).
+	if trustedOrigin != nil && proxy != "" {
 		client, err = service.GetHttpClientWithProxySettings(proxy, setting)
+		if err != nil {
+			return &taskMediaProxyError{
+				status: http.StatusInternalServerError, code: "artifact_internal_error",
+				message: "Failed to create artifact proxy client", err: err,
+			}
+		}
+	} else if trustedOrigin != nil {
+		client, err = service.GetHttpClientWithProxySettings("", setting)
 		if err != nil {
 			return &taskMediaProxyError{
 				status: http.StatusInternalServerError, code: "artifact_internal_error",
@@ -520,7 +531,7 @@ func taskMediaRedirectClient(base *http.Client, proxy string, c *gin.Context, cl
 			if !sameTaskMediaOrigin(trustedOrigin, req.URL) {
 				return fmt.Errorf("%w: redirect outside channel origin", errTaskMediaRequestRejected)
 			}
-		} else if err := validateTaskMediaURL(req.URL.String(), proxy); err != nil {
+		} else if err := validateTaskMediaURL(req.URL.String(), ""); err != nil {
 			return fmt.Errorf("%w: %v", errTaskMediaRequestRejected, err)
 		}
 		if isSelfTaskMediaURL(c, req.URL) {

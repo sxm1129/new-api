@@ -37,6 +37,7 @@ import { getServerErrorMessage } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getInferenceStatus } from '../../api'
+import { channelSnapshotMeta } from '../../lib/channel-actions'
 import {
   metricMean,
   metricValue,
@@ -111,7 +112,7 @@ export function InferenceStatusDialog(props: InferenceStatusDialogProps) {
     refetchOnWindowFocus: false,
     retry: false,
     gcTime: 0,
-    meta: { errorToast: false },
+    meta: channelSnapshotMeta,
   })
   const snapshot = query.data?.snapshot
   const metrics = snapshot?.metrics ?? []
@@ -532,7 +533,7 @@ export function InferenceStatusDialog(props: InferenceStatusDialogProps) {
                         {value}
                       </dd>
                       {row.details && (
-                        <dd className='text-muted-foreground col-span-2 break-all text-xs'>
+                        <dd className='text-muted-foreground col-span-2 text-xs break-all'>
                           {row.details}
                         </dd>
                       )}

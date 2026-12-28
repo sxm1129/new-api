@@ -456,8 +456,13 @@ func TestCopyChannelDropsCredentials(t *testing.T) {
 
 	copyOf := func(id int) *model.Channel {
 		t.Helper()
+		before, err := model.GetLatestSyncRevisions()
+		require.NoError(t, err)
 		response, raw := callChannelAPI(t, CopyChannel, http.MethodPost, "/api/channel/copy", "", idParam(id))
 		require.True(t, response.Success, raw)
+		after, err := model.GetLatestSyncRevisions()
+		require.NoError(t, err)
+		assert.Greater(t, after[model.SyncTopicChannels], before[model.SyncTopicChannels])
 		var data struct {
 			ID int `json:"id"`
 		}

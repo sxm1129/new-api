@@ -780,6 +780,89 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
 
+func TestKeepAlivePingDoesNotCountAsResponseBody(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	stop := StartStreamKeepAlive(c, time.Hour)
+	t.Cleanup(stop)
+
+	require.NoError(t, keepAliveWriter(c).ping())
+	require.NoError(t, PingData(c))
+	assert.True(t, c.Writer.Written())
+	assert.False(t, ResponseBodyStarted(c))
+
+	_, err := c.Writer.Write([]byte("data: hi\n\n"))
+	require.NoError(t, err)
+	assert.True(t, ResponseBodyStarted(c))
+}
+
+func TestStreamScannerHandler_FirstResponseTimeRequiresDeliveredNonErrorFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		writeBody bool
+		fail      bool
+		wantSent  bool
+	}{
+		{name: "unread error frame does not mark response sent", writeBody: false, fail: true, wantSent: false},
+		{name: "written error frame with ResponseFailed does not mark response sent", writeBody: true, fail: true, wantSent: false},
+		{name: "written non-error frame marks response sent", writeBody: true, fail: false, wantSent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := relaycommon.GenRelayInfoOpenAI(c, nil)
+			info.ChannelMeta = &relaycommon.ChannelMeta{}
+			info.DisablePing = true
+			info.StartTime = time.Now().Add(-time.Millisecond)
+			info.FirstResponseTime = info.StartTime.Add(-time.Second)
+			require.False(t, info.HasSendResponse())
+
+			resp := &http.Response{
+				Body: io.NopCloser(strings.NewReader("data: {\"id\":\"1\"}\n\ndata: [DONE]\n\n")),
+			}
+			StreamScannerHandler(c, resp, info, func(data string, sr *StreamResult) {
+				if tc.writeBody {
+					require.NoError(t, StringData(c, data))
+				}
+				if tc.fail {
+					info.StreamStatus.MarkResponseFailed()
+					sr.Stop(fmt.Errorf("upstream failed"))
+				}
+			})
+
+			assert.Equal(t, tc.wantSent, info.HasSendResponse())
+		})
+	}
+}
+
+func TestNullRequestBodiesAndNonPositiveStreamingTimeoutDoNotPanic(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader("null"))
+	c.Request.Header.Set("Content-Type", "application/json")
+	require.NotPanics(t, func() {
+		_, err := GetAndValidateRerankRequest(c)
+		require.Error(t, err)
+	})
+
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader("null"))
+	c2.Request.Header.Set("Content-Type", "application/json")
+	require.NotPanics(t, func() {
+		_, err := GetAndValidateEmbeddingRequest(c2, 0)
+		require.Error(t, err)
+	})
+
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 0
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	c3, resp, info := setupStreamTest(t, strings.NewReader("data: [DONE]\n\n"))
+	require.NotPanics(t, func() {
+		StreamScannerHandler(c3, resp, info, func(string, *StreamResult) {})
+	})
+}
+
 func TestStreamScannerHandler_WithFirstResponsePredicate(t *testing.T) {
 	t.Parallel()
 

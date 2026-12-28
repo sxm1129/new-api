@@ -290,7 +290,18 @@ func (usage *BillingUsage) canonicalOpenAIUsage() *Usage {
 	if canonical.OutputTokens == 0 && canonical.CompletionTokens > 0 {
 		canonical.OutputTokens = canonical.CompletionTokens
 	}
-	if canonical.TotalTokens == 0 {
+	canonical.PromptTokens = max(canonical.PromptTokens, 0)
+	canonical.CompletionTokens = max(canonical.CompletionTokens, 0)
+	canonical.InputTokens = max(canonical.InputTokens, 0)
+	canonical.OutputTokens = max(canonical.OutputTokens, 0)
+	canonical.PromptTokensDetails.CachedTokens = max(canonical.PromptTokensDetails.CachedTokens, 0)
+	canonical.PromptTokensDetails.CachedCreationTokens = max(canonical.PromptTokensDetails.CachedCreationTokens, 0)
+	canonical.PromptTokensDetails.ImageTokens = max(canonical.PromptTokensDetails.ImageTokens, 0)
+	canonical.PromptTokensDetails.AudioTokens = max(canonical.PromptTokensDetails.AudioTokens, 0)
+	canonical.CompletionTokenDetails.ImageTokens = max(canonical.CompletionTokenDetails.ImageTokens, 0)
+	canonical.CompletionTokenDetails.AudioTokens = max(canonical.CompletionTokenDetails.AudioTokens, 0)
+	canonical.CompletionTokenDetails.ReasoningTokens = max(canonical.CompletionTokenDetails.ReasoningTokens, 0)
+	if canonical.TotalTokens <= 0 {
 		canonical.TotalTokens = canonical.PromptTokens + canonical.CompletionTokens
 	}
 	canonical.UsageSemantic = BillingUsageSemanticOpenAI
@@ -314,35 +325,35 @@ func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 	}
 
 	canonical := &Usage{
-		PromptTokens:                claudeUsage.InputTokens,
-		CompletionTokens:            claudeUsage.OutputTokens,
-		TotalTokens:                 claudeUsage.InputTokens + claudeUsage.OutputTokens,
-		InputTokens:                 claudeUsage.InputTokens + claudeUsage.CacheReadInputTokens + claudeUsage.CacheCreationInputTokens,
-		OutputTokens:                claudeUsage.OutputTokens,
+		PromptTokens:                max(claudeUsage.InputTokens, 0),
+		CompletionTokens:            max(claudeUsage.OutputTokens, 0),
+		InputTokens:                 max(claudeUsage.InputTokens, 0) + max(claudeUsage.CacheReadInputTokens, 0) + max(claudeUsage.CacheCreationInputTokens, 0),
+		OutputTokens:                max(claudeUsage.OutputTokens, 0),
 		UsageSemantic:               BillingUsageSemanticAnthropic,
 		UsageSource:                 BillingUsageSourceClaudeMessages,
 		BillingUsage:                CloneBillingUsage(usage),
-		ClaudeCacheCreation5mTokens: cacheCreation5m,
-		ClaudeCacheCreation1hTokens: cacheCreation1h,
+		ClaudeCacheCreation5mTokens: max(cacheCreation5m, 0),
+		ClaudeCacheCreation1hTokens: max(cacheCreation1h, 0),
 	}
-	canonical.PromptTokensDetails.CachedTokens = claudeUsage.CacheReadInputTokens
-	canonical.PromptTokensDetails.CachedCreationTokens = claudeUsage.CacheCreationInputTokens
+	canonical.TotalTokens = canonical.PromptTokens + canonical.CompletionTokens
+	canonical.PromptTokensDetails.CachedTokens = max(claudeUsage.CacheReadInputTokens, 0)
+	canonical.PromptTokensDetails.CachedCreationTokens = max(claudeUsage.CacheCreationInputTokens, 0)
 	return canonical
 }
 
 func (usage *BillingUsage) canonicalGeminiUsage() *Usage {
 	metadata := usage.GeminiUsageMetadata
-	promptTokens := metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount
+	promptTokens := max(metadata.PromptTokenCount, 0) + max(metadata.ToolUsePromptTokenCount, 0)
 	canonical := &Usage{
 		PromptTokens:     promptTokens,
-		CompletionTokens: metadata.CandidatesTokenCount + metadata.ThoughtsTokenCount,
-		TotalTokens:      metadata.TotalTokenCount,
+		CompletionTokens: max(metadata.CandidatesTokenCount, 0) + max(metadata.ThoughtsTokenCount, 0),
+		TotalTokens:      max(metadata.TotalTokenCount, 0),
 		UsageSemantic:    BillingUsageSemanticGemini,
 		UsageSource:      BillingUsageSourceGeminiChat,
 		BillingUsage:     CloneBillingUsage(usage),
 	}
-	canonical.CompletionTokenDetails.ReasoningTokens = metadata.ThoughtsTokenCount
-	canonical.PromptTokensDetails.CachedTokens = metadata.CachedContentTokenCount
+	canonical.CompletionTokenDetails.ReasoningTokens = max(metadata.ThoughtsTokenCount, 0)
+	canonical.PromptTokensDetails.CachedTokens = max(metadata.CachedContentTokenCount, 0)
 
 	for _, detail := range metadata.PromptTokensDetails {
 		addGeminiInputTokenDetail(&canonical.PromptTokensDetails, detail)
@@ -351,13 +362,14 @@ func (usage *BillingUsage) canonicalGeminiUsage() *Usage {
 		addGeminiInputTokenDetail(&canonical.PromptTokensDetails, detail)
 	}
 	for _, detail := range metadata.CandidatesTokensDetails {
+		count := max(detail.TokenCount, 0)
 		switch normalizeGeminiModality(detail.Modality) {
 		case "IMAGE":
-			canonical.CompletionTokenDetails.ImageTokens += detail.TokenCount
+			canonical.CompletionTokenDetails.ImageTokens += count
 		case "AUDIO":
-			canonical.CompletionTokenDetails.AudioTokens += detail.TokenCount
+			canonical.CompletionTokenDetails.AudioTokens += count
 		case "TEXT":
-			canonical.CompletionTokenDetails.TextTokens += detail.TokenCount
+			canonical.CompletionTokenDetails.TextTokens += count
 		}
 	}
 
@@ -373,13 +385,14 @@ func (usage *BillingUsage) canonicalGeminiUsage() *Usage {
 }
 
 func addGeminiInputTokenDetail(details *InputTokenDetails, detail GeminiPromptTokensDetails) {
+	count := max(detail.TokenCount, 0)
 	switch normalizeGeminiModality(detail.Modality) {
 	case "AUDIO":
-		details.AudioTokens += detail.TokenCount
+		details.AudioTokens += count
 	case "IMAGE":
-		details.ImageTokens += detail.TokenCount
+		details.ImageTokens += count
 	case "TEXT":
-		details.TextTokens += detail.TokenCount
+		details.TextTokens += count
 	}
 }
 

@@ -20,13 +20,21 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { Channels } from '@/features/channels'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 const channelsSearchSchema = z.object({
+  view: z.enum(['provider', 'model-routing']).optional().catch('provider'),
+  vendor: z.string().optional().catch(''),
+  singlePointOnly: z.boolean().optional().catch(false),
+  disabledOnly: z.boolean().optional().catch(false),
   page: z.number().optional().catch(1),
-  pageSize: z.number().optional().catch(undefined),
-  filter: z.string().optional().catch(''),
+  pageSize: z
+    .number()
+    .transform((value) => Math.min(100, Math.max(1, Math.trunc(value))))
+    .optional()
+    .catch(undefined),
   status: z.array(z.string()).optional().catch([]),
   type: z.array(z.string()).optional().catch([]),
   group: z.array(z.string()).optional().catch([]),
@@ -37,7 +45,11 @@ export const Route = createFileRoute('/_authenticated/channels/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (!auth.user || auth.user.role < ROLE.ADMIN) {
+    if (
+      !auth.user ||
+      auth.user.role < ROLE.ADMIN ||
+      !hasPermission(auth.user, 'channel', 'read')
+    ) {
       throw redirect({
         to: '/403',
       })

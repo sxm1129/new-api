@@ -52,7 +52,6 @@ const migratedProviders = [
   { type: 51, label: 'Jimeng', key: 'jimeng' },
   { type: 52, label: 'Vidu', key: 'vidu' },
   { type: 54, label: 'Doubao', key: 'doubao' },
-  { type: 55, label: 'Sora', key: 'sora' },
 ]
 const migratedPlugins = migratedProviders.map((provider) => ({
   key: provider.key,
@@ -62,12 +61,12 @@ const migratedPlugins = migratedProviders.map((provider) => ({
 }))
 
 const extensionPlugin: TaskPluginOption = {
-  key: 'sora',
-  name: 'Sora Video',
+  key: 'video-ext',
+  name: 'Video Ext',
   icon: 'text',
   description: { en: 'Video generation', zh: '视频生成' },
-  channelTypes: [1, 55],
-  models: ['sora-2'],
+  channelTypes: [1],
+  models: ['video-ext-1'],
 }
 
 test('creation hides legacy Zhipu from categories and numeric search while GLM remains selectable', async () => {
@@ -100,6 +99,225 @@ test('creation hides legacy Zhipu from categories and numeric search while GLM r
   expect(screen.queryByRole('option')).not.toBeInTheDocument()
   await user.click(screen.getByRole('tab', { name: 'All' }))
   expect(screen.queryByRole('option')).not.toBeInTheDocument()
+})
+
+test('creation keeps live OhMyGPT selectable for new channels', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 7 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  const option = screen.getByRole('option', { name: 'OhMyGPT Built-in #7' })
+  expect(option).toBeVisible()
+  const options = screen.getAllByRole('option')
+  expect(options.indexOf(option)).toBeGreaterThan(
+    options.indexOf(screen.getByRole('option', { name: 'Sub2API Built-in #59' }))
+  )
+  await user.click(option)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 7 })
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  await user.type(screen.getByRole('combobox'), 'ohmy')
+  expect(
+    screen.getByRole('option', { name: 'OhMyGPT Built-in #7' })
+  ).toBeVisible()
+})
+
+test('creation hides legacy Baidu from categories and numeric search while Baidu V2 remains selectable', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 15 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option', { name: /#15$/ })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  const search = screen.getByRole('combobox')
+  await user.type(search, 'baidu')
+  expect(screen.getAllByRole('option')).toHaveLength(1)
+  await user.click(screen.getByRole('option', { name: 'Baidu V2 Built-in #46' }))
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 46 })
+  await user.clear(search)
+  await user.type(search, '15')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+})
+
+test('creation hides retired LingYiWanWu while editing retains it', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  const { rerender } = render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 31 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option', { name: /#31$/ })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  await user.type(screen.getByRole('combobox'), '31')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  rerender(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 31 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  const search = screen.getByRole('combobox')
+  await user.clear(search)
+  await user.type(search, '31')
+  const legacy = screen.getByRole('option', { name: 'LingYiWanWu Built-in #31' })
+  expect(legacy).toHaveAttribute('aria-current', 'true')
+  await user.click(legacy)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 31 })
+})
+
+test('creation hides retired MokaAI while editing retains it', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  const { rerender } = render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 44 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option', { name: /#44$/ })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  await user.type(screen.getByRole('combobox'), '44')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  rerender(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 44 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  const search = screen.getByRole('combobox')
+  await user.clear(search)
+  await user.type(search, '44')
+  const legacy = screen.getByRole('option', { name: 'MokaAI Built-in #44' })
+  expect(legacy).toHaveAttribute('aria-current', 'true')
+  await user.click(legacy)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 44 })
+})
+
+test('creation hides retired Sora while editing retains it', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  const { rerender } = render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 55 }}
+      plugins={[{ key: 'sora', name: 'Sora', models: ['sora-2'] }]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option', { name: /#55$/ })).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('option', { name: 'Sora Plugin sora' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  await user.type(screen.getByRole('combobox'), '55')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  rerender(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 55 }}
+      plugins={[{ key: 'sora', name: 'Sora', models: ['sora-2'] }]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  const search = screen.getByRole('combobox')
+  await user.click(screen.getByRole('tab', { name: 'Plugins' }))
+  await user.clear(search)
+  await user.type(search, 'sora')
+  expect(screen.getByRole('option', { name: 'Sora Plugin sora' })).toBeVisible()
+  await user.click(screen.getByRole('tab', { name: 'Built-in' }))
+  await user.clear(search)
+  await user.type(search, '55')
+  const legacy = screen.getByRole('option', { name: 'Sora Built-in #55' })
+  expect(legacy).toHaveAttribute('aria-current', 'true')
+  await user.click(legacy)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 55 })
+})
+
+test('editing an existing legacy Baidu channel retains its selectable provider', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  render(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 15 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  await user.type(screen.getByRole('combobox'), '15')
+  const legacy = screen.getByRole('option', { name: 'Baidu Built-in #15' })
+  expect(legacy).toHaveAttribute('aria-current', 'true')
+  await user.click(legacy)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 15 })
 })
 
 test('editing an existing legacy Zhipu channel retains its selectable provider', async () => {
@@ -175,17 +393,17 @@ test('plugin extensions keep built-in and independent plugin choices distinct in
   expect(builtin).toHaveClass('min-h-24', 'md:min-h-32')
   expect(builtin).toHaveAttribute('aria-current', 'true')
   const extension = within(builtin).getByLabelText('Plugin extensions')
-  expect(extension).toHaveTextContent('Sora Video')
+  expect(extension).toHaveTextContent('Video Ext')
   expect(extension).toHaveClass('text-muted-foreground', 'min-w-0')
-  expect(within(extension).getByText('Sora Video')).toHaveClass('truncate')
-  expect(extension).toHaveAttribute('title', 'Sora Video · Video generation')
+  expect(within(extension).getByText('Video Ext')).toHaveClass('truncate')
+  expect(extension).toHaveAttribute('title', 'Video Ext · Video generation')
   expect(
     within(builtin).queryByText('Supports plugin extensions')
   ).not.toBeInTheDocument()
   expect(builtin).not.toHaveTextContent('Video generation')
-  expect(builtin).toHaveAccessibleDescription(/Sora Video.*Video generation/)
+  expect(builtin).toHaveAccessibleDescription(/Video Ext.*Video generation/)
   expect(
-    screen.getByRole('option', { name: 'Sora Video Plugin sora' })
+    screen.getByRole('option', { name: 'Video Ext Plugin video-ext' })
   ).toBeVisible()
   expect(
     screen.queryByRole('option', { name: 'Sora Built-in #55' })
@@ -197,19 +415,19 @@ test('plugin extensions keep built-in and independent plugin choices distinct in
     screen.getByRole('option', { name: 'OpenAI Built-in #1' })
   ).toBeVisible()
   expect(
-    screen.queryByRole('option', { name: 'Sora Video Plugin sora' })
+    screen.queryByRole('option', { name: 'Video Ext Plugin video-ext' })
   ).not.toBeInTheDocument()
   await user.click(screen.getByRole('tab', { name: 'Plugins' }))
   expect(
     screen.queryByRole('option', { name: 'OpenAI Built-in #1' })
   ).not.toBeInTheDocument()
   await user.click(
-    screen.getByRole('option', { name: 'Sora Video Plugin sora' })
+    screen.getByRole('option', { name: 'Video Ext Plugin video-ext' })
   )
-  expect(select).toHaveBeenLastCalledWith({ kind: 'plugin', key: 'sora' })
+  expect(select).toHaveBeenLastCalledWith({ kind: 'plugin', key: 'video-ext' })
 })
 
-test.each(['Sora Video', 'sora'])(
+test.each(['Video Ext', 'video-ext'])(
   'searching extension %s finds both its built-in provider and independent plugin',
   async (searchText) => {
     const user = userEvent.setup()
@@ -231,7 +449,7 @@ test.each(['Sora Video', 'sora'])(
       screen.getByRole('option', { name: 'OpenAI Built-in #1' })
     ).toBeVisible()
     expect(
-      screen.getByRole('option', { name: 'Sora Video Plugin sora' })
+      screen.getByRole('option', { name: 'Video Ext Plugin video-ext' })
     ).toBeVisible()
   }
 )
@@ -280,7 +498,13 @@ test('extension associations follow declared types and exclude legacy task-only 
   render(
     <ChannelProviderPicker
       plugins={[
-        { ...extensionPlugin, name: 'OpenAI', channelTypes: [24, 55, 61, 999] },
+        {
+          key: 'sora',
+          name: 'OpenAI',
+          icon: 'text',
+          channelTypes: [24, 55, 61, 999],
+          models: ['sora-2'],
+        },
       ]}
       canBindPlugin
       loading={false}
@@ -370,8 +594,11 @@ test.each([
         })
       ).toBeVisible()
     }
-    await user.click(screen.getByRole('option', { name: 'Sora Built-in #55' }))
-    expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 55 })
+    expect(
+      screen.queryByRole('option', { name: 'Sora Built-in #55' })
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('option', { name: 'Vidu Built-in #52' }))
+    expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 52 })
   }
 )
 

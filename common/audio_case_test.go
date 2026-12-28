@@ -56,6 +56,89 @@ func TestGetAudioDurationUppercaseNotUnsupported(t *testing.T) {
 	}
 }
 
+func TestGetWAVDurationStreamingHeaderClampsToActualSize(t *testing.T) {
+	// 24kHz 16-bit mono PCM: 48,000 bytes/sec; 94,080 frames = 3.92s (matches DashScope TTS WAV)
+	const sampleRate = 24000
+	const frames = 94080
+	const expectedSec = 3.92
+
+	base := minimalWAV(sampleRate, frames)
+
+	cases := []struct {
+		name     string
+		build    func() []byte
+		expected float64
+	}{
+		{
+			name: "standard wav exact data size",
+			build: func() []byte {
+				return append([]byte(nil), base...)
+			},
+			expected: expectedSec,
+		},
+		{
+			name: "normal wav with trailing metadata chunk preserves declared data size",
+			build: func() []byte {
+				out := append([]byte(nil), base...)
+				// Append a 200-byte LIST metadata chunk after data chunk
+				out = append(out, []byte("LIST")...)
+				out = binary.LittleEndian.AppendUint32(out, 192)
+				out = append(out, make([]byte, 192)...)
+				binary.LittleEndian.PutUint32(out[4:8], uint32(len(out)-8))
+				return out
+			},
+			expected: expectedSec,
+		},
+		{
+			name: "dashscope streaming wav sentinel 0x7FFFFF9B",
+			build: func() []byte {
+				out := append([]byte(nil), base...)
+				binary.LittleEndian.PutUint32(out[4:8], 0x7FFFFFBF)
+				binary.LittleEndian.PutUint32(out[40:44], 0x7FFFFF9B)
+				return out
+			},
+			expected: expectedSec,
+		},
+		{
+			name: "ffmpeg pipe streaming wav sentinel 0xFFFFFFFF",
+			build: func() []byte {
+				out := append([]byte(nil), base...)
+				binary.LittleEndian.PutUint32(out[4:8], 0xFFFFFFFF)
+				binary.LittleEndian.PutUint32(out[40:44], 0xFFFFFFFF)
+				return out
+			},
+			expected: expectedSec,
+		},
+		{
+			name: "zero declared data size falls back to remaining stream length",
+			build: func() []byte {
+				out := append([]byte(nil), base...)
+				binary.LittleEndian.PutUint32(out[40:44], 0)
+				return out
+			},
+			expected: expectedSec,
+		},
+		{
+			name: "header-only streaming wav clamps to zero",
+			build: func() []byte {
+				out := append([]byte(nil), base[:44]...)
+				binary.LittleEndian.PutUint32(out[4:8], 0x7FFFFFBF)
+				binary.LittleEndian.PutUint32(out[40:44], 0x7FFFFF9B)
+				return out
+			},
+			expected: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := GetAudioDuration(context.Background(), bytes.NewReader(tc.build()), ".wav")
+			require.NoError(t, err)
+			assert.InDelta(t, tc.expected, d, 0.005)
+		})
+	}
+}
+
 // An mp3 that ends inside a frame is measured by its complete frames; one with no complete frame is still rejected.
 func TestGetAudioDurationMP3TruncatedTail(t *testing.T) {
 	const bitRate, sampleRate, samplesPerFrame = 128000, 44100, 1152

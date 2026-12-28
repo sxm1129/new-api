@@ -2,11 +2,13 @@ package zhipu
 
 import (
 	"bufio"
-	"encoding/json"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -41,7 +43,7 @@ func getZhipuToken(apikey string) string {
 
 	split := strings.Split(apikey, ".")
 	if len(split) != 2 {
-		common.SysLog(common.LogText("invalid zhipu key: %s", apikey))
+		common.SysLog(common.LogText("invalid zhipu key"))
 		return ""
 	}
 
@@ -156,80 +158,220 @@ func streamMetaResponseZhipu2OpenAI(zhipuResponse *ZhipuStreamMetaResponse) (*dt
 }
 
 func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	var usage *dto.Usage
-	scanner := helper.NewStreamScanner(resp.Body)
-	scanner.Split(bufio.ScanLines)
-	dataChan := make(chan string)
-	metaChan := make(chan string)
-	stopChan := make(chan bool)
-	go func() {
-		for scanner.Scan() {
-			data := scanner.Text()
-			lines := strings.Split(data, "\n")
-			for i, line := range lines {
-				if len(line) < 5 {
-					continue
-				}
-				if line[:5] == "data:" {
-					dataChan <- line[5:]
-					if i != len(lines)-1 {
-						dataChan <- "\n"
-					}
-				} else if line[:5] == "meta:" {
-					metaChan <- line[5:]
-				}
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
-		}
-		stopChan <- true
-	}()
-	helper.SetEventStreamHeaders(c)
-	c.Stream(func(w io.Writer) bool {
-		select {
-		case data := <-dataChan:
-			response := streamResponseZhipu2OpenAI(data)
-			jsonResponse, err := json.Marshal(response)
-			if err != nil {
-				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
-				return true
-			}
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
-			return true
-		case data := <-metaChan:
-			var zhipuResponse ZhipuStreamMetaResponse
-			err := json.Unmarshal([]byte(data), &zhipuResponse)
-			if err != nil {
-				common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
-				return true
-			}
-			response, zhipuUsage := streamMetaResponseZhipu2OpenAI(&zhipuResponse)
-			jsonResponse, err := json.Marshal(response)
-			if err != nil {
-				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
-				return true
-			}
-			usage = zhipuUsage
-			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonResponse)})
-			return true
-		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
-			return false
+	defer service.CloseResponseBodyGracefully(resp)
+	var (
+		usage              *dto.Usage
+		responseText       strings.Builder
+		currentEvent       string
+		sawMeta            bool
+		hasDeliveredOutput bool
+		writeErr           error
+		parseErr           error
+		upstreamErr        error
+		timedOut           atomic.Bool
+		clientCanceled     atomic.Bool
+	)
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+
+	reqCtx := context.Background()
+	if c != nil && c.Request != nil {
+		reqCtx = c.Request.Context()
+	}
+	stopCancelWatch := context.AfterFunc(reqCtx, func() {
+		clientCanceled.Store(true)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
 		}
 	})
-	service.CloseResponseBodyGracefully(resp)
+	defer stopCancelWatch()
+
+	var idleTimer *time.Timer
+	idleTimeout := time.Duration(constant.StreamingTimeout) * time.Second
+	if idleTimeout > 0 {
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			timedOut.Store(true)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		})
+		defer idleTimer.Stop()
+	}
+
+	scanner := helper.NewStreamScanner(resp.Body)
+	scanner.Split(bufio.ScanLines)
+	helper.SetEventStreamHeaders(c)
+
+scanLoop:
+	for scanner.Scan() {
+		if reqCtx.Err() != nil {
+			break scanLoop
+		}
+		if idleTimer != nil && !timedOut.Load() {
+			idleTimer.Reset(idleTimeout)
+		}
+		line := scanner.Text()
+		if line == "" {
+			currentEvent = ""
+			continue
+		}
+		if eventName, ok := strings.CutPrefix(line, "event:"); ok {
+			currentEvent = strings.ToLower(strings.TrimSpace(eventName))
+			continue
+		}
+		if len(line) < 5 {
+			continue
+		}
+		if payload, ok := strings.CutPrefix(line, "data:"); ok {
+			if currentEvent == "error" || currentEvent == "interrupted" {
+				errMsg := strings.TrimSpace(payload)
+				if errMsg == "" {
+					if currentEvent == "interrupted" {
+						errMsg = "zhipu stream interrupted"
+					} else {
+						errMsg = "zhipu upstream stream error"
+					}
+				}
+				upstreamErr = errors.New(errMsg)
+				break scanLoop
+			}
+			if payload == "" {
+				continue
+			}
+			response := streamResponseZhipu2OpenAI(payload)
+			jsonResponse, err := common.Marshal(response)
+			if err != nil {
+				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
+				parseErr = err
+				continue
+			}
+			if err := helper.StringData(c, string(jsonResponse)); err != nil {
+				common.SysLog(common.LogText("error sending stream response: %s", err.Error()))
+				writeErr = err
+				break scanLoop
+			}
+			responseText.WriteString(payload)
+			hasDeliveredOutput = true
+			info.SetFirstResponseTime()
+		} else if payload, ok := strings.CutPrefix(line, "meta:"); ok {
+			var zhipuResponse ZhipuStreamMetaResponse
+			if err := common.Unmarshal([]byte(payload), &zhipuResponse); err != nil {
+				common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
+				parseErr = err
+				continue
+			}
+			taskStatus := strings.ToUpper(strings.TrimSpace(zhipuResponse.TaskStatus))
+			if taskStatus != "" && taskStatus != "SUCCESS" {
+				upstreamErr = errors.New("zhipu stream failed with task_status: " + taskStatus)
+				break scanLoop
+			}
+			response, zhipuUsage := streamMetaResponseZhipu2OpenAI(&zhipuResponse)
+			jsonResponse, err := common.Marshal(response)
+			if err != nil {
+				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
+				parseErr = err
+				continue
+			}
+			if err := helper.StringData(c, string(jsonResponse)); err != nil {
+				common.SysLog(common.LogText("error sending stream response: %s", err.Error()))
+				writeErr = err
+				break scanLoop
+			}
+			usage = zhipuUsage
+			sawMeta = true
+			hasDeliveredOutput = true
+			info.SetFirstResponseTime()
+		}
+	}
+
+	scanErr := scanner.Err()
+	if scanErr != nil && !timedOut.Load() && !clientCanceled.Load() {
+		common.SysLog(common.LogText("error reading stream: %s", scanErr.Error()))
+	}
+	reqCtxErr := reqCtx.Err()
+	clientGone := reqCtxErr != nil || clientCanceled.Load()
+	isTimedOut := timedOut.Load() && !clientGone
+	var endErr error
+	if clientGone {
+		if reqCtxErr == nil {
+			reqCtxErr = errors.New("client disconnected before response output")
+		}
+		endErr = reqCtxErr
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, reqCtxErr)
+	} else if isTimedOut {
+		endErr = errors.New("zhipu stream idle timeout")
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, endErr)
+	} else if upstreamErr != nil {
+		endErr = upstreamErr
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, upstreamErr)
+	} else if sawMeta && writeErr == nil && scanErr == nil && parseErr == nil {
+		info.StreamStatus.MarkCompleted()
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	} else if writeErr != nil {
+		endErr = writeErr
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, writeErr)
+	} else if scanErr != nil {
+		endErr = scanErr
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+	} else if parseErr != nil {
+		endErr = parseErr
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, parseErr)
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+
+	if clientGone || isTimedOut || upstreamErr != nil || writeErr != nil || scanErr != nil || parseErr != nil || !sawMeta {
+		info.StreamStatus.MarkResponseFailed()
+		if !hasDeliveredOutput {
+			if clientGone {
+				return nil, types.NewError(reqCtxErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if isTimedOut {
+				return nil, types.NewOpenAIError(endErr, types.ErrorCodeBadResponse, http.StatusGatewayTimeout)
+			}
+			if upstreamErr != nil {
+				return nil, types.NewOpenAIError(upstreamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			if writeErr != nil {
+				return nil, types.NewError(writeErr, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			}
+			if scanErr != nil {
+				return nil, types.NewOpenAIError(scanErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+			}
+			return nil, helper.UpstreamStreamCutOffError()
+		}
+		if !clientGone && writeErr == nil {
+			helper.EndOpenAIStream(c, info, endErr)
+		}
+		if usage == nil {
+			modelName := ""
+			promptTokens := 0
+			if info != nil {
+				modelName = info.GetUpstreamModelName()
+				promptTokens = info.GetEstimatePromptTokens()
+			}
+			usage = service.ResponseText2Usage(c, responseText.String(), modelName, promptTokens)
+		}
+		return usage, nil
+	}
+
+	helper.EndOpenAIStream(c, info, nil)
 	return usage, nil
 }
 
 func zhipuHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var zhipuResponse ZhipuResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
-	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &zhipuResponse)
+	err = common.Unmarshal(responseBody, &zhipuResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -240,7 +382,7 @@ func zhipuHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respon
 		}, resp.StatusCode)
 	}
 	fullTextResponse := responseZhipu2OpenAI(&zhipuResponse)
-	jsonResponse, err := json.Marshal(fullTextResponse)
+	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

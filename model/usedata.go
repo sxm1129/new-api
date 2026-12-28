@@ -43,33 +43,117 @@ type QuotaDataLogParams struct {
 	NodeName            string
 }
 
+var (
+	saveQuotaDataMu  sync.Mutex
+	quotaDataMu      sync.Mutex
+	quotaDataStopCh  chan struct{}
+	quotaDataDoneCh  chan struct{}
+	quotaDataCancel  context.CancelFunc
+	quotaDataRunning bool
+)
+
+func claimQuotaDataUpdater() (context.Context, context.CancelFunc, chan struct{}, chan struct{}, bool) {
+	quotaDataMu.Lock()
+	defer quotaDataMu.Unlock()
+	if quotaDataRunning {
+		return nil, nil, nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	quotaDataStopCh = stopCh
+	quotaDataDoneCh = doneCh
+	quotaDataCancel = cancel
+	quotaDataRunning = true
+	return ctx, cancel, stopCh, doneCh, true
+}
+
+func runClaimedQuotaDataUpdater(ctx context.Context, stopCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
+	defer func() {
+		quotaDataMu.Lock()
+		if quotaDataStopCh == stopCh {
+			quotaDataStopCh = nil
+		}
+		if quotaDataDoneCh == doneCh {
+			quotaDataDoneCh = nil
+		}
+		quotaDataCancel = nil
+		quotaDataRunning = false
+		quotaDataMu.Unlock()
+	}()
+	// Use one writer for periodic and final saves so a shutdown budget covers
+	// a write already running at SIGTERM, plus any entries added during it.
+	for {
+		saveQuotaDataCache(ctx)
+		select {
+		case <-stopCh:
+			saveQuotaDataCache(ctx)
+			return
+		case <-time.After(time.Duration(max(1, common.DataExportInterval)) * time.Minute):
+		}
+	}
+}
+
 // StartQuotaDataUpdater uses one writer for periodic and final saves. Its
 // shutdown budget includes a write that was already running at SIGTERM.
 func StartQuotaDataUpdater() func(context.Context) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			saveQuotaDataCache(ctx)
-			select {
-			case <-stop:
-				saveQuotaDataCache(ctx)
-				return
-			case <-time.After(time.Duration(max(1, common.DataExportInterval)) * time.Minute):
-			}
-		}
-	}()
+	ctx, cancel, stopCh, doneCh, ok := claimQuotaDataUpdater()
+	if !ok {
+		return func(context.Context) error { return nil }
+	}
+	go runClaimedQuotaDataUpdater(ctx, stopCh, doneCh)
 	return func(deadline context.Context) error {
 		defer cancel()
-		close(stop)
-		return common.WaitForShutdown(deadline, done)
+		quotaDataMu.Lock()
+		if quotaDataStopCh == stopCh {
+			close(stopCh)
+			quotaDataStopCh = nil
+		}
+		quotaDataMu.Unlock()
+		return common.WaitForShutdown(deadline, doneCh)
+	}
+}
+
+// UpdateQuotaData runs the dashboard export loop until StopQuotaDataUpdater is called.
+func UpdateQuotaData() {
+	ctx, cancel, stopCh, doneCh, ok := claimQuotaDataUpdater()
+	if !ok {
+		return
+	}
+	defer cancel()
+	runClaimedQuotaDataUpdater(ctx, stopCh, doneCh)
+}
+
+// StopQuotaDataUpdater signals the dashboard export loop to stop and waits
+// until it has exited and any in-flight flush has returned.
+func StopQuotaDataUpdater() {
+	quotaDataMu.Lock()
+	stopCh := quotaDataStopCh
+	doneCh := quotaDataDoneCh
+	if stopCh != nil {
+		close(stopCh)
+		quotaDataStopCh = nil
+	}
+	quotaDataMu.Unlock()
+	if doneCh != nil {
+		<-doneCh
 	}
 }
 
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
+
+// QuotaStatsSink is an optional extension seam (ext/scale) to intercept or
+// bypass primary-DB quota_data writes when Doris MTMVs serve analytics.
+var QuotaStatsSink func(QuotaDataLogParams)
+
+// Optional read extension seams (ext/scale) to serve quota dashboard queries
+// from Apache Doris mv_quota_hourly when DORIS_READ_ENABLED=true.
+var (
+	QuotaDataByUserHook func(userId int, username string, startTime int64, endTime int64) ([]*QuotaData, error)
+	QuotaDataAllHook    func(startTime int64, endTime int64) ([]*QuotaData, error)
+)
 
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
@@ -98,6 +182,10 @@ func logQuotaDataCache(quotaData *QuotaData) {
 }
 
 func LogQuotaData(params QuotaDataLogParams) {
+	if QuotaStatsSink != nil {
+		QuotaStatsSink(params)
+		return
+	}
 	// 只精确到小时
 	createdAt := params.CreatedAt - (params.CreatedAt % 3600)
 	quotaData := &QuotaData{
@@ -121,10 +209,18 @@ func LogQuotaData(params QuotaDataLogParams) {
 	logQuotaDataCache(quotaData)
 }
 
+// SaveQuotaDataCache flushes cached dashboard statistics to the database.
+func SaveQuotaDataCache() {
+	saveQuotaDataCache(context.Background())
+}
+
 func saveQuotaDataCache(ctx context.Context) {
 	if ctx.Err() != nil || !common.DataExportEnabled {
 		return
 	}
+	saveQuotaDataMu.Lock()
+	defer saveQuotaDataMu.Unlock()
+
 	// A blocked save must not hold up request completion during HTTP drain.
 	CacheQuotaDataLock.Lock()
 	pending := CacheQuotaData
@@ -163,6 +259,9 @@ func saveQuotaDataCache(ctx context.Context) {
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(0, username, startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -174,6 +273,9 @@ func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (qu
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	if QuotaDataByUserHook != nil {
+		return QuotaDataByUserHook(userId, "", startTime, endTime)
+	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据
 	err = DB.Table("quota_data").
@@ -197,6 +299,9 @@ func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*Quota
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
 		return GetQuotaDataByUsername(username, startTime, endTime)
+	}
+	if QuotaDataAllHook != nil {
+		return QuotaDataAllHook(startTime, endTime)
 	}
 	var quotaDatas []*QuotaData
 	// 从quota_data表中查询数据

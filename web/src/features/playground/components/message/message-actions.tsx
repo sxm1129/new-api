@@ -56,6 +56,7 @@ interface MessageActionsProps {
   onToggleSource?: (message: Message) => void
   onEdit?: (message: Message) => void
   onDelete?: (message: Message) => void
+  isChatUnsupported?: boolean
   isSourceVisible?: boolean
   isGenerating?: boolean
   alwaysVisible?: boolean
@@ -78,6 +79,7 @@ export function MessageActions({
   onToggleSource,
   onEdit,
   onDelete,
+  isChatUnsupported = false,
   isSourceVisible = false,
   isGenerating = false,
   alwaysVisible = false,
@@ -131,7 +133,7 @@ export function MessageActions({
 
   if ((isAssistant || isUser) && hasContent && !isLoading && onRegenerate) {
     actions.push({
-      disabled: isGenerating,
+      disabled: isGenerating || isChatUnsupported,
       icon: RefreshCw,
       label: MESSAGE_ACTION_LABELS.REGENERATE,
       onClick: handleRegenerate,

@@ -2388,6 +2388,10 @@ func TestRemoveDisabledFieldsSkipWhenGlobalPassThroughEnabled(t *testing.T) {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
 	assertJSONEqual(t, input, string(out))
+
+	filtered, err := RemoveDisabledFieldsWithPassThrough([]byte(input), settings, false)
+	require.NoError(t, err)
+	assertJSONEqual(t, `{}`, string(filtered))
 }
 
 func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {

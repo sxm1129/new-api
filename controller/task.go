@@ -225,7 +225,12 @@ func initTaskArtifactAdaptor(task *model.Task) (relaychannel.TaskAdaptor, error)
 		return nil, errTaskArtifactPluginUnavailable
 	}
 	pluginKey := task.PrivateData.Key
-	if pluginKey == "" {
+	if task.PrivateData.StaticKeyRef != "" || (channelModel.Type == constant.ChannelTypeTaskPlugin && channelModel.ChannelInfo.IsMultiKey) {
+		pluginKey, err = channelModel.TaskPollingKey(task)
+		if err != nil {
+			return nil, fmt.Errorf("%w: task credential unavailable", errTaskArtifactPluginUnavailable)
+		}
+	} else if pluginKey == "" {
 		pluginKey = channelModel.Key
 	}
 	baseURL := channelModel.GetBaseURL()
@@ -282,7 +287,7 @@ func getTaskForArtifactRequest(c *gin.Context, taskID string) (*model.Task, bool
 		}
 		return task, true, nil
 	}
-	if c.GetInt("token_id") == 0 && c.GetInt("role") >= common.RoleAdminUser {
+	if c.GetInt("token_id") == 0 && c.GetInt("role") >= common.RoleAdminUser && middleware.HasEffectiveScope(c, "log:read") {
 		return model.GetByOnlyTaskId(taskID)
 	}
 	return model.GetByTaskId(c.GetInt("id"), taskID)

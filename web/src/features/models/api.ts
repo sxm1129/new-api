@@ -30,6 +30,7 @@ import type {
   SyncUpstreamResponse,
   PreviewUpstreamDiffResponse,
   MissingModelsResponse,
+  UnusedModelsResponse,
   ModelSquareUsageResponse,
   PrefillGroupsResponse,
   SyncLocale,
@@ -238,6 +239,18 @@ export async function previewUpstreamDiff(params?: {
  */
 export async function getMissingModels(): Promise<MissingModelsResponse> {
   const res = await api.get('/api/models/missing')
+  return res.data
+}
+
+/**
+ * Get persisted exact-match metadata records not referenced by any channel
+ */
+export async function getUnusedModels(
+  includeLocked = false
+): Promise<UnusedModelsResponse> {
+  const res = await api.get('/api/models/unused', {
+    params: { include_locked: includeLocked },
+  })
   return res.data
 }
 
@@ -653,12 +666,22 @@ export interface ModelDeleteResult {
 export async function deleteModels(
   modelIds: number[],
   removeFromChannels = false,
-  removePricing = false
+  removePricing = false,
+  onlyUnused = false
 ): Promise<{ success: boolean; message?: string; data: ModelDeleteResult }> {
-  const res = await api.post('/api/models/delete', {
+  const payload: {
+    model_ids: number[]
+    remove_from_channels: boolean
+    remove_pricing: boolean
+    only_unused?: boolean
+  } = {
     model_ids: modelIds,
     remove_from_channels: removeFromChannels,
     remove_pricing: removePricing,
-  })
+  }
+  if (onlyUnused) {
+    payload.only_unused = true
+  }
+  const res = await api.post('/api/models/delete', payload)
   return res.data
 }

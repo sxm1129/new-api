@@ -64,6 +64,7 @@ export interface ApiResponse<T = unknown> {
 export interface GetApiKeysParams {
   p?: number
   size?: number
+  status?: number
 }
 
 export interface GetApiKeysResponse {
@@ -82,11 +83,12 @@ export interface SearchApiKeysParams {
   token?: string
   p?: number
   size?: number
+  status?: number
 }
 
 export interface ApiKeyFormData {
   name: string
-  remain_quota: number
+  remain_quota?: number
   expired_time: number
   unlimited_quota: boolean
   model_limits_enabled: boolean

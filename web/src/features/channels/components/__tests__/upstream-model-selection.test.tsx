@@ -19,18 +19,25 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { fetchModels } from '../../api'
-import { ChannelsProvider } from '../channels-provider'
+import { channelSchema, type Channel } from '../../types'
+import { ChannelsProvider, useChannels } from '../channels-provider'
 import { FetchModelsDialog } from '../dialogs/fetch-models-dialog'
 import { UpstreamModelSelection } from '../upstream-model-selection'
 
+const originalAuth = useAuthStore.getState().auth
+
 afterEach(() => {
   cleanup()
+  useAuthStore.setState({ auth: originalAuth })
   vi.restoreAllMocks()
 })
 
@@ -274,4 +281,160 @@ test('long model names remain fully labeled and selectable in a container-respon
   expect(screen.getByText(model)).toBeVisible()
   await user.click(checkbox)
   expect(onChange).toHaveBeenCalledWith([model])
+})
+
+function OpenSavedFetchDialog(props: { channel: Channel }) {
+  const { setCurrentRow } = useChannels()
+  useEffect(() => {
+    setCurrentRow(props.channel)
+  }, [props.channel, setCurrentRow])
+  return <FetchModelsDialog open onOpenChange={() => undefined} />
+}
+
+test('saving fetched models warns when the channel still has unpriced models', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  const warning = vi.spyOn(toast, 'warning')
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: ['gpt-4o-mini', 'kling-v3'] },
+  })
+  vi.spyOn(api, 'put').mockResolvedValue({
+    data: {
+      success: true,
+      data: { id: 9, models: 'gpt-4o-mini,kling-v3' },
+      unpriced_models: ['kling-v3'],
+    },
+  })
+  const channel = channelSchema.parse({
+    id: 9,
+    name: 'Fetched',
+    type: 1,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    models: 'gpt-4o-mini',
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <ChannelsProvider>
+        <OpenSavedFetchDialog channel={channel} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('checkbox', { name: 'kling-v3' }))
+  await user.click(screen.getByRole('button', { name: 'Save Models' }))
+  expect(api.put).toHaveBeenCalled()
+  expect(warning).toHaveBeenCalledWith(
+    '1 model(s) have no price and stay hidden from users until priced'
+  )
+})
+
+test('disables Save Models and shows a clear hint when no models remain selected', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: ['gpt-4o-mini'] },
+  })
+  const putSpy = vi.spyOn(api, 'put')
+  const channel = channelSchema.parse({
+    id: 9,
+    name: 'Fetched',
+    type: 1,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    models: 'gpt-4o-mini',
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <ChannelsProvider>
+        <OpenSavedFetchDialog channel={channel} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  const checkbox = await screen.findByRole('checkbox', { name: 'gpt-4o-mini' })
+  await user.click(checkbox)
+
+  const saveButton = screen.getByRole('button', { name: 'Save Models' })
+  expect(saveButton).toBeDisabled()
+  expect(
+    screen.getByText('At least one model must remain selected.')
+  ).toBeVisible()
+  expect(putSpy).not.toHaveBeenCalled()
+})
+
+test('gates standalone Save Models on channel:write permission', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 2,
+        username: 'operator',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: { read: true, operate: true, write: false },
+          },
+        },
+      },
+    },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: ['gpt-4o-mini'] },
+  })
+  const putSpy = vi.spyOn(api, 'put')
+  const channel = channelSchema.parse({
+    id: 9,
+    name: 'Fetched',
+    type: 1,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    models: 'gpt-4o-mini',
+  })
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <ChannelsProvider>
+        <OpenSavedFetchDialog channel={channel} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  const saveButton = await screen.findByRole('button', { name: 'Save Models' })
+  expect(saveButton).toBeDisabled()
+  expect(screen.getByText('No permission to perform this action')).toBeVisible()
+  expect(putSpy).not.toHaveBeenCalled()
 })

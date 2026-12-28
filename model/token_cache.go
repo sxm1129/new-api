@@ -113,6 +113,9 @@ redis.call('HSET', KEYS[1],
 for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
   if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
     redis.call('HSET', KEYS[1], counter[1], counter[2])
+    if counter[1] == 'RemainQuota' then
+      redis.call('HSET', KEYS[1], 'QuotaSnapshot', counter[2])
+    end
   end
 end
 redis.call('EXPIRE', KEYS[1], ARGV[18])

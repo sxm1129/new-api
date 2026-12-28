@@ -60,10 +60,17 @@ func Enable2FA(c *gin.Context) {
 
 // Disable2FA 禁用2FA
 func Disable2FA(c *gin.Context) {
+	identity, ok := middleware.GetStepUpIdentity(c)
+	if !ok {
+		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
+		return
+	}
+	if !selfTwoFADisableReady(c, identity) {
+		return
+	}
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeTwoFADisable}) == nil {
 		return
 	}
-	identity, _ := middleware.GetStepUpIdentity(c)
 	userId := identity.UserID
 	if err := model.DisableTwoFAForSession(identity); err != nil {
 		writeSecurityOperationError(c, err)
@@ -119,10 +126,17 @@ func Get2FAStatus(c *gin.Context) {
 
 // RegenerateBackupCodes 重新生成备用码
 func RegenerateBackupCodes(c *gin.Context) {
+	identity, ok := middleware.GetStepUpIdentity(c)
+	if !ok {
+		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
+		return
+	}
+	if !selfTwoFADisableReady(c, identity) {
+		return
+	}
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeTwoFABackupCodes}) == nil {
 		return
 	}
-	identity, _ := middleware.GetStepUpIdentity(c)
 	userId := identity.UserID
 	// 生成新的备用码
 	backupCodes, err := common.GenerateBackupCodes()
@@ -192,9 +206,7 @@ func AdminDisable2FA(c *gin.Context) {
 		return
 	}
 
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, targetUser.Role) {
-		common.ApiErrorT(c, "No permission to change the 2FA settings of users at the same or higher level")
+	if !adminTwoFADisableReady(c, targetUser) {
 		return
 	}
 	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserTwoFADisable, service.AdminUserContext{UserID: userId})
@@ -222,4 +234,52 @@ func AdminDisable2FA(c *gin.Context) {
 	})
 
 	common.ApiSuccessT(c, "Two-factor authentication reset", nil)
+}
+
+func selfTwoFADisableReady(c *gin.Context, identity service.AuthIdentity) bool {
+	user, err := model.GetUserById(identity.UserID, false)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return false
+	}
+	if user.Status != common.UserStatusEnabled || user.Id != identity.UserID {
+		writeSecurityOperationError(c, service.ErrVerificationForbidden)
+		return false
+	}
+	return targetTwoFAEnabled(c, identity.UserID)
+}
+
+func adminTwoFADisableReady(c *gin.Context, targetUser *model.User) bool {
+	caller, err := model.GetUserById(c.GetInt("id"), false)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return false
+	}
+	current, err := model.GetUserById(targetUser.Id, false)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorT(c, "User does not exist")
+		return false
+	}
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return false
+	}
+	if caller.Status != common.UserStatusEnabled || !canManageTargetRole(caller.Role, current.Role) {
+		common.ApiErrorT(c, "No permission to change the 2FA settings of users at the same or higher level")
+		return false
+	}
+	return targetTwoFAEnabled(c, current.Id)
+}
+
+func targetTwoFAEnabled(c *gin.Context, userID int) bool {
+	enabled, err := model.IsTwoFAEnabled(userID)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return false
+	}
+	if !enabled {
+		writeSecurityOperationError(c, model.ErrTwoFANotEnabled)
+		return false
+	}
+	return true
 }

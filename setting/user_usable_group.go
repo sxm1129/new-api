@@ -2,7 +2,9 @@ package setting
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
+	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -36,7 +38,23 @@ func UserUsableGroups2JSONString() string {
 	return string(jsonBytes)
 }
 
+func CheckUserUsableGroups(jsonStr string) error {
+	groups := make(map[string]string)
+	if err := json.Unmarshal([]byte(jsonStr), &groups); err != nil {
+		return err
+	}
+	for name := range groups {
+		if strings.Contains(name, ",") {
+			return errors.New("group name cannot contain a comma")
+		}
+	}
+	return nil
+}
+
 func UpdateUserUsableGroupsByJSONString(jsonStr string) error {
+	if err := CheckUserUsableGroups(jsonStr); err != nil {
+		return err
+	}
 	userUsableGroupsMutex.Lock()
 	defer userUsableGroupsMutex.Unlock()
 

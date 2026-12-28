@@ -16,14 +16,26 @@ type DispatchAdaptor struct {
 	channel.Adaptor
 }
 
+func IsLegacyTC3Key(apiKey string) bool {
+	return strings.Contains(apiKey, "|")
+}
+
+func ResolveRelayBaseURL(apiKey, baseURL string) string {
+	if IsLegacyTC3Key(apiKey) {
+		return baseURL
+	}
+	if baseURL == "" || baseURL == constant.GetChannelBaseURL(constant.ChannelTypeTencent) {
+		return tokenHubBaseURL
+	}
+	return baseURL
+}
+
 func (a *DispatchAdaptor) Init(info *relaycommon.RelayInfo) {
-	if strings.Contains(info.ApiKey, "|") {
+	if IsLegacyTC3Key(info.ApiKey) {
 		a.Adaptor = &Adaptor{}
 	} else {
 		a.Adaptor = &openai.Adaptor{}
-		if info.ChannelBaseUrl == "" || info.ChannelBaseUrl == constant.ChannelBaseURLs[constant.ChannelTypeTencent] {
-			info.ChannelBaseUrl = tokenHubBaseURL
-		}
+		info.ChannelBaseUrl = ResolveRelayBaseURL(info.ApiKey, info.ChannelBaseUrl)
 	}
 	a.Adaptor.Init(info)
 }

@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { useForm, type SubmitErrorHandler } from 'react-hook-form'
+import { useForm, useWatch, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -64,14 +64,17 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { RelatedPolicyLink } from '@/features/system-settings/request-policies/related-policy-link'
 import { useStatus } from '@/hooks/use-status'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   requireServerSuccess,
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createApiKey,
@@ -101,30 +104,80 @@ type ApiKeyMutateDrawerProps = {
   currentRow?: ApiKey
 }
 
+const IPV4_REGEX =
+  /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/
+
+function isValidIpv4(value: string): boolean {
+  return IPV4_REGEX.test(value)
+}
+
+function isValidIpv6(value: string): boolean {
+  if (!value.includes(':') || value.includes('/')) return false
+  try {
+    const parsed = new URL(`http://[${value}]/`)
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+  } catch {
+    return false
+  }
+}
+
+function isValidIpOrCidr(entry: string): boolean {
+  const slashIndex = entry.indexOf('/')
+  if (slashIndex === -1) {
+    return isValidIpv4(entry) || isValidIpv6(entry)
+  }
+  const addr = entry.slice(0, slashIndex)
+  const prefix = entry.slice(slashIndex + 1)
+  if (!/^\d+$/.test(prefix)) return false
+  const prefixLen = Number(prefix)
+  if (isValidIpv4(addr)) {
+    return prefixLen >= 0 && prefixLen <= 32
+  }
+  if (isValidIpv6(addr)) {
+    return prefixLen >= 0 && prefixLen <= 128
+  }
+  return false
+}
+
+function findInvalidAllowIpEntry(
+  rawAllowIps: string | undefined
+): string | null {
+  if (!rawAllowIps) return null
+  const cleanIps = rawAllowIps.replaceAll(' ', '')
+  if (!cleanIps) return null
+  for (const line of cleanIps.split('\n')) {
+    const ip = line.trim().replaceAll(',', '')
+    if (ip && !isValidIpOrCidr(ip)) {
+      return ip
+    }
+  }
+  return null
+}
+
 export function ApiKeysMutateDrawer({
   open,
   onOpenChange,
   currentRow,
 }: ApiKeyMutateDrawerProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const userGroup = useAuthStore((s) => s.auth.user?.group || '')
   const isUpdate = !!currentRow
   const currentRowId = currentRow?.id
   const { triggerRefresh } = useApiKeys()
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [tokenCountDraft, setTokenCountDraft] = useState<string | null>(null)
+  const [quotaDraft, setQuotaDraft] = useState<string | null>(null)
   const [initializedTarget, setInitializedTarget] = useState<string | null>(
     null
   )
+  const [openedQuotaBaseline, setOpenedQuotaBaseline] = useState<{
+    unlimitedQuota: boolean
+    remainQuota: number
+  } | null>(null)
   const defaultUseAutoGroup = status?.default_use_auto_group === true
-
-  // Fetch models
-  const { data: modelsData } = useQuery({
-    queryKey: ['user-models'],
-    queryFn: async () => requireServerSuccess(await getUserModels()),
-    enabled: open,
-    staleTime: 0,
-  })
 
   // Fetch groups
   const {
@@ -161,7 +214,6 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
-  const models = modelsData?.data || []
   const groups = useMemo<ApiKeyGroupOption[]>(
     () =>
       Object.entries(groupsData?.data || {}).map(([key, info]) => ({
@@ -200,7 +252,19 @@ export function ApiKeysMutateDrawer({
       ? Number(autoGroupsData?.data?.max_count)
       : 5
   const schema = useMemo(
-    () => getApiKeyFormSchema(t, maxAutoGroups),
+    () =>
+      getApiKeyFormSchema(t, maxAutoGroups).superRefine((data, ctx) => {
+        const invalidEntry = findInvalidAllowIpEntry(data.allow_ips)
+        if (invalidEntry) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['allow_ips'],
+            message: t('Invalid IP address or CIDR range: {{entry}}', {
+              entry: invalidEntry,
+            }),
+          })
+        }
+      }),
     [t, maxAutoGroups]
   )
 
@@ -215,7 +279,12 @@ export function ApiKeysMutateDrawer({
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAdvancedOpen(false)
+      setTokenCountDraft(null)
+      setQuotaDraft(null)
       setInitializedTarget(null)
+      setOpenedQuotaBaseline(null)
       return
     }
     if (
@@ -233,19 +302,29 @@ export function ApiKeysMutateDrawer({
     if (initializedTarget === target) return
     if (isUpdate && currentRow) {
       if (apiKeyData?.success && apiKeyData.data) {
-        form.reset(
-          transformApiKeyToFormDefaults(
-            apiKeyData.data,
-            availableAutoGroupNames,
-            maxAutoGroups
-          )
+        const loadedDefaults = transformApiKeyToFormDefaults(
+          apiKeyData.data,
+          availableAutoGroupNames,
+          maxAutoGroups
         )
+        form.reset(loadedDefaults)
+        setTokenCountDraft(null)
+        setQuotaDraft(null)
+        setOpenedQuotaBaseline({
+          unlimitedQuota: apiKeyData.data.unlimited_quota,
+          remainQuota: apiKeyData.data.unlimited_quota
+            ? 0
+            : (transformFormDataToPayload(loadedDefaults).remain_quota ?? 0),
+        })
         setInitializedTarget(target)
       }
     } else {
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      setTokenCountDraft(null)
+      setQuotaDraft(null)
+      setOpenedQuotaBaseline(null)
       setInitializedTarget(target)
     }
   }, [
@@ -271,7 +350,91 @@ export function ApiKeysMutateDrawer({
   const formTarget =
     isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
   const isFormInitialized = initializedTarget === formTarget
-  const selectedGroup = form.watch('group')
+  const selectedGroup = useWatch({ control: form.control, name: 'group' })
+  const autoGroupsMode = useWatch({
+    control: form.control,
+    name: 'auto_groups_mode',
+  })
+  const selectedAutoGroups = useWatch({
+    control: form.control,
+    name: 'auto_groups',
+  })
+  const selectedModelLimits = useWatch({
+    control: form.control,
+    name: 'model_limits',
+  })
+
+  const isEmptyCustomAuto =
+    selectedGroup === 'auto' &&
+    autoGroupsMode === 'custom' &&
+    selectedAutoGroups.length === 0
+
+  const modelQueryGroups = useMemo(() => {
+    if (selectedGroup === 'auto') {
+      if (autoGroupsMode === 'custom') {
+        return selectedAutoGroups
+      }
+      return ['auto']
+    }
+    if (selectedGroup) {
+      return [selectedGroup]
+    }
+    return userGroup ? [userGroup] : []
+  }, [selectedGroup, autoGroupsMode, selectedAutoGroups, userGroup])
+
+  const modelQueryKey = modelQueryGroups.join(',')
+  const {
+    data: scopedModels,
+    isFetching: modelsFetching,
+    isError: modelsError,
+  } = useQuery({
+    queryKey: ['user-models', modelQueryKey],
+    queryFn: async () => {
+      if (modelQueryGroups.length === 0) {
+        return requireServerSuccess(await getUserModels()).data || []
+      }
+      if (modelQueryGroups.length === 1) {
+        return (
+          requireServerSuccess(await getUserModels(modelQueryGroups[0])).data ||
+          []
+        )
+      }
+      const responses = await Promise.all(
+        modelQueryGroups.map(async (group) =>
+          requireServerSuccess(await getUserModels(group))
+        )
+      )
+      const seen = new Set<string>()
+      const merged: string[] = []
+      for (const response of responses) {
+        for (const name of response.data || []) {
+          if (!seen.has(name)) {
+            seen.add(name)
+            merged.push(name)
+          }
+        }
+      }
+      merged.sort((a, b) => a.localeCompare(b))
+      return merged
+    },
+    enabled: open && isFormInitialized && !isEmptyCustomAuto,
+    staleTime: 0,
+  })
+
+  const models = useMemo(
+    () => (isEmptyCustomAuto ? [] : (scopedModels ?? [])),
+    [isEmptyCustomAuto, scopedModels]
+  )
+  const modelLimitOptions = useMemo(() => {
+    const seen = new Set<string>()
+    const merged: Array<{ label: string; value: string }> = []
+    for (const modelName of [...models, ...selectedModelLimits]) {
+      if (!modelName || seen.has(modelName)) continue
+      seen.add(modelName)
+      merged.push({ label: modelName, value: modelName })
+    }
+    return merged
+  }, [models, selectedModelLimits])
 
   // Correct group after groups load: if the form value is not in available groups, fall back
   useEffect(() => {
@@ -297,10 +460,22 @@ export function ApiKeysMutateDrawer({
       const basePayload = transformFormDataToPayload(data)
 
       if (isUpdate && currentRow) {
-        const result = await updateApiKey({
+        const payload = {
           ...basePayload,
           id: currentRow.id,
-        })
+        }
+        const baselineUnlimited =
+          openedQuotaBaseline?.unlimitedQuota ?? currentRow.unlimited_quota
+        const openedRemainQuota =
+          openedQuotaBaseline?.remainQuota ??
+          (currentRow.unlimited_quota ? 0 : currentRow.remain_quota)
+        if (
+          data.unlimited_quota === baselineUnlimited &&
+          (basePayload.remain_quota ?? 0) === openedRemainQuota
+        ) {
+          delete payload.remain_quota
+        }
+        const result = await updateApiKey(payload)
         if (result.success) {
           toast.success(t(SUCCESS_MESSAGES.API_KEY_UPDATED))
           onOpenChange(false)
@@ -346,7 +521,10 @@ export function ApiKeysMutateDrawer({
     }
   }
 
-  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = () => {
+  const onInvalid: SubmitErrorHandler<ApiKeyFormValues> = (errors) => {
+    if (errors.allow_ips || errors.model_limits) {
+      setAdvancedOpen(true)
+    }
     toast.error(t('Please fix the highlighted fields before saving'))
   }
 
@@ -371,8 +549,50 @@ export function ApiKeysMutateDrawer({
   const quotaPlaceholder = tokensOnly
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
-  const autoGroupsMode = form.watch('auto_groups_mode')
-  const unlimitedQuota = form.watch('unlimited_quota')
+  const unlimitedQuota = useWatch({
+    control: form.control,
+    name: 'unlimited_quota',
+  })
+
+  let groupCoverageText: string | null = null
+  let hasZeroModelIntersection = false
+  if (
+    isFormInitialized &&
+    !modelsError &&
+    (modelQueryGroups.length > 0 || isEmptyCustomAuto)
+  ) {
+    if (!isEmptyCustomAuto && modelsFetching && scopedModels === undefined) {
+      groupCoverageText = t('Loading available models...')
+    } else if (selectedModelLimits.length > 0) {
+      const modelSet = new Set(models)
+      const matchedCount = selectedModelLimits.filter((m) =>
+        modelSet.has(m)
+      ).length
+      if (!modelsFetching && models.length > 0 && matchedCount === 0) {
+        hasZeroModelIntersection = true
+        groupCoverageText = t(
+          'None of the {{limited}} selected model(s) are available in this group ({{count}} group models).',
+          {
+            limited: formatNumber(selectedModelLimits.length, locale),
+            count: formatNumber(models.length, locale),
+          }
+        )
+      } else {
+        groupCoverageText = t(
+          'Group covers {{count}} models; restricted to {{limited}} selected model(s).',
+          {
+            count: formatNumber(models.length, locale),
+            limited: formatNumber(selectedModelLimits.length, locale),
+          }
+        )
+      }
+    } else {
+      groupCoverageText = t(
+        'Covers {{count}} available models (leave Model Limits empty to allow all).',
+        { count: formatNumber(models.length, locale) }
+      )
+    }
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -392,7 +612,9 @@ export function ApiKeysMutateDrawer({
         <Form {...form}>
           <form
             id='api-key-form'
-            onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+            onSubmit={(event) => {
+              void form.handleSubmit(onSubmit, onInvalid)(event)
+            }}
             aria-busy={!isFormInitialized}
             inert={!isFormInitialized || isSubmitting ? true : undefined}
             className={sideDrawerFormClassName('gap-5')}
@@ -443,6 +665,17 @@ export function ApiKeysMutateDrawer({
                         placeholder={t('Select a group')}
                       />
                     </FormControl>
+                    {groupCoverageText && (
+                      <FormDescription
+                        data-slot='group-model-coverage'
+                        className={cn(
+                          hasZeroModelIntersection &&
+                            'text-destructive font-medium'
+                        )}
+                      >
+                        {groupCoverageText}
+                      </FormDescription>
+                    )}
                     <FormMessage />
                   </FormItem>
                 )}
@@ -586,14 +819,36 @@ export function ApiKeysMutateDrawer({
                       <FormControl>
                         <Input
                           {...field}
+                          value={
+                            tokenCountDraft !== null
+                              ? tokenCountDraft
+                              : String(field.value ?? '')
+                          }
                           type='number'
                           min='1'
                           placeholder={t('Number of keys to create')}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseInt(e.target.value, 10) || 1
-                            )
-                          }
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            setTokenCountDraft(raw)
+                            if (raw.trim() === '') {
+                              field.onChange(undefined)
+                              return
+                            }
+                            const parsed = Number.parseInt(raw, 10)
+                            if (!Number.isNaN(parsed)) {
+                              field.onChange(parsed)
+                            }
+                          }}
+                          onBlur={() => {
+                            field.onBlur()
+                            if (
+                              tokenCountDraft !== null &&
+                              tokenCountDraft.trim() === ''
+                            ) {
+                              field.onChange(1)
+                            }
+                            setTokenCountDraft(null)
+                          }}
                         />
                       </FormControl>
                       <FormDescription>
@@ -625,14 +880,36 @@ export function ApiKeysMutateDrawer({
                       <FormControl>
                         <Input
                           {...field}
+                          value={
+                            quotaDraft !== null
+                              ? quotaDraft
+                              : String(field.value ?? '')
+                          }
                           type='number'
                           step={tokensOnly ? 1 : 0.01}
                           placeholder={quotaPlaceholder}
-                          onChange={(e) =>
-                            field.onChange(
-                              Number.parseFloat(e.target.value) || 0
-                            )
-                          }
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            setQuotaDraft(raw)
+                            if (raw.trim() === '') {
+                              field.onChange(0)
+                              return
+                            }
+                            const parsed = Number.parseFloat(raw)
+                            if (!Number.isNaN(parsed)) {
+                              field.onChange(parsed)
+                            }
+                          }}
+                          onBlur={() => {
+                            field.onBlur()
+                            if (
+                              quotaDraft !== null &&
+                              quotaDraft.trim() === ''
+                            ) {
+                              field.onChange(0)
+                            }
+                            setQuotaDraft(null)
+                          }}
                         />
                       </FormControl>
                       <FormDescription>
@@ -705,10 +982,7 @@ export function ApiKeysMutateDrawer({
                           <FormLabel>{t('Model Limits')}</FormLabel>
                           <FormControl>
                             <MultiSelect
-                              options={models.map((m) => ({
-                                label: m,
-                                value: m,
-                              }))}
+                              options={modelLimitOptions}
                               selected={field.value}
                               onChange={field.onChange}
                               placeholder={t(

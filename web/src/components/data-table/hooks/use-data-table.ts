@@ -377,6 +377,7 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
       Boolean(options.sorting) ||
       Boolean(options.onSortingChange))
 
+  // oxlint-disable-next-line react/incompatible-library -- TanStack Table manages its own memoization boundary.
   const table = useReactTable({
     data,
     columns,
@@ -432,6 +433,48 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
   React.useEffect(() => {
     ensurePageInRange?.(actualPageCount)
   }, [actualPageCount, ensurePageInRange])
+
+  const rowSelectionResetKey = React.useMemo(() => {
+    if (!manualPagination && !manualFiltering && !manualSorting) {
+      return null
+    }
+    try {
+      return JSON.stringify({
+        pageIndex: pagination.pageIndex,
+        pageSize: pagination.pageSize,
+        globalFilter: options.globalFilter ?? '',
+        columnFilters: options.columnFilters ?? [],
+        sorting: manualSorting ? sorting : undefined,
+      })
+    } catch {
+      return `${pagination.pageIndex}:${pagination.pageSize}:${options.globalFilter ?? ''}:${options.columnFilters?.length ?? 0}:${manualSorting ? sorting.map((s) => `${s.id}:${s.desc}`).join(',') : ''}`
+    }
+  }, [
+    manualFiltering,
+    manualPagination,
+    manualSorting,
+    options.columnFilters,
+    options.globalFilter,
+    pagination.pageIndex,
+    pagination.pageSize,
+    sorting,
+  ])
+  const prevRowSelectionResetKeyRef = React.useRef(rowSelectionResetKey)
+
+  React.useEffect(() => {
+    if (rowSelectionResetKey === prevRowSelectionResetKeyRef.current) {
+      return
+    }
+
+    prevRowSelectionResetKeyRef.current = rowSelectionResetKey
+    if (rowSelectionResetKey === null) {
+      return
+    }
+
+    onRowSelectionChange((previous) =>
+      Object.keys(previous).length === 0 ? previous : {}
+    )
+  }, [onRowSelectionChange, rowSelectionResetKey])
 
   React.useEffect(() => {
     if (

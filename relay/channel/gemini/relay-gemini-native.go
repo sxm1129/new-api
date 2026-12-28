@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -80,7 +81,7 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))
@@ -89,4 +90,26 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
+	if apiErr != nil {
+		return usage, apiErr
+	}
+	// A read error after a frame is recorded as a cutoff, not as streamErr.
+	// Chat completions append the protocol error in their wrapper. Native
+	// Gemini has to do the same, or the client sees a normal end.
+	if info != nil && info.StreamStatus != nil && isGeminiTransportCutOff(info.StreamStatus) {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		if helper.ResponseBodyStarted(c) {
+			format := info.RelayFormat
+			if format == "" {
+				format = types.RelayFormatGemini
+			}
+			helper.WriteStreamProtocolError(c, format, helper.UpstreamStreamCutOffError())
+			return usage, nil
+		}
+		return nil, helper.UpstreamStreamCutOffError()
+	}
+	return usage, nil
 }

@@ -37,7 +37,8 @@ func SyncTaskTopic(taskType string) (string, bool) {
 
 // SyncTaskPayload names the node whose write added a sync task.
 type SyncTaskPayload struct {
-	Node string `json:"node"`
+	Node             string `json:"node"`
+	PriorityUndoHash string `json:"priority_undo_hash,omitempty"`
 }
 
 // BumpSyncTopic adds a sync task for topic. Call it after the write to the
@@ -45,7 +46,7 @@ type SyncTaskPayload struct {
 // reloads still carry the change to the other nodes. Data that no periodic
 // reload covers bumps with bumpSyncTopic inside its write transaction.
 func BumpSyncTopic(topic string) {
-	if err := addSyncTask(DB, topic); err != nil {
+	if err := addSyncTask(DB, topic, SyncTaskPayload{}); err != nil {
 		common.SysError(common.LogText("failed to bump sync topic %s: %v", topic, err))
 	}
 }
@@ -60,17 +61,18 @@ func bumpSyncTopic(tx *gorm.DB, topic string) error {
 	if err := lockForUpdate(tx).Select("id").Where("type = ?", SyncTaskType(topic)).Order("id desc").Limit(1).Find(&newest).Error; err != nil {
 		return err
 	}
-	return addSyncTask(tx, topic)
+	return addSyncTask(tx, topic, SyncTaskPayload{})
 }
 
 // addSyncTask inserts a pending sync task. Every write gets its own row, so
 // no write is lost; the master marks the rows done once the nodes applied them.
-func addSyncTask(db *gorm.DB, topic string) error {
+func addSyncTask(db *gorm.DB, topic string, data SyncTaskPayload) error {
 	taskID, err := GenerateSystemTaskID()
 	if err != nil {
 		return err
 	}
-	payload, err := marshalSystemTaskJSON(SyncTaskPayload{Node: common.NodeName})
+	data.Node = common.NodeName
+	payload, err := marshalSystemTaskJSON(data)
 	if err != nil {
 		return err
 	}

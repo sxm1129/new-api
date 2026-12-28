@@ -114,6 +114,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				previousPath := common.SQLitePath
 				t.Cleanup(func() { common.SQLitePath = previousPath })
 				common.SQLitePath, isolatedDSN = isolatedDSN, "local"
+				t.Setenv("SQL_DSN", t.TempDir()+"/main.db")
 			}
 			t.Setenv("LOG_SQL_DSN", isolatedDSN)
 			require.NoError(t, model.InitLogDB())
@@ -188,6 +189,19 @@ func verifyLogStatsUserScope(t *testing.T) {
 	admin := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, "username=usage%25")[0]
 	require.Equal(t, true, admin["success"])
 	assert.Equal(t, map[string]any{"quota": 30.0, "rpm": 2.0, "tpm": 17.0}, admin["data"])
+
+	// Non-admin GetLogsSelfStat must ignore ?channel= to prevent channel ID enumeration.
+	chanLogs := []model.Log{
+		{UserId: 43, Username: "self-chan-user", Type: model.LogTypeConsume, CreatedAt: now - 60, Quota: 15, ChannelId: 101},
+		{UserId: 43, Username: "self-chan-user", Type: model.LogTypeConsume, CreatedAt: now - 30, Quota: 25, ChannelId: 202},
+	}
+	require.NoError(t, model.LOG_DB.Create(&chanLogs).Error)
+	window := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-120, now)
+	for _, query := range []string{window, window + "&channel=999", window + "&channel=101"} {
+		res := callLogHandler(t, GetLogsSelfStat, 43, common.RoleCommonUser, query)[0]
+		require.Equal(t, true, res["success"], query)
+		assert.Equal(t, 40.0, res["data"].(map[string]any)["quota"], query)
+	}
 }
 
 // Return the same transport error a driver reports during an outage, including

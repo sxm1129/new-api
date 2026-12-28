@@ -29,6 +29,7 @@ import {
   type AuthUser,
   type LoginSession,
 } from '@/stores/auth-store'
+import { useNotificationStore } from '@/stores/notification-store'
 
 export type RefreshOutcome =
   | { kind: 'authenticated'; bundle: AuthBundle }
@@ -191,6 +192,7 @@ export function clearAuthentication(
   const sid = useAuthStore.getState().auth.session?.sid
   authEpoch += 1
   useAuthStore.getState().auth.reset(bootstrapState)
+  useNotificationStore.getState().reset()
   if (synchronizeTabs && sid) {
     publishAuthSessionEvent('signed_out', sid)
   }

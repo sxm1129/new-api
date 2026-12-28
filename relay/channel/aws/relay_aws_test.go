@@ -19,7 +19,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/ext/maas"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -1002,6 +1004,13 @@ func TestMantleSignatureMatchesWireHeaders(t *testing.T) {
 	}
 }
 
+func TestAwsModelIDAndNovaDetectionIgnoreASCIICase(t *testing.T) {
+	assert.Equal(t, "anthropic.claude-sonnet-4-6", getAwsModelID("Claude-Sonnet-4-6"))
+	assert.Equal(t, "amazon.nova-pro-v1:0", getAwsModelID("Nova-Pro-v1:0"))
+	assert.True(t, isNovaModel("Nova-Pro-v1:0"))
+	assert.False(t, isNovaModel("Claude-Sonnet-4-6"))
+}
+
 func TestAWSLegacyHaikuMappingPreservesVersionAndRegion(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -1103,4 +1112,344 @@ func TestAWSApiKeyTypeInvokesThroughSDKWithBearerToken(t *testing.T) {
 			assert.Equal(t, "Bearer test-api-key", seen.Header.Get("Authorization"))
 		})
 	}
+}
+
+func TestBuildAwsRequestBodyIgnoresPassThroughOnMaaS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	settings := model_setting.GetGlobalSettings()
+	originalGlobal := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = true
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = originalGlobal })
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-alias","messages":[{"role":"user","content":"raw openai"}]}`))
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	c.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{})
+
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	info.ChannelSetting.PassThroughBodyEnabled = true
+
+	converted := map[string]any{
+		"anthropic_version": "bedrock-2023-05-31",
+		"max_tokens":        64,
+		"messages":          []map[string]any{{"role": "user", "content": "converted claude"}},
+	}
+	body, err := buildAwsRequestBody(c, info, converted)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"anthropic_version":"bedrock-2023-05-31"`)
+	assert.Contains(t, string(body), `"converted claude"`)
+	assert.NotContains(t, string(body), `"raw openai"`)
+}
+
+func TestAwsStreamHandlerMidStreamErrorHandling(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	t.Cleanup(func() { common.RelayTimeout = originalRelayTimeout })
+
+	const (
+		msgStart  = `{"type":"message_start","message":{"id":"msg_aws","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`
+		blkStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bedrock partial response before stream error"}}`
+		errChunk  = `{"type":"error","error":{"type":"overloaded_error","message":"Bedrock overloaded"}}`
+	)
+
+	t.Run("error before real output returns error and nil usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newAwsTestRelayInfo()
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("error after real output marks stream failed, writes error frame without DONE, and returns partial usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, textDelta, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newAwsTestRelayInfo()
+		info.SetEstimatePromptTokens(80)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 80, usage.PromptTokens)
+		assert.Greater(t, usage.CompletionTokens, 1)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
+		assert.Contains(t, recorder.Body.String(), "Bedrock overloaded")
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+}
+
+func TestHandleNovaRequestEmptyContentReturnsErrorWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("empty content array returns ErrorCodeEmptyResponse cleanly", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"output":{"message":{"content":[]}},"usage":{"inputTokens":12,"outputTokens":0,"totalTokens":12}}`)),
+				Request:    request,
+			}, nil
+		}))
+		adaptor := &Adaptor{
+			AwsClient: client,
+			AwsReq: &bedrockruntime.InvokeModelInput{
+				ModelId:     aws.String("amazon.nova-pro-v1:0"),
+				ContentType: aws.String("application/json"),
+				Body:        []byte(`{}`),
+			},
+		}
+		rec := httptest.NewRecorder()
+		c := newAwsTestContext(rec, context.Background())
+		info := newAwsTestRelayInfo()
+		info.UpstreamModelName = "amazon.nova-pro-v1:0"
+
+		apiErr, usage := handleNovaRequest(c, info, adaptor)
+		require.NotNil(t, apiErr)
+		assert.Nil(t, usage)
+		assert.Equal(t, relaytypes.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+		assert.Empty(t, rec.Body.String())
+	})
+
+	t.Run("valid content unmarshals via common.Unmarshal and returns completion", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"output":{"message":{"content":[{"text":"Nova reply"}]}},"usage":{"inputTokens":10,"outputTokens":4,"totalTokens":14}}`)),
+				Request:    request,
+			}, nil
+		}))
+		adaptor := &Adaptor{
+			AwsClient: client,
+			AwsReq: &bedrockruntime.InvokeModelInput{
+				ModelId:     aws.String("amazon.nova-pro-v1:0"),
+				ContentType: aws.String("application/json"),
+				Body:        []byte(`{}`),
+			},
+		}
+		rec := httptest.NewRecorder()
+		c := newAwsTestContext(rec, context.Background())
+		info := newAwsTestRelayInfo()
+		info.UpstreamModelName = "amazon.nova-pro-v1:0"
+
+		apiErr, usage := handleNovaRequest(c, info, adaptor)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.Equal(t, 14, usage.TotalTokens)
+		assert.Contains(t, rec.Body.String(), "Nova reply")
+	})
+}
+
+func TestAwsStreamHandlerClientGoneAndBareEOFCutoff(t *testing.T) {
+	originalRelayTimeout := common.RelayTimeout
+	common.RelayTimeout = 0
+	t.Cleanup(func() { common.RelayTimeout = originalRelayTimeout })
+
+	const (
+		msgStart  = `{"type":"message_start","message":{"id":"msg_aws_eof","type":"message","role":"assistant","model":"claude-test","content":[],"usage":{"input_tokens":80,"output_tokens":1}}}`
+		blkStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial aws output"}}`
+		errChunk  = `{"type":"error","error":{"type":"overloaded_error","message":"Bedrock overloaded"}}`
+	)
+
+	newTrackedInfo := func(c *gin.Context) *relaycommon.RelayInfo {
+		info := relaycommon.GenRelayInfoOpenAI(c, nil)
+		info.IsStream = true
+		info.OriginModelName = awsTestModel
+		info.ShouldIncludeUsage = true
+		info.ChannelMeta = &relaycommon.ChannelMeta{
+			UpstreamModelName: awsTestModel,
+		}
+		return info
+	}
+
+	t.Run("client disconnect before real output returns skip-retry error and leaves FirstResponseTime unset", func(t *testing.T) {
+		requestContext, cancelRequest := context.WithCancel(context.Background())
+		t.Cleanup(cancelRequest)
+
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			reader, writer := io.Pipe()
+			go func() {
+				defer writer.Close()
+				_ = writeAwsStreamEvent(writer, msgStart)
+				_ = writeAwsStreamEvent(writer, blkStart)
+				cancelRequest()
+			}()
+			return newAwsStreamResponse(request, reader), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, requestContext)
+		info := newTrackedInfo(c)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		assert.True(t, relaytypes.IsSkipRetryError(handlerErr))
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("bare EOF without message_stop before real output returns cutoff error without DONE when NoChargeEmptyFailure enabled", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+		info.ChannelSetting.NoChargeEmptyFailure = true
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Equal(t, helper.UpstreamStreamCutOffError().GetErrorCode(), handlerErr.GetErrorCode())
+		assert.Nil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("bare EOF without message_stop before real output emits error and returns usage when NoChargeEmptyFailure disabled", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+		info.SetEstimatePromptTokens(40)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("partial output EOF without message_stop marks failed, writes error frame, and bills partial usage", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, textDelta} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+		info.SetEstimatePromptTokens(80)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.Nil(t, handlerErr)
+		require.NotNil(t, usage)
+		assert.True(t, info.HasSendResponse())
+		require.NotNil(t, info.StreamStatus)
+		assert.True(t, info.StreamStatus.ResponseFailed())
+		assert.Contains(t, recorder.Body.String(), `"error":`)
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	assert.Equal(t, "us.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "us-east-1"))
+	assert.Equal(t, "us-gov.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "us-gov-west-1"))
+	assert.Equal(t, "global.anthropic.claude-sonnet-5-6", awsModernCrossRegionModelID("anthropic.claude-sonnet-5-6", "eu-west-1"))
+	assert.Equal(t, "jp.amazon.nova-2-lite-v1:0", awsModernCrossRegionModelID("amazon.nova-2-lite-v1:0", "ap-northeast-1"))
+	assert.Equal(t, "global.anthropic.claude-fable-5-1", awsModernCrossRegionModelID("anthropic.claude-fable-5-1", "eu-west-1"))
+
+	t.Run("error chunk alone does not set FirstResponseTime", func(t *testing.T) {
+		client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
+			var body bytes.Buffer
+			for _, ev := range []string{msgStart, blkStart, errChunk} {
+				require.NoError(t, writeAwsStreamEvent(&body, ev))
+			}
+			return newAwsStreamResponse(request, io.NopCloser(bytes.NewReader(body.Bytes()))), nil
+		}))
+		adaptor := &Adaptor{AwsClient: client, AwsReq: newAwsStreamInput()}
+		recorder := httptest.NewRecorder()
+		c := newAwsTestContext(recorder, context.Background())
+		info := newTrackedInfo(c)
+
+		handlerErr, usage := awsStreamHandler(c, info, adaptor)
+		require.NotNil(t, handlerErr)
+		assert.Nil(t, usage)
+		assert.False(t, info.HasSendResponse())
+		assert.NotContains(t, recorder.Body.String(), "[DONE]")
+	})
+
+	t.Run("nova enforces MaaS bounded and per-choice max_tokens", func(t *testing.T) {
+		adaptor := &Adaptor{}
+		cOmit := newAwsTestContext(httptest.NewRecorder(), context.Background())
+		cOmit.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 1},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 512},
+		})
+		cOmit.Set(service.MaaSBoundedMaxTokensContextKey, int64(512))
+		cOmit.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(512))
+		reqOmit := &dto.GeneralOpenAIRequest{
+			Model:    "amazon.nova-pro-v1:0",
+			Messages: []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		outOmit, err := adaptor.ConvertOpenAIRequest(cOmit, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: reqOmit.Model}}, reqOmit)
+		require.NoError(t, err)
+		novaOmit, ok := outOmit.(*NovaRequest)
+		require.True(t, ok)
+		require.NotNil(t, novaOmit.InferenceConfig)
+		assert.Equal(t, 512, novaOmit.InferenceConfig.MaxTokens)
+
+		huge := uint(100000)
+		cCap := newAwsTestContext(httptest.NewRecorder(), context.Background())
+		cCap.Set("maas_admitted_operation", &maas.AdmittedLanguageOperation{
+			Operation: maas.Operation{ID: 2},
+			Estimate:  maas.OperationEstimate{BoundedMaxOutTokens: 1024},
+		})
+		cCap.Set(service.MaaSPerChoiceMaxTokensContextKey, int64(1024))
+		reqCap := &dto.GeneralOpenAIRequest{
+			Model:     "amazon.nova-pro-v1:0",
+			MaxTokens: &huge,
+			Messages:  []dto.Message{{Role: "user", Content: "hi"}},
+		}
+		outCap, err := adaptor.ConvertOpenAIRequest(cCap, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: reqCap.Model}}, reqCap)
+		require.NoError(t, err)
+		novaCap, ok := outCap.(*NovaRequest)
+		require.True(t, ok)
+		require.NotNil(t, novaCap.InferenceConfig)
+		assert.Equal(t, 1024, novaCap.InferenceConfig.MaxTokens)
+	})
 }

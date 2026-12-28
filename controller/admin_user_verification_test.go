@@ -353,7 +353,10 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 	})
 	t.Run("a user:write token completes the deletion on its own proof", func(t *testing.T) {
 		operator, _, target := setupAdminUserTest(t)
-		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}))
+		require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.Token{}, &model.CasbinRule{}, &model.SystemTask{}))
+		require.NoError(t, model.DB.Create(&model.CasbinRule{
+			Ptype: "p", V0: fmt.Sprintf("user:%d", target.Id), V1: "channel", V2: "read", V3: "allow",
+		}).Error)
 		raw, _ := createScopedAccessToken(t, operator.Id, 0, "user:write")
 		router := newAccessTokenTestRouter()
 		response := accessTokenRequest(router, http.MethodPost, "/api/verify", raw, "", fmt.Sprintf(`{"scope":"admin.user.delete","method":"password","password":"enrollment-password","context":{"user_id":%d}}`, target.Id))
@@ -367,6 +370,12 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		require.True(t, body.Success, body.Message)
 		_, err := model.GetUserById(target.Id, true)
 		assert.Error(t, err)
+		var ruleCount int64
+		require.NoError(t, model.DB.Model(&model.CasbinRule{}).Where("v0 = ?", fmt.Sprintf("user:%d", target.Id)).Count(&ruleCount).Error)
+		assert.Zero(t, ruleCount)
+		var authzSyncCount int64
+		require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("type = ?", model.SyncTaskType(model.SyncTopicAuthz)).Count(&authzSyncCount).Error)
+		assert.EqualValues(t, 1, authzSyncCount)
 		var audit model.AuditLog
 		require.NoError(t, model.LOG_DB.Where("action = ?", "user.delete").Last(&audit).Error)
 		assert.Equal(t, "access_token", audit.AuthMethod)

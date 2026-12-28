@@ -58,6 +58,14 @@ func requestBrowserOrigin(request *http.Request) (string, bool) {
 	return origin, err == nil
 }
 
+// PlaygroundSessionOriginGuard applies the same browser-origin rule to
+// cookie-authenticated playground writes. It stays off relay token routes:
+// an API token is not a browser session. Insecure local development keeps
+// the existing no-check behavior.
+func PlaygroundSessionOriginGuard() gin.HandlerFunc {
+	return SessionCookieOriginGuard()
+}
+
 func isAllowedSessionOrigin(request *http.Request, origin string) bool {
 	requestScheme := "http"
 	if request.TLS != nil {

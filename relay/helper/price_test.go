@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -802,3 +804,239 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+// A capped subscription must reserve the possible completion before send.
+// The expected hold is "more than the pre-consume" or "unchanged", not a
+// recomputation of the price formula.
+func TestCappedSubscriptionReservesPossibleCompletion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	price := hosttypes.PriceData{
+		ModelRatio: 1, CompletionRatio: 1,
+		GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+	}
+	tokenExpr := `tier("token", p + c)`
+	fixedExpr := `tier("request", fixed(0.01))`
+
+	t.Run("remaining quota below the completion hold is rejected and refunded", func(t *testing.T) {
+		funding := &cappedFunding{held: 10, limit: 10}
+		info := subscriptionRelayInfo(price, funding, 10)
+		apiErr := ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+		assert.True(t, funding.refunded)
+		assert.Equal(t, 10, funding.held)
+		require.NotEmpty(t, funding.targets)
+		assert.Greater(t, funding.targets[0], funding.held)
+	})
+
+	t.Run("enough remaining quota holds the completion", func(t *testing.T) {
+		funding := &cappedFunding{held: 10, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000))
+		assert.False(t, funding.refunded)
+		require.NotEmpty(t, funding.targets)
+		assert.Greater(t, funding.held, 10)
+		assert.Equal(t, funding.held, funding.targets[0])
+	})
+
+	t.Run("wallet supplement is not reserved or rejected", func(t *testing.T) {
+		funding := &cappedFunding{held: 10, limit: 10}
+		info := subscriptionRelayInfo(price, funding, 10)
+		info.BillingSource = "wallet"
+		info.SubscriptionAmountTotal = 0
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000))
+		assert.False(t, funding.refunded)
+		assert.Empty(t, funding.targets)
+		assert.Equal(t, 10, funding.held)
+	})
+
+	t.Run("unlimited subscription is not reserved", func(t *testing.T) {
+		funding := &cappedFunding{held: 10, limit: 10}
+		info := subscriptionRelayInfo(price, funding, 0)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000))
+		assert.Empty(t, funding.targets)
+	})
+
+	t.Run("no declared completion does not reserve", func(t *testing.T) {
+		funding := &cappedFunding{held: 10, limit: 10}
+		info := subscriptionRelayInfo(price, funding, 100)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 0))
+		assert.Empty(t, funding.targets)
+		assert.False(t, funding.refunded)
+	})
+
+	t.Run("token expression includes completion", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000)
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+			BillingMode: "tiered_expr", ExprString: tokenExpr, ExprHash: billingexpr.ExprHashString(tokenExpr),
+			GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit,
+		}
+		info.BillingRequestInput = &billingexpr.RequestInput{}
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000))
+		require.NotEmpty(t, funding.targets)
+		assert.Greater(t, funding.held, 1)
+	})
+
+	t.Run("a higher group ratio holds more than the first reservation", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		first := funding.held
+		require.Greater(t, first, 1)
+		info.PriceData.GroupRatioInfo.GroupRatio = 2
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		assert.Greater(t, funding.held, first)
+		assert.False(t, funding.refunded)
+	})
+
+	t.Run("a higher group ratio that no longer fits is rejected", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		funding.limit = funding.held
+		info.PriceData.GroupRatioInfo.GroupRatio = 2
+		apiErr := ReserveCappedSubscriptionCompletion(ctx, info, 10, 100)
+		require.NotNil(t, apiErr)
+		assert.True(t, funding.refunded)
+		assert.Equal(t, funding.limit, funding.held)
+	})
+
+	t.Run("cache creation ratio raises the completion hold", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		plain := funding.held
+		info.PriceData.CacheCreationRatio = 2
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		assert.Greater(t, funding.held, plain)
+	})
+
+	t.Run("default cache creation ratio raises the plain text hold", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		plain := funding.held
+		info.BillingRequestInput = &billingexpr.RequestInput{}
+		info.PriceData.CacheCreationRatio = ratio_setting.DefaultCreateCacheRatio
+		info.PriceData.CacheCreation5mRatio = ratio_setting.DefaultCreateCacheRatio
+		info.PriceData.CacheCreation1hRatio = ratio_setting.DefaultCreateCacheRatio * hosttypes.ClaudeCacheCreation1hMultiplier
+		info.PriceData.CacheCreation12hRatio = ratio_setting.DefaultCreateCacheRatio * hosttypes.OpenAICacheCreation12hMultiplier
+		info.PriceData.ImageRatio = ratio_setting.DefaultImageRatio
+		info.PriceData.AudioRatio = 1
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		assert.Greater(t, funding.held, plain)
+		assert.False(t, funding.refunded)
+	})
+
+	t.Run("audio ratio raises the completion hold above the text ratio", func(t *testing.T) {
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		plain := funding.held
+		info.PriceData.CompletionRatio = 4
+		info.PriceData.AudioRatio = 16
+		info.PriceData.AudioCompletionRatio = 1
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+		assert.Greater(t, funding.held, plain)
+	})
+
+	t.Run("gemini audio price raises the prompt hold", func(t *testing.T) {
+		audioPrice := hosttypes.PriceData{
+			ModelRatio: 0.05, CompletionRatio: 1,
+			GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		}
+		funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+		info := subscriptionRelayInfo(audioPrice, funding, 1_000_000_000)
+		info.OriginModelName = "gemini-2.0-flash"
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 1000, 10))
+		assert.Greater(t, funding.held, 100)
+	})
+
+	t.Run("tiered audio output variable raises the completion hold", func(t *testing.T) {
+		plainExpr := `tier("token", p * 1 + c * 1)`
+		audioExpr := `tier("token", p * 1 + c * 1 + ao * 50)`
+		hold := func(expr string) int {
+			funding := &cappedFunding{held: 1, limit: 1_000_000_000}
+			info := subscriptionRelayInfo(price, funding, 1_000_000_000)
+			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+				BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+				GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit,
+			}
+			info.BillingRequestInput = &billingexpr.RequestInput{}
+			require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 100))
+			return funding.held
+		}
+		assert.Greater(t, hold(audioExpr), hold(plainExpr))
+	})
+
+	t.Run("fixed expression does not grow with completion", func(t *testing.T) {
+		snap := &billingexpr.BillingSnapshot{
+			BillingMode: "tiered_expr", ExprString: fixedExpr, ExprHash: billingexpr.ExprHashString(fixedExpr),
+			GroupRatio: 1, QuotaPerUnit: common.QuotaPerUnit,
+		}
+		priced, err := billingexpr.ComputeTieredQuotaWithRequest(snap, billingexpr.TokenParams{P: 10, Len: 10}, billingexpr.RequestInput{})
+		require.NoError(t, err)
+		require.Positive(t, priced.ActualQuotaAfterGroup)
+		funding := &cappedFunding{held: priced.ActualQuotaAfterGroup, limit: priced.ActualQuotaAfterGroup}
+		info := subscriptionRelayInfo(price, funding, int64(priced.ActualQuotaAfterGroup))
+		info.TieredBillingSnapshot = snap
+		info.BillingRequestInput = &billingexpr.RequestInput{}
+		require.Nil(t, ReserveCappedSubscriptionCompletion(ctx, info, 10, 1_000_000))
+		assert.Empty(t, funding.targets)
+		assert.Equal(t, priced.ActualQuotaAfterGroup, funding.held)
+		assert.False(t, funding.refunded)
+	})
+}
+
+func subscriptionRelayInfo(price hosttypes.PriceData, funding *cappedFunding, total int64) *relaycommon.RelayInfo {
+	return &relaycommon.RelayInfo{
+		BillingSource: "subscription", SubscriptionAmountTotal: total,
+		Billing: funding, PriceData: price,
+	}
+}
+
+type cappedFunding struct {
+	held, limit int
+	targets     []int
+	refunded    bool
+}
+
+func (s *cappedFunding) Settle(int) error    { return nil }
+func (s *cappedFunding) Refund(*gin.Context) { s.refunded = true }
+func (s *cappedFunding) NeedsRefund() bool   { return false }
+func (s *cappedFunding) GetPreConsumedQuota() int {
+	return s.held
+}
+func (s *cappedFunding) Reserve(quota int) error {
+	s.targets = append(s.targets, quota)
+	if quota > s.limit {
+		return errors.New("subscription used exceeds total")
+	}
+	s.held = quota
+	return nil
+}
+func (s *cappedFunding) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestHasModelBillingConfigMatchesASCIICase(t *testing.T) {
+	ratio_setting.InitRatioSettings()
+	require.True(t, HasModelBillingConfig("gpt-4o"))
+	require.True(t, HasModelBillingConfig("GPT-4o"))
+	require.False(t, HasModelBillingConfig("GPT-4o-not-a-real-model"))
+}
+
+func TestModelMappedHelperRewritesRegisteredChannelModelCase(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set("channel_models", "deepseek-ai/DeepSeek-V4-Flash")
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "deepseek-ai/deepseek-v4-flash",
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-ai/deepseek-v4-flash"},
+	}
+	require.NoError(t, ModelMappedHelper(c, info, nil))
+	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Flash", info.UpstreamModelName)
+	assert.Equal(t, "deepseek-ai/deepseek-v4-flash", info.OriginModelName)
+}

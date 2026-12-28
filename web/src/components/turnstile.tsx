@@ -16,15 +16,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useRef } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 
 declare global {
   interface Window {
     turnstile?: {
-      render: (element: HTMLElement, options: Record<string, unknown>) => string
+      render: (
+        element: HTMLElement,
+        options: Record<string, unknown>
+      ) => string | undefined
       remove: (widgetId: string) => void
     }
   }
@@ -33,42 +37,54 @@ declare global {
 interface TurnstileProps {
   siteKey: string
   onVerify: (token: string) => void
-  onExpire?: () => void
+  onExpire: () => void
   className?: string
 }
 
-export function Turnstile({
-  siteKey,
-  onVerify,
-  onExpire,
-  className,
-}: TurnstileProps) {
+export function Turnstile(props: TurnstileProps) {
   const { t } = useTranslation()
+  const [failed, setFailed] = useState(false)
   const ref = useRef<HTMLDivElement | null>(null)
+  const verify = useEffectEvent(props.onVerify)
+  const expire = useEffectEvent(props.onExpire)
 
   useEffect(() => {
-    if (!siteKey) return
+    const element = ref.current
+    if (!props.siteKey || failed || !element) return
+
+    let active = true
     let widgetId: string | undefined
-    let script: HTMLScriptElement | null = null
+    const invalidate = () => {
+      if (active) expire()
+    }
+    const onLoadError = () => setFailed(true)
+    let script = document.querySelector<HTMLScriptElement>('#cf-turnstile')
     const render = () => {
-      if (!ref.current || !window.turnstile) return
+      if (!active) return
+      if (!window.turnstile) {
+        script?.remove()
+        setFailed(true)
+        return
+      }
       try {
-        widgetId = window.turnstile.render(ref.current, {
-          sitekey: siteKey,
-          callback: (token: string) => onVerify(token),
-          'error-callback': () => onExpire?.(),
-          'expired-callback': () => onExpire?.(),
+        widgetId = window.turnstile.render(element, {
+          sitekey: props.siteKey,
+          callback: (token: string) => {
+            if (active) verify(token)
+          },
+          'error-callback': invalidate,
+          'expired-callback': invalidate,
         })
+        if (widgetId === undefined) setFailed(true)
       } catch {
-        /* empty */
+        setFailed(true)
       }
     }
 
+    // The SDK is shared, but each mount must subscribe to an in-flight load.
     if (window.turnstile) {
       render()
     } else {
-      // A previous page may have started loading the script before navigation.
-      script = document.querySelector<HTMLScriptElement>('#cf-turnstile')
       if (!script) {
         script = document.createElement('script')
         script.id = 'cf-turnstile'
@@ -76,17 +92,22 @@ export function Turnstile({
           'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
         script.async = true
         script.defer = true
-        document.head.appendChild(script)
+        script.addEventListener('error', () => script?.remove(), { once: true })
       }
       script.addEventListener('load', render, { once: true })
+      script.addEventListener('error', onLoadError, { once: true })
+      if (!script.isConnected) document.head.appendChild(script)
     }
-    return () => {
-      script?.removeEventListener('load', render)
-      if (widgetId) window.turnstile?.remove(widgetId)
-    }
-  }, [siteKey, onVerify, onExpire])
 
-  if (!siteKey) {
+    return () => {
+      active = false
+      script?.removeEventListener('load', render)
+      script?.removeEventListener('error', onLoadError)
+      if (widgetId !== undefined) window.turnstile?.remove(widgetId)
+    }
+  }, [props.siteKey, failed])
+
+  if (!props.siteKey) {
     return (
       <Alert variant='destructive'>
         <AlertDescription>
@@ -96,5 +117,15 @@ export function Turnstile({
     )
   }
 
-  return <div ref={ref} className={className} />
+  if (failed) {
+    return (
+      <ErrorState
+        className='min-h-0 p-2'
+        title={t('Verification failed. Please try again.')}
+        onRetry={() => setFailed(false)}
+      />
+    )
+  }
+
+  return <div ref={ref} className={props.className} />
 }

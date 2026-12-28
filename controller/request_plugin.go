@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -46,7 +47,7 @@ func GetRequestPluginInstances(c *gin.Context) {
 	}
 	// Binding an instance to a channel needs no config, and a config may
 	// hold the key of a service the root user set up.
-	if c.GetInt("role") < common.RoleRootUser {
+	if c.GetInt("role") < common.RoleRootUser || !middleware.HasEffectiveScope(c, "plugin:read") {
 		bindable := make([]request_plugin_setting.Instance, len(instances))
 		for i, instance := range instances {
 			instance.Config = nil

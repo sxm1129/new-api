@@ -1,12 +1,10 @@
 package mistral
 
 var ModelList = []string{
-	"open-mistral-7b",
-	"open-mixtral-8x7b",
-	"mistral-small-latest",
-	"mistral-medium-latest",
 	"mistral-large-latest",
-	"mistral-embed",
+	"mistral-large-4",
+	"mistral-small-latest",
+	"mistral-small-4",
 }
 
 var ChannelName = "mistral"

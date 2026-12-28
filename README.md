@@ -286,6 +286,32 @@ Open [http://localhost:5173](http://localhost:5173); the development server prox
 
 Read [AGENTS.md](./AGENTS.md) before contributing. Run checks appropriate to your change, including `make test` for the Go modules and `bun check -b`, `bun run lint`, `bun run test`, and `bun run build` in `web/` for frontend changes. Changes to RelayKit must also pass `GOWORK=off go build ./...` from `relaykit/`.
 
+## Scale Extensions & Rollback (Kafka / Doris / Sentinel)
+
+High-scale extensions under `ext/scale/` are gated by environment variables and default to off (`SCALE_MODE=false`). Any enabled component can be rolled back independently without code changes or schema rollbacks:
+
+| Rollback Scope | `.env` Change | Effect After Restart |
+| --- | --- | --- |
+| **Rollback Doris reads only** (keep Kafka dual-write) | `DORIS_READ_ENABLED=false` | Admin/user log queries (`/api/log/*`), log stats, and quota dashboards (`/api/data/*`) immediately fall back to primary SQL (`LOG_DB` / `quota_data`). |
+| **Rollback Kafka log writes** (keep Sentinel / read replicas) | `LOG_SINK_MODE=sql`<br>`DORIS_READ_ENABLED=false` | Disables the async Kafka log producer; logs are written directly to `LOG_DB` again. |
+| **Rollback PostgreSQL read replicas** | Unset `SQL_READ_REPLICA_DSNS` | All read queries return to the primary `SQL_DSN`. |
+| **Disable all scale extensions** (full upstream fallback) | `SCALE_MODE=false`<br>Set `REDIS_CONN_STRING=redis://...` | All `ext/scale/` hooks (Kafka sink, Doris client/reads, Redis Sentinel, read replicas, sharded batch SQL) become strict no-ops. Note: set `REDIS_CONN_STRING` before disabling Sentinel so Redis stays enabled. |
+
+Apply the rollback and verify:
+
+```bash
+# 1. Recreate the container to load updated .env values
+docker compose -f docker-compose.prod.yml up -d --force-recreate
+
+# 2. Confirm active flags in startup logs (e.g. doris_read=false / kafka_sink=false)
+docker logs new-api --tail 30
+
+# 3. Verify health endpoint
+curl -fsS http://127.0.0.1:3000/api/status
+```
+
+> **Note:** When rolling back from `LOG_SINK_MODE=kafka_only` to `sql`, logs written only to Kafka/Doris during the `kafka_only` window are not automatically backfilled into the SQL `logs` table. Use `LOG_SINK_MODE=dual` during rollout so SQL retains a complete copy for instant rollback.
+
 <a id="documentation"></a>
 
 ## Documentation and community

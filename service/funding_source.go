@@ -33,6 +33,7 @@ type FundingSource interface {
 var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
+	writes   model.QuotaWriteMode
 	userId   int
 	consumed int // 实际预扣的用户额度
 }
@@ -43,7 +44,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	reserved, err := model.TryReserveUserQuota(w.userId, amount)
+	reserved, err := w.writes.TryReserveUserQuota(w.userId, amount)
 	if err != nil {
 		return err
 	}
@@ -56,7 +57,7 @@ func (w *WalletFunding) PreConsume(amount int) error {
 }
 
 func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
-	return model.SettleWalletQuota(w.userId, delta, token)
+	return w.writes.SettleWalletQuota(w.userId, delta, token)
 }
 
 func (w *WalletFunding) Refund() error {
@@ -65,7 +66,7 @@ func (w *WalletFunding) Refund() error {
 	}
 	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
-	return model.IncreaseUserQuota(w.userId, w.consumed, false)
+	return w.writes.ApplyUserQuotaDelta(w.userId, w.consumed)
 }
 
 // ---------------------------------------------------------------------------
@@ -73,13 +74,17 @@ func (w *WalletFunding) Refund() error {
 // ---------------------------------------------------------------------------
 
 type SubscriptionFunding struct {
-	requestId      string
-	userId         int
-	modelName      string
-	amount         int64 // 预扣的订阅额度（subConsume）
-	subscriptionId int
-	preConsumed    int64
-	settledDelta   int64
+	writes          model.QuotaWriteMode
+	requestId       string
+	userId          int
+	modelName       string
+	amount          int64 // 预扣的订阅额度（subConsume）
+	cappedHoldQuota int64 // 封顶订阅需要一次性预留的完整额度（提示词 + 最大输出）
+	cappedUnbounded bool  // 请求无法为封顶订阅限制输出时跳过封顶订阅
+	cappedHoldErr   error // 仅在命中封顶订阅时返回的最大输出预估错误
+	subscriptionId  int
+	preConsumed     int64
+	settledDelta    int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal     int64
 	AmountUsedAfter int64
@@ -90,8 +95,26 @@ type SubscriptionFunding struct {
 func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription }
 
 func (s *SubscriptionFunding) PreConsume(_ int) error {
-	// amount 参数被忽略，使用内部 s.amount（已在构造时根据 preConsumedQuota 计算）
-	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount)
+	// amount 参数被忽略，使用内部 s.amount（并在封顶订阅时校验/预留 s.cappedHoldQuota）
+	var filter func(*model.UserSubscription) (int64, error)
+	if s.cappedUnbounded || s.cappedHoldErr != nil || s.cappedHoldQuota > s.amount {
+		filter = func(sub *model.UserSubscription) (int64, error) {
+			if sub.AmountTotal <= 0 {
+				return s.amount, nil
+			}
+			if s.cappedHoldErr != nil {
+				return 0, s.cappedHoldErr
+			}
+			if s.cappedUnbounded {
+				return 0, errors.New("capped subscription cannot bound this request")
+			}
+			if s.cappedHoldQuota > s.amount {
+				return s.cappedHoldQuota, nil
+			}
+			return s.amount, nil
+		}
+	}
+	res, err := model.PreConsumeUserSubscriptionWithFilter(s.requestId, s.userId, s.modelName, 0, s.amount, filter)
 	if err != nil {
 		return err
 	}
@@ -108,7 +131,7 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 }
 
 func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
-	applied, err := model.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	applied, err := s.writes.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
 	if err != nil {
 		return err
 	}

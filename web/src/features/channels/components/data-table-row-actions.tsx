@@ -62,12 +62,13 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   useChannelBalanceQueryable,
   useChannelModelFetchable,
+  useChannelTestable,
 } from '../hooks/use-task-plugin-option'
 import {
-  channelsQueryKeys,
   handleDeleteChannel,
   handleTestChannel,
   handleToggleChannelStatus,
+  invalidateChannelQueries,
   isChannelEnabled,
   isMultiKeyChannel,
 } from '../lib'
@@ -75,8 +76,10 @@ import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { useChannels } from './channels-provider'
 
+const SENSITIVE_MASK = '••••'
+
 interface DataTableRowActionsProps {
-  row: Row<Channel>
+  row: Pick<Row<Channel>, 'original'>
 }
 
 export function DataTableRowActions({ row }: DataTableRowActionsProps) {
@@ -85,7 +88,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const channel = row.original
   const modelFetchable = useChannelModelFetchable(channel)
   const balanceQueryable = useChannelBalanceQueryable(channel)
-  const { setOpen, setCurrentRow, upstream } = useChannels()
+  const testable = useChannelTestable(channel)
+  const { setOpen, setCurrentRow, upstream, sensitiveVisible } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -94,55 +98,78 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const isEnabled = isChannelEnabled(channel)
   const isMultiKey = isMultiKeyChannel(channel)
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const noPermissionLabel = t('No permission to perform this action')
 
   const handleEdit = () => {
+    if (!canWrite) return
     setCurrentRow(channel)
     setOpen('update-channel')
   }
 
   const handleTest = () => {
+    if (!testable || !canOperate) return
     setCurrentRow(channel)
     setOpen('test-channel')
   }
 
   const handleDirectTest = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation()
+    if (!testable || !canOperate) return
     setIsTesting(true)
     try {
-      await handleTestChannel(channel.id, { channelName: channel.name }, () => {
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-      })
+      await handleTestChannel(
+        channel.id,
+        { channelName: sensitiveVisible ? channel.name : SENSITIVE_MASK },
+        () => {
+          void invalidateChannelQueries(queryClient)
+        }
+      )
     } finally {
       setIsTesting(false)
     }
   }
 
   const handleQueryBalance = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('balance-query')
   }
 
   const handleFetchModels = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('fetch-models')
   }
 
   const handleManageOllamaModels = () => {
+    if (!canEditSensitive) return
     setCurrentRow(channel)
     setOpen('ollama-models')
   }
 
   const handleCopy = () => {
+    if (!canEditSensitive) return
     setCurrentRow(channel)
     setOpen('copy-channel')
   }
 
   const handleManageKeys = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('multi-key-manage')
   }
@@ -151,6 +178,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     e?: React.MouseEvent<HTMLButtonElement>
   ) => {
     e?.stopPropagation()
+    if (!canOperate) return
     setIsTogglingStatus(true)
     try {
       await handleToggleChannelStatus(channel.id, channel.status, queryClient)
@@ -166,93 +194,106 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     statusIcon = <PowerOff className='size-4' />
   }
 
+  let directTestTooltip = t('Test Connection')
+  if (!canOperate) {
+    directTestTooltip = noPermissionLabel
+  } else if (!testable) {
+    directTestTooltip = t('This channel does not support connection testing')
+  }
+
+  let cardTestTooltip = t('Test Channel Connection')
+  if (!canOperate) {
+    cardTestTooltip = noPermissionLabel
+  } else if (!testable) {
+    cardTestTooltip = t('This channel does not support connection testing')
+  }
+
+  let toggleStatusTooltip = isEnabled ? t('Disable') : t('Enable')
+  if (!canOperate) {
+    toggleStatusTooltip = noPermissionLabel
+  }
+
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
       {layout !== 'card' && (
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleEdit()
-                }}
-                aria-label={t('Edit')}
-              />
-            }
-          >
-            <Pencil className='size-4' />
+          <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              disabled={!canWrite}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleEdit()
+              }}
+              aria-label={t('Edit')}
+            >
+              <Pencil className='size-4' />
+            </Button>
           </TooltipTrigger>
-          <TooltipContent>{t('Edit')}</TooltipContent>
+          <TooltipContent>
+            {canWrite ? t('Edit') : noPermissionLabel}
+          </TooltipContent>
         </Tooltip>
       )}
 
       <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleDirectTest}
-              disabled={isTesting}
-              aria-label={t('Test Connection')}
-            />
-          }
-        >
-          {isTesting ? (
-            <Loader2 className='size-4 animate-spin' />
-          ) : (
-            <Gauge className='size-4' />
-          )}
+        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            onClick={handleDirectTest}
+            disabled={isTesting || !testable || !canOperate}
+            aria-label={t('Test Connection')}
+          >
+            {isTesting ? (
+              <Loader2 className='size-4 animate-spin' />
+            ) : (
+              <Gauge className='size-4' />
+            )}
+          </Button>
         </TooltipTrigger>
-        <TooltipContent>{t('Test Connection')}</TooltipContent>
+        <TooltipContent>{directTestTooltip}</TooltipContent>
       </Tooltip>
 
       {layout === 'card' && (
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleTest()
-                }}
-                aria-label={t('Test Channel Connection')}
-              />
-            }
-          >
-            <PlugZap className='size-4' />
+          <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              disabled={!testable || !canOperate}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleTest()
+              }}
+              aria-label={t('Test Channel Connection')}
+            >
+              <PlugZap className='size-4' />
+            </Button>
           </TooltipTrigger>
-          <TooltipContent>{t('Test Channel Connection')}</TooltipContent>
+          <TooltipContent>{cardTestTooltip}</TooltipContent>
         </Tooltip>
       )}
 
       <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleToggleStatus}
-              disabled={isTogglingStatus}
-              aria-label={isEnabled ? t('Disable') : t('Enable')}
-              className={
-                isEnabled
-                  ? 'text-destructive hover:text-destructive'
-                  : 'text-success hover:text-success'
-              }
-            />
-          }
-        >
-          {statusIcon}
+        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            onClick={handleToggleStatus}
+            disabled={isTogglingStatus || !canOperate}
+            aria-label={isEnabled ? t('Disable') : t('Enable')}
+            className={
+              isEnabled
+                ? 'text-destructive hover:text-destructive'
+                : 'text-success hover:text-success'
+            }
+          >
+            {statusIcon}
+          </Button>
         </TooltipTrigger>
-        <TooltipContent>
-          {isEnabled ? t('Disable') : t('Enable')}
-        </TooltipContent>
+        <TooltipContent>{toggleStatusTooltip}</TooltipContent>
       </Tooltip>
 
       <DropdownMenu>
@@ -269,7 +310,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
           {layout === 'card' && (
-            <DropdownMenuItem onClick={handleEdit}>
+            <DropdownMenuItem
+              disabled={!canWrite}
+              onClick={canWrite ? handleEdit : undefined}
+            >
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
@@ -278,16 +322,27 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Test Connection */}
-          <DropdownMenuItem onClick={handleTest}>
+          <DropdownMenuItem
+            disabled={!testable || !canOperate}
+            onClick={testable && canOperate ? handleTest : undefined}
+          >
             {t('Test Connection')}
             <DropdownMenuShortcut>
               <PlugZap size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
+          {!testable && (
+            <DropdownMenuItem disabled className='text-xs normal-case'>
+              {t('This channel does not support connection testing')}
+            </DropdownMenuItem>
+          )}
 
           {/* Query Balance */}
           {balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleQueryBalance : undefined}
+            >
               {t('Query Balance')}
               <DropdownMenuShortcut>
                 <DollarSign size={16} />
@@ -295,18 +350,28 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          {/* Fetch Models */}
-          <DropdownMenuItem onClick={handleFetchModels}>
-            {t('Fetch Models')}
-            <DropdownMenuShortcut>
-              <Download size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+          {/* Fetch Models (only for channel types that can list upstream models) */}
+          {modelFetchable && (
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleFetchModels : undefined}
+            >
+              {t('Fetch Models')}
+              <DropdownMenuShortcut>
+                <Download size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
 
           {/* Detect Upstream Updates (only for fetchable channel types) */}
           {modelFetchable && (
             <DropdownMenuItem
-              onClick={() => upstream.detectChannelUpdates(channel)}
+              disabled={!canOperate}
+              onClick={
+                canOperate
+                  ? () => upstream.detectChannelUpdates(channel)
+                  : undefined
+              }
             >
               {t('Upstream Updates')}
               <DropdownMenuShortcut>
@@ -317,7 +382,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Ollama Models (only for Ollama channels) */}
           {channel.type === 4 && (
-            <DropdownMenuItem onClick={handleManageOllamaModels}>
+            <DropdownMenuItem
+              disabled={!canEditSensitive}
+              onClick={canEditSensitive ? handleManageOllamaModels : undefined}
+            >
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
                 <Boxes size={16} />
@@ -339,13 +407,16 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
           {!canEditSensitive && (
             <DropdownMenuItem disabled className='text-xs normal-case'>
-              {t('No permission to perform this action')}
+              {noPermissionLabel}
             </DropdownMenuItem>
           )}
 
           {/* Manage Keys (only for multi-key channels) */}
           {isMultiKey && (
-            <DropdownMenuItem onClick={handleManageKeys}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleManageKeys : undefined}
+            >
               {t('Manage Keys')}
               <DropdownMenuShortcut>
                 <Key size={16} />
@@ -379,7 +450,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         title={t('Delete Channel')}
         desc={t(
           'Are you sure you want to delete channel "{{name}}"? This action cannot be undone.',
-          { name: channel.name }
+          { name: sensitiveVisible ? channel.name : SENSITIVE_MASK }
         )}
         confirmText={t('Delete')}
         destructive

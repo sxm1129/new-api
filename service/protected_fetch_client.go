@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,36 @@ func currentFetchProtection() (*common.SSRFProtection, bool, error) {
 		return nil, true, err
 	}
 	return protection, true, nil
+}
+
+var warnWeakPluginFetch sync.Once
+
+// ValidatePluginCrossOriginURL checks the same proxy decision as the HTTP
+// transport (including NO_PROXY). A forward proxy can resolve the host again,
+// outside the protected dialer. Never bypass it by silently connecting directly.
+func ValidatePluginCrossOriginURL(rawURL, proxy string) error {
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Hostname() == "" || target.User != nil || (target.Scheme != "http" && target.Scheme != "https") {
+		return fmt.Errorf("invalid plugin target")
+	}
+	if strings.TrimSpace(proxy) != "" {
+		return fmt.Errorf("cross-origin plugin request blocked by proxy policy")
+	}
+	effective, err := http.ProxyFromEnvironment(&http.Request{URL: target})
+	if err != nil || effective != nil {
+		return fmt.Errorf("cross-origin plugin request blocked by environment proxy policy")
+	}
+	setting := system_setting.GetFetchSetting()
+	if !setting.EnableSSRFProtection || !setting.ApplyIPFilterForDomain {
+		warnWeakPluginFetch.Do(func() {
+			common.SysError(common.LogText("Plugin cross-origin requests have incomplete network protection. Check SSRF and domain IP filtering settings."))
+		})
+	}
+	// Never put a signed path, credential or query in a policy error.
+	if err := ValidateSSRFProtectedFetchURL(target.Scheme + "://" + target.Host); err != nil {
+		return fmt.Errorf("cross-origin plugin request blocked by fetch settings")
+	}
+	return nil
 }
 
 func newProtectedFetchHTTPClient() *http.Client {
@@ -154,12 +185,15 @@ func (t *ssrfProtectedRoundTripper) newTransport(proxyURL *url.URL) *http.Transp
 	}
 
 	transport := &http.Transport{
-		MaxIdleConns:        common.RelayMaxIdleConns,
-		MaxIdleConnsPerHost: common.RelayMaxIdleConnsPerHost,
-		IdleConnTimeout:     time.Duration(common.RelayIdleConnTimeout) * time.Second,
-		ForceAttemptHTTP2:   true,
-		Proxy:               proxyFunc,
-		DialContext:         dialContext,
+		MaxIdleConns:          common.RelayMaxIdleConns,
+		MaxIdleConnsPerHost:   common.RelayMaxIdleConnsPerHost,
+		IdleConnTimeout:       time.Duration(common.RelayIdleConnTimeout) * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+		Proxy:                 proxyFunc,
+		DialContext:           dialContext,
 	}
 	if common.TLSInsecureSkipVerify {
 		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()

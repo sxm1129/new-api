@@ -40,17 +40,18 @@ type PolicyEvent struct {
 // read the decision flow in the log details. Channel selection and the retry
 // decision stay in the relay flows; this state only records them.
 type RequestPolicyState struct {
-	FinalLogged       bool
-	StartedAt         time.Time
-	Attempts          int
-	SelectedGroup     string
-	SessionMode       string
-	SessionModeSource string
-	RuleName          string
-	Successful        bool
-	OutcomeRecorded   bool
-	mu                sync.Mutex
-	events            []PolicyEvent
+	FinalLogged          bool
+	StartedAt            time.Time
+	Attempts             int
+	SelectedGroup        string
+	SessionMode          string
+	SessionModeSource    string
+	RuleName             string
+	Successful           bool
+	OutcomeRecorded      bool
+	CrossGroupCapReached bool
+	mu                   sync.Mutex
+	events               []PolicyEvent
 }
 
 func RequestPolicy(c *gin.Context) *RequestPolicyState {

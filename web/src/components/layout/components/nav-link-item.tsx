@@ -74,15 +74,17 @@ export function NavLinkList({
   className,
   itemClassName,
 }: NavLinkListProps) {
-  return (
-    <>
-      {links.map((link, index) => (
-        <NavLinkItem
-          key={index}
-          link={link}
-          className={cn(className, itemClassName)}
-        />
-      ))}
-    </>
-  )
+  const destinations = new Map<string, number>()
+  return links.map((link) => {
+    // Labels can change with the locale. Only disambiguate repeated destinations.
+    const occurrence = destinations.get(link.href) ?? 0
+    destinations.set(link.href, occurrence + 1)
+    return (
+      <NavLinkItem
+        key={`${link.href}:${occurrence}`}
+        link={link}
+        className={cn(className, itemClassName)}
+      />
+    )
+  })
 }

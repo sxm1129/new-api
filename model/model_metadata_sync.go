@@ -160,8 +160,10 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 		return nil, errors.New("select metadata changes before applying")
 	}
 	seen := make(map[string]bool)
-	for _, update := range updates {
-		if seen[update.ModelName] || strings.TrimSpace(update.ModelName) == "" {
+	for i := range updates {
+		updates[i].ModelName = strings.TrimSpace(updates[i].ModelName)
+		update := updates[i]
+		if seen[update.ModelName] || update.ModelName == "" {
 			return nil, errors.New("invalid or duplicate model selection")
 		}
 		seen[update.ModelName] = true

@@ -78,6 +78,8 @@ const imageChannel: Channel = {
 beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   localStorage.clear()
+  // Table view exposes rows directly (default layout is collapsed supplier tree).
+  localStorage.setItem('channels:provider-layout:v2', 'table')
 })
 
 afterEach(() => {

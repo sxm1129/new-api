@@ -20,7 +20,7 @@ For commercial licensing, please contact support@quantumnous.com
  * Home page constants
  * All hardcoded data for home page sections
  */
-import { type TFunction } from 'i18next'
+import type { TFunction } from 'i18next'
 
 // Layout - Main base classes
 export const MAIN_BASE_CLASSES = 'bg-background text-foreground w-full'
@@ -127,8 +127,14 @@ export const DEFAULT_FEATURES = [
   },
 ] as const
 
-export function getGatewayFeatures(t: TFunction) {
-  return GATEWAY_FEATURES.map((feature) => t(feature))
+// Repeated demo lines and icons need distinct keys even when their text matches.
+export function withOccurrenceKeys(values: readonly string[]) {
+  const occurrences = new Map<string, number>()
+  return values.map((value) => {
+    const occurrence = occurrences.get(value) ?? 0
+    occurrences.set(value, occurrence + 1)
+    return { value, key: `${value}:${occurrence}` }
+  })
 }
 
 export function getDefaultStats(t: TFunction) {

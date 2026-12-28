@@ -128,6 +128,17 @@ func TestStreamStatus_HasErrors_NilSafe(t *testing.T) {
 	assert.Equal(t, 0, s.TotalErrorCount())
 }
 
+func TestStreamStatusCutOffIncludesPingFail(t *testing.T) {
+	t.Parallel()
+	failed := NewStreamStatus()
+	failed.SetEndReason(StreamEndReasonPingFail, nil)
+	assert.True(t, failed.CutOff())
+
+	done := NewStreamStatus()
+	done.SetEndReason(StreamEndReasonDone, nil)
+	assert.False(t, done.CutOff())
+}
+
 func TestStreamStatus_IsNormalEnd(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

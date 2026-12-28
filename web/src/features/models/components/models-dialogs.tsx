@@ -16,17 +16,24 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
+
 import { DescriptionDialog } from './dialogs/description-dialog'
 import { MissingModelsDialog } from './dialogs/missing-models-dialog'
 import { ModelSquareOrderDialog } from './dialogs/model-square-order-dialog'
 import { PrefillGroupManagement } from './dialogs/prefill-group-management'
 import { PriceSyncDialog } from './dialogs/price-sync-dialog'
 import { SyncWizardDialog } from './dialogs/sync-wizard-dialog'
+import { UnusedModelsCleanupDialog } from './dialogs/unused-models-cleanup-dialog'
 import { VendorMutateDialog } from './dialogs/vendor-mutate-dialog'
 import { ModelMutateDrawer } from './drawers/model-mutate-drawer'
 import { useModels } from './models-provider'
 
 export function ModelsDialogs() {
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
   const {
     open,
     setOpen,
@@ -68,16 +75,24 @@ export function ModelsDialogs() {
         onOpenChange={(v) => !v && setOpen(null)}
       />
 
+      {/* Unused Models Cleanup Dialog */}
+      <UnusedModelsCleanupDialog
+        open={open === 'unused-models'}
+        onOpenChange={(v) => !v && setOpen(null)}
+      />
+
       {/* Sync Wizard Dialog */}
       <SyncWizardDialog
         open={open === 'sync-wizard'}
         onOpenChange={(v) => !v && setOpen(null)}
       />
 
-      <ModelSquareOrderDialog
-        open={open === 'model-square-order'}
-        onOpenChange={(v) => !v && setOpen(null)}
-      />
+      {isRoot && (
+        <ModelSquareOrderDialog
+          open={open === 'model-square-order'}
+          onOpenChange={(v) => !v && setOpen(null)}
+        />
+      )}
 
       {/* Prefill Groups Management */}
       <PrefillGroupManagement

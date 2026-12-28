@@ -56,6 +56,9 @@ type OpenAICreditGrants struct {
 }
 
 const maxAdvancedCustomBalanceResponseBytes = 256 << 10
+const maxChannelBillingResponseBytes = 1 << 20
+
+var channelBillingHTTPTimeout = 30 * time.Second
 
 type channelBalanceResult struct {
 	Balance     float64
@@ -153,7 +156,9 @@ func GetClaudeAuthHeader(token string) http.Header {
 }
 
 func GetResponseBody(method, url string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	req, err := http.NewRequest(method, url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), channelBillingHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -169,16 +174,16 @@ func GetResponseBody(method, url string, channel *model.Channel, headers http.He
 	if err != nil {
 		return nil, err
 	}
+	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status code: %d", res.StatusCode)
 	}
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxChannelBillingResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	err = res.Body.Close()
-	if err != nil {
-		return nil, err
+	if len(body) > maxChannelBillingResponseBytes {
+		return nil, fmt.Errorf("channel billing response exceeds %d bytes", maxChannelBillingResponseBytes)
 	}
 	return body, nil
 }
@@ -783,7 +788,7 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 	}
 	enabled := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status == common.ChannelStatusEnabled {
+		if channel.Status == common.ChannelStatusEnabled && !channel.GetOtherSettings().SkipBalanceSync {
 			enabled = append(enabled, channel)
 		}
 	}

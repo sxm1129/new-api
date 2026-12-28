@@ -284,6 +284,14 @@ type ModelDeleteResult struct {
 // Channel removal requires exact-match metadata records. Pricing removal
 // clears the selected names without expanding metadata matching rules.
 func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (ModelDeleteResult, error) {
+	return DeleteModelMetadataWithOptions(ids, removeFromChannels, removePricing, false)
+}
+
+// DeleteModelMetadataWithOptions extends DeleteModelMetadata with an atomic
+// onlyUnused guard that aborts if any selected record is a matching rule or is
+// referenced by any channel (including disabled channels) inside the deletion
+// transaction, preventing TOCTOU deletion of newly bound models.
+func DeleteModelMetadataWithOptions(ids []int, removeFromChannels, removePricing, onlyUnused bool) (ModelDeleteResult, error) {
 	result := ModelDeleteResult{}
 	if len(ids) == 0 || len(ids) > 1000 {
 		return result, errors.New("select between 1 and 1000 models")
@@ -309,9 +317,30 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		if len(records) != len(modelIDs) {
 			return errors.New("selected models changed; reload before deleting")
 		}
+		var configured map[string]struct{}
+		if onlyUnused {
+			var channels []Channel
+			if err := lockForUpdate(tx).Select("id", "models").Order("id").Find(&channels).Error; err != nil {
+				return err
+			}
+			configured = make(map[string]struct{})
+			for _, channel := range channels {
+				for _, name := range normalizeLookupValues(channel.GetModels()) {
+					configured[name] = struct{}{}
+				}
+			}
+		}
 		for _, record := range records {
 			if removeFromChannels && record.NameRule != NameRuleExact {
 				return errors.New("only exact-match models can be removed from channels")
+			}
+			if onlyUnused {
+				if record.NameRule != NameRuleExact {
+					return errors.New("only exact-match unused models can be cleaned")
+				}
+				if _, used := configured[strings.TrimSpace(record.ModelName)]; used {
+					return errors.New("selected models are now in use; reload before deleting")
+				}
 			}
 			names[record.ModelName] = struct{}{}
 		}
@@ -531,6 +560,77 @@ func parseModelStatusFilter(status string) (value int, ok bool) {
 		}
 		return n, true
 	}
+}
+
+// UnusedModelItem describes a persisted exact-match metadata record that is not
+// configured on any channel (including disabled channels).
+type UnusedModelItem struct {
+	Id           int    `json:"id"`
+	ModelName    string `json:"model_name"`
+	VendorID     int    `json:"vendor_id"`
+	VendorName   string `json:"vendor_name,omitempty"`
+	Icon         string `json:"icon,omitempty"`
+	SyncOfficial int    `json:"sync_official"`
+	Status       int    `json:"status"`
+	UpdatedTime  int64  `json:"updated_time"`
+}
+
+// UnusedModelsResult summarizes metadata records eligible for safe cleanup.
+type UnusedModelsResult struct {
+	Items         []UnusedModelItem `json:"items"`
+	Total         int               `json:"total"`
+	LockedSkipped int               `json:"locked_skipped"`
+	RuleSkipped   int               `json:"rule_skipped"`
+}
+
+// ListUnusedModelMetadata returns exact-match metadata records that are not
+// referenced by any channel (including disabled channels). Wildcard rules
+// (NameRule != NameRuleExact) are never returned, and locked local entries
+// (SyncOfficial == 0) are excluded unless includeLocked is true.
+func ListUnusedModelMetadata(includeLocked bool) (UnusedModelsResult, error) {
+	result := UnusedModelsResult{Items: []UnusedModelItem{}}
+	configured, err := GetConfiguredModelChannels()
+	if err != nil {
+		return result, err
+	}
+	var records []Model
+	if err := DB.Order("model_name ASC").Find(&records).Error; err != nil {
+		return result, err
+	}
+	var vendors []Vendor
+	if err := DB.Find(&vendors).Error; err != nil {
+		return result, err
+	}
+	vendorNames := make(map[int]string, len(vendors))
+	for i := range vendors {
+		vendorNames[vendors[i].Id] = vendors[i].Name
+	}
+	for i := range records {
+		rec := records[i]
+		if rec.NameRule != NameRuleExact {
+			result.RuleSkipped++
+			continue
+		}
+		if len(configured[rec.ModelName]) > 0 {
+			continue
+		}
+		if !includeLocked && rec.SyncOfficial == 0 {
+			result.LockedSkipped++
+			continue
+		}
+		result.Items = append(result.Items, UnusedModelItem{
+			Id:           rec.Id,
+			ModelName:    rec.ModelName,
+			VendorID:     rec.VendorID,
+			VendorName:   vendorNames[rec.VendorID],
+			Icon:         rec.Icon,
+			SyncOfficial: rec.SyncOfficial,
+			Status:       rec.Status,
+			UpdatedTime:  rec.UpdatedTime,
+		})
+	}
+	result.Total = len(result.Items)
+	return result, nil
 }
 
 // parseModelSyncFilter maps UI/API sync values to the models.sync_official column.

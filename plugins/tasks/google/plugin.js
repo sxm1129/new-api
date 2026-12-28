@@ -253,14 +253,21 @@ export function buildSubmitRequest(ctx) {
   };
 }
 
+function generatedSampleURI(body) {
+  const videos = (((body || {}).response || {}).generateVideoResponse || {}).generatedSamples || [];
+  const raw = videos.length && videos[0].video ? videos[0].video.uri || "" : "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 export function parseSubmitResponse(ctx, resp) {
   const body = resp.body || {};
   if (!String(body.name || "").trim()) throw new Error("missing operation name");
   const result = { taskId: utils.base64URL(body.name), taskData: body };
   if (body.done && !(body.error && body.error.message)) {
-    const videos = ((body.response || {}).generateVideoResponse || {}).generatedSamples || [];
-    const uri = videos.length && videos[0].video ? videos[0].video.uri || "" : "";
-    result.immediate = { taskId: result.taskId, status: "SUCCESS", progress: "100%", remoteUrl: uri };
+    const uri = generatedSampleURI(body);
+    result.immediate = uri
+      ? { taskId: result.taskId, status: "SUCCESS", progress: "100%", remoteUrl: uri }
+      : { taskId: result.taskId, status: "FAILURE", progress: "100%", reason: "video operation completed without a video" };
   }
   return result;
 }
@@ -293,8 +300,8 @@ export function parseTaskResult(ctx, body) {
   // unrecognized.
   if (!body || typeof body !== "object" || !String(body.name || "").trim()) return { status: "UNKNOWN", reason: "unrecognized operation state" };
   if (body.done !== true) return { status: "IN_PROGRESS", progress: "50%" };
-  const videos = ((body.response || {}).generateVideoResponse || {}).generatedSamples || [];
-  const uri = videos.length && videos[0].video ? videos[0].video.uri || "" : "";
+  const uri = generatedSampleURI(body);
+  if (!uri) return { taskId: utils.base64URL(body.name || ""), status: "FAILURE", progress: "100%", reason: "video operation completed without a video" };
   return { taskId: utils.base64URL(body.name || ""), status: "SUCCESS", progress: "100%", remoteUrl: uri };
 }
 
@@ -307,8 +314,7 @@ function artifactData(ctx) {
 // The REST operation lists its videos in generatedSamples; generatedVideos is
 // only the name the SDKs give them after converting the response.
 function artifactVideoURL(ctx) {
-  const videos = ((artifactData(ctx).response || {}).generateVideoResponse || {}).generatedSamples || [];
-  return videos.length && videos[0].video ? String(videos[0].video.uri || "").trim() : "";
+  return generatedSampleURI(artifactData(ctx));
 }
 
 export function listArtifacts(task) {

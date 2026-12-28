@@ -94,6 +94,7 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
 			runFixedPriceAccountingCases(t, db, logDB)
+			runFixedPriceResponseFailedCases(t, db, logDB)
 			t.Run("settlement", runSettlementFailureCases)
 			t.Run("wallet cache refill during commit", testWalletCacheRefillDuringCommit)
 		})
@@ -279,13 +280,15 @@ func TestSettlementWithIndependentRedis(t *testing.T) {
 	assert.Equal(t, 50, getUserQuota(t, id))
 	assert.Equal(t, 50, getTokenRemainQuota(t, id))
 	// Each independent cache only receives its own delta until reloaded.
+	// second missed the token cache during TryReserveTokenQuota, which commits
+	// directly to SQL without hydrating a cold cache, so reloading reads 50.
 	user, err := model.GetUserCache(id)
 	require.NoError(t, err)
 	assert.Equal(t, 70, user.Quota)
 	common.RDB = second
 	token, err := model.GetTokenByKey(key, false)
 	require.NoError(t, err)
-	assert.Equal(t, 80, token.RemainQuota)
+	assert.Equal(t, 50, token.RemainQuota)
 	// The other instance has committed its charge. A stale local balance
 	// cannot authorize a new reservation against the shared wallet.
 	ok, err = model.TryReserveUserQuota(id, 60)
@@ -773,6 +776,135 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			if !tc.refund && !tc.insufficient {
 				assert.Equal(t, 1, user.RequestCount)
 			}
+		})
+	}
+}
+
+// A failed stream with no delivered usage must refund the fixed() pre-consume.
+// The accounting table's refund flag calls Billing.Refund directly and never
+// reaches PostTextConsumeQuota, where TryTieredSettle used to replace that zero.
+func runFixedPriceResponseFailedCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	const expression = `tier("request", fixed(0.01))`
+	const startingQuota = 2_000_000
+	const charged = 5000
+	gin.SetMode(gin.TestMode)
+	request := &billingexpr.RequestInput{}
+	cost, trace, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, *request)
+	require.NoError(t, err)
+	reservation, err := billingexpr.QuotaRoundStrict(cost / 1_000_000 * common.QuotaPerUnit)
+	require.NoError(t, err)
+	require.Equal(t, charged, reservation)
+
+	for index, tc := range []struct {
+		name     string
+		usage    *dto.Usage
+		audio    bool
+		failed   bool
+		sent     bool
+		model    string
+		estimate int
+		want     int
+	}{
+		{name: "failed empty usage refunds pre-consume", usage: &dto.Usage{}, failed: true},
+		{name: "failed empty usage refunds after metadata or error frame", usage: &dto.Usage{}, failed: true, sent: true},
+		{name: "failed nil usage refunds pre-consume", failed: true},
+		{name: "failed completion tokens still charge once", usage: &dto.Usage{CompletionTokens: 20, TotalTokens: 20}, failed: true, want: charged},
+		{name: "successful stream status with zero usage charges once", usage: &dto.Usage{}, want: charged},
+		{name: "failed audio empty usage refunds pre-consume", usage: &dto.Usage{}, audio: true, failed: true},
+		{name: "failed audio nil usage ignores prompt estimate", audio: true, failed: true, estimate: 80},
+		{name: "failed audio completion tokens still charge once", usage: &dto.Usage{CompletionTokens: 20, TotalTokens: 20}, audio: true, failed: true, want: charged},
+		{name: "failed audio empty usage refunds after metadata or error frame", usage: &dto.Usage{}, audio: true, failed: true, sent: true},
+		{name: "failed search-preview without a frame refunds inferred search", usage: &dto.Usage{}, failed: true, model: "gpt-4o-search-preview"},
+		{name: "failed search-preview after metadata or error frame refunds inferred search", usage: &dto.Usage{}, failed: true, sent: true, model: "gpt-4o-search-preview"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := model.User{Username: fmt.Sprintf("fixed_failed_%d", index), Quota: startingQuota, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("fixed-failed-%d", index), Name: "fixed-failed", RemainQuota: startingQuota, Status: common.TokenStatusEnabled}
+			require.NoError(t, db.Create(&token).Error)
+			channel := model.Channel{Name: "fixed-failed", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			t.Cleanup(func() {
+				require.NoError(t, logDB.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+				require.NoError(t, db.Unscoped().Delete(&token).Error)
+				require.NoError(t, db.Unscoped().Delete(&user).Error)
+				require.NoError(t, db.Unscoped().Delete(&channel).Error)
+			})
+
+			snapshot := &billingexpr.BillingSnapshot{
+				BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression),
+				QuotaPerUnit: common.QuotaPerUnit, GroupRatio: 1, EstimatedTier: trace.MatchedTier,
+				EstimatedBillingUnit: trace.BillingUnit, EstimatedFixedPrice: trace.FixedPrice,
+				EstimatedQuotaAfterGroup: reservation,
+			}
+			info := &relaycommon.RelayInfo{
+				UserId: user.Id, TokenId: token.Id, TokenKey: token.Key,
+				ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id},
+				OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default",
+				UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
+				ForcePreConsume: true, StartTime: time.Now(), IsStream: true,
+				RelayFormat:           types.RelayFormatOpenAI,
+				PriceData:             hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+				TieredBillingSnapshot: snapshot, BillingRequestInput: request,
+				StreamStatus: relaycommon.NewStreamStatus(),
+			}
+			if tc.model != "" {
+				info.OriginModelName = tc.model
+				info.RelayMode = relayconstant.RelayModeChatCompletions
+				operation_setting.SetToolPriceForTest(dto.BuildInToolWebSearchPreview, 25)
+				t.Cleanup(func() {
+					operation_setting.DeleteToolPriceForTest(dto.BuildInToolWebSearchPreview)
+				})
+			}
+			if tc.failed {
+				info.StreamStatus.MarkResponseFailed()
+			}
+			if tc.sent {
+				info.StartTime = time.Now().Add(-time.Second)
+				info.FirstResponseTime = time.Now()
+			}
+			if tc.estimate > 0 {
+				info.SetEstimatePromptTokens(tc.estimate)
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			require.Nil(t, PreConsumeBilling(ctx, reservation, info))
+			held, err := model.GetUserQuota(user.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, startingQuota-reservation, held)
+
+			if tc.audio {
+				PostAudioConsumeQuota(ctx, info, tc.usage, nil)
+			} else {
+				PostTextConsumeQuota(ctx, info, tc.usage, nil)
+			}
+
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			var log model.Log
+			require.NoError(t, logDB.Where("user_id = ?", user.Id).Take(&log).Error)
+			assert.Equal(t, tc.want, log.Quota)
+			assert.Equal(t, startingQuota-tc.want, user.Quota)
+			assert.Equal(t, startingQuota-tc.want, token.RemainQuota)
+			assert.Equal(t, tc.want, user.UsedQuota)
+			assert.Equal(t, tc.want, token.UsedQuota)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			if tc.want == 0 {
+				assert.Equal(t, 0, user.RequestCount)
+				assert.NotContains(t, other, "fixed_price")
+				if tc.audio {
+					assert.Contains(t, log.Content, "Possibly an upstream timeout")
+				} else {
+					assert.Contains(t, log.Content, "nothing was charged")
+				}
+				return
+			}
+			assert.Equal(t, 1, user.RequestCount)
+			assert.NotContains(t, log.Content, "nothing was charged")
+			assert.Equal(t, string(billingexpr.BillingUnitRequest), other["billing_unit"])
+			assert.Contains(t, other, "fixed_price")
 		})
 	}
 }
@@ -2173,4 +2305,245 @@ func TestPostTextConsumeQuotaLogsMissingUsageAsStructuredContent(t *testing.T) {
 	assert.Equal(t, []any{
 		map[string]any{"key": "Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"},
 	}, other["content_parts"])
+}
+
+// A capped subscription that cannot cover the completion supplement must keep
+// used_quota, the consume log, and the subscription balance on the amount that
+// was actually posted. The expected amount is that posted balance, not a
+// recomputation of the text price.
+func TestSubscriptionSupplementFailureRecordsPostedQuota(t *testing.T) {
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+	const walletSentinel = 777
+	const reserved = 10
+	user := model.User{Username: "sub_cap_settle", Password: "password1", Quota: walletSentinel, Status: common.UserStatusEnabled, AffCode: "sub-cap-settle"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "sub-cap-settle-key", Name: "sub-cap", RemainQuota: 1_000_000, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "sub-cap", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	plan := model.SubscriptionPlan{Title: "capped", QuotaResetPeriod: "never", Enabled: true}
+	require.NoError(t, model.DB.Create(&plan).Error)
+	now := time.Now().Unix()
+	sub := model.UserSubscription{
+		UserId: user.Id, PlanId: plan.Id, AmountTotal: reserved, AmountUsed: 0,
+		Status: "active", StartTime: now - 60, EndTime: now + 7*24*3600,
+	}
+	require.NoError(t, model.DB.Create(&sub).Error)
+	t.Cleanup(func() {
+		model.LOG_DB.Where("user_id = ?", user.Id).Delete(&model.Log{})
+		model.DB.Where("user_id = ?", user.Id).Delete(&model.UserSubscription{})
+		model.DB.Where("request_id = ?", "sub-cap-settle").Delete(&model.SubscriptionPreConsumeRecord{})
+		model.DB.Unscoped().Delete(&plan)
+		model.DB.Unscoped().Delete(&channel)
+		model.DB.Unscoped().Delete(&token)
+		model.DB.Unscoped().Delete(&user)
+	})
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "sub-cap-settle",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id},
+		OriginModelName: "sub-cap-model", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "subscription_only"},
+		StartTime:   time.Now(),
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, CompletionRatio: 1,
+			GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, PreConsumeBilling(ctx, reserved, info))
+	require.Equal(t, "subscription", info.BillingSource)
+	postedBeforeSettle := info.Billing.GetPreConsumedQuota()
+	require.Equal(t, reserved, postedBeforeSettle)
+
+	PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 10, CompletionTokens: 100_000, TotalTokens: 100_010}, nil)
+
+	require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Take(&log).Error)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+
+	assert.Equal(t, int64(reserved), sub.AmountUsed, "capped subscription settlement fills plan up to AmountTotal")
+	assert.Equal(t, 100010, log.Quota)
+	assert.Equal(t, 100010, user.UsedQuota)
+	assert.Equal(t, walletSentinel, user.Quota)
+	assert.Equal(t, float64(reserved), other["subscription_consumed"])
+	assert.Equal(t, 1, user.RequestCount)
+}
+
+// Wallet settlement may drive the balance negative. The consume log and
+// used_quota follow that posted movement; this path is not rejected.
+func TestWalletSupplementMayGoNegative(t *testing.T) {
+	const starting = 20
+	user := model.User{Username: "wallet_neg", Password: "password1", Quota: starting, Status: common.UserStatusEnabled, AffCode: "wallet-neg"}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "wallet-neg-key", Name: "wallet-neg", RemainQuota: 1_000_000_000, Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&token).Error)
+	channel := model.Channel{Name: "wallet-neg", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	t.Cleanup(func() {
+		model.LOG_DB.Where("user_id = ?", user.Id).Delete(&model.Log{})
+		model.DB.Unscoped().Delete(&channel)
+		model.DB.Unscoped().Delete(&token)
+		model.DB.Unscoped().Delete(&user)
+	})
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: "wallet-neg",
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: channel.Id},
+		OriginModelName: "wallet-neg-model", UsingGroup: "default", UserGroup: "default",
+		UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		StartTime:   time.Now(),
+		PriceData: hosttypes.PriceData{
+			ModelRatio: 1, CompletionRatio: 1,
+			GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	require.Nil(t, PreConsumeBilling(ctx, 10, info))
+
+	PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 10, CompletionTokens: 100_000, TotalTokens: 100_010}, nil)
+
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Take(&log).Error)
+	assert.Less(t, user.Quota, 0)
+	assert.Equal(t, starting-user.Quota, log.Quota)
+	assert.Equal(t, log.Quota, user.UsedQuota)
+	assert.Equal(t, 1, user.RequestCount)
+}
+
+func TestComposeTieredTextQuota_NonFiniteFallsBackWithoutPanic(t *testing.T) {
+	summary := textQuotaSummary{ToolCallSurchargeQuota: decimal.NewFromInt(25)}
+	for _, tc := range []struct {
+		name        string
+		actual      float64
+		ratio       float64
+		tieredQuota int
+		want        int
+	}{
+		{name: "pos inf actual", actual: math.Inf(1), ratio: 1, tieredQuota: 100, want: 125},
+		{name: "neg inf actual with negative base", actual: math.Inf(-1), ratio: 1, tieredQuota: math.MinInt32, want: 25},
+		{name: "negative actual", actual: -100, ratio: 1, tieredQuota: -50, want: 25},
+		{name: "nan ratio", actual: 100, ratio: math.NaN(), tieredQuota: 100, want: 125},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{GroupRatio: tc.ratio},
+			}
+			res := &billingexpr.TieredResult{ActualQuotaBeforeGroup: tc.actual}
+			assert.Equal(t, tc.want, composeTieredTextQuota(info, summary, tc.tieredQuota, res))
+		})
+	}
+}
+
+func TestPreWssConsumeQuotaUsesTieredSnapshot(t *testing.T) {
+	previousDB := model.DB
+	previousRedis := common.RedisEnabled
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}))
+	model.DB = database
+	common.RedisEnabled = false
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.RedisEnabled = previousRedis
+		require.NoError(t, sqlDB.Close())
+	})
+
+	user := model.User{Username: "realtime-tiered-user", Password: "password", Group: "default", Quota: 100000, AffCode: "realtime-tiered-aff"}
+	require.NoError(t, database.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "realtime-tiered-token", RemainQuota: 100000, UnlimitedQuota: false, Status: 1}
+	require.NoError(t, database.Create(&token).Error)
+
+	expr := `tier("standard", p * 4 + c * 16 + ai * 32 + ao * 64)`
+	info := &relaycommon.RelayInfo{
+		UserId:          user.Id,
+		TokenId:         token.Id,
+		TokenKey:        token.Key,
+		OriginModelName: "gpt-realtime",
+		UsingGroup:      "default",
+		UserGroup:       "default",
+		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+			BillingMode:  "tiered_expr",
+			ExprString:   expr,
+			ExprHash:     billingexpr.ExprHashString(expr),
+			GroupRatio:   1,
+			QuotaPerUnit: 500000,
+		},
+	}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	quota, err := PreWssConsumeQuota(ctx, info, &dto.RealtimeUsage{
+		InputTokens:  1000,
+		OutputTokens: 100,
+		InputTokenDetails: dto.InputTokenDetails{
+			TextTokens: 1000,
+		},
+		OutputTokenDetails: dto.OutputTokenDetails{
+			TextTokens: 100,
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2800, quota)
+
+	var storedUser model.User
+	require.NoError(t, database.First(&storedUser, user.Id).Error)
+	assert.Equal(t, 100000-2800, storedUser.Quota)
+}
+
+func TestCalculateTextQuotaClampsNegativeUsageAndCache12h(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	relayInfo := &relaycommon.RelayInfo{
+		OriginModelName: "gpt-4o",
+		PriceData: hosttypes.PriceData{
+			ModelRatio:            1,
+			CompletionRatio:       2,
+			CacheRatio:            0.5,
+			CacheCreationRatio:    1.25,
+			CacheCreation12hRatio: 2,
+			GroupRatioInfo:        hosttypes.GroupRatioInfo{GroupRatio: 1},
+		},
+	}
+	usage := &dto.Usage{
+		PromptTokens:     -50,
+		CompletionTokens: -20,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:         -5,
+			CachedCreationTokens: 10,
+			ImageTokens:          -3,
+			AudioTokens:          -2,
+			CacheWriteTokensDetails: &dto.CacheWriteTokenDetails{
+				TTL12hTokens: -10,
+			},
+		},
+	}
+	summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+	assert.GreaterOrEqual(t, summary.PromptTokens, 0)
+	assert.GreaterOrEqual(t, summary.CompletionTokens, 0)
+	assert.GreaterOrEqual(t, summary.CacheTokens, 0)
+	assert.GreaterOrEqual(t, summary.CacheCreationTokens12h, 0)
+	assert.Equal(t, summary.PromptTokens+summary.CompletionTokens, summary.TotalTokens)
+	assert.GreaterOrEqual(t, summary.Quota, 0)
+
+	// CacheCreationTokens12h > CacheCreationTokens must not create negative short-cache delta.
+	usage.PromptTokens = 100
+	usage.CompletionTokens = 10
+	usage.PromptTokensDetails.CachedTokens = 0
+	usage.PromptTokensDetails.CachedCreationTokens = 20
+	usage.PromptTokensDetails.CacheWriteTokensDetails = &dto.CacheWriteTokenDetails{
+		TTL12hTokens: 50,
+	}
+	summary2 := calculateTextQuotaSummary(ctx, relayInfo, usage)
+	assert.GreaterOrEqual(t, summary2.Quota, 0)
 }

@@ -28,6 +28,14 @@ export const systemReleaseSchema = z.object({
 
 export type SystemRelease = z.infer<typeof systemReleaseSchema>
 
+export function getCurrentSystemVersion(
+  value: string | null | undefined
+): string | undefined {
+  const version = value?.trim()
+  if (!version || version === 'v0.0.0' || version === '0.0.0') return undefined
+  return version
+}
+
 type SystemVersion = {
   core: bigint[]
   stage: number

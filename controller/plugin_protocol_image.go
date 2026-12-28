@@ -94,6 +94,13 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		respondTaskPluginImageError(c, taskErr)
 		return
 	}
+	// Cross-plugin failover may switch ContextKeyPinnedEndpoint during submit;
+	// re-read it so platform verification and the render hook use the winning plugin.
+	if value, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if updated, ok := value.(pluginruntime.PinnedEndpoint); ok && updated.Plugin != nil && updated.Protocol == pinned.Protocol {
+			pinned = updated
+		}
+	}
 	if outcome == nil || outcome.Task == nil || outcome.Task.Platform != constant.TaskPlatform(pinned.Plugin.Meta.Key) {
 		logger.LogError(c, common.LogText("task protocol submission returned an invalid durable outcome"))
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
@@ -187,6 +194,9 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 // or the protocol timeout elapses. A client disconnect stops waiting; the
 // background poller then finishes the durable task.
 func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtocolBridgeDeps) *dto.TaskError {
+	if task.SubmitBillingPending() {
+		return service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), deps.submissionTimeout)
 	defer cancel()
 	for {
@@ -214,9 +224,22 @@ func waitTaskPluginImageTask(c *gin.Context, task *model.Task, deps pluginProtoc
 // same code path as the scheduled task poller, including status CAS and
 // completion settlement.
 func pollTaskPluginImageTask(ctx context.Context, task *model.Task) error {
+	// A failed terminal CAS and failed immediate read-back leave the local
+	// copy uncertain. Observe the durable row before trying the upstream
+	// again. This also observes work completed by the background poller.
+	if task.ID > 0 {
+		var current model.Task
+		if err := model.DB.WithContext(ctx).Where("user_id = ? AND task_id = ?", task.UserId, task.TaskID).First(&current, task.ID).Error; err != nil {
+			return err
+		}
+		*task = current
+	}
 	upstreamID := task.GetUpstreamTaskID()
 	if upstreamID == "" {
 		return errors.New("task has no upstream id")
+	}
+	if !service.CanPollTaskNow(ctx, task) {
+		return nil
 	}
 	return service.UpdateVideoTasks(ctx, task.Platform, map[int][]string{task.ChannelId: {upstreamID}}, map[string]*model.Task{upstreamID: task})
 }

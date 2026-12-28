@@ -2,7 +2,6 @@ package aws
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -104,9 +104,11 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 	// 获取对应的AWS模型ID
 	awsModelId := getAwsModelID(info.UpstreamModelName)
 
-	awsRegionPrefix := getAwsRegionPrefix(awsCli.Options().Region)
-	canCrossRegion := awsModelCanCrossRegion(awsModelId, awsRegionPrefix)
-	if canCrossRegion {
+	awsRegion := awsCli.Options().Region
+	awsRegionPrefix := getAwsRegionPrefix(awsRegion)
+	if awsModernCrossRegionModels[awsModelId] {
+		awsModelId = awsModernCrossRegionModelID(awsModelId, awsRegion)
+	} else if awsModelCanCrossRegion(awsModelId, awsRegionPrefix) {
 		awsModelId = awsModelCrossRegion(awsModelId, awsRegionPrefix)
 	}
 
@@ -178,7 +180,8 @@ func doAwsClientRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor,
 
 // buildAwsRequestBody prepares the payload for AWS requests, applying passthrough rules when enabled.
 func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeReq any) ([]byte, error) {
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) &&
+		!service.HasMaaSAdmittedOperation(c) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body for pass-through fail")
@@ -225,8 +228,41 @@ func awsModelCrossRegion(awsModelId, awsRegionPrefix string) string {
 	return modelPrefix + "." + awsModelId
 }
 
+func awsGeoPrefix(region string) string {
+	switch {
+	case strings.HasPrefix(region, "us-gov"):
+		return "us-gov"
+	case strings.HasPrefix(region, "us-"), strings.HasPrefix(region, "ca-"):
+		return "us"
+	case strings.HasPrefix(region, "eu-"):
+		return "eu"
+	case region == "ap-northeast-1" || region == "ap-northeast-3":
+		return "jp"
+	case region == "ap-southeast-2" || region == "ap-southeast-4":
+		return "au"
+	case region == "ap-south-1" || region == "ap-south-2":
+		return "in"
+	default:
+		return ""
+	}
+}
+
+func awsModernCrossRegionModelID(awsModelId, region string) string {
+	prefix := awsGeoPrefix(region)
+	if supported := awsModernGeoSupport[awsModelId]; prefix != "" && supported[prefix] {
+		return prefix + "." + awsModelId
+	}
+	if strings.HasPrefix(region, "us-gov") {
+		return "us-gov." + awsModelId
+	}
+	return "global." + awsModelId
+}
+
 func getAwsModelID(requestModel string) string {
 	if awsModelIDName, ok := awsModelIDMap[requestModel]; ok {
+		return awsModelIDName
+	}
+	if awsModelIDName, ok := awsModelIDMap[strings.ToLower(requestModel)]; ok {
 		return awsModelIDName
 	}
 	return requestModel
@@ -279,7 +315,16 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	// Keep the same per-attempt status for policy, logs and rate limiting.
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
-	helper.SetEventStreamHeaders(c)
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	sseHeadersSet := false
+	ensureSSEHeaders := func() {
+		if !sseHeadersSet && c != nil {
+			helper.SetEventStreamHeaders(c)
+			sseHeadersSet = true
+		}
+	}
 	output := claude.NewStream(c, info)
 	var streamErr *types.NewAPIError
 	events := stream.Events()
@@ -298,8 +343,16 @@ streamLoop:
 
 			switch v := event.(type) {
 			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
-				info.SetFirstResponseTime()
+				var chunkEnvelope struct {
+					Type string `json:"type"`
+				}
+				if err := common.Unmarshal(v.Value.Bytes, &chunkEnvelope); err != nil || chunkEnvelope.Type != "error" {
+					ensureSSEHeaders()
+				}
 				streamErr = output.HandleData(c, info, string(v.Value.Bytes))
+				if output.SentOutput() {
+					info.SetFirstResponseTime()
+				}
 			case *bedrockruntimeTypes.UnknownUnionMember:
 				fmt.Println(common.LogText("unknown tag: %v", v.Tag))
 				streamErr = types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest)
@@ -316,6 +369,7 @@ streamLoop:
 	switch {
 	case requestContext.Err() != nil:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
+		info.Generation.DownstreamStopped = true
 	case streamErr != nil:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, streamErr)
 	case ctx.Err() != nil:
@@ -327,11 +381,52 @@ streamLoop:
 	default:
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	}
+	_ = stream.Close()
+
+	if requestContext.Err() != nil {
+		if !output.SentOutput() {
+			cancelErr := types.NewError(errors.New("client disconnected before response output"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			info.StreamStatus.MarkFailed(string(cancelErr.GetErrorCode()), string(cancelErr.GetErrorType()), cancelErr.StatusCode)
+			return cancelErr, nil
+		}
+		info.StreamStatus.MarkResponseFailed()
+		output.FinalizeUsage(c, info)
+		return nil, output.Usage
+	}
+
+	wasCutOff := info.StreamStatus.CutOff()
+	if streamErr == nil && wasCutOff {
+		streamErr = helper.UpstreamStreamCutOffError()
+	}
 	if streamErr != nil {
 		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
+		if !output.SentOutput() {
+			if output.Started() && info.ChannelMeta != nil && !info.ChannelSetting.NoChargeEmptyFailure &&
+				wasCutOff &&
+				streamErr.GetErrorCode() == helper.UpstreamStreamCutOffError().GetErrorCode() {
+				ensureSSEHeaders()
+				if !info.Generation.DownstreamStopped {
+					helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+				}
+				output.FinalizeUsage(c, info)
+				return nil, output.Usage
+			}
+			if output.Started() {
+				types.ErrOptionWithSkipRetry()(streamErr)
+			}
+			return streamErr, nil
+		}
+		ensureSSEHeaders()
+		if !info.Generation.DownstreamStopped {
+			helper.WriteStreamProtocolError(c, info.RelayFormat, streamErr)
+		}
+		output.FinalizeUsage(c, info)
+		return nil, output.Usage
 	}
-	usage, streamErr := output.Finish(c, info, streamErr)
-	return streamErr, usage
+
+	ensureSSEHeaders()
+	usage, finishErr := output.Finish(c, info, nil)
+	return finishErr, usage
 }
 
 // Nova模型处理函数
@@ -362,8 +457,11 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 		} `json:"usage"`
 	}
 
-	if err := json.Unmarshal(awsResp.Body, &novaResp); err != nil {
+	if err := common.Unmarshal(awsResp.Body, &novaResp); err != nil {
 		return types.NewError(errors.Wrap(err, "unmarshal nova response"), types.ErrorCodeBadResponseBody), nil
+	}
+	if len(novaResp.Output.Message.Content) == 0 {
+		return types.NewOpenAIError(errors.New("empty content in Bedrock Nova response"), types.ErrorCodeEmptyResponse, http.StatusInternalServerError), nil
 	}
 
 	// 构造OpenAI格式响应

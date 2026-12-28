@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -32,11 +33,19 @@ type BillingSetting struct {
 	PluginBillingExpr map[string]string `json:"plugin_billing_expr"`
 }
 
-var billingSetting = BillingSetting{
-	BillingMode:       make(map[string]string),
-	BillingExpr:       make(map[string]string),
-	PluginBillingExpr: make(map[string]string),
-}
+var (
+	billingSettingMu sync.RWMutex
+	billingSetting   = BillingSetting{
+		BillingMode:       make(map[string]string),
+		BillingExpr:       make(map[string]string),
+		PluginBillingExpr: make(map[string]string),
+	}
+)
+
+func (*BillingSetting) RLockConfig()   { billingSettingMu.RLock() }
+func (*BillingSetting) RUnlockConfig() { billingSettingMu.RUnlock() }
+func (*BillingSetting) LockConfig()    { billingSettingMu.Lock() }
+func (*BillingSetting) UnlockConfig()  { billingSettingMu.Unlock() }
 
 func init() {
 	config.GlobalConfig.Register("billing_setting", &billingSetting)
@@ -46,14 +55,42 @@ func init() {
 // Read accessors (hot path, must be fast)
 // ---------------------------------------------------------------------------
 
+func lookupFoldedMapValue[V any](store map[string]V, name string) (V, bool) {
+	if value, ok := store[name]; ok {
+		return value, true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	var matched V
+	found := 0
+	for key, value := range store {
+		if jsplugin.ASCIIFold(key) != folded {
+			continue
+		}
+		matched = value
+		found++
+		if found > 1 {
+			var zero V
+			return zero, false
+		}
+	}
+	if found == 1 {
+		return matched, true
+	}
+	var zero V
+	return zero, false
+}
+
 func GetBillingMode(model string) string {
-	if mode, ok := billingSetting.BillingMode[model]; ok {
+	billingSettingMu.RLock()
+	mode, ok := lookupFoldedMapValue(billingSetting.BillingMode, model)
+	billingSettingMu.RUnlock()
+	if ok {
 		return mode
 	}
-	if _, ok := builtinBillingExpr[model]; ok {
+	if _, ok := lookupFoldedMapValue(builtinBillingExpr, model); ok {
 		// Existing administrator-configured legacy prices take precedence over
 		// a newly introduced built-in expression unless a mode was explicit.
-		if ratio_setting.HasConfiguredModelRatio(model) {
+		if ratio_setting.HasConfiguredModelRatio(model) && !ratio_setting.IsUnchangedDefaultModelRatio(model) {
 			return BillingModeRatio
 		}
 		if _, configured := ratio_setting.GetModelPrice(model, false); configured {
@@ -65,19 +102,20 @@ func GetBillingMode(model string) string {
 }
 
 func GetBillingExpr(model string) (string, bool) {
-	if expr, ok := billingSetting.BillingExpr[model]; ok {
+	billingSettingMu.RLock()
+	expr, ok := lookupFoldedMapValue(billingSetting.BillingExpr, model)
+	billingSettingMu.RUnlock()
+	if ok {
 		return expr, true
 	}
 	if GetBillingMode(model) == BillingModeTieredExpr {
-		expr, ok := builtinBillingExpr[model]
-		return expr, ok
+		return lookupFoldedMapValue(builtinBillingExpr, model)
 	}
 	return "", false
 }
 
 func GetBuiltinBillingExpr(model string) (string, bool) {
-	expression, ok := builtinBillingExpr[model]
-	return expression, ok
+	return lookupFoldedMapValue(builtinBillingExpr, model)
 }
 
 func PluginBillingExprKey(pluginKey, model string) string {
@@ -93,12 +131,33 @@ func SplitPluginBillingExprKey(key string) (plugin, model string, ok bool) {
 }
 
 func GetPluginBillingExprCopy() map[string]string {
+	billingSettingMu.RLock()
+	defer billingSettingMu.RUnlock()
 	return maps.Clone(billingSetting.PluginBillingExpr)
 }
 
 func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
-	expression, ok := billingSetting.PluginBillingExpr[PluginBillingExprKey(pluginKey, model)]
-	return expression, ok
+	billingSettingMu.RLock()
+	defer billingSettingMu.RUnlock()
+	if expression, ok := billingSetting.PluginBillingExpr[PluginBillingExprKey(pluginKey, model)]; ok {
+		return expression, true
+	}
+	prefix := pluginKey + "::"
+	folded := jsplugin.ASCIIFold(model)
+	matched := ""
+	found := 0
+	for key, expression := range billingSetting.PluginBillingExpr {
+		entryModel, ok := strings.CutPrefix(key, prefix)
+		if !ok || jsplugin.ASCIIFold(entryModel) != folded {
+			continue
+		}
+		matched = expression
+		found++
+		if found > 1 {
+			return "", false
+		}
+	}
+	return matched, found == 1
 }
 
 // ResolveTaskBillingExpr selects the executing plugin's override before the
@@ -161,7 +220,9 @@ func GetBuiltinBillingExprCopy() map[string]string {
 }
 
 func GetBillingModeCopy() map[string]string {
+	billingSettingMu.RLock()
 	modes := lo.Assign(billingSetting.BillingMode)
+	billingSettingMu.RUnlock()
 	for model := range builtinBillingExpr {
 		if _, configured := modes[model]; !configured && GetBillingMode(model) == BillingModeTieredExpr {
 			modes[model] = BillingModeTieredExpr
@@ -171,7 +232,9 @@ func GetBillingModeCopy() map[string]string {
 }
 
 func GetBillingExprCopy() map[string]string {
+	billingSettingMu.RLock()
 	expressions := lo.Assign(billingSetting.BillingExpr)
+	billingSettingMu.RUnlock()
 	for model := range builtinBillingExpr {
 		if _, configured := expressions[model]; configured {
 			continue

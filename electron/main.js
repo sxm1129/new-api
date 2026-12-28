@@ -1,7 +1,8 @@
-const { app, BrowserWindow, dialog, Tray, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, Tray, Menu, shell, session } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 
 let mainWindow;
@@ -10,6 +11,56 @@ let tray = null;
 let serverErrorLogs = [];
 const PORT = 3000;
 const DEV_FRONTEND_PORT = 5173; // Rsbuild dev server port
+let activePort = PORT;
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      if (process.platform === 'darwin') {
+        app.dock.show();
+      }
+    }
+  });
+}
+
+function isSafeExternalHttpUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function tryBindPort(port) {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(port, '127.0.0.1', () => {
+      const addr = srv.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(boundPort)));
+    });
+  });
+}
+
+async function resolveServerPort() {
+  try {
+    return await tryBindPort(PORT);
+  } catch (err) {
+    if (err && err.code === 'EADDRINUSE') {
+      return tryBindPort(0);
+    }
+    throw err;
+  }
+}
 
 // 保存日志到文件并打开
 function saveAndOpenErrorLog() {
@@ -70,9 +121,9 @@ function analyzeError(errorLogs) {
       allLogs.includes('listen tcp') && allLogs.includes('bind: address already in use')) {
     return {
       type: '端口被占用',
-      title: '端口 ' + PORT + ' 被占用',
+      title: '端口 ' + activePort + ' 被占用',
       message: '无法启动服务器，端口已被其他程序占用',
-      solution: `可能的解决方案：\n\n1. 关闭占用端口 ${PORT} 的其他程序\n2. 检查是否已经运行了另一个 New API 实例\n3. 使用以下命令查找占用端口的进程：\n   Mac/Linux: lsof -i :${PORT}\n   Windows: netstat -ano | findstr :${PORT}\n4. 重启电脑以释放端口`
+      solution: `可能的解决方案：\n\n1. 关闭占用端口 ${activePort} 的其他程序\n2. 检查是否已经运行了另一个 New API 实例\n3. 使用以下命令查找占用端口的进程：\n   Mac/Linux: lsof -i :${activePort}\n   Windows: netstat -ano | findstr :${activePort}\n4. 重启电脑以释放端口`
     };
   }
   
@@ -175,43 +226,83 @@ function getBinaryPath() {
 }
 
 // Check if a server is available with retry logic
-function checkServerAvailability(port, maxRetries = 30, retryDelay = 1000) {
+function checkServerAvailability(port, maxRetries = 30, retryDelay = 1000, expectApiStatus = false) {
   return new Promise((resolve, reject) => {
     let currentAttempt = 0;
     
     const tryConnect = () => {
       currentAttempt++;
-      
-      if (currentAttempt % 5 === 1 && currentAttempt > 1) {
-        console.log(`Attempting to connect to port ${port}... (attempt ${currentAttempt}/${maxRetries})`);
-      }
-      
-      const req = http.get({
-        hostname: '127.0.0.1', // Use IPv4 explicitly instead of 'localhost' to avoid IPv6 issues
-        port: port,
-        timeout: 10000
-      }, (res) => {
-        // Server responded, connection successful
-        req.destroy();
-        console.log(`✓ Successfully connected to port ${port} (status: ${res.statusCode})`);
-        resolve();
-      });
-
-      req.on('error', (err) => {
+      let settled = false;
+      const failAttempt = (message) => {
+        if (settled) return;
+        settled = true;
         if (currentAttempt >= maxRetries) {
-          reject(new Error(`Failed to connect to port ${port} after ${maxRetries} attempts: ${err.message}`));
+          reject(new Error(message));
         } else {
           setTimeout(tryConnect, retryDelay);
         }
+      };
+
+      if (currentAttempt % 5 === 1 && currentAttempt > 1) {
+        console.log(`Attempting to connect to port ${port}... (attempt ${currentAttempt}/${maxRetries})`);
+      }
+
+      const req = http.get({
+        hostname: '127.0.0.1', // Use IPv4 explicitly instead of 'localhost' to avoid IPv6 issues
+        port: port,
+        path: expectApiStatus ? '/api/status' : '/',
+        timeout: 10000
+      }, (res) => {
+        if (!expectApiStatus) {
+          settled = true;
+          req.destroy();
+          console.log(`✓ Successfully connected to port ${port} (status: ${res.statusCode})`);
+          resolve();
+          return;
+        }
+        let body = '';
+        let bodyBytes = 0;
+        let truncated = false;
+        const maxStatusBytes = 4 * 1024 * 1024;
+        res.setEncoding('utf8');
+        res.on('error', () => {
+          failAttempt(`Health check stream error on port ${port}`);
+        });
+        res.on('data', (chunk) => {
+          if (truncated || settled) return;
+          bodyBytes += Buffer.byteLength(chunk, 'utf8');
+          if (bodyBytes > maxStatusBytes) {
+            truncated = true;
+            req.destroy();
+            failAttempt(`Health check response exceeded size limit on port ${port}`);
+            return;
+          }
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (settled || truncated) return;
+          try {
+            const parsed = JSON.parse(body);
+            if (res.statusCode === 200 && parsed && parsed.success === true && parsed.data && typeof parsed.data === 'object') {
+              settled = true;
+              console.log(`✓ Verified backend server on port ${port}`);
+              resolve();
+              return;
+            }
+          } catch {
+            // Fall through to retry
+          }
+          failAttempt(`Unexpected response from port ${port} health check`);
+        });
+      });
+
+      req.on('error', (err) => {
+        failAttempt(`Failed to connect to port ${port} after ${maxRetries} attempts: ${err.message}`);
       });
 
       req.on('timeout', () => {
         req.destroy();
-        if (currentAttempt >= maxRetries) {
-          reject(new Error(`Connection timeout on port ${port} after ${maxRetries} attempts`));
-        } else {
-          setTimeout(tryConnect, retryDelay);
-        }
+        failAttempt(`Connection timeout on port ${port} after ${maxRetries} attempts`);
       });
     };
     
@@ -219,43 +310,42 @@ function checkServerAvailability(port, maxRetries = 30, retryDelay = 1000) {
   });
 }
 
-function startServer() {
-  return new Promise((resolve, reject) => {
-    const isDev = process.env.NODE_ENV === 'development';
+async function startServer() {
+  const isDev = process.env.NODE_ENV === 'development';
 
-    const userDataPath = app.getPath('userData');
-    const dataDir = path.join(userDataPath, 'data');
-    
-    // 设置环境变量供 preload.js 使用
-    process.env.ELECTRON_DATA_DIR = dataDir;
-    
-    if (isDev) {
-      // 开发模式：假设开发者手动启动了 Go 后端和前端开发服务器
-      // 只需要等待前端开发服务器就绪
-      console.log('Development mode: skipping server startup');
-      console.log('Please make sure you have started:');
-      console.log('  1. Go backend: go run main.go (port 3000)');
-      console.log('  2. Frontend dev server: make dev-web (port 5173)');
-      console.log('');
-      console.log('Checking if servers are running...');
-      
-      // First check if both servers are accessible
-      checkServerAvailability(DEV_FRONTEND_PORT)
-        .then(() => {
-          console.log('✓ Frontend dev server is accessible on port 5173');
-          resolve();
-        })
-        .catch((err) => {
-          console.error(`✗ Cannot connect to frontend dev server on port ${DEV_FRONTEND_PORT}`);
-          console.error('Please make sure the frontend dev server is running:');
-          console.error('  make dev-web');
-          reject(err);
-        });
-      return;
+  const userDataPath = app.getPath('userData');
+  const dataDir = path.join(userDataPath, 'data');
+
+  // 设置环境变量供 preload.js 使用
+  process.env.ELECTRON_DATA_DIR = dataDir;
+
+  if (isDev) {
+    // 开发模式：假设开发者手动启动了 Go 后端和前端开发服务器
+    // 只需要等待前端开发服务器就绪
+    console.log('Development mode: skipping server startup');
+    console.log('Please make sure you have started:');
+    console.log('  1. Go backend: go run main.go (port 3000)');
+    console.log('  2. Frontend dev server: make dev-web (port 5173)');
+    console.log('');
+    console.log('Checking if servers are running...');
+
+    try {
+      await checkServerAvailability(DEV_FRONTEND_PORT);
+      console.log('✓ Frontend dev server is accessible on port 5173');
+    } catch (err) {
+      console.error(`✗ Cannot connect to frontend dev server on port ${DEV_FRONTEND_PORT}`);
+      console.error('Please make sure the frontend dev server is running:');
+      console.error('  make dev-web');
+      throw err;
     }
+    return;
+  }
 
-    // 生产模式：启动二进制服务器
-    const env = { ...process.env, PORT: PORT.toString() };
+  // 生产模式：优先尝试默认 3000 端口以保持 origin 持久化；仅在占用时回退空闲端口
+  activePort = await resolveServerPort();
+
+  await new Promise((resolve, reject) => {
+    const env = { ...process.env, HOST: '127.0.0.1', PORT: String(activePort) };
 
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
@@ -299,6 +389,7 @@ function startServer() {
     });
 
     serverProcess.on('close', (code) => {
+      serverProcess = null;
       console.log(`Server process exited with code ${code}`);
       
       // 如果退出代码不是0，说明服务器异常退出
@@ -373,9 +464,9 @@ function startServer() {
       }
     });
 
-    checkServerAvailability(PORT)
+    checkServerAvailability(activePort, 30, 1000, true)
       .then(() => {
-        console.log('✓ Backend server is accessible on port 3000');
+        console.log(`✓ Backend server is accessible on port ${activePort}`);
         resolve();
       })
       .catch((err) => {
@@ -387,7 +478,12 @@ function startServer() {
 
 function createWindow() {
   const isDev = process.env.NODE_ENV === 'development';
-  const loadPort = isDev ? DEV_FRONTEND_PORT : PORT;
+  const loadPort = isDev ? DEV_FRONTEND_PORT : activePort;
+  const appUrl = `http://127.0.0.1:${loadPort}`;
+  const appOrigin = new URL(appUrl).origin;
+  const additionalArguments = process.env.ELECTRON_DATA_DIR
+    ? [`--electron-data-dir=${process.env.ELECTRON_DATA_DIR}`]
+    : [];
   
   mainWindow = new BrowserWindow({
     width: 1080,
@@ -395,15 +491,41 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
-      contextIsolation: true
+      contextIsolation: true,
+      sandbox: true,
+      additionalArguments
     },
     title: 'New API',
     icon: path.join(__dirname, 'icon.png')
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${loadPort}`);
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalHttpUrl(url)) {
+      shell.openExternal(url).catch((err) => {
+        console.error('Failed to open external URL:', err);
+      });
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    try {
+      if (new URL(navigationUrl).origin !== appOrigin) {
+        event.preventDefault();
+        if (isSafeExternalHttpUrl(navigationUrl)) {
+          shell.openExternal(navigationUrl).catch((err) => {
+            console.error('Failed to open external URL:', err);
+          });
+        }
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.loadURL(appUrl);
   
-  console.log(`Loading from: http://127.0.0.1:${loadPort}`);
+  console.log(`Loading from: ${appUrl}`);
 
   if (isDev) {
     mainWindow.webContents.openDevTools();
@@ -475,6 +597,12 @@ function createTray() {
 }
 
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) {
+    return;
+  }
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
   try {
     await startServer();
     createTray();

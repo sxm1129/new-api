@@ -25,6 +25,7 @@ import type {
   ChatCompletionResponse,
   ModelOption,
   GroupOption,
+  PlaygroundModelCapability,
 } from './types'
 
 /**
@@ -85,4 +86,25 @@ export async function getUserGroups(): Promise<GroupOption[]> {
     ratio: info.ratio,
     desc: info.desc,
   }))
+}
+
+/**
+ * Get model capabilities for the selected group (fail-open on errors)
+ */
+export async function getPlaygroundCapabilities(
+  group: string
+): Promise<PlaygroundModelCapability[]> {
+  try {
+    const res = await api.get(API_ENDPOINTS.PLAYGROUND_CAPABILITIES, {
+      params: { group },
+      skipErrorHandler: true,
+    } as Record<string, unknown>)
+    const { data } = res
+    if (!data?.success || !Array.isArray(data?.data?.models)) {
+      return []
+    }
+    return data.data.models as PlaygroundModelCapability[]
+  } catch {
+    return []
+  }
 }

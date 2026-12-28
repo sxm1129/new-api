@@ -2,13 +2,14 @@ package cloudflare
 
 import (
 	"bufio"
-	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -32,6 +33,11 @@ func convertCf2CompletionsRequest(textRequest dto.GeneralOpenAIRequest) *CfReque
 }
 
 func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*types.NewAPIError, *dto.Usage) {
+	if resp == nil || resp.Body == nil {
+		return types.NewError(errors.New("invalid response"), types.ErrorCodeBadResponseBody), nil
+	}
+	defer service.CloseResponseBodyGracefully(resp)
+
 	scanner := helper.NewStreamScanner(resp.Body)
 	defer helper.TrackGenerationStream(c, info, scanner)()
 	scanner.Split(bufio.ScanLines)
@@ -40,8 +46,15 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	id := helper.GetResponseID(c)
 	var responseText string
 	isFirst := true
+	sawTerminal := false
+	var writeErr error
+	clientCanceled := c != nil && c.Request != nil && c.Request.Context().Err() != nil
 
-	for scanner.Scan() {
+	for !clientCanceled && scanner.Scan() {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			clientCanceled = true
+			break
+		}
 		data := scanner.Text()
 		if len(data) < len("data: ") {
 			continue
@@ -50,6 +63,7 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 		data = strings.TrimSuffix(data, "\r")
 
 		if data == "[DONE]" {
+			sawTerminal = true
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 			break
 		}
@@ -61,46 +75,120 @@ func cfStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 			logger.LogError(c, common.LogText("error_unmarshalling_stream_response: %s", err.Error()))
 			continue
 		}
+		var deliveredText string
 		for _, choice := range response.Choices {
 			choice.Delta.Role = "assistant"
-			responseText += choice.Delta.GetContentString()
+			deliveredText += choice.Delta.GetContentString()
 		}
 		response.Id = id
 		response.Model = info.UpstreamModelName
 		err = helper.ObjectData(c, response)
+		if err != nil {
+			logger.LogError(c, common.LogText("error_rendering_stream_response: %s", err.Error()))
+			writeErr = err
+			info.Generation.DownstreamStopped = true
+			if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+				clientCanceled = true
+			}
+			break
+		}
+		responseText += deliveredText
 		if isFirst {
 			isFirst = false
 			info.FirstResponseTime = time.Now()
 		}
-		if err != nil {
-			logger.LogError(c, common.LogText("error_rendering_stream_response: %s", err.Error()))
-		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		logger.LogError(c, common.LogText("error_scanning_stream_response: %s", err.Error()))
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		clientCanceled = true
+	}
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		logger.LogError(c, common.LogText("error_scanning_stream_response: %s", scanErr.Error()))
+	}
+	if info.StreamStatus == nil {
+		info.StreamStatus = relaycommon.NewStreamStatus()
+	}
+	info.StreamStatus.RequireTerminal()
+	switch {
+	case clientCanceled:
+		cancelErr := writeErr
+		if cancelErr == nil {
+			cancelErr = scanErr
+		}
+		if cancelErr == nil && c != nil && c.Request != nil {
+			cancelErr = c.Request.Context().Err()
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, cancelErr)
+	case writeErr != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, writeErr)
+		info.StreamStatus.MarkFailed(string(types.ErrorCodeBadResponseBody), "server_error", http.StatusBadGateway)
+	case sawTerminal:
+		if info.Generation.HasOutput || responseText != "" {
+			info.StreamStatus.MarkCompleted()
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	case scanErr != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+	default:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+	}
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	}
+	// A usage frame is itself a body write. Emitting it before the cutoff
+	// check makes an empty failed stream look delivered and keeps the hold.
+	if clientCanceled || writeErr != nil || info.StreamStatus.CutOff() {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		if responseText == "" {
+			if clientCanceled {
+				err := writeErr
+				if err == nil && c != nil && c.Request != nil {
+					err = c.Request.Context().Err()
+				}
+				if err == nil {
+					err = errors.New("client disconnected before the response was written")
+				}
+				return types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry()), nil
+			}
+			if !helper.ResponseBodyStarted(c) {
+				return helper.UpstreamStreamCutOffError(), nil
+			}
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+			return nil, &dto.Usage{}
+		}
+		if !clientCanceled {
+			helper.WriteStreamProtocolError(c, types.RelayFormatOpenAI, helper.UpstreamStreamCutOffError())
+		}
+		return nil, service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
 	usage := service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	if info.ShouldIncludeUsage {
-		response := helper.GenerateFinalUsageResponse(id, info.StartTime.Unix(), info.UpstreamModelName, *usage)
-		err := helper.ObjectData(c, response)
-		if err != nil {
+		usageResponse := helper.GenerateFinalUsageResponse(id, info.StartTime.Unix(), info.UpstreamModelName, *usage)
+		if err := helper.ObjectData(c, usageResponse); err != nil {
 			logger.LogError(c, common.LogText("error_rendering_final_usage_response: %s", err.Error()))
 		}
 	}
-	helper.Done(c)
-
-	service.CloseResponseBodyGracefully(resp)
+	if helper.EndOpenAIStream(c, info, nil) && !helper.ResponseBodyStarted(c) {
+		info.StreamStatus.MarkResponseFailed()
+		if c != nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+		return helper.UpstreamStreamCutOffError(), nil
+	}
 
 	return nil, usage
 }
 
 func cfHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*types.NewAPIError, *dto.Usage) {
+	defer service.CloseResponseBodyGracefully(resp)
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
 	}
-	service.CloseResponseBodyGracefully(resp)
 	var response dto.TextResponse
 	err = common.Unmarshal(responseBody, &response)
 	if err != nil {
@@ -126,13 +214,13 @@ func cfHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response)
 }
 
 func cfSTTHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*types.NewAPIError, *dto.Usage) {
+	defer service.CloseResponseBodyGracefully(resp)
 	var cfResp CfAudioResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
 	}
-	service.CloseResponseBodyGracefully(resp)
-	err = json.Unmarshal(responseBody, &cfResp)
+	err = common.Unmarshal(responseBody, &cfResp)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
 	}
@@ -141,7 +229,7 @@ func cfSTTHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respon
 		Text: cfResp.Result.Text,
 	}
 
-	jsonResponse, err := json.Marshal(audioResp)
+	jsonResponse, err := common.Marshal(audioResp)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody), nil
 	}

@@ -412,6 +412,9 @@ func (a *Adaptor) resolve(c *gin.Context, info *relaycommon.RelayInfo) error {
 
 	incomingPath := incomingRequestPath(c, info)
 	route, ok := config.MatchPathForModel(incomingPath, info.OriginModelName)
+	if !ok && info.UpstreamModelName != "" && info.UpstreamModelName != info.OriginModelName {
+		route, ok = config.MatchPathForModel(incomingPath, info.UpstreamModelName)
+	}
 	if ok {
 		route.Converter = strings.TrimSpace(route.Converter)
 		if route.Converter == "" {
@@ -600,7 +603,8 @@ func (a *Adaptor) convertCrossProtocolChatRequest(c *gin.Context, info *relaycom
 		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
 	}
 	if info.SupportStreamOptions && info.IsStream {
-		chatRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+		includeUsage := true
+		chatRequest.StreamOptions = &dto.StreamOptions{IncludeUsage: &includeUsage}
 	}
 	return a.convertOpenAICompatibleRequest(c, info, chatRequest)
 }

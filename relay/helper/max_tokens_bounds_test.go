@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/ext/maas"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +58,13 @@ func TestMaxTokensBounds(t *testing.T) {
 		require.EqualValues(t, 8192, *req.MaxTokens)
 	})
 
+	t.Run("gemini candidateCount above the chat bound is rejected", func(t *testing.T) {
+		c := newJSONContext(t, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":17}}`)
+		_, err := GetAndValidateGeminiRequest(c)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "candidateCount must be an integer between 1 and 16")
+	})
+
 	t.Run("gemini maxOutputTokens overflow rejected", func(t *testing.T) {
 		c := newJSONContext(t, `{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":`+hugeN+`}}`)
 		_, err := GetAndValidateGeminiRequest(c)
@@ -68,6 +77,69 @@ func TestMaxTokensBounds(t *testing.T) {
 		_, err := GetAndValidateResponsesRequest(c)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "max_output_tokens is invalid")
+	})
+
+	t.Run("maas admitted operations reject explicit zero max tokens across formats", func(t *testing.T) {
+		admitted := &maas.AdmittedLanguageOperation{Operation: maas.Operation{ID: 1}}
+
+		cChat := newJSONContext(t, `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0,"max_tokens":64000}`)
+		cChat.Set("maas_admitted_operation", admitted)
+		_, err := GetAndValidateTextRequest(cChat, relayconstant.RelayModeChatCompletions)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_tokens is invalid")
+
+		cClaude := newJSONContext(t, `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}],"max_tokens":0}`)
+		cClaude.Set("maas_admitted_operation", admitted)
+		_, err = GetAndValidateClaudeRequest(cClaude)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_tokens is invalid")
+
+		cResp := newJSONContext(t, `{"model":"gpt-5","input":"hi","max_output_tokens":0}`)
+		cResp.Set("maas_admitted_operation", admitted)
+		_, err = GetAndValidateResponsesRequest(cResp)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "max_output_tokens is invalid")
+	})
+
+	t.Run("maas omitted max tokens injects bounded ceiling and validates chat n bounds", func(t *testing.T) {
+		admitted := &maas.AdmittedLanguageOperation{Operation: maas.Operation{ID: 2}}
+
+		cChat := newJSONContext(t, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+		cChat.Set("maas_admitted_operation", admitted)
+		cChat.Set(service.MaaSBoundedMaxTokensContextKey, int64(2048))
+		chatReq, err := GetAndValidateTextRequest(cChat, relayconstant.RelayModeChatCompletions)
+		require.NoError(t, err)
+		require.NotNil(t, chatReq.MaxTokens)
+		require.EqualValues(t, 2048, *chatReq.MaxTokens)
+
+		cBadN := newJSONContext(t, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"n":17}`)
+		cBadN.Set("maas_admitted_operation", admitted)
+		_, err = GetAndValidateTextRequest(cBadN, relayconstant.RelayModeChatCompletions)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "n must be an integer between 1 and 16")
+
+		cClaudeOmit := newJSONContext(t, `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}`)
+		cClaudeOmit.Set("maas_admitted_operation", admitted)
+		cClaudeOmit.Set(service.MaaSBoundedMaxTokensContextKey, int64(1536))
+		claudeReq, err := GetAndValidateClaudeRequest(cClaudeOmit)
+		require.NoError(t, err)
+		require.NotNil(t, claudeReq.MaxTokens)
+		require.EqualValues(t, 1536, *claudeReq.MaxTokens)
+
+		cClaudeSample := newJSONContext(t, `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}],"max_tokens_to_sample":600}`)
+		cClaudeSample.Set("maas_admitted_operation", admitted)
+		claudeSampleReq, err := GetAndValidateClaudeRequest(cClaudeSample)
+		require.NoError(t, err)
+		require.NotNil(t, claudeSampleReq.MaxTokens)
+		require.EqualValues(t, 600, *claudeSampleReq.MaxTokens)
+
+		cResp := newJSONContext(t, `{"model":"gpt-5","input":"hi"}`)
+		cResp.Set("maas_admitted_operation", admitted)
+		cResp.Set(service.MaaSBoundedMaxTokensContextKey, int64(3072))
+		respReq, err := GetAndValidateResponsesRequest(cResp)
+		require.NoError(t, err)
+		require.NotNil(t, respReq.MaxOutputTokens)
+		require.EqualValues(t, 3072, *respReq.MaxOutputTokens)
 	})
 }
 

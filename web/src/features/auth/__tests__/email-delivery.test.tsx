@@ -158,7 +158,9 @@ it('waits for a pending Turnstile script after navigating to password recovery',
         options: { callback: (token: string) => void }
       ) => {
         options.callback('verified')
+        return 'widget'
       },
+      remove: vi.fn(),
     })
     act(() => {
       script.dispatchEvent(new Event('load'))
@@ -183,6 +185,7 @@ it.each([
     const get = vi
       .spyOn(api, 'get')
       .mockResolvedValue({ data: { success: false } })
+    let widgetSeq = 0
     const renderWidget = vi.fn<
       (
         element: HTMLElement,
@@ -190,9 +193,9 @@ it.each([
           callback: (token: string) => void
           'expired-callback': () => void
         }
-      ) => void
-    >()
-    vi.stubGlobal('turnstile', { render: renderWidget })
+      ) => string
+    >(() => `widget-${++widgetSeq}`)
+    vi.stubGlobal('turnstile', { render: renderWidget, remove: vi.fn() })
     await renderAuthPage(page, {
       email_verification: true,
       turnstile_check: true,

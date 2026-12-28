@@ -817,3 +817,39 @@ func TestSelfTaskMediaURLGuard(t *testing.T) {
 	assert.True(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-1"))
 	assert.False(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-2"))
 }
+
+func TestGetDashboardTaskArtifactsRequiresLogReadScopeForOtherUsers(t *testing.T) {
+	otherTask := setupGenericTaskTest(t)
+	require.NoError(t, model.DB.Create(&model.User{
+		Id: 100, Username: "artifact-admin", Status: common.UserStatusEnabled,
+		Role: common.RoleAdminUser, Group: "default", AffCode: "artifact-admin-aff",
+	}).Error)
+	ownTask := &model.Task{
+		TaskID: "task_admin_own", Platform: "document", UserId: 100, ChannelId: 1,
+		Status: model.TaskStatusSuccess, Progress: "100%", SubmitTime: 10, FinishTime: 20,
+	}
+	require.NoError(t, model.DB.Create(ownTask).Error)
+
+	call := func(taskID string, usePAT, legacy bool, scopes []string) int {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("id", 100)
+		c.Set("role", common.RoleAdminUser)
+		c.Set("use_access_token", usePAT)
+		c.Set("access_token_legacy", legacy)
+		c.Set("access_token_scopes", scopes)
+		c.Params = gin.Params{{Key: "task_id", Value: taskID}}
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/task/"+taskID+"/artifacts", nil)
+		GetDashboardTaskArtifacts(c)
+		return recorder.Code
+	}
+
+	// Admin scoped PAT with only usage:read can read own tasks but not another user's tasks.
+	assert.Equal(t, http.StatusOK, call(ownTask.TaskID, true, false, []string{"usage:read"}))
+	assert.Equal(t, http.StatusNotFound, call(otherTask.TaskID, true, false, []string{"usage:read"}))
+	// Admin scoped PAT with log:read can read another user's tasks.
+	assert.Equal(t, http.StatusOK, call(otherTask.TaskID, true, false, []string{"usage:read", "log:read"}))
+	// Browser session and legacy PAT admins retain cross-user access.
+	assert.Equal(t, http.StatusOK, call(otherTask.TaskID, false, false, nil))
+	assert.Equal(t, http.StatusOK, call(otherTask.TaskID, true, true, nil))
+}

@@ -1,16 +1,21 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -680,5 +685,298 @@ func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 			assert.ErrorIs(t, txErr, ErrUserSessionInactive)
 			assert.ErrorIs(t, plainErr, ErrUserSessionInactive)
 		})
+	}
+}
+
+func useInvitationRewardSettings(t *testing.T, newUser, invitee, inviter int, compliance bool) {
+	t.Helper()
+	previousNew, previousInvitee, previousInviter := common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter
+	payment := operation_setting.GetPaymentSetting()
+	previousConfirmed, previousTerms := payment.ComplianceConfirmed, payment.ComplianceTermsVersion
+	common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter = newUser, invitee, inviter
+	payment.ComplianceConfirmed = compliance
+	if compliance {
+		payment.ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	} else {
+		payment.ComplianceTermsVersion = ""
+	}
+	require.NoError(t, DB.AutoMigrate(&UserInviteReward{}))
+	t.Cleanup(func() {
+		common.QuotaForNewUser, common.QuotaForInvitee, common.QuotaForInviter = previousNew, previousInvitee, previousInviter
+		payment.ComplianceConfirmed, payment.ComplianceTermsVersion = previousConfirmed, previousTerms
+		DB.Exec("DELETE FROM user_invite_rewards")
+	})
+}
+
+func TestInsertInvitationRewardZeroDoesNotCreditOrLog(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, 0, 0, 0, true)
+	inviter := User{Username: "zero-inviter", AffCode: "zero-inviter-aff", Status: common.UserStatusEnabled, AffQuota: 4, AffCount: 2, AffHistoryQuota: 6}
+	require.NoError(t, DB.Create(&inviter).Error)
+	user := &User{Username: "zero-invitee", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, InviterId: inviter.Id}
+	require.NoError(t, user.Insert(inviter.Id))
+
+	var stored, storedInviter User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, 0, stored.Quota)
+	assert.Equal(t, 4, storedInviter.AffQuota)
+	assert.Equal(t, 2, storedInviter.AffCount)
+	assert.Equal(t, 6, storedInviter.AffHistoryQuota)
+	assert.EqualValues(t, 0, invitationRewardCount(t, user.Id))
+	assert.EqualValues(t, 0, invitationLogCount(t, user.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 0, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+}
+
+func TestInsertInvitationRewardCreditsOnceAndRetryIsIdempotent(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, 0, 70, 90, true)
+	inviter := User{Username: "paid-inviter", AffCode: "paid-inviter-aff", Status: common.UserStatusEnabled, AffQuota: 3, AffCount: 1, AffHistoryQuota: 8}
+	require.NoError(t, DB.Create(&inviter).Error)
+	user := &User{Username: "paid-invitee", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, InviterId: inviter.Id}
+	require.NoError(t, user.Insert(inviter.Id))
+
+	var stored, storedInviter User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, 70, stored.Quota)
+	assert.Equal(t, 93, storedInviter.AffQuota)
+	assert.Equal(t, 2, storedInviter.AffCount)
+	assert.Equal(t, 98, storedInviter.AffHistoryQuota)
+	assert.EqualValues(t, 1, invitationRewardCount(t, user.Id))
+	assert.EqualValues(t, 1, invitationLogCount(t, user.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 1, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+	require.Error(t, DB.Create(&UserInviteReward{InviteeId: user.Id, InviterId: inviter.Id, InviteeQuota: 70, InviterQuota: 90}).Error)
+
+	require.NoError(t, GrantUserInvitationReward(user.Id, inviter.Id))
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, 70, stored.Quota)
+	assert.Equal(t, 93, storedInviter.AffQuota)
+	assert.EqualValues(t, 1, invitationRewardCount(t, user.Id))
+	assert.EqualValues(t, 1, invitationLogCount(t, user.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 1, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+}
+
+func TestInvitationRewardQuotaFailureRollsBackAndRetryCreditsOnce(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, 0, 100, 30, true)
+	inviter := User{Username: "retry-inviter", AffCode: "retry-inviter-aff", Status: common.UserStatusEnabled, AffQuota: 7, AffCount: 2, AffHistoryQuota: 11}
+	invitee := User{Username: "retry-invitee", AffCode: "retry-invitee-aff", Status: common.UserStatusEnabled, Quota: common.MaxWalletQuota, InviterId: inviter.Id}
+	require.NoError(t, DB.Create(&inviter).Error)
+	require.NoError(t, DB.Create(&invitee).Error)
+
+	require.ErrorIs(t, GrantUserInvitationReward(invitee.Id, inviter.Id), ErrWalletQuotaLimitExceeded)
+	var stored, storedInviter User
+	require.NoError(t, DB.First(&stored, invitee.Id).Error)
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, common.MaxWalletQuota, stored.Quota)
+	assert.Equal(t, 7, storedInviter.AffQuota)
+	assert.Equal(t, 2, storedInviter.AffCount)
+	assert.Equal(t, 11, storedInviter.AffHistoryQuota)
+	assert.EqualValues(t, 0, invitationRewardCount(t, invitee.Id))
+	assert.EqualValues(t, 0, invitationLogCount(t, invitee.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 0, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", invitee.Id).Update("quota", 15).Error)
+	require.NoError(t, GrantUserInvitationReward(invitee.Id, inviter.Id))
+	require.NoError(t, GrantUserInvitationReward(invitee.Id, inviter.Id))
+	require.NoError(t, DB.First(&stored, invitee.Id).Error)
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, 115, stored.Quota)
+	assert.Equal(t, 37, storedInviter.AffQuota)
+	assert.Equal(t, 3, storedInviter.AffCount)
+	assert.Equal(t, 41, storedInviter.AffHistoryQuota)
+	assert.EqualValues(t, 1, invitationRewardCount(t, invitee.Id))
+	assert.EqualValues(t, 1, invitationLogCount(t, invitee.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 1, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+}
+
+func TestInsertRollsBackUserWhenInvitationRewardFails(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, common.MaxWalletQuota, 1, 5, true)
+	inviter := User{Username: "rollback-inviter", AffCode: "rollback-inviter-aff", Status: common.UserStatusEnabled, AffQuota: 4, AffCount: 1, AffHistoryQuota: 4}
+	require.NoError(t, DB.Create(&inviter).Error)
+	user := &User{Username: "rollback-invitee", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, InviterId: inviter.Id}
+	require.ErrorIs(t, user.Insert(inviter.Id), ErrWalletQuotaLimitExceeded)
+
+	var users int64
+	require.NoError(t, DB.Model(&User{}).Where("username = ?", "rollback-invitee").Count(&users).Error)
+	assert.Zero(t, users)
+	var storedInviter User
+	require.NoError(t, DB.First(&storedInviter, inviter.Id).Error)
+	assert.Equal(t, 4, storedInviter.AffQuota)
+	assert.Equal(t, 1, storedInviter.AffCount)
+	assert.EqualValues(t, 0, invitationRewardCount(t, 0))
+	assert.EqualValues(t, 0, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+}
+
+func TestInvitationRewardWithoutComplianceDoesNotCredit(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, 0, 70, 90, false)
+	inviter := User{Username: "closed-inviter", AffCode: "closed-inviter-aff", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&inviter).Error)
+	user := &User{Username: "closed-invitee", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, InviterId: inviter.Id}
+	require.NoError(t, user.Insert(inviter.Id))
+
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	assert.Equal(t, 0, stored.Quota)
+	assert.EqualValues(t, 0, invitationRewardCount(t, user.Id))
+	assert.EqualValues(t, 0, invitationLogCount(t, user.Id, "Invitation code bonus"))
+}
+
+func TestInvitationRewardConcurrentGrantCreditsOnce(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useInvitationRewardSettings(t, 0, 25, 0, true)
+	inviter := User{Username: "race-inviter", AffCode: "race-inviter-aff", Status: common.UserStatusEnabled}
+	invitee := User{Username: "race-invitee", AffCode: "race-invitee-aff", Status: common.UserStatusEnabled, Quota: 10, InviterId: inviter.Id}
+	require.NoError(t, DB.Create(&inviter).Error)
+	require.NoError(t, DB.Create(&invitee).Error)
+
+	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			errCh <- GrantUserInvitationReward(invitee.Id, inviter.Id)
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+
+	var stored User
+	require.NoError(t, DB.First(&stored, invitee.Id).Error)
+	assert.Equal(t, 35, stored.Quota)
+	assert.EqualValues(t, 1, invitationRewardCount(t, invitee.Id))
+	assert.EqualValues(t, 1, invitationLogCount(t, invitee.Id, "Invitation code bonus"))
+	assert.EqualValues(t, 0, invitationLogCount(t, inviter.Id, "Bonus for inviting a user"))
+}
+
+func TestTransferAffQuotaSyncsWalletCache(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	amount := int(common.QuotaPerUnit)
+	user := transferAffQuotaUser(t, "aff-sync", 1000, amount)
+	require.NoError(t, populateUserCache(user))
+
+	require.NoError(t, user.TransferAffQuotaToQuota(amount))
+
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	assert.Equal(t, 1000+amount, stored.Quota)
+	assert.Equal(t, 0, stored.AffQuota)
+	cached, err := common.RDB.HGet(context.Background(), getUserCacheKey(user.Id), "Quota").Int()
+	require.NoError(t, err)
+	assert.Equal(t, 1000+amount, cached)
+}
+
+func TestTransferAffQuotaDropsCacheWhenSyncFails(t *testing.T) {
+	setupUserUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	amount := int(common.QuotaPerUnit)
+	user := transferAffQuotaUser(t, "aff-drop", 1000, amount)
+	require.NoError(t, populateUserCache(user))
+	common.RDB.AddHook(failUserQuotaDeltaHook{})
+
+	require.NoError(t, user.TransferAffQuotaToQuota(amount))
+
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	assert.Equal(t, 1000+amount, stored.Quota)
+	assert.Equal(t, 0, stored.AffQuota)
+	exists, err := common.RDB.Exists(context.Background(), getUserCacheKey(user.Id)).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, exists)
+}
+
+func TestTransferAffQuotaRejectsWalletCap(t *testing.T) {
+	setupUserUpdateTestState(t)
+	amount := int(common.QuotaPerUnit)
+	user := transferAffQuotaUser(t, "aff-cap", common.MaxWalletQuota-amount+1, amount)
+
+	err := user.TransferAffQuotaToQuota(amount)
+	require.ErrorIs(t, err, ErrWalletQuotaLimitExceeded)
+
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	assert.Equal(t, common.MaxWalletQuota-amount+1, stored.Quota)
+	assert.Equal(t, amount, stored.AffQuota)
+}
+
+func TestTransferAffQuotaWithoutRedisUpdatesDatabase(t *testing.T) {
+	setupUserUpdateTestState(t)
+	previousRDB := common.RDB
+	common.RDB = nil
+	t.Cleanup(func() { common.RDB = previousRDB })
+	amount := int(common.QuotaPerUnit)
+	user := transferAffQuotaUser(t, "aff-noredis", 1000, amount)
+
+	require.NoError(t, user.TransferAffQuotaToQuota(amount))
+
+	var stored User
+	require.NoError(t, DB.First(&stored, user.Id).Error)
+	assert.Equal(t, 1000+amount, stored.Quota)
+	assert.Equal(t, 0, stored.AffQuota)
+}
+
+func transferAffQuotaUser(t *testing.T, name string, quota, affQuota int) User {
+	t.Helper()
+	user := User{
+		Username: name, Password: "hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+		Group: "default", Quota: quota, AffQuota: affQuota, AffCode: name + "-aff", AuthVersion: 1,
+	}
+	require.NoError(t, DB.Create(&user).Error)
+	return user
+}
+
+func invitationRewardCount(t *testing.T, inviteeId int) int64 {
+	t.Helper()
+	var count int64
+	query := DB.Model(&UserInviteReward{})
+	if inviteeId != 0 {
+		query = query.Where("invitee_id = ?", inviteeId)
+	}
+	require.NoError(t, query.Count(&count).Error)
+	return count
+}
+
+func invitationLogCount(t *testing.T, userId int, phrase string) int64 {
+	t.Helper()
+	var count int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND content LIKE ?", userId, "%"+phrase+"%").Count(&count).Error)
+	return count
+}
+
+type failUserQuotaDeltaHook struct{}
+
+func (failUserQuotaDeltaHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if isUserQuotaDeltaCommand(cmd) {
+		return ctx, errors.New("quota sync failed")
+	}
+	return ctx, nil
+}
+
+func (failUserQuotaDeltaHook) AfterProcess(context.Context, redis.Cmder) error { return nil }
+
+func (failUserQuotaDeltaHook) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
+	for _, cmd := range cmds {
+		if isUserQuotaDeltaCommand(cmd) {
+			return ctx, errors.New("quota sync failed")
+		}
+	}
+	return ctx, nil
+}
+
+func (failUserQuotaDeltaHook) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
+func isUserQuotaDeltaCommand(cmd redis.Cmder) bool {
+	switch strings.ToLower(cmd.Name()) {
+	case "eval", "evalsha":
+		return true
+	default:
+		return false
 	}
 }

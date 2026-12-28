@@ -18,6 +18,10 @@ import (
 	"github.com/thanhpk/randstr"
 )
 
+func waffoPancakePaidCurrencyOK(currency string) bool {
+	return strings.EqualFold(strings.TrimSpace(currency), "USD")
+}
+
 type WaffoPancakePayRequest struct {
 	Amount int64 `json:"amount"`
 }
@@ -373,6 +377,10 @@ func RequestWaffoPancakePay(c *gin.Context) {
 	})
 }
 
+// verifyConfiguredWaffoPancakeWebhook is the signature check for WaffoPancakeWebhook.
+// Tests replace it with an already-verified event.
+var verifyConfiguredWaffoPancakeWebhook = service.VerifyConfiguredWaffoPancakeWebhook
+
 func WaffoPancakeWebhook(c *gin.Context) {
 	if !isWaffoPancakeWebhookEnabled() {
 		logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
@@ -403,7 +411,7 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	signature := c.GetHeader("X-Waffo-Signature")
 	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
 
-	event, err := service.VerifyConfiguredWaffoPancakeWebhook(string(bodyBytes), signature)
+	event, err := verifyConfiguredWaffoPancakeWebhook(string(bodyBytes), signature)
 	if err != nil {
 		logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake webhook signature verification failed path=%q client_ip=%s signature=%q body=%q error=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes), err.Error()))
 		c.String(http.StatusUnauthorized, "invalid signature")
@@ -456,6 +464,25 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 	defer UnlockOrder(tradeNo)
 
 	if isSubscription {
+		subOrder, lookupErr := model.GetSubscriptionOrderByTradeNo(tradeNo)
+		if lookupErr != nil || subOrder == nil {
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription order lookup failed trade_no=%s event_id=%s error=%v", tradeNo, event.ID, lookupErr))
+			c.String(http.StatusServiceUnavailable, "retry")
+			return
+		}
+		if subOrder.Status == common.TopUpStatusPending {
+			if !waffoPancakePaidCurrencyOK(event.Data.Currency) {
+				logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription currency does not match the charge trade_no=%s currency=%s", tradeNo, event.Data.Currency))
+				c.String(http.StatusBadRequest, "currency")
+				return
+			}
+			ok, parseErr := model.PaidAmountCovers(event.Data.Amount, subOrder.Money, "USD")
+			if parseErr != nil || !ok {
+				logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription paid amount is below the local order trade_no=%s paid=%q money=%.2f", tradeNo, event.Data.Amount, subOrder.Money))
+				c.String(http.StatusBadRequest, "amount")
+				return
+			}
+		}
 		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
 			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 			c.String(http.StatusInternalServerError, "retry")
@@ -466,6 +493,25 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 		return
 	}
 
+	topUp, lookupErr := model.GetTopUpByTradeNo(tradeNo)
+	if lookupErr != nil || topUp == nil {
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up order lookup failed trade_no=%s event_id=%s error=%v", tradeNo, event.ID, lookupErr))
+		c.String(http.StatusServiceUnavailable, "retry")
+		return
+	}
+	if topUp.Status == common.TopUpStatusPending {
+		if !waffoPancakePaidCurrencyOK(event.Data.Currency) {
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up currency does not match the charge trade_no=%s currency=%s", tradeNo, event.Data.Currency))
+			c.String(http.StatusBadRequest, "currency")
+			return
+		}
+		ok, parseErr := model.PaidAmountCovers(event.Data.Amount, topUp.Money, "USD")
+		if parseErr != nil || !ok {
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake paid amount is below the local order trade_no=%s paid=%q money=%.2f", tradeNo, event.Data.Amount, topUp.Money))
+			c.String(http.StatusBadRequest, "amount")
+			return
+		}
+	}
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 		c.String(http.StatusInternalServerError, "retry")

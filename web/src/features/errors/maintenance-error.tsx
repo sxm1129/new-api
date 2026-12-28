@@ -34,7 +34,9 @@ export function MaintenanceError() {
           {t("We'll be back online shortly.")}
         </p>
         <div className='mt-6 flex gap-4'>
-          <Button variant='outline'>{t('Learn more')}</Button>
+          <Button variant='outline' onClick={() => window.location.reload()}>
+            {t('Refresh Page')}
+          </Button>
         </div>
       </div>
     </div>

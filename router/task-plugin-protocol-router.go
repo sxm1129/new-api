@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -29,32 +30,60 @@ func taskPluginProtocolHandlers(protocol, operation string) ([]gin.HandlerFunc, 
 	case "openai_responses.create":
 		return []gin.HandlerFunc{
 			middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), middleware.TokenAuth(),
-			middleware.ModelRequestRateLimit(), middleware.RouteTaskPluginEndpoint(), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(),
+			middleware.ModelRequestRateLimit(), middleware.ResolveVolcAssetAffinity(),
+			middleware.MaaSLanguageAdmissionByPath(),
+			skipWhenMaaSAdmitted(middleware.RouteTaskPluginEndpoint()),
+			skipWhenMaaSAdmitted(middleware.PrepareTaskPluginEndpoint()),
+			middleware.Distribute(),
 			func(c *gin.Context) {
+				if service.HasMaaSAdmittedOperation(c) {
+					controller.Relay(c, types.RelayFormatOpenAIResponses)
+					return
+				}
 				controller.RelayTaskPluginEndpoint(c, func(c *gin.Context) { controller.Relay(c, types.RelayFormatOpenAIResponses) })
 			},
 		}, nil
 	case "openai_image.generate", "openai_image.edit":
 		return []gin.HandlerFunc{
 			middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), middleware.TokenAuth(),
-			middleware.ModelRequestRateLimit(), middleware.RouteTaskPluginEndpoint(), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(),
+			middleware.ModelRequestRateLimit(), middleware.ResolveVolcAssetAffinity(),
+			middleware.MaaSLanguageAdmissionByPath(),
+			skipWhenMaaSAdmitted(middleware.RouteTaskPluginEndpoint()),
+			skipWhenMaaSAdmitted(middleware.PrepareTaskPluginEndpoint()),
+			middleware.Distribute(),
 			func(c *gin.Context) {
+				if service.HasMaaSAdmittedOperation(c) {
+					controller.Relay(c, types.RelayFormatOpenAIImage)
+					return
+				}
 				controller.RelayTaskPluginEndpoint(c, func(c *gin.Context) { controller.Relay(c, types.RelayFormatOpenAIImage) })
 			},
 		}, nil
 	case "openai_video.create":
 		return []gin.HandlerFunc{
-			middleware.RouteTag("relay"), middleware.TokenAuth(), middleware.SystemPerformanceCheck(),
-			middleware.RouteTaskPluginEndpoint(), middleware.TaskPluginEndpointOnly(middleware.ModelRequestRateLimit()), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(),
+			middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(), middleware.TokenAuth(),
+			middleware.ModelRequestRateLimit(), middleware.ResolveVolcAssetAffinity(),
+			middleware.MaaSVideoAdmission(),
+			middleware.RouteTaskPluginEndpoint(), middleware.PrepareTaskPluginEndpoint(), middleware.Distribute(),
 			func(c *gin.Context) { controller.RelayTaskPluginEndpoint(c, controller.RelayTask) },
 		}, nil
 	case "openai_responses.retrieve":
 		return []gin.HandlerFunc{middleware.RouteTag("relay"), middleware.TokenAuth(), controller.RetrieveTaskPluginResponse}, nil
 	case "openai_video.retrieve":
-		return []gin.HandlerFunc{middleware.RouteTag("relay"), middleware.TokenAuth(), defaultPluginDispatcher.handOffNativeTaskQuery, middleware.Distribute(), controller.RelayTaskFetch}, nil
+		return []gin.HandlerFunc{middleware.RouteTag("relay"), globalAPIRateLimit(), middleware.TokenAuth(), middleware.MaaSVideoRetrieve(), defaultPluginDispatcher.handOffNativeTaskQuery, middleware.Distribute(), controller.RelayTaskFetch}, nil
 	case "openai_video.content":
 		return []gin.HandlerFunc{middleware.RouteTag("relay"), middleware.TokenAuth(), controller.VideoProxy}, nil
 	default:
 		return nil, fmt.Errorf("host protocol registry operation %s.%s has no handler", protocol, operation)
+	}
+}
+
+func skipWhenMaaSAdmitted(handler gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if service.HasMaaSAdmittedOperation(c) {
+			c.Next()
+			return
+		}
+		handler(c)
 	}
 }

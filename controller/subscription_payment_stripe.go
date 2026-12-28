@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stripe/stripe-go/v81"
+	"github.com/stripe/stripe-go/v81/checkout/session"
 )
 
 type SubscriptionStripePayRequest struct {
@@ -41,11 +42,12 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		common.ApiErrorT(c, "StripePriceId is not configured for this plan")
 		return
 	}
-	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
+	stripeCfg := setting.GetStripeSettings()
+	if !strings.HasPrefix(stripeCfg.ApiSecret, "sk_") && !strings.HasPrefix(stripeCfg.ApiSecret, "rk_") {
 		common.ApiErrorT(c, "Stripe is not configured or key is invalid")
 		return
 	}
-	if setting.StripeWebhookSecret == "" {
+	if stripeCfg.WebhookSecret == "" {
 		common.ApiErrorT(c, "Stripe webhook is not configured")
 		return
 	}
@@ -84,17 +86,38 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		},
 		Mode: stripe.String(string(stripe.CheckoutSessionModeSubscription)),
 	}
-	checkout, err := createStripeCheckoutSession(params, user.StripeCustomer, user.Email)
+	checkout, err := createStripeCheckoutSession(params, user.StripeCustomer, user.Email, stripeCfg.ApiSecret)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create subscription payment link user_id=%d plan_id=%d error=%q", userId, plan.Id, err.Error()))
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
 
+	planCurrency := strings.ToUpper(strings.TrimSpace(plan.Currency))
+	checkoutCurrency := strings.ToUpper(strings.TrimSpace(string(checkout.Currency)))
+	if planCurrency != "" && checkoutCurrency != "" && planCurrency != checkoutCurrency {
+		if checkout.Status == stripe.CheckoutSessionStatusOpen {
+			client := session.Client{B: stripe.GetBackend(stripe.APIBackend), Key: stripeCfg.ApiSecret}
+			expire := &stripe.CheckoutSessionExpireParams{}
+			expire.Context = c.Request.Context()
+			if _, expireErr := client.Expire(checkout.ID, expire); expireErr != nil {
+				logger.LogError(c.Request.Context(), common.LogText("Stripe failed to expire mismatched-currency subscription checkout user_id=%d plan_id=%d session_id=%s error=%q", userId, plan.Id, checkout.ID, expireErr.Error()))
+			}
+		}
+		logger.LogWarn(c.Request.Context(), common.LogText("Stripe subscription checkout currency mismatch user_id=%d plan_id=%d plan_currency=%s checkout_currency=%s", userId, plan.Id, planCurrency, checkoutCurrency))
+		paymentError(c, common.NewMessage("Failed to start payment"))
+		return
+	}
+	orderCurrency := planCurrency
+	if orderCurrency == "" {
+		orderCurrency = checkoutCurrency
+	}
+
 	order := &model.SubscriptionOrder{
 		UserId:          userId,
 		PlanId:          plan.Id,
 		Money:           plan.PriceAmount,
+		Currency:        orderCurrency,
 		TradeNo:         stripeTradeNo(checkout.ID),
 		PaymentMethod:   model.PaymentMethodStripe,
 		PaymentProvider: model.PaymentProviderStripe,

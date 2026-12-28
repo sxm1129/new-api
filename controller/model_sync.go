@@ -243,13 +243,79 @@ type metadataSyncField struct {
 }
 
 type metadataSyncCandidate struct {
-	ModelName      string                `json:"model_name"`
-	Kind           string                `json:"kind"`
-	Scope          string                `json:"scope"`
-	RecordVersion  string                `json:"record_version"`
-	Fields         []metadataSyncField   `json:"fields"`
-	Upstream       *model.MetadataValues `json:"upstream,omitempty"`
-	VendorToCreate string                `json:"vendor_to_create,omitempty"`
+	ModelName           string                `json:"model_name"`
+	MatchedUpstreamName string                `json:"matched_upstream_name,omitempty"`
+	Kind                string                `json:"kind"`
+	Scope               string                `json:"scope"`
+	RecordVersion       string                `json:"record_version"`
+	Fields              []metadataSyncField   `json:"fields"`
+	Upstream            *model.MetadataValues `json:"upstream,omitempty"`
+	VendorToCreate      string                `json:"vendor_to_create,omitempty"`
+}
+
+type upstreamNormIndex struct {
+	byLower map[string][]string
+	byNorm  map[string][]string
+}
+
+var upstreamModelKeyReplacer = strings.NewReplacer(".", "-", "_", "-")
+
+func normalizeUpstreamModelKey(name string) string {
+	return upstreamModelKeyReplacer.Replace(strings.ToLower(strings.TrimSpace(name)))
+}
+
+func buildUpstreamNormIndex(upstream map[string]model.MetadataValues) upstreamNormIndex {
+	idx := upstreamNormIndex{
+		byLower: make(map[string][]string, len(upstream)),
+		byNorm:  make(map[string][]string, len(upstream)),
+	}
+	for name, val := range upstream {
+		if val.NameRule != model.NameRuleExact {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		idx.byLower[lower] = append(idx.byLower[lower], name)
+		norm := normalizeUpstreamModelKey(name)
+		idx.byNorm[norm] = append(idx.byNorm[norm], name)
+	}
+	return idx
+}
+
+func lookupUniqueNormalized(name string, upstream map[string]model.MetadataValues, idx upstreamNormIndex) (string, model.MetadataValues, bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if matches := idx.byLower[lower]; len(matches) == 1 {
+		key := matches[0]
+		return key, upstream[key], true
+	}
+	norm := normalizeUpstreamModelKey(name)
+	if matches := idx.byNorm[norm]; len(matches) == 1 {
+		key := matches[0]
+		return key, upstream[key], true
+	}
+	return "", model.MetadataValues{}, false
+}
+
+// resolveUpstreamModel resolves a site model name against the upstream catalog.
+// Precedence: exact -> case-insensitive unique -> separator-normalized unique ->
+// conservative suffix fallback (-preview-edit, -preview). Ambiguous buckets are
+// rejected to prevent silent mis-mapping.
+func resolveUpstreamModel(name string, upstream map[string]model.MetadataValues, idx upstreamNormIndex) (string, model.MetadataValues, bool) {
+	if val, ok := upstream[name]; ok {
+		return name, val, true
+	}
+	if key, val, ok := lookupUniqueNormalized(name, upstream, idx); ok {
+		return key, val, true
+	}
+	trimmed := strings.TrimSpace(name)
+	lower := strings.ToLower(trimmed)
+	for _, suffix := range []string{"-preview-edit", "-preview"} {
+		if base, cut := strings.CutSuffix(lower, suffix); cut && base != "" {
+			if key, val, ok := lookupUniqueNormalized(base, upstream, idx); ok {
+				return key, val, true
+			}
+		}
+	}
+	return "", model.MetadataValues{}, false
 }
 
 func fetchMetadataCatalog(c *gin.Context, locale string) (metadataSyncSource, map[string]model.MetadataValues, map[string]model.Vendor, error) {
@@ -288,7 +354,8 @@ func fetchMetadataCatalog(c *gin.Context, locale string) (metadataSyncSource, ma
 		vendors[vendor.Name] = model.Vendor{Name: vendor.Name, Description: vendor.Description, Icon: vendor.Icon, Status: vendor.Status}
 	}
 	for _, item := range modelsEnv.Data {
-		if strings.TrimSpace(item.ModelName) == "" {
+		item.ModelName = strings.TrimSpace(item.ModelName)
+		if item.ModelName == "" {
 			continue
 		}
 		endpoints := ""
@@ -352,6 +419,7 @@ func SyncUpstreamPreview(c *gin.Context) {
 	for _, vendor := range vendors {
 		vendorByID[vendor.Id] = vendor
 	}
+	normIdx := buildUpstreamNormIndex(upstream)
 	candidates := make([]metadataSyncCandidate, 0, len(names))
 	for _, name := range names {
 		candidate := metadataSyncCandidate{ModelName: name, Scope: "catalog", Kind: "create", Fields: []metadataSyncField{}}
@@ -359,11 +427,14 @@ func SyncUpstreamPreview(c *gin.Context) {
 			candidate.Scope = "site"
 		}
 		local := locals[name]
-		up, found := upstream[name]
+		matchedName, up, found := resolveUpstreamModel(name, upstream, normIdx)
 		if !found {
 			candidate.Kind = "missing_upstream"
 			candidates = append(candidates, candidate)
 			continue
+		}
+		if matchedName != name {
+			candidate.MatchedUpstreamName = matchedName
 		}
 		candidate.Upstream = &up
 		var localVendor *model.Vendor
@@ -429,9 +500,11 @@ func SyncUpstreamModels(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "Upstream metadata changed; preview again"})
 		return
 	}
+	normIdx := buildUpstreamNormIndex(upstream)
 	updates := make([]model.MetadataSyncUpdate, 0, len(request.Selections))
 	for _, selection := range request.Selections {
-		values, exists := upstream[selection.ModelName]
+		selection.ModelName = strings.TrimSpace(selection.ModelName)
+		_, values, exists := resolveUpstreamModel(selection.ModelName, upstream, normIdx)
 		if !exists {
 			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "Selected upstream model is no longer available"})
 			return

@@ -222,7 +222,7 @@ export function SidebarModulesCard() {
       for (const mod of sec.modules) defaults[sec.key][mod.key] = true
     }
     setConfig(defaults)
-    toast.success(t('Reset to default configuration'))
+    toast.info(t('Defaults restored. Click "Save Changes" to apply.'))
   }
 
   if (!status) return null

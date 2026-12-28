@@ -35,10 +35,11 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import {
   fetchLatestSystemRelease,
+  systemUpdateChecksEnabled,
   UpdateCheckError,
   type UpdateCheckErrorCode,
 } from './api'
-import { compareSystemVersions } from './releases'
+import { compareSystemVersions, getCurrentSystemVersion } from './releases'
 import {
   subscribeSystemUpdatePreferences,
   useSystemUpdatePreferencesStore,
@@ -132,28 +133,26 @@ function isBrowserOnline(): boolean {
 export function useSystemUpdate() {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
-  const isAdmin = (user?.role ?? 0) >= ROLE.ADMIN
+  const canCheck =
+    systemUpdateChecksEnabled() && (user?.role ?? 0) >= ROLE.ADMIN
   const visible = useSyncExternalStore(focusManager.subscribe, isPageVisible)
   const online = useSyncExternalStore(onlineManager.subscribe, isBrowserOnline)
   const { status } = useStatus()
   const queryClient = useQueryClient()
   const query = useQuery({
     ...systemUpdateQueryOptions,
-    enabled: isAdmin && visible && online,
+    enabled: canCheck && visible && online,
   })
 
   useEffect(() => {
-    if (!isAdmin) {
+    if (!canCheck) {
       void queryClient.cancelQueries({ queryKey: SYSTEM_UPDATE_QUERY_KEY })
     }
-  }, [isAdmin, queryClient])
+  }, [canCheck, queryClient])
 
-  const version = status?.version?.trim()
-  const currentVersion =
-    version === 'v0.0.0' || version === '0.0.0'
-      ? undefined
-      : version || undefined
-  const release = query.data?.release ?? null
+  const currentVersion = getCurrentSystemVersion(status?.version)
+  const snapshot = canCheck ? query.data : undefined
+  const release = snapshot?.release ?? null
   const comparison = compareSystemVersions(currentVersion, release?.tag_name)
   const hasUpdate = comparison === -1
   const isIgnored = useSyncExternalStore(subscribeSystemUpdatePreferences, () =>
@@ -167,14 +166,14 @@ export function useSystemUpdate() {
   )
 
   const setIgnored = (ignored: boolean) => {
-    if (!isAdmin || !user || !release) return
+    if (!canCheck || !user || !release) return
     useSystemUpdatePreferencesStore
       .getState()
       .setVersionIgnored(user.id, release.tag_name, ignored)
   }
 
   const checkNow = async () => {
-    if (!isAdmin || !online) return
+    if (!canCheck || !online) return
     const result = await query.refetch({ cancelRefetch: false })
     if (result.data?.error) {
       handleServerError(new Error(getUpdateErrorMessage(result.data.error, t)))
@@ -187,11 +186,11 @@ export function useSystemUpdate() {
     comparison,
     hasUpdate,
     isIgnored,
-    shouldNotify: isAdmin && hasUpdate && !isIgnored,
+    shouldNotify: canCheck && hasUpdate && !isIgnored,
     setIgnored,
     checking: query.isFetching,
     online,
-    snapshot: query.data,
+    snapshot,
     checkNow,
   }
 }

@@ -4,11 +4,13 @@ type ChannelPinSource string
 
 const (
 	PinSourceToken      ChannelPinSource = "token"       // Rank 0, highest
+	PinSourceVolcAsset  ChannelPinSource = "volc_asset"  // Rank 5
 	PinSourceOriginTask ChannelPinSource = "origin_task" // Rank 10
 )
 
 const (
 	PinRankToken      = 0
+	PinRankVolcAsset  = 5
 	PinRankOriginTask = 10
 )
 
@@ -118,4 +120,16 @@ func (cc *ChannelConstraints) ResolvedPin() (ChannelPin, bool, []ChannelPin) {
 func (cc *ChannelConstraints) SuppressesRetry() bool {
 	pin, found, _ := cc.ResolvedPin()
 	return found && pin.RetryMode == PinRetrySingleAttempt
+}
+
+func (cc *ChannelConstraints) HasPinSource(source ChannelPinSource) bool {
+	if cc == nil {
+		return false
+	}
+	for _, pin := range cc.Pins {
+		if pin.Source == source {
+			return true
+		}
+	}
+	return false
 }

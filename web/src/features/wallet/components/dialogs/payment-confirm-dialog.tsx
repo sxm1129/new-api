@@ -30,7 +30,12 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
-import { formatLocalCurrencyAmount } from '@/lib/currency'
+import { toIntlLocale } from '@/i18n/languages'
+import {
+  formatCurrencyFromUSD,
+  formatQuotaWithCurrency,
+  getCurrencyDisplay,
+} from '@/lib/currency'
 
 import { DEFAULT_DISCOUNT_RATE } from '../../constants'
 import { formatCurrency, getPaymentIcon } from '../../lib'
@@ -49,25 +54,32 @@ interface PaymentConfirmDialogProps {
   usdExchangeRate?: number
 }
 
-export function PaymentConfirmDialog({
-  open,
-  onOpenChange,
-  onConfirm,
-  topupAmount,
-  paymentAmount,
-  paymentMethod,
-  calculating,
-  processing,
-  discountRate = DEFAULT_DISCOUNT_RATE,
-  usdExchangeRate = 1,
-}: PaymentConfirmDialogProps) {
-  const { t } = useTranslation()
-  const hasDiscount = discountRate > 0 && discountRate < 1 && paymentAmount > 0
-  const originalAmount = hasDiscount ? paymentAmount / discountRate : 0
-  const discountAmount = hasDiscount ? originalAmount - paymentAmount : 0
+export function PaymentConfirmDialog(props: PaymentConfirmDialogProps) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const discountRate = props.discountRate ?? DEFAULT_DISCOUNT_RATE
+  const hasDiscount =
+    discountRate > 0 && discountRate < 1 && props.paymentAmount > 0
+  const originalAmount = hasDiscount ? props.paymentAmount / discountRate : 0
+  const discountAmount = hasDiscount ? originalAmount - props.paymentAmount : 0
+  const { meta } = getCurrencyDisplay()
+  const formattedTopupAmount =
+    meta.kind === 'tokens'
+      ? formatQuotaWithCurrency(props.topupAmount, {
+          digitsLarge: 2,
+          digitsSmall: 2,
+          abbreviate: false,
+          locale,
+        })
+      : formatCurrencyFromUSD(props.topupAmount, {
+          digitsLarge: 2,
+          digitsSmall: 2,
+          abbreviate: false,
+          locale,
+        })
 
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
+    <AlertDialog open={props.open} onOpenChange={props.onOpenChange}>
       <AlertDialogContent className='max-sm:w-[calc(100vw-1.5rem)] sm:max-w-md'>
         <AlertDialogHeader>
           <AlertDialogTitle className='text-xl font-semibold'>
@@ -84,11 +96,7 @@ export function PaymentConfirmDialog({
               {t('Topup Amount')}
             </span>
             <span className='text-lg font-semibold'>
-              {formatLocalCurrencyAmount(topupAmount * usdExchangeRate, {
-                digitsLarge: 2,
-                digitsSmall: 2,
-                abbreviate: false,
-              })}
+              {formattedTopupAmount}
             </span>
           </div>
 
@@ -96,12 +104,12 @@ export function PaymentConfirmDialog({
             <span className='text-muted-foreground text-sm'>
               {t('You Pay')}
             </span>
-            {calculating ? (
+            {props.calculating ? (
               <Skeleton className='h-6 w-24' />
             ) : (
               <div className='flex items-baseline gap-2'>
                 <span className='text-2xl font-semibold'>
-                  {formatCurrency(paymentAmount)}
+                  {formatCurrency(props.paymentAmount)}
                 </span>
                 {hasDiscount && (
                   <span className='text-muted-foreground text-sm line-through'>
@@ -112,7 +120,7 @@ export function PaymentConfirmDialog({
             )}
           </div>
 
-          {hasDiscount && !calculating && (
+          {hasDiscount && !props.calculating && (
             <div className='bg-muted/50 rounded-lg p-3'>
               <div className='flex items-center justify-between text-sm'>
                 <span className='text-muted-foreground'>{t('You save')}</span>
@@ -130,23 +138,28 @@ export function PaymentConfirmDialog({
               </span>
               <div className='flex items-center gap-2'>
                 {getPaymentIcon(
-                  paymentMethod?.type,
+                  props.paymentMethod?.type,
                   'h-4 w-4',
-                  paymentMethod?.icon,
-                  paymentMethod?.name
+                  props.paymentMethod?.icon,
+                  props.paymentMethod?.name
                 )}
-                <span className='font-medium'>{paymentMethod?.name}</span>
+                <span className='font-medium'>{props.paymentMethod?.name}</span>
               </div>
             </div>
           </div>
         </div>
 
         <AlertDialogFooter className='grid grid-cols-2 gap-2 sm:flex'>
-          <AlertDialogCancel disabled={processing}>
+          <AlertDialogCancel disabled={props.processing}>
             {t('Cancel')}
           </AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm} disabled={processing}>
-            {processing && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
+          <AlertDialogAction
+            onClick={props.onConfirm}
+            disabled={props.processing}
+          >
+            {props.processing && (
+              <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+            )}
             {t('Confirm Payment')}
           </AlertDialogAction>
         </AlertDialogFooter>

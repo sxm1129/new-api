@@ -1,12 +1,12 @@
 package ali
 
 var ModelList = []string{
-	"qwen-turbo",
 	"qwen-plus",
 	"qwen-max",
-	"qwen-max-longcontext",
-	"qwq-32b",
-	"qwen3-235b-a22b",
+	"qwen4-max",
+	"qwen3.8-max",
+	"qwen3.8-flash",
+	"qwen3.7-plus",
 	"text-embedding-v1",
 	"qwen3-vl-embedding",
 	"gte-rerank-v2",

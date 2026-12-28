@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -184,6 +185,59 @@ func TestUpdateTokenAutoGroupsTriStateAndNonAutoCleanup(t *testing.T) {
 	}
 }
 
+func TestAddTokenOmittedCrossGroupRetryDefaultsOnForAutoGroup(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	request := baseAutoTokenRequest("omit-retry")
+	delete(request, "cross_group_retry")
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", request, user.Id)
+	AddToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var token model.Token
+	require.NoError(t, model.DB.Where("name = ?", "omit-retry").First(&token).Error)
+	assert.True(t, token.CrossGroupRetry)
+}
+
+func TestAddTokenExplicitCrossGroupRetryFalseStaysOff(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	request := baseAutoTokenRequest("explicit-retry-off")
+	request["cross_group_retry"] = false
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", request, user.Id)
+	AddToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var token model.Token
+	require.NoError(t, model.DB.Where("name = ?", "explicit-retry-off").First(&token).Error)
+	assert.False(t, token.CrossGroupRetry)
+}
+
+func TestUpdateTokenOmittedCrossGroupRetryKeepsStoredValue(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	token := seedToken(t, model.DB, user.Id, "keep-retry", "keep-retry-key")
+	token.Group = "auto"
+	token.CrossGroupRetry = true
+	require.NoError(t, token.SetAutoGroups([]string{"default", "vip"}))
+	require.NoError(t, model.DB.Save(token).Error)
+
+	request := baseAutoTokenRequest("keep-retry")
+	request["id"] = token.Id
+	request["status"] = common.TokenStatusEnabled
+	delete(request, "cross_group_retry")
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPut, "/api/token/", request, user.Id)
+	UpdateToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	var updated model.Token
+	require.NoError(t, model.DB.First(&updated, token.Id).Error)
+	assert.True(t, updated.CrossGroupRetry)
+}
+
 func TestAddTokenRejectsInvalidAutoGroups(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -231,4 +285,81 @@ func TestGetTokenAutoGroupsReturnsFullFilteredGlobalOrderAndLimit(t *testing.T) 
 	require.NoError(t, common.Unmarshal(response.Data, &data))
 	assert.Equal(t, []string{"vip", "default"}, data.Groups)
 	assert.Equal(t, 1, data.MaxCount)
+}
+
+func TestRegisterDefaultTokenAutoGroupGuard(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	tests := []struct {
+		name         string
+		usableGroups string
+		autoGroups   string
+		wantGroup    string
+	}{
+		{
+			name:         "falls back to user group when auto missing from usable groups",
+			usableGroups: `{"default":"Default"}`,
+			autoGroups:   `["default"]`,
+			wantGroup:    "",
+		},
+		{
+			name:         "falls back to user group when auto groups has no selectable group",
+			usableGroups: `{"default":"Default","auto":"Auto"}`,
+			autoGroups:   `["missing"]`,
+			wantGroup:    "",
+		},
+		{
+			name:         "assigns auto when auto is usable and has selectable groups",
+			usableGroups: `{"default":"Default","auto":"Auto"}`,
+			autoGroups:   `["default"]`,
+			wantGroup:    "auto",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origRegister := common.RegisterEnabled
+			origPasswordRegister := common.PasswordRegisterEnabled
+			origEmailVerify := common.EmailVerificationEnabled
+			origGenToken := constant.GenerateDefaultToken
+			origDefaultAuto := setting.GetDefaultUseAutoGroup()
+			origUsable := setting.UserUsableGroups2JSONString()
+			origAuto := setting.AutoGroups2JsonString()
+			origRatios := ratio_setting.GroupRatio2JSONString()
+			t.Cleanup(func() {
+				common.RegisterEnabled = origRegister
+				common.PasswordRegisterEnabled = origPasswordRegister
+				common.EmailVerificationEnabled = origEmailVerify
+				constant.GenerateDefaultToken = origGenToken
+				setting.SetDefaultUseAutoGroup(origDefaultAuto)
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(origUsable))
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(origAuto))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(origRatios))
+			})
+
+			common.RegisterEnabled = true
+			common.PasswordRegisterEnabled = true
+			common.EmailVerificationEnabled = false
+			constant.GenerateDefaultToken = true
+			setting.SetDefaultUseAutoGroup(true)
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(tc.usableGroups))
+			require.NoError(t, setting.UpdateAutoGroupsByJsonString(tc.autoGroups))
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+			db := setupTokenControllerTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
+
+			ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/user/register", map[string]any{
+				"username": "regautouser",
+				"password": "Password123!",
+			}, 0)
+			Register(ctx)
+
+			response := decodeAPIResponse(t, recorder)
+			require.True(t, response.Success, response.Message)
+
+			var created model.Token
+			require.NoError(t, db.First(&created).Error)
+			assert.Equal(t, tc.wantGroup, created.Group)
+		})
+	}
 }

@@ -44,6 +44,7 @@ func GetStatus(c *gin.Context) {
 
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
+	stripeUnitPrice := setting.GetStripeSettings().UnitPrice
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 
@@ -92,13 +93,13 @@ func GetStatus(c *gin.Context) {
 		"register_enabled":              common.RegisterEnabled,
 		"password_login_enabled":        common.PasswordLoginEnabled,
 		"password_register_enabled":     common.PasswordRegisterEnabled,
-		"default_use_auto_group":        setting.DefaultUseAutoGroup,
+		"default_use_auto_group":        setting.GetDefaultUseAutoGroup(),
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
 
 		"usd_exchange_rate": operation_setting.USDExchangeRate,
 		"price":             operation_setting.Price,
-		"stripe_unit_price": setting.StripeUnitPrice,
+		"stripe_unit_price": stripeUnitPrice,
 
 		// 面板启用开关
 		"api_info_enabled":      cs.ApiInfoEnabled,
@@ -267,6 +268,13 @@ func SendEmailVerification(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	// Check the store before the address so taken and free addresses get the
+	// same response when verification codes cannot be saved (OWASP ASVS 5.0 V2.2.1).
+	if !common.VerificationStoreAvailable() {
+		common.SysError(common.LogText("verification store unavailable (request %s)", c.GetString(common.RequestIdKey)))
+		common.ApiErrorT(c, "Please try again later.")
+		return
+	}
 	dispatchAccountEmail(c, email, deliverRegistrationEmail)
 }
 
@@ -287,12 +295,15 @@ func deliverRegistrationEmail(email, lang, requestID string) {
 	systemName := map[string]any{"SystemName": common.SystemName}
 	common.OptionMapRWMutex.RUnlock()
 	code := common.GenerateVerificationCode(6)
+	if err := common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose); err != nil {
+		common.SysError(common.LogText("Registration verification code store failed (request %s)", requestID))
+		return
+	}
 	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
 	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p>",
 		i18n.Translate(lang, i18n.MsgEmailVerificationGreeting, systemName),
 		i18n.Translate(lang, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
 		i18n.Translate(lang, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
-	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
 	if err := common.SendEmail(subject, email, content); err != nil {
 		// A later delivery may already have replaced this code.
 		common.ConsumeCodeWithKey(email, code, common.EmailVerificationPurpose)
@@ -307,6 +318,11 @@ func SendPasswordResetEmail(c *gin.Context) {
 	email := model.NormalizeEmail(c.Query("email"))
 	if err := common.Validate.Var(email, "required,email"); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if !common.VerificationStoreAvailable() {
+		common.SysError(common.LogText("verification store unavailable (request %s)", c.GetString(common.RequestIdKey)))
+		common.ApiErrorT(c, "Please try again later.")
 		return
 	}
 	dispatchAccountEmail(c, email, deliverPasswordResetEmail)
@@ -335,6 +351,10 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 		lang = preferred
 	}
 	code := common.GenerateVerificationCode(0)
+	if err := common.RegisterVerificationCodeWithKey(storedEmail, code, common.PasswordResetPurpose); err != nil {
+		common.SysError(common.LogText("Password reset verification code store failed (request %s)", requestID))
+		return
+	}
 	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", serverAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
 	linkParams := map[string]any{"Link": link}
 	subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
@@ -344,7 +364,6 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetLinkFallback, linkParams),
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
 	// Keep the mailbox spelling on file for delivery, including legacy mixed-case local parts.
-	common.RegisterVerificationCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
 	if err := common.SendEmail(subject, strings.TrimSpace(user.Email), content); err != nil {
 		common.ConsumeCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
 		common.SysError(common.LogText("Password reset email delivery failed (request %s, error %T)", requestID, err))
@@ -363,7 +382,7 @@ func ResetPassword(c *gin.Context) {
 	var req PasswordResetRequest
 	err := common.DecodeJson(c.Request.Body, &req)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	req.Email = model.NormalizeEmail(req.Email)
@@ -371,18 +390,36 @@ func ResetPassword(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if !common.ConsumeCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose) {
+	codeTTL, err := common.ConsumeVerificationCodeWithTTL(req.Email, req.Token, common.PasswordResetPurpose)
+	if errors.Is(err, common.ErrVerificationStoreUnavailable) {
+		common.ApiErrorT(c, "Please try again later.")
+		return
+	}
+	if err != nil {
 		common.ApiErrorT(c, "Password reset link is invalid or has expired")
 		return
 	}
 	password := common.GenerateVerificationCode(12)
 	err = model.ResetUserPasswordByEmail(req.Email, password)
 	if err != nil {
+		if !errors.Is(err, model.ErrEmailNotFound) && !errors.Is(err, model.ErrEmailAmbiguous) {
+			if restoreErr := common.RestoreVerificationCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose, codeTTL); restoreErr != nil {
+				common.SysError(common.LogText("failed to restore password reset token (request %s)", c.GetString(common.RequestIdKey)))
+			}
+		}
 		if errors.Is(err, model.ErrEmailNotFound) || errors.Is(err, model.ErrEmailAmbiguous) {
 			common.ApiErrorT(c, "Password reset link is invalid or has expired")
 			return
 		}
-		common.ApiError(c, err)
+		detail := err.Error()
+		if password != "" {
+			detail = strings.ReplaceAll(detail, password, "[redacted]")
+		}
+		if req.Token != "" {
+			detail = strings.ReplaceAll(detail, req.Token, "[redacted]")
+		}
+		common.SysError(common.LogText("password reset failed for %s: %s", req.Email, detail))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

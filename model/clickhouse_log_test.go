@@ -152,3 +152,40 @@ func TestAssignDisplayLogIds(t *testing.T) {
 
 	assert.NotPanics(t, func() { assignDisplayLogIds(nil, 0) })
 }
+
+func TestSanitizeLikePatternsValidateBeforeEscape(t *testing.T) {
+	for _, raw := range []string{"_%", "!%", `\%`} {
+		_, err := sanitizeLikePattern(raw)
+		assert.Error(t, err, "sanitizeLikePattern(%q)", raw)
+		_, err = sanitizeClickHouseLikePattern(raw)
+		assert.Error(t, err, "sanitizeClickHouseLikePattern(%q)", raw)
+	}
+	pat, err := sanitizeLikePattern("ab_%")
+	require.NoError(t, err)
+	assert.Equal(t, "ab!_%", pat)
+	chPat, err := sanitizeClickHouseLikePattern("ab_%")
+	require.NoError(t, err)
+	assert.Equal(t, `ab\_%`, chPat)
+}
+
+func TestFollowChannelModelMappingModifierSelfMap(t *testing.T) {
+	tail, cyclic := followChannelModelMapping(map[string]string{
+		"my-alias": "gpt-5",
+		"gpt-5":    "gpt-5@effort:high",
+	}, "my-alias")
+	assert.False(t, cyclic)
+	assert.Equal(t, "gpt-5@effort:high", tail)
+
+	tail, cyclic = followChannelModelMapping(map[string]string{
+		"a": "b",
+		"b": "a@effort:high",
+	}, "a")
+	assert.True(t, cyclic)
+	assert.Empty(t, tail)
+
+	tail, cyclic = followChannelModelMapping(map[string]string{
+		"gpt-4o": "upstream-gpt-4o",
+	}, "GPT-4o")
+	assert.False(t, cyclic)
+	assert.Equal(t, "upstream-gpt-4o", tail)
+}

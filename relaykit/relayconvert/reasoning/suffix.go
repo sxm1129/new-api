@@ -142,6 +142,7 @@ func ParseOpenAIReasoningEffortFromModelSuffix(modelName string, preserveEffortT
 // name is returned verbatim and no intent is produced.
 func ParseClaudeModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
 	prefix, bare := splitModelNamespace(modelName)
+	bare = strings.ToLower(bare)
 	if !strings.HasPrefix(bare, "claude-") {
 		return modelName, Intent{}, false, nil
 	}
@@ -153,7 +154,7 @@ func ParseClaudeModelSuffix(modelName string, allowSuffixAlias bool) (string, In
 }
 
 func isKnownClaudeModel(modelName string) bool {
-	baseModel, _, _ := TrimEffortSuffixWithSuffixes(modelName, []string{"-max", "-xhigh", "-high", "-medium", "-low", "-minimal", "-none"})
+	baseModel, _, _ := TrimEffortSuffixWithSuffixes(strings.ToLower(lastModelPathSegment(modelName)), []string{"-max", "-xhigh", "-high", "-medium", "-low", "-minimal", "-none"})
 	if marker := strings.LastIndex(baseModel, "-thinking-"); marker >= 0 {
 		baseModel = baseModel[:marker]
 	} else {
@@ -179,6 +180,7 @@ func isKnownClaudeModel(modelName string) bool {
 // and honours allowSuffixAlias the same way.
 func ParseGeminiModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
 	prefix, bare := splitModelNamespace(modelName)
+	bare = strings.ToLower(bare)
 	if !strings.HasPrefix(bare, "gemini-") {
 		return modelName, Intent{}, false, nil
 	}
@@ -193,7 +195,7 @@ func ParseGeminiModelSuffix(modelName string, allowSuffixAlias bool) (string, In
 // origin identifies a provider family whose suffix vocabulary is defined by
 // relaykit. Unknown OpenAI-compatible model names are deliberately untouched.
 func ParseKnownProviderModelSuffix(modelName string, allowSuffixAlias bool) (string, Intent, bool, error) {
-	bare := lastModelPathSegment(modelName)
+	bare := strings.ToLower(lastModelPathSegment(modelName))
 	if strings.HasPrefix(bare, "claude-") {
 		return ParseClaudeModelSuffix(modelName, allowSuffixAlias)
 	}
@@ -278,10 +280,12 @@ func parseProviderModelSuffix(modelName string, requiredPrefix string, allowSuff
 // deepseek-flash and deepseek-v4-* onto DeepSeek's thinking switch and
 // effort. A bare name keeps DeepSeek's default (thinking on, effort high).
 func ParseDeepSeekV4ThinkingSuffix(modelName string) (baseModel string, thinkingType string, effort string, ok bool) {
-	baseModel, suffix, ok := TrimEffortSuffixWithSuffixes(modelName, DeepSeekV4EffortSuffixes)
-	if !ok || baseModel != "deepseek-flash" && !strings.HasPrefix(baseModel, "deepseek-v4-") {
+	prefix, bare := splitModelNamespace(modelName)
+	bareBase, suffix, ok := TrimEffortSuffixWithSuffixes(bare, DeepSeekV4EffortSuffixes)
+	if !ok || bareBase != "deepseek-flash" && !strings.HasPrefix(bareBase, "deepseek-v4-") {
 		return modelName, "", "", false
 	}
+	baseModel = prefix + bareBase
 	switch suffix {
 	case "none":
 		return baseModel, "disabled", "", true

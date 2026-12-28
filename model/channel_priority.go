@@ -1,7 +1,9 @@
 package model
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +11,27 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+const (
+	ChannelPriorityMin   = -999
+	ChannelRoutingMax    = 999999
+	PriorityRangeMessage = "Priority must be an integer from -999 to 999999."
+	WeightRangeMessage   = "Weight must be an integer from 0 to 999999."
+)
+
+// Nil keeps the stored value on updates and selects the database default
+// on creation. Only the same row can retain an out-of-range legacy value.
+func ValidateChannelRouting(priority *int64, weight *uint, stored *Channel) error {
+	if priority != nil && (*priority < ChannelPriorityMin || *priority > ChannelRoutingMax) &&
+		(stored == nil || !equalPriority(priority, stored.Priority)) {
+		return common.NewMessage(PriorityRangeMessage)
+	}
+	if weight != nil && *weight > ChannelRoutingMax &&
+		(stored == nil || stored.Weight == nil || *weight != *stored.Weight) {
+		return common.NewMessage(WeightRangeMessage)
+	}
+	return nil
+}
 
 // Keep priorities lossless in the web console's JSON number representation.
 const maxSortablePriority int64 = 1<<53 - 1
@@ -36,18 +59,21 @@ type ChannelPriorityChange struct {
 }
 
 type ChannelPriorityOrder struct {
-	Revision string                  `json:"revision"`
-	Items    []ChannelPriority       `json:"items"`
-	Changes  []ChannelPriorityChange `json:"changes"`
+	UndoToken string                  `json:"undo_token,omitempty"`
+	Revision  string                  `json:"revision"`
+	Items     []ChannelPriority       `json:"items"`
+	Changes   []ChannelPriorityChange `json:"changes"`
 }
 
 type ChannelPriorityMove struct {
-	Revision string                  `json:"revision"`
-	ID       int                     `json:"id"`
-	TargetID int                     `json:"target_id"`
-	Position string                  `json:"position"` // before / after use descending priority order
-	Preview  bool                    `json:"preview"`
-	Restore  []ChannelPriorityChange `json:"restore,omitempty"`
+	ActorID   int                     `json:"-"`
+	UndoToken string                  `json:"undo_token,omitempty"`
+	Revision  string                  `json:"revision"`
+	ID        int                     `json:"id"`
+	TargetID  int                     `json:"target_id"`
+	Position  string                  `json:"position"` // before / after use descending priority order
+	Preview   bool                    `json:"preview"`
+	Restore   []ChannelPriorityChange `json:"restore,omitempty"`
 }
 
 func channelPriorityRevision(items []ChannelPriority) string {
@@ -62,10 +88,25 @@ func GetChannelPriorityOrder() (ChannelPriorityOrder, error) {
 	return result, err
 }
 
+// The server stores only a commitment to the exact inverse, including
+// nulls. A fresh random token distinguishes repeated moves with identical
+// revisions. The operator ID comes from the authenticated request.
+func priorityUndoHash(actor int, token, revision string, restore []ChannelPriorityChange) (string, error) {
+	data, err := common.Marshal([]any{actor, token, revision, restore})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
 // ReorderChannelPriority updates only priorities, including the routing copy in
 // abilities. A snapshot check also protects preview/commit and undo from stale
 // clients; row locks serialize concurrent reorders on MySQL and PostgreSQL.
 func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, error) {
+	restoring := len(move.Restore) > 0
+	if move.ActorID <= 0 || restoring != (move.UndoToken != "") || (move.Restore != nil && !restoring) {
+		return ChannelPriorityOrder{}, ErrChannelPriorityInvalid
+	}
 	result := ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		query := tx.Model(&Channel{}).Select("id", "priority").Order("id")
@@ -81,6 +122,29 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 		changes, err := planChannelPriorityMove(result.Items, move)
 		if err != nil {
 			return err
+		}
+		// Match bumpSyncTopic's write ordering. Preview only reads the
+		// commitment when checking the inverse of the last move.
+		var latest SystemTask
+		if restoring || (!move.Preview && len(changes) > 0) {
+			q := tx.Model(&SystemTask{}).Select("payload").Where("type = ?", SyncTaskType(SyncTopicChannels)).Order("id DESC").Limit(1)
+			if !move.Preview {
+				q = lockForUpdate(q)
+			}
+			if err := q.Find(&latest).Error; err != nil {
+				return err
+			}
+		}
+		if restoring {
+			// Any later channel sync, including a successful undo, supersedes this receipt.
+			var payload SyncTaskPayload
+			hash, err := priorityUndoHash(move.ActorID, move.UndoToken, move.Revision, move.Restore)
+			if err != nil {
+				return err
+			}
+			if latest.DecodePayload(&payload) != nil || subtle.ConstantTimeCompare([]byte(payload.PriorityUndoHash), []byte(hash)) != 1 {
+				return ErrChannelPriorityConflict
+			}
 		}
 		result.Changes = changes
 		byID := make(map[int]*ChannelPriority, len(result.Items))
@@ -100,12 +164,28 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 			}
 		}
 		result.Revision = channelPriorityRevision(result.Items)
-		return nil
+		if move.Preview || len(changes) == 0 {
+			return nil
+		}
+		var payload SyncTaskPayload
+		if !restoring {
+			inverse := make([]ChannelPriorityChange, len(changes))
+			for i, change := range changes {
+				inverse[i] = ChannelPriorityChange{ID: change.ID, Previous: change.Priority, Priority: change.Previous}
+			}
+			result.UndoToken = rand.Text()
+			payload.PriorityUndoHash, err = priorityUndoHash(move.ActorID, result.UndoToken, result.Revision, inverse)
+			if err != nil {
+				return err
+			}
+		}
+		// Publish the routing update and its undo commitment atomically.
+		return addSyncTask(tx, SyncTopicChannels, payload)
 	})
-	if err == nil && !move.Preview {
-		BumpSyncTopic(SyncTopicChannels)
+	if err != nil {
+		return ChannelPriorityOrder{}, err
 	}
-	return result, err
+	return result, nil
 }
 
 // Equal-priority channels remain together. Opening a slot shifts the shorter

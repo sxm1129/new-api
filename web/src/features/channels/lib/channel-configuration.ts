@@ -50,7 +50,7 @@ const CONFIGURATION_BLOCKS = {
   modelMapping: { section: 'routing', fields: ['model_mapping'] },
   routingStrategy: {
     section: 'routing',
-    fields: ['priority', 'weight', 'test_model', 'auto_ban'],
+    fields: ['priority', 'weight', 'cost_multiplier', 'test_model', 'auto_ban'],
   },
   overrideRules: {
     section: 'request',
@@ -93,6 +93,7 @@ const CONFIGURATION_BLOCKS = {
       'http2_connection_shards',
       'tls_insecure_skip_verify',
       'disable_task_polling_sleep',
+      'skip_balance_sync',
     ],
   },
   upstreamModelDetection: {
@@ -161,6 +162,9 @@ export function getChannelConfigurationState(
     routingStrategy: Boolean(
       values.priority ||
       values.weight ||
+      (typeof values.cost_multiplier === 'number' &&
+        Number.isFinite(values.cost_multiplier) &&
+        values.cost_multiplier > 0) ||
       values.test_model?.trim() ||
       (values.auto_ban ?? 1) !== 1
     ),
@@ -197,7 +201,8 @@ export function getChannelConfigurationState(
       (values.http_protocol && values.http_protocol !== 'auto') ||
       (values.http2_connection_shards ?? 1) > 1 ||
       values.tls_insecure_skip_verify ||
-      values.disable_task_polling_sleep
+      values.disable_task_polling_sleep ||
+      values.skip_balance_sync
     ),
     upstreamModelDetection:
       (MODEL_FETCHABLE_TYPES.has(values.type) ||

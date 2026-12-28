@@ -24,7 +24,7 @@ import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { getChannelPriorityOrder, reorderChannelPriority } from '../api'
-import { channelsQueryKeys } from '../lib'
+import { invalidateChannelQueries } from '../lib'
 import {
   applyPriorityPreview,
   previewPriorityDrop,
@@ -80,6 +80,7 @@ export function useChannelPriorityOrder(props: {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const mutation = useMutation({
     mutationFn: reorderChannelPriority,
+    gcTime: 0,
     meta: { errorToast: false },
   })
   const busy = useRef(false)
@@ -159,8 +160,9 @@ export function useChannelPriorityOrder(props: {
   async function save(move: PriorityMove) {
     const result = await mutation.mutateAsync(move)
     setSavedPreview(result)
-    await client.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-    setUndo(move.restore ? null : result)
+    await invalidateChannelQueries(client)
+    if (move.restore) setUndo(null)
+    else if (result.changes.length) setUndo(result.undo_token ? result : null)
     if (result.changes.length > 0) toast.success(t('Channel priorities saved'))
   }
 
@@ -182,7 +184,7 @@ export function useChannelPriorityOrder(props: {
       await save({ ...current.drop, revision: snapshot.revision })
     } catch (error) {
       handleServerError(error)
-      await client.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      await invalidateChannelQueries(client)
     } finally {
       busy.current = false
       setSaving(false)
@@ -191,12 +193,13 @@ export function useChannelPriorityOrder(props: {
   }
 
   async function restore() {
-    if (!undo || busy.current) return
+    if (!undo?.undo_token || busy.current) return
     busy.current = true
     setSaving(true)
     try {
       await save({
         revision: undo.revision,
+        undo_token: undo.undo_token,
         restore: undo.changes.map((change) => ({
           id: change.id,
           previous: change.priority,
@@ -206,7 +209,7 @@ export function useChannelPriorityOrder(props: {
     } catch (error) {
       setUndo(null)
       handleServerError(error)
-      await client.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      await invalidateChannelQueries(client)
     } finally {
       busy.current = false
       setSaving(false)

@@ -51,6 +51,7 @@ export function ResetPasswordConfirm({
   const [newPassword, setNewPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [hasCopied, setHasCopied] = useState(false)
   const {
     secondsLeft,
     isActive,
@@ -67,6 +68,7 @@ export function ResetPasswordConfirm({
 
     startCountdown()
     setLoading(true)
+    setHasCopied(false)
     try {
       const res = await api.post('/api/user/reset', { email, token }, {
         skipBusinessError: true,
@@ -75,16 +77,7 @@ export function ResetPasswordConfirm({
       if (res?.data?.success) {
         const password = res.data.data
         setNewPassword(password)
-        const copySuccess = await copyToClipboard(password)
-        if (copySuccess) {
-          toast.success(
-            t('Password reset and copied to clipboard: {{password}}', {
-              password,
-            })
-          )
-        } else {
-          toast.success(t('Password reset: {{password}}', { password }))
-        }
+        toast.success(t('Password reset successfully'))
       } else {
         handleServerError(createServerError(res.data, t('Request failed')))
       }
@@ -101,11 +94,8 @@ export function ResetPasswordConfirm({
     const copySuccess = await copyToClipboard(newPassword)
     if (copySuccess) {
       setCopied(true)
-      toast.success(
-        t('Password copied to clipboard: {{password}}', {
-          password: newPassword,
-        })
-      )
+      setHasCopied(true)
+      toast.success(t('Copied'))
       setTimeout(() => setCopied(false), 2000)
     }
   }
@@ -167,9 +157,11 @@ export function ResetPasswordConfirm({
                   )}
                 </Button>
               </div>
-              <p className='text-muted-foreground text-xs'>
-                {t('Password has been copied to clipboard')}
-              </p>
+              {hasCopied && (
+                <p className='text-muted-foreground text-xs'>
+                  {t('Password has been copied to clipboard')}
+                </p>
+              )}
             </div>
           )}
 

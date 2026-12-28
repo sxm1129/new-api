@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -51,8 +52,13 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		if maasUpstreamModel := strings.TrimSpace(c.GetString(MaaSUpstreamModelContextKey)); maasUpstreamModel != "" {
+			modelRequest.Model = maasUpstreamModel
+		}
 		_, pinned, _ := constraints.ResolvedPin()
-		if !pinned {
+		volcAssetPinned := constraints.HasPinSource(taskdto.PinSourceVolcAsset)
+		deferOriginChannelCheck := !shouldSelectChannel && modelRequest.Model == ""
+		if (!pinned || volcAssetPinned) && !deferOriginChannelCheck {
 			// Select a channel for the user
 			// check token model mapping
 			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
@@ -82,6 +88,15 @@ func Distribute() func(c *gin.Context) {
 				// check path is /pg/chat/completions
 				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
 					usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+					if usingGroup == "" {
+						usingGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						if usingGroup == "" {
+							usingGroup = c.GetString("group")
+						}
+						if usingGroup != "" {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
+						}
+					}
 					playgroundRequest := &dto.PlayGroundRequest{}
 					err = common.UnmarshalBodyReusable(c, playgroundRequest)
 					if err != nil {
@@ -98,8 +113,22 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		if pinned || shouldSelectChannel {
+		if (pinned || shouldSelectChannel) && !deferOriginChannelCheck {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+			if !pinned && shouldSelectChannel && !service.HasMaaSAdmittedOperation(c) {
+				if service.IsChatCapabilityPath(c.Request.URL.Path) {
+					available, capabilityErr := service.ChatOperationAvailableForRequest(c, usingGroup, common.GetContextKeyString(c, constant.ContextKeyUserGroup), modelRequest.Model)
+					if capabilityErr != nil {
+						logger.LogError(c, common.LogText("failed to check chat operation availability for group %s model %s: %s", usingGroup, modelRequest.Model, capabilityErr.Error()))
+						abortWithOpenAiMessage(c, http.StatusInternalServerError, i18n.T(c, i18n.MsgDatabaseError), types.ErrorCodeQueryDataError)
+						return
+					}
+					if !available {
+						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgRelayVideoModelChatUnsupported, map[string]any{"Model": modelRequest.Model}), types.ErrorCodeInvalidRequest)
+						return
+					}
+				}
+			}
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
@@ -125,14 +154,38 @@ func Distribute() func(c *gin.Context) {
 				if selectErr.NoAvailableChannel {
 					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model, selectErr.MessageID)
 				} else if selectErr.MessageID != "" {
-					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+					params := selectErr.Params
+					if raw, ok := params["Error"].(string); ok {
+						safe := service.ChannelSelectionClientDetail(raw)
+						if safe != raw {
+							params = maps.Clone(params)
+							params["Error"] = safe
+						}
+					}
+					message = i18n.T(c, selectErr.MessageID, params)
 				}
 				abortWithOpenAiMessage(c, selectErr.StatusCode, message, selectErr.Code)
 				return
 			}
 		}
+		if channel != nil {
+			selectedChannelID := channel.Id
+			selectedModel := modelRequest.Model
+			defer func() {
+				if !service.ReleaseHalfOpenProbeForContext(c, selectedChannelID, selectedModel) {
+					service.ReleasePendingHalfOpenProbeForContext(c)
+				}
+			}()
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); setupErr != nil && channel != nil {
+			statusCode := setupErr.StatusCode
+			if statusCode == 0 {
+				statusCode = http.StatusServiceUnavailable
+			}
+			abortWithOpenAiMessage(c, statusCode, setupErr.Error(), setupErr.GetErrorCode())
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
@@ -314,6 +367,11 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 			return nil, errors.New("invalid JSON request body")
 		}
 		_, _ = keys.Write(requestBody)
+	}
+	if !keys.rootObject && c.Request.Method == http.MethodPost {
+		if _, _, ok := jsplugin.LookupHostProtocolOperation(c.Request.Method, c.Request.URL.Path); ok {
+			return nil, errors.New(i18n.T(c, i18n.MsgJSONObjectRequired))
+		}
 	}
 	if keys.count > 1 {
 		return nil, errors.New("model must be provided once")
@@ -550,7 +608,11 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/audio") {
 		relayMode := relayconstant.RelayModeAudioSpeech
 		if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/speech") {
-
+			if modelRequest.Model == "" && slices.Contains([]string{gin.MIMEPOSTForm, gin.MIMEMultipartPOSTForm}, c.ContentType()) {
+				if req, err := getModelFromRequest(c); err == nil && req.Model != "" {
+					modelRequest.Model = req.Model
+				}
+			}
 			modelRequest.Model = common.GetStringIfEmpty(modelRequest.Model, "tts-1")
 		} else if strings.HasPrefix(c.Request.URL.Path, "/v1/audio/translations") {
 			// 先尝试从请求读取
@@ -588,13 +650,29 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 // (modifiers and legacy aliases stripped) are all accepted. The Responses
 // WebSocket relay shares this rule so both transports admit the same names.
 func TokenModelLimitAllows(limit map[string]bool, model string) bool {
-	if limit[model] {
+	if tokenModelLimitHas(limit, model) {
 		return true
 	}
-	if formatted := ratio_setting.FormatMatchingModelName(model); limit[formatted] {
+	if formatted := ratio_setting.FormatMatchingModelName(model); tokenModelLimitHas(limit, formatted) {
 		return true
 	}
-	return limit[ratio_setting.RoutingMatchModelName(model)]
+	return tokenModelLimitHas(limit, ratio_setting.RoutingMatchModelName(model))
+}
+
+func tokenModelLimitHas(limit map[string]bool, name string) bool {
+	if name == "" {
+		return false
+	}
+	if limit[name] {
+		return true
+	}
+	folded := jsplugin.ASCIIFold(name)
+	for key, allowed := range limit {
+		if allowed && jsplugin.ASCIIFold(key) == folded {
+			return true
+		}
+	}
+	return false
 }
 
 // 修复 #4834: GET /v1/video/generations/:task_id && /v1/video/:task_id 此前不解析 model，
@@ -619,6 +697,10 @@ func getTaskOriginModelName(c *gin.Context) string {
 }
 
 func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	maasUpstreamModel := strings.TrimSpace(c.GetString(MaaSUpstreamModelContextKey))
+	if maasUpstreamModel != "" {
+		modelName = maasUpstreamModel
+	}
 	c.Set("original_model", modelName) // for retry
 	expectedPlugin := c.GetString("expected_task_plugin_key")
 	if channel == nil {
@@ -644,7 +726,20 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 				pinned.Plugin = candidate.Plugin
 				pinned.Protocol = candidate.Protocol
 				pinned.Operation = candidate.Operation
+				if candidate.Model != "" && candidate.Model != pinned.Model {
+					pinned.MappedModel = candidate.Model
+				} else {
+					pinned.MappedModel = ""
+				}
 				c.Set(jsplugin.ContextKeyPinnedEndpoint, pinned)
+				if protocolValue, present := c.Get(jsplugin.ContextKeyProtocolRequest); present {
+					if protocolContext, valid := protocolValue.(jsplugin.ProtocolRequestContext); valid {
+						protocolContext.Protocol = candidate.Protocol
+						protocolContext.Operation = candidate.Operation.Name
+						protocolContext.UpstreamModel = pinned.MappedModel
+						c.Set(jsplugin.ContextKeyProtocolRequest, protocolContext)
+					}
+				}
 			}
 		} else if value, exists := c.Get(jsplugin.ContextKeyPinnedRoute); exists {
 			if pinned, ok := value.(jsplugin.PinnedRoute); ok && pinned.Plugin != nil && pinned.Candidates[index].Plugin != pinned.Plugin {
@@ -712,7 +807,12 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		common.SetContextKey(c, constant.ContextKeyChannelOrganization, *channel.OpenAIOrganization)
 	}
 	common.SetContextKey(c, constant.ContextKeyChannelAutoBan, channel.GetAutoBan())
-	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
+	if maasUpstreamModel != "" {
+		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, "")
+	} else {
+		common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
+	}
+	c.Set("channel_models", channel.Models)
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
 	key, index, newAPIError := channel.GetNextEnabledKey()

@@ -28,6 +28,10 @@ import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 import { Separator } from '@/components/ui/separator'
 import { useSystemConfig } from '@/hooks/use-system-config'
+import {
+  getSafeExternalHttpUrl,
+  openExternalUrlWithStatus,
+} from '@/lib/dom-utils'
 import { formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { DEFAULT_CURRENCY_CONFIG } from '@/stores/system-config-store'
@@ -66,15 +70,21 @@ export function SubscriptionPurchaseDialog(props: Props) {
   const { t } = useTranslation()
   const { currency } = useSystemConfig()
   const [paying, setPaying] = useState(false)
+  const [blockedPaymentUrl, setBlockedPaymentUrl] = useState<string | null>(
+    null
+  )
   const [selectedEpayMethod, setSelectedEpayMethod] = useState('')
 
+  const planId = props.plan?.plan?.id
+
   useEffect(() => {
+    setBlockedPaymentUrl(null)
     if (props.open && props.epayMethods && props.epayMethods.length > 0) {
       setSelectedEpayMethod(props.epayMethods[0].type)
     } else if (!props.open) {
       setSelectedEpayMethod('')
     }
-  }, [props.open, props.epayMethods])
+  }, [props.open, props.epayMethods, planId])
 
   const plan = props.plan?.plan
   if (!plan) return null
@@ -105,12 +115,21 @@ export function SubscriptionPurchaseDialog(props: Props) {
 
   const handlePayStripe = async () => {
     setPaying(true)
+    setBlockedPaymentUrl(null)
     try {
       const res = await paySubscriptionStripe({ plan_id: plan.id })
       if (res.message === 'success' && res.data?.pay_link) {
-        window.open(res.data.pay_link, '_blank')
-        toast.success(t('Payment page opened'))
-        props.onOpenChange(false)
+        const safeUrl = getSafeExternalHttpUrl(res.data.pay_link)
+        const status = openExternalUrlWithStatus(res.data.pay_link)
+        if (status === 'opened') {
+          toast.success(t('Payment page opened'))
+          props.onOpenChange(false)
+        } else if (status === 'blocked' && safeUrl) {
+          setBlockedPaymentUrl(safeUrl)
+          toast.error(t('Popup blocked. Please allow popups and try again.'))
+        } else {
+          handleServerError(res, t('Payment request failed'))
+        }
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -123,12 +142,21 @@ export function SubscriptionPurchaseDialog(props: Props) {
 
   const handlePayCreem = async () => {
     setPaying(true)
+    setBlockedPaymentUrl(null)
     try {
       const res = await paySubscriptionCreem({ plan_id: plan.id })
       if (res.message === 'success' && res.data?.checkout_url) {
-        window.open(res.data.checkout_url, '_blank')
-        toast.success(t('Payment page opened'))
-        props.onOpenChange(false)
+        const safeUrl = getSafeExternalHttpUrl(res.data.checkout_url)
+        const status = openExternalUrlWithStatus(res.data.checkout_url)
+        if (status === 'opened') {
+          toast.success(t('Payment page opened'))
+          props.onOpenChange(false)
+        } else if (status === 'blocked' && safeUrl) {
+          setBlockedPaymentUrl(safeUrl)
+          toast.error(t('Popup blocked. Please allow popups and try again.'))
+        } else {
+          handleServerError(res, t('Payment request failed'))
+        }
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -143,11 +171,17 @@ export function SubscriptionPurchaseDialog(props: Props) {
   // across the await, so a popup would be blocked. Same as the wallet hook.
   const handlePayWaffoPancake = async () => {
     setPaying(true)
+    setBlockedPaymentUrl(null)
     try {
       const res = await paySubscriptionWaffoPancake({ plan_id: plan.id })
       if (res.message === 'success' && res.data?.checkout_url) {
+        const safeUrl = getSafeExternalHttpUrl(res.data.checkout_url)
+        if (!safeUrl) {
+          handleServerError(res, t('Payment request failed'))
+          return
+        }
         toast.success(t('Redirecting to payment page...'))
-        window.location.href = res.data.checkout_url
+        window.location.href = safeUrl
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -168,17 +202,24 @@ export function SubscriptionPurchaseDialog(props: Props) {
       return
     }
     setPaying(true)
+    setBlockedPaymentUrl(null)
     try {
       const res = await paySubscriptionEpay({
         plan_id: plan.id,
         payment_method: selectedEpayMethod,
       })
       if (res.message === 'success' && res.url) {
+        const safeUrl = getSafeExternalHttpUrl(res.url)
+        if (!safeUrl) {
+          handleServerError(res, t('Payment request failed'))
+          return
+        }
         const form = document.createElement('form')
-        form.action = res.url
+        form.action = safeUrl
         form.method = 'POST'
         if (!isSafari) {
           form.target = '_blank'
+          form.rel = 'noopener noreferrer'
         }
         Object.entries(res.data || {}).forEach(([key, value]) => {
           const input = document.createElement('input')
@@ -208,6 +249,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
       return
     }
     setPaying(true)
+    setBlockedPaymentUrl(null)
     try {
       const res = await paySubscriptionBalance({ plan_id: plan.id })
       if (res.success) {
@@ -295,6 +337,24 @@ export function SubscriptionPurchaseDialog(props: Props) {
             <AlertDescription>
               {t('Purchase limit reached')} ({props.purchaseCount}/
               {props.purchaseLimit})
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {blockedPaymentUrl && (
+          <Alert>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {t('Popup blocked. Please allow popups and try again.')}
+              </span>
+              <a
+                href={blockedPaymentUrl}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='text-primary underline underline-offset-4'
+              >
+                {t('Open in new tab')}
+              </a>
             </AlertDescription>
           </Alert>
         )}

@@ -182,10 +182,27 @@ func (r openAIImageRule) tokens(w, h int) int {
 		patches = ceilDiv(r.shortSide, 32) * ceilDiv(long*r.shortSide, short*32)
 	}
 	if r.budget > 0 && patches > r.budget {
-		shrink := math.Sqrt(float64(32*32*r.budget) / (float64(w) * float64(h)))
+		shrink := min(math.Sqrt(float64(32*32*r.budget)/(float64(w)*float64(h))), 1.0)
 		scaledW, scaledH := float64(w)*shrink/32, float64(h)*shrink/32
-		shrink *= min(math.Floor(scaledW)/scaledW, math.Floor(scaledH)/scaledH)
+		scaleFactor := 1.0
+		if scaledW >= 1 {
+			scaleFactor = min(scaleFactor, math.Floor(scaledW)/scaledW)
+		} else {
+			scaleFactor = min(scaleFactor, float64(r.budget)/scaledH)
+		}
+		if scaledH >= 1 {
+			scaleFactor = min(scaleFactor, math.Floor(scaledH)/scaledH)
+		} else {
+			scaleFactor = min(scaleFactor, float64(r.budget)/scaledW)
+		}
+		shrink *= scaleFactor
 		w, h = max(int(float64(w)*shrink), 1), max(int(float64(h)*shrink), 1)
+		if scaledW < 1 {
+			h = min(h, r.budget*32)
+		}
+		if scaledH < 1 {
+			w = min(w, r.budget*32)
+		}
 		patches = ceilDiv(w, 32) * ceilDiv(h, 32)
 	}
 	patches = min(patches, maxImagePatches)

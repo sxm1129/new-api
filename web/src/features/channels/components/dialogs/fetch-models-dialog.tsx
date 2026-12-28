@@ -18,19 +18,26 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import { useState, useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { fetchUpstreamModels, updateChannel } from '../../api'
 import {
-  channelsQueryKeys,
+  invalidateChannelQueries,
   normalizeModelName,
   parseModelsString,
+  warnUnpricedChannelModels,
 } from '../../lib'
 import { useChannels } from '../channels-provider'
 import { UpstreamModelSelection } from '../upstream-model-selection'
@@ -73,12 +80,21 @@ export function FetchModelsDialog({
   const { t } = useTranslation()
   const { currentRow } = useChannels()
   const activeChannel = customFetcher ? null : currentRow
+  const currentUser = useAuthStore((s) => s.auth.user)
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
+  const isStandaloneMode = !onModelsSelected
+  const canSave = isStandaloneMode ? canWrite : true
   const queryClient = useQueryClient()
   const [isFetching, setIsFetching] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [fetchedModels, setFetchedModels] = useState<string[]>([])
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const fetchRequestIdRef = useRef(0)
 
   // Parse existing models
   const existingModels = useMemo(
@@ -99,8 +115,22 @@ export function FetchModelsDialog({
   )
 
   useEffect(() => {
-    if (open && (activeChannel || customFetcher)) {
-      handleFetchModels()
+    if (!open) {
+      fetchRequestIdRef.current += 1
+      setIsFetching(false)
+      setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
+      return
+    }
+    if (activeChannel || customFetcher) {
+      setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
+      void handleFetchModels()
+    }
+    return () => {
+      fetchRequestIdRef.current += 1
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeChannel?.id, customFetcher])
@@ -108,46 +138,59 @@ export function FetchModelsDialog({
   const handleFetchModels = async () => {
     if (!activeChannel && !customFetcher) return
 
+    const requestId = ++fetchRequestIdRef.current
+    const existingSnapshot = existingModels
     setIsFetching(true)
     try {
       if (customFetcher) {
         const list = await customFetcher()
+        if (fetchRequestIdRef.current !== requestId) return
         setFetchedModels(list)
-        setCandidateModels(existingModels)
-        setSelectedModels(existingModels)
+        setCandidateModels(existingSnapshot)
+        setSelectedModels(existingSnapshot)
         toast.success(t('Fetched {{count}} models', { count: list.length }))
       } else if (activeChannel) {
         const response = await fetchUpstreamModels(activeChannel.id)
+        if (fetchRequestIdRef.current !== requestId) return
         if (response.success) {
           const list = Array.isArray(response.data) ? response.data : []
           setFetchedModels(list)
-          setCandidateModels(existingModels)
-          setSelectedModels(existingModels)
+          setCandidateModels(existingSnapshot)
+          setSelectedModels(existingSnapshot)
           toast.success(t('Fetched {{count}} models', { count: list.length }))
         } else {
           handleServerError(response, t('Failed to fetch models'))
           setFetchedModels([])
+          setCandidateModels([])
+          setSelectedModels([])
         }
       }
     } catch (error: unknown) {
+      if (fetchRequestIdRef.current !== requestId) return
       handleServerError(error, t('Failed to fetch models'))
       setFetchedModels([])
+      setCandidateModels([])
+      setSelectedModels([])
     } finally {
-      setIsFetching(false)
+      if (fetchRequestIdRef.current === requestId) {
+        setIsFetching(false)
+      }
     }
   }
 
   const handleSave = async () => {
+    if (selectedModels.length === 0) return
+
     // If onModelsSelected callback is provided, use it (form filling mode)
     if (onModelsSelected) {
       onModelsSelected(selectedModels)
       toast.success(t('Models filled to form'))
-      onOpenChange(false)
+      handleClose()
       return
     }
 
     // Otherwise, directly save to API (standalone mode)
-    if (!activeChannel) return
+    if (!activeChannel || !canWrite) return
     setIsSaving(true)
     try {
       const modelsString = selectedModels.join(',')
@@ -156,8 +199,9 @@ export function FetchModelsDialog({
       })
       if (response.success) {
         toast.success(t('Models updated successfully'))
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-        onOpenChange(false)
+        warnUnpricedChannelModels(response, t)
+        void invalidateChannelQueries(queryClient)
+        handleClose()
       } else {
         handleServerError(response, t('Failed to update models'))
       }
@@ -169,6 +213,8 @@ export function FetchModelsDialog({
   }
 
   const handleClose = () => {
+    fetchRequestIdRef.current += 1
+    setIsFetching(false)
     setFetchedModels([])
     setCandidateModels([])
     setSelectedModels([])
@@ -234,6 +280,15 @@ export function FetchModelsDialog({
     )
   }
 
+  const hasNoSelectedModels = selectedModels.length === 0
+  const isSaveDisabled = isSaving || !canSave || hasNoSelectedModels
+  let saveDisabledHint: string | null = null
+  if (!canSave) {
+    saveDisabledHint = t('No permission to perform this action')
+  } else if (hasNoSelectedModels) {
+    saveDisabledHint = t('At least one model must remain selected.')
+  }
+
   return (
     <Dialog
       open={open}
@@ -246,10 +301,15 @@ export function FetchModelsDialog({
       footer={
         showFooterActions ? (
           <>
+            {saveDisabledHint && (
+              <p className='text-muted-foreground text-xs sm:mr-auto sm:self-center'>
+                {saveDisabledHint}
+              </p>
+            )}
             <Button variant='outline' onClick={handleClose} disabled={isSaving}>
               {t('Cancel')}
             </Button>
-            <Button onClick={handleSave} disabled={isSaving}>
+            <Button onClick={handleSave} disabled={isSaveDisabled}>
               {isSaving && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
               {isSaving ? t('Saving...') : t('Save Models')}
             </Button>

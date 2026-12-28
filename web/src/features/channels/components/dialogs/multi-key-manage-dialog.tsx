@@ -68,6 +68,7 @@ import {
   formatTimestamp,
   getMultiKeyStatusConfig,
   getMultiKeyConfirmMessage,
+  invalidateChannelQueries,
   isDestructiveAction,
 } from '../../lib'
 import { formatChannelBalanceSummary } from '../../lib/channel-balance'
@@ -227,7 +228,7 @@ export function MultiKeyManageDialog({
 
       if (response?.success) {
         toast.success(getServerMessage(response) || t('Operation successful'))
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        void invalidateChannelQueries(queryClient)
         // A plugin channel's edit drawer lists the same lines beside this dialog.
         queryClient.invalidateQueries({
           queryKey: channelsQueryKeys.pluginCredentials(currentRow.id),

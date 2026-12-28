@@ -33,15 +33,16 @@ import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { editTagChannels } from '../../api'
 import {
-  editTagChannels,
-  getTagModels,
-  getAllModels,
-  getGroups,
-} from '../../api'
-import { channelsQueryKeys } from '../../lib'
+  channelGroupOptions,
+  channelModelOptions,
+  channelTagModelOptions,
+  invalidateChannelQueries,
+  tagModelsForUpdate,
+  warnUnpricedChannelModels,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 
@@ -58,6 +59,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   // Form state
   const [newTag, setNewTag] = useState('')
   const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const [openedModels, setOpenedModels] = useState('')
   const [customModel, setCustomModel] = useState('')
   const [modelMapping, setModelMapping] = useState('')
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
@@ -65,25 +67,19 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   // Fetch tag models
   const { data: tagModelsData, isLoading: isLoadingTagModels } = useQuery({
-    queryKey: ['tag-models', currentTag],
-    queryFn: async () =>
-      requireServerSuccess(
-        await (currentTag ? getTagModels(currentTag) : null)
-      ),
+    ...channelTagModelOptions(currentTag ?? ''),
     enabled: open && !!currentTag,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['all-models'],
-    queryFn: async () => requireServerSuccess(await getAllModels()),
+    ...channelModelOptions,
     enabled: open,
   })
 
   // Fetch groups
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    ...channelGroupOptions,
     enabled: open,
   })
 
@@ -99,9 +95,11 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
       setSelectedGroups([])
       setCustomModel('')
 
+      const loadedModels = tagModelsData?.data ?? ''
+      setOpenedModels(loadedModels)
       // Load tag models
-      if (tagModelsData?.data) {
-        const models = tagModelsData.data.split(',').filter(Boolean)
+      if (loadedModels) {
+        const models = loadedModels.split(',').filter(Boolean)
         setSelectedModels(models)
       } else {
         setSelectedModels([])
@@ -156,11 +154,15 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
     if (!currentTag) return
     if (!validateForm()) return
 
+    const modelsUpdate = tagModelsForUpdate(
+      openedModels,
+      selectedModels.join(',')
+    )
     // Check if anything changed
     const hasChanges =
       newTag !== currentTag ||
       modelMapping.trim() ||
-      selectedModels.length > 0 ||
+      Boolean(modelsUpdate) ||
       selectedGroups.length > 0
 
     if (!hasChanges) {
@@ -172,16 +174,16 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
     try {
       const params: Record<string, string | null> = { tag: currentTag }
 
-      if (newTag && newTag !== currentTag) {
-        params.new_tag = newTag || null
+      if (newTag !== currentTag) {
+        params.new_tag = newTag
       }
 
       if (modelMapping.trim()) {
         params.model_mapping = modelMapping
       }
 
-      if (selectedModels.length > 0) {
-        params.models = selectedModels.join(',')
+      if (modelsUpdate) {
+        params.models = modelsUpdate
       }
 
       if (selectedGroups.length > 0) {
@@ -194,7 +196,8 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
       if (response.success) {
         toast.success(t('Tag updated successfully'))
-        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        warnUnpricedChannelModels(response, t)
+        void invalidateChannelQueries(queryClient)
         onOpenChange(false)
       } else {
         handleServerError(response, t('Failed to update tag'))
@@ -223,7 +226,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         </>
       }
       description={t(
-        'Batch edit all channels with this tag. Leave fields empty to keep current values.'
+        'All edits are overwrite operations. Leave models, mapping, and groups empty to keep their current values. An empty tag name dissolves the tag.'
       )}
       contentClassName='max-h-[min(90dvh,var(--dialog-available-height))] max-w-2xl'
       contentHeight='auto'
