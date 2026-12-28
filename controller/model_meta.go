@@ -7,7 +7,10 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
 )
@@ -191,6 +194,29 @@ func UpdateModelMeta(c *gin.Context) {
 	common.ApiSuccess(c, &m)
 }
 
+func enforceModelDeletePermissions(c *gin.Context, removeFromChannels, removePricing bool) bool {
+	if removePricing {
+		if c.GetInt("role") != common.RoleRootUser {
+			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+			return false
+		}
+		if !middleware.HasEffectiveScope(c, "option:write") {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": "option:write"}), gin.H{"code": "ACCESS_TOKEN_SCOPE_DENIED"})
+			return false
+		}
+	}
+	if removeFromChannels && !middleware.HasEffectivePermission(c, authz.ChannelWrite) {
+		scope := service.AccessTokenScopeOf(authz.ChannelWrite)
+		if c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") && !middleware.HasEffectiveScope(c, scope) {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": scope}), gin.H{"code": "ACCESS_TOKEN_SCOPE_DENIED"})
+			return false
+		}
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return false
+	}
+	return true
+}
+
 // DeleteModelMeta 删除模型
 func DeleteModelMeta(c *gin.Context) {
 	idStr := c.Param("id")
@@ -209,8 +235,7 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if removePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+	if !enforceModelDeletePermissions(c, removeFromChannels, removePricing) {
 		return
 	}
 	result, err := model.DeleteModelMetadata([]int{id}, removeFromChannels, removePricing)
@@ -233,8 +258,7 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
+	if !enforceModelDeletePermissions(c, request.RemoveFromChannels, request.RemovePricing) {
 		return
 	}
 	result, err := model.DeleteModelMetadataWithOptions(request.ModelIDs, request.RemoveFromChannels, request.RemovePricing, request.OnlyUnused)

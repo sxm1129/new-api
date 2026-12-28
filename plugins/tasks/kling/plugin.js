@@ -249,7 +249,7 @@ function outboundDuration(req) {
 
 function outboundMode(req) {
   const metadata = (req && req.metadata) || {};
-  return klingMode((req && req.mode) || metadata.mode);
+  return klingMode(trimmed(metadata.mode) || (req && req.mode));
 }
 
 // Units per output second: native audio (sound "on", default "off") and a
@@ -555,7 +555,7 @@ export function buildSubmitRequest(ctx) {
       body.aspect_ratio = aspectRatio(sizeDimensions(req.size), KLING_ASPECT_RATIOS);
     Object.assign(body, metadata);
     body.model_name = model;
-    body.mode = klingMode(body.mode);
+    body.mode = outboundMode(req);
     body.duration = String(outboundDuration(req));
     if (body.image) body.image = filePlaceholder(body.image);
     if (body.image_tail) body.image_tail = filePlaceholder(body.image_tail);
@@ -710,8 +710,7 @@ export const protocols = {
       }
       if (!prompt && images.length === 0) throw new Error("input is required");
       const metadata = Object.assign({}, req.metadata || {});
-      if (Object.prototype.hasOwnProperty.call(req, "mode")) metadata.mode = req.mode;
-      metadata.mode = klingMode(metadata.mode);
+      metadata.mode = klingMode(trimmed(metadata.mode) || req.mode);
       if (images.length > 1 && !metadata.image_tail) metadata.image_tail = images[1];
       const requestBody = { model: model, prompt: prompt, metadata: metadata };
       if (images.length) requestBody.image = images[0];
@@ -798,8 +797,7 @@ export const protocols = {
         const image = trimmed(req.input_reference || req.image);
         if (image) req.image = image;
       }
-      const metadata = req.metadata || {};
-      req.mode = klingMode(req.mode || metadata.mode);
+      req.mode = outboundMode(req);
       const hasImage = hasKlingImage(req, hasInputReferenceFile);
       // vendorBody carries a native request's own body; clients of this protocol cannot set it.
       delete req.vendorBody;

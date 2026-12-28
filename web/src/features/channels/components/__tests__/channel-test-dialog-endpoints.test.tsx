@@ -74,7 +74,12 @@ function OpenDialog(props: { channel: Channel }) {
   return <ChannelTestDialog open onOpenChange={() => {}} />
 }
 
-function channel(type: number, setting = '', models = 'model-a', settings = '') {
+function channel(
+  type: number,
+  setting = '',
+  models = 'model-a',
+  settings = ''
+) {
   return channelSchema.parse({
     id: 9,
     name: 'Test channel',
@@ -270,4 +275,159 @@ test('batch test marks server channel_test_not_supported responses as Not suppor
   expect(
     screen.queryByRole('button', { name: /Delete failed models/ })
   ).not.toBeInTheDocument()
+})
+
+test('blocks deleting failed models when all models failed instead of sending empty models', async () => {
+  const user = userEvent.setup()
+  const putSpy = vi.spyOn(api, 'put')
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: false,
+      message: 'upstream timeout',
+      error_code: 'timeout',
+      time: 0,
+    },
+  })
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1, '', 'gpt-4o')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+
+  const deleteButton = await screen.findByRole('button', {
+    name: /Delete failed models \(1\)/,
+  })
+  expect(deleteButton).toBeDisabled()
+  expect(
+    screen.getByText(
+      'A channel must keep at least one model. Disable the channel instead.'
+    )
+  ).toBeVisible()
+  expect(putSpy).not.toHaveBeenCalled()
+})
+
+test('disables Delete failed models without channel:write permission and allows partial deletion with write permission', async () => {
+  const user = userEvent.setup()
+  const putSpy = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { id: 9, models: 'gpt-4o' } },
+  })
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/channel/test/9') {
+      const model = (config?.params as { model?: string } | undefined)?.model
+      if (model === 'bad-model') {
+        return {
+          data: {
+            success: false,
+            message: 'model failed',
+            error_code: 'upstream_error',
+            time: 0,
+          },
+        }
+      }
+      return { data: { success: true, time: 0.2 } }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  })
+
+  // Admin with operate only (no write permission) cannot delete failed models.
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 2,
+        username: 'operator',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: { read: true, operate: true, write: false },
+          },
+        },
+      },
+    },
+  })
+
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1, '', 'gpt-4o,bad-model')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+  const disabledDeleteBtn = await screen.findByRole('button', {
+    name: /Delete failed models \(1\)/,
+  })
+  expect(disabledDeleteBtn).toBeDisabled()
+  expect(putSpy).not.toHaveBeenCalled()
+  view.unmount()
+
+  // Super admin (has write permission) can delete the failed model while keeping gpt-4o.
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1, '', 'gpt-4o,bad-model')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+  const enabledDeleteBtn = await screen.findByRole('button', {
+    name: /Delete failed models \(1\)/,
+  })
+  expect(enabledDeleteBtn).toBeEnabled()
+  await user.click(enabledDeleteBtn)
+  await user.click(await screen.findByRole('button', { name: 'Delete' }))
+
+  await vi.waitFor(() =>
+    expect(putSpy).toHaveBeenCalledWith(
+      '/api/channel/',
+      expect.objectContaining({ id: 9, models: 'gpt-4o' }),
+      expect.anything()
+    )
+  )
+})
+
+test('opens model pricing settings with noopener,noreferrer when model price is missing', async () => {
+  const user = userEvent.setup()
+  const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: false,
+      message: 'model price not configured',
+      error_code: 'model_price_error',
+      time: 0,
+    },
+  })
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1, '', 'gpt-4o')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('button', { name: /Test all/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Go to Settings' })
+  )
+
+  expect(openSpy).toHaveBeenCalledWith(
+    '/system-settings/billing/model-pricing',
+    '_blank',
+    'noopener,noreferrer'
+  )
 })

@@ -79,7 +79,13 @@ import {
 } from '@/components/ui/tooltip'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { updateChannel } from '../../api'
 import { useChannelModelTestability } from '../../hooks/use-task-plugin-option'
@@ -343,6 +349,12 @@ function ChannelTestDialogContent({
 }: ChannelTestDialogContentProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const currentUser = useAuthStore((s) => s.auth.user)
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const currentChannelId = currentRow.id
   const dialogSessionIdRef = useRef(0)
   const batchStopRequestedRef = useRef(false)
@@ -711,7 +723,10 @@ function ChannelTestDialogContent({
           startIndex < uniqueModels.length;
           startIndex += BATCH_TEST_CONCURRENCY
         ) {
-          if (batchStopRequestedRef.current || batchRunIdRef.current !== runId) {
+          if (
+            batchStopRequestedRef.current ||
+            batchRunIdRef.current !== runId
+          ) {
             break
           }
 
@@ -823,6 +838,11 @@ function ChannelTestDialogContent({
   }, [successModels])
 
   const handleDeleteFailedModels = useCallback(async () => {
+    if (!canWrite) {
+      setIsDeleteFailedDialogOpen(false)
+      return
+    }
+
     const failed = models.filter(
       (model) =>
         testResults[model]?.status === 'error' &&
@@ -835,6 +855,15 @@ function ChannelTestDialogContent({
 
     const failedSet = new Set(failed)
     const remaining = models.filter((model) => !failedSet.has(model))
+    if (remaining.length === 0) {
+      toast.warning(
+        t(
+          'A channel must keep at least one model. Disable the channel instead.'
+        )
+      )
+      setIsDeleteFailedDialogOpen(false)
+      return
+    }
 
     setIsDeletingFailed(true)
     try {
@@ -870,7 +899,7 @@ function ChannelTestDialogContent({
     } finally {
       setIsDeletingFailed(false)
     }
-  }, [currentRow.id, models, refreshChannelLists, t, testResults])
+  }, [canWrite, currentRow.id, models, refreshChannelLists, t, testResults])
 
   const handleClose = useCallback(() => {
     resetState()
@@ -887,6 +916,9 @@ function ChannelTestDialogContent({
   )
 
   const isAnyTesting = testingModels.size > 0 || isBatchTesting
+  const remainingAfterDeleteFailedCount = models.length - failedModels.length
+  const cannotDeleteAllModels =
+    failedModels.length > 0 && remainingAfterDeleteFailedCount === 0
   const isFilteringModels = searchTerm.trim().length > 0
   const testAllButtonLabel = isFilteringModels
     ? t('Test {{count}} matching models', {
@@ -1145,20 +1177,46 @@ function ChannelTestDialogContent({
                         </Button>
                       )}
                       {failedModels.length > 0 && (
-                        <Button
-                          variant='outline'
-                          size='sm'
-                          onClick={() => setIsDeleteFailedDialogOpen(true)}
-                        >
-                          <Trash2 data-icon='inline-start' />
-                          {t('Delete failed models ({{count}})', {
-                            count: failedModels.length,
-                          })}
-                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={<span className='inline-flex' />}
+                          >
+                            <Button
+                              variant='outline'
+                              size='sm'
+                              disabled={!canWrite || cannotDeleteAllModels}
+                              onClick={() => {
+                                if (!canWrite || cannotDeleteAllModels) return
+                                setIsDeleteFailedDialogOpen(true)
+                              }}
+                            >
+                              <Trash2 data-icon='inline-start' />
+                              {t('Delete failed models ({{count}})', {
+                                count: failedModels.length,
+                              })}
+                            </Button>
+                          </TooltipTrigger>
+                          {(!canWrite || cannotDeleteAllModels) && (
+                            <TooltipContent>
+                              {!canWrite
+                                ? t('No permission to perform this action')
+                                : t(
+                                    'A channel must keep at least one model. Disable the channel instead.'
+                                  )}
+                            </TooltipContent>
+                          )}
+                        </Tooltip>
                       )}
                     </>
                   )}
                 </div>
+                {!isBatchTesting && canWrite && cannotDeleteAllModels && (
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'A channel must keep at least one model. Disable the channel instead.'
+                    )}
+                  </p>
+                )}
               </div>
               <div className='flex flex-col gap-2 sm:flex-row sm:items-center'>
                 <Input
@@ -1360,7 +1418,11 @@ function FailureResultContent({
             size='sm'
             className='h-7 w-fit px-2 text-xs'
             onClick={() =>
-              window.open('/system-settings/billing/model-pricing', '_blank')
+              window.open(
+                '/system-settings/billing/model-pricing',
+                '_blank',
+                'noopener,noreferrer'
+              )
             }
           >
             <Settings className='mr-1 h-3 w-3 shrink-0' />

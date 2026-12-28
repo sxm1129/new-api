@@ -14,6 +14,80 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 )
 
+// dorisPartitionPadSeconds widens partition-pruning bounds by 1 day on each
+// side so exact filtering on the timezone-invariant created_at BIGINT column
+// stays accurate even if legacy Routine Load jobs populated event_time in a
+// non-UTC session timezone (e.g. Asia/Shanghai).
+const (
+	dorisPartitionPadSeconds int64 = 86400
+	// maxDorisFromUnixtime is the largest Unix timestamp accepted by
+	// FROM_UNIXTIME() across Doris 2.x-4.x (2999-12-31 23:59:59 UTC); larger
+	// values return NULL.
+	maxDorisFromUnixtime int64 = 32536771199
+)
+
+func safeDorisLowerBoundUnix(startUnix int64) int64 {
+	if startUnix <= dorisPartitionPadSeconds {
+		return 0
+	}
+	return min(startUnix-dorisPartitionPadSeconds, maxDorisFromUnixtime)
+}
+
+func safeDorisUpperBoundUnix(endUnix int64) (int64, bool) {
+	if endUnix > maxDorisFromUnixtime-dorisPartitionPadSeconds {
+		return 0, false
+	}
+	if endUnix < -dorisPartitionPadSeconds {
+		return 0, true
+	}
+	return max(int64(0), endUnix+dorisPartitionPadSeconds), true
+}
+
+func appendLogsTimeLowerBound(whereParts *[]string, args *[]any, startUnix int64) {
+	*whereParts = append(*whereParts, "event_time >= FROM_UNIXTIME(?)", "created_at >= ?")
+	*args = append(*args, safeDorisLowerBoundUnix(startUnix), startUnix)
+}
+
+func appendLogsTimeUpperBound(whereParts *[]string, args *[]any, endUnix int64) {
+	if padEnd, ok := safeDorisUpperBoundUnix(endUnix); ok {
+		*whereParts = append(*whereParts, "event_time <= FROM_UNIXTIME(?)", "created_at <= ?")
+		*args = append(*args, padEnd, endUnix)
+		return
+	}
+	*whereParts = append(*whereParts, "created_at <= ?")
+	*args = append(*args, endUnix)
+}
+
+func appendEventDayLowerBound(whereParts *[]string, args *[]any, startUnix int64) {
+	*whereParts = append(*whereParts, "event_day >= DATE_TRUNC(FROM_UNIXTIME(?), 'DAY')", "created_at >= ?")
+	*args = append(*args, safeDorisLowerBoundUnix(startUnix), startUnix)
+}
+
+func appendEventDayUpperBound(whereParts *[]string, args *[]any, endUnix int64) {
+	if padEnd, ok := safeDorisUpperBoundUnix(endUnix); ok {
+		*whereParts = append(*whereParts, "event_day <= DATE_TRUNC(FROM_UNIXTIME(?), 'DAY')", "created_at <= ?")
+		*args = append(*args, padEnd, endUnix)
+		return
+	}
+	*whereParts = append(*whereParts, "created_at <= ?")
+	*args = append(*args, endUnix)
+}
+
+func appendHourTimeLowerBound(whereParts *[]string, args *[]any, startUnix int64) {
+	*whereParts = append(*whereParts, "hour_time >= FROM_UNIXTIME(?)", "created_at >= ?")
+	*args = append(*args, safeDorisLowerBoundUnix(startUnix), startUnix)
+}
+
+func appendHourTimeUpperBound(whereParts *[]string, args *[]any, endUnix int64) {
+	if padEnd, ok := safeDorisUpperBoundUnix(endUnix); ok {
+		*whereParts = append(*whereParts, "hour_time <= FROM_UNIXTIME(?)", "created_at <= ?")
+		*args = append(*args, padEnd, endUnix)
+		return
+	}
+	*whereParts = append(*whereParts, "created_at <= ?")
+	*args = append(*args, endUnix)
+}
+
 // ParseDSN converts a doris:// or mysql:// URL (e.g.
 // doris://user:pass@172.27.216.249:9030/newapi) into a go-sql-driver/mysql
 // DSN. Already-formatted go-sql-driver DSNs are returned as-is.
@@ -148,16 +222,14 @@ func (c *Client) QueryLogs(ctx context.Context, f LogQueryFilter) ([]*model.Log,
 	if c == nil || c.db == nil {
 		return nil, 0, errors.New("doris client is not initialized")
 	}
-	whereParts := make([]string, 0, 11)
-	args := make([]any, 0, 13)
+	whereParts := make([]string, 0, 13)
+	args := make([]any, 0, 15)
 
 	if f.StartUnix > 0 {
-		whereParts = append(whereParts, "event_time >= FROM_UNIXTIME(?)")
-		args = append(args, f.StartUnix)
+		appendLogsTimeLowerBound(&whereParts, &args, f.StartUnix)
 	}
 	if f.EndUnix > 0 {
-		whereParts = append(whereParts, "event_time <= FROM_UNIXTIME(?)")
-		args = append(args, f.EndUnix)
+		appendLogsTimeUpperBound(&whereParts, &args, f.EndUnix)
 	}
 	if f.UserID > 0 {
 		whereParts = append(whereParts, "user_id = ?")
@@ -314,12 +386,10 @@ func (c *Client) sumUsedQuota(ctx context.Context, userID int, startUnix, endUni
 	quotaWhere := append([]string{}, baseWhere...)
 	quotaArgs := append([]any{}, baseArgs...)
 	if startUnix != 0 {
-		quotaWhere = append(quotaWhere, "event_time >= FROM_UNIXTIME(?)")
-		quotaArgs = append(quotaArgs, startUnix)
+		appendLogsTimeLowerBound(&quotaWhere, &quotaArgs, startUnix)
 	}
 	if endUnix != 0 {
-		quotaWhere = append(quotaWhere, "event_time <= FROM_UNIXTIME(?)")
-		quotaArgs = append(quotaArgs, endUnix)
+		appendLogsTimeUpperBound(&quotaWhere, &quotaArgs, endUnix)
 	}
 
 	var stat model.Stat
@@ -329,8 +399,9 @@ func (c *Client) sumUsedQuota(ctx context.Context, userID int, startUnix, endUni
 	}
 
 	recentUnix := time.Now().Add(-60 * time.Second).Unix()
-	rpmWhere := append(append([]string{}, baseWhere...), "event_time >= FROM_UNIXTIME(?)")
-	rpmArgs := append(append([]any{}, baseArgs...), recentUnix)
+	rpmWhere := append([]string{}, baseWhere...)
+	rpmArgs := append([]any{}, baseArgs...)
+	appendLogsTimeLowerBound(&rpmWhere, &rpmArgs, recentUnix)
 	rpmSQL := "SELECT COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM logs WHERE " + strings.Join(rpmWhere, " AND ")
 	if err := c.db.QueryRowContext(ctx, rpmSQL, rpmArgs...).Scan(&stat.Rpm, &stat.Tpm); err != nil {
 		return stat, fmt.Errorf("doris rpm/tpm: %w", err)
@@ -360,19 +431,17 @@ func (c *Client) QueryQuotaHourly(ctx context.Context, userID int, startUnix, en
 	if c == nil || c.db == nil {
 		return nil, errors.New("doris client is not initialized")
 	}
-	whereParts := make([]string, 0, 3)
-	args := make([]any, 0, 3)
+	whereParts := make([]string, 0, 5)
+	args := make([]any, 0, 5)
 	if userID > 0 {
 		whereParts = append(whereParts, "user_id = ?")
 		args = append(args, userID)
 	}
 	if startUnix > 0 {
-		whereParts = append(whereParts, "created_at >= ?")
-		args = append(args, startUnix)
+		appendEventDayLowerBound(&whereParts, &args, startUnix)
 	}
 	if endUnix > 0 {
-		whereParts = append(whereParts, "created_at <= ?")
-		args = append(args, endUnix)
+		appendEventDayUpperBound(&whereParts, &args, endUnix)
 	}
 	whereClause := ""
 	if len(whereParts) > 0 {
@@ -409,8 +478,8 @@ func (c *Client) QueryQuotaDataForDashboard(ctx context.Context, userID int, use
 	if c == nil || c.db == nil {
 		return nil, errors.New("doris client is not initialized")
 	}
-	whereParts := make([]string, 0, 4)
-	args := make([]any, 0, 4)
+	whereParts := make([]string, 0, 6)
+	args := make([]any, 0, 6)
 	perUser := userID > 0 || username != ""
 	if userID > 0 {
 		whereParts = append(whereParts, "user_id = ?")
@@ -421,12 +490,10 @@ func (c *Client) QueryQuotaDataForDashboard(ctx context.Context, userID int, use
 		args = append(args, username)
 	}
 	if startUnix > 0 {
-		whereParts = append(whereParts, "created_at >= ?")
-		args = append(args, startUnix)
+		appendEventDayLowerBound(&whereParts, &args, startUnix)
 	}
 	if endUnix > 0 {
-		whereParts = append(whereParts, "created_at <= ?")
-		args = append(args, endUnix)
+		appendEventDayUpperBound(&whereParts, &args, endUnix)
 	}
 	whereClause := ""
 	if len(whereParts) > 0 {
@@ -487,15 +554,20 @@ func (c *Client) QueryModelRanking(ctx context.Context, startUnix, endUnix int64
 	if limit <= 0 {
 		limit = 20
 	}
+	whereParts := make([]string, 0, 4)
+	args := make([]any, 0, 5)
+	appendHourTimeLowerBound(&whereParts, &args, startUnix)
+	appendHourTimeUpperBound(&whereParts, &args, endUnix)
+	args = append(args, limit)
 	q := `SELECT model_name, SUM(` + "`count`" + `) AS cnt, SUM(quota) AS q,
 		SUM(token_used) AS tok, SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc
 		FROM quota_model_hourly
-		WHERE created_at >= ? AND created_at <= ?
+		WHERE ` + strings.Join(whereParts, " AND ") + `
 		GROUP BY model_name
 		ORDER BY q DESC
 		LIMIT ?`
 
-	rows, err := c.db.QueryContext(ctx, q, startUnix, endUnix, limit)
+	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("doris query quota_model_hourly: %w", err)
 	}

@@ -128,7 +128,7 @@ func modelUpdateSettings(raw string) string {
 }
 
 func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite)
 	views := make([]channelResponse, 0, len(channels))
 	for _, ch := range channels {
 		views = append(views, channelForReader(ch, sensitive))
@@ -632,7 +632,7 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite)
 	common.ApiSuccess(c, channelForReader(channel, sensitive))
 	return
 }
@@ -1068,7 +1068,7 @@ func AddChannel(c *gin.Context) {
 	// type-61 channel dedicated to it.
 	if addChannelRequest.Channel != nil &&
 		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!middleware.HasEffectivePermission(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1155,7 +1155,7 @@ func AddChannel(c *gin.Context) {
 		if key == "" {
 			continue
 		}
-		localChannel := addChannelRequest.Channel
+		localChannel := *addChannelRequest.Channel
 		localChannel.Key = key
 		if addChannelRequest.BatchAddSetKeyPrefix2Name && len(keys) > 1 {
 			keyPrefix := localChannel.Key
@@ -1164,7 +1164,7 @@ func AddChannel(c *gin.Context) {
 			}
 			localChannel.Name = fmt.Sprintf("%s %s", localChannel.Name, keyPrefix)
 		}
-		channels = append(channels, *localChannel)
+		channels = append(channels, localChannel)
 		if addChannelRequest.Mode == "multi_to_single" {
 			channelInputIndices = append(channelInputIndices, inputIndices)
 		} else {
@@ -1352,7 +1352,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1488,7 +1488,7 @@ func UpdateChannel(c *gin.Context) {
 	clearChannelReadOnlyFields(&channel, requestData)
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!middleware.HasEffectivePermission(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1501,6 +1501,14 @@ func UpdateChannel(c *gin.Context) {
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if originChannel.Type == constant.ChannelTypeTaskPlugin &&
+		!middleware.HasEffectivePermission(c, authz.TaskPluginBind) {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": "task plugin channels require the task_plugin.bind permission",
+		})
 		return
 	}
 	omittedBaseURL := channel.BaseURL == nil
@@ -1544,7 +1552,7 @@ func UpdateChannel(c *gin.Context) {
 	// administrators without it can still edit the rest of a gateway channel.
 	if settingProvided &&
 		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!middleware.HasEffectivePermission(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1552,7 +1560,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite)
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !sensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
@@ -2189,9 +2197,8 @@ func FetchModels(c *gin.Context) {
 			if overridesStoredEndpoint {
 				actorID := c.GetInt("id")
 				actorRole := c.GetInt("role")
-				patMissingSecretView := c.GetBool("use_access_token") && !c.GetBool("access_token_legacy") &&
-					!service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(authz.ChannelSecretView))
-				if actorRole < common.RoleRootUser || !authz.Can(actorID, actorRole, authz.ChannelSecretView) || patMissingSecretView {
+				patMissingSecretView := !middleware.HasEffectiveScope(c, service.AccessTokenScopeOf(authz.ChannelSecretView))
+				if actorRole < common.RoleRootUser || !middleware.HasEffectivePermission(c, authz.ChannelSecretView) {
 					logger.LogWarn(c.Request.Context(), common.LogText("Blocked fetch_models stored-secret preview override actor_id=%d channel_id=%d pat_scope_denied=%t", actorID, req.ChannelID, patMissingSecretView))
 					common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
 					return
@@ -2339,7 +2346,7 @@ func CopyChannel(c *gin.Context) {
 		return
 	}
 	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!middleware.HasEffectivePermission(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
 	}
@@ -2442,7 +2449,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}

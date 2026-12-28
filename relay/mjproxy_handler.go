@@ -2,9 +2,11 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,7 +70,14 @@ func RelayMidjourneyImage(c *gin.Context) {
 		})
 		return
 	}
-	resp, err := httpClient.Get(midjourneyTask.ImageUrl)
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, midjourneyTask.ImageUrl, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "http_get_image_failed",
+		})
+		return
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "http_get_image_failed",
@@ -82,20 +91,67 @@ func RelayMidjourneyImage(c *gin.Context) {
 		})
 		return
 	}
-	// 从Content-Type头获取MIME类型
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		// 如果无法确定内容类型，则默认为jpeg
-		contentType = "image/jpeg"
+	bodyReader := io.Reader(resp.Body)
+	mediaType := ""
+	rawContentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if rawContentType != "" {
+		parsed, _, parseErr := mime.ParseMediaType(rawContentType)
+		if parseErr != nil {
+			c.JSON(http.StatusUnsupportedMediaType, gin.H{
+				"error": "unsupported_image_content_type",
+			})
+			return
+		}
+		mediaType = parsed
+	} else {
+		var sniffBuf [512]byte
+		n, readErr := io.ReadFull(resp.Body, sniffBuf[:])
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "http_get_image_failed",
+			})
+			return
+		}
+		if n > 0 {
+			detected, _, parseErr := mime.ParseMediaType(http.DetectContentType(sniffBuf[:n]))
+			if parseErr == nil {
+				mediaType = detected
+			}
+			bodyReader = io.MultiReader(bytes.NewReader(sniffBuf[:n]), resp.Body)
+		}
 	}
-	// 设置响应的内容类型
-	c.Writer.Header().Set("Content-Type", contentType)
+	if !isAllowedMidjourneyImageMediaType(mediaType) {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{
+			"error": "unsupported_image_content_type",
+		})
+		return
+	}
+	c.Writer.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	c.Writer.Header().Set("X-Content-Type-Options", "nosniff")
+	c.Writer.Header().Set("Content-Disposition", "attachment")
+	c.Writer.Header().Set("Content-Type", mediaType)
 	// 将图片流式传输到响应体
-	_, err = io.Copy(c.Writer, resp.Body)
+	_, err = io.Copy(c.Writer, bodyReader)
 	if err != nil {
 		log.Println(common.LogText("Failed to stream image: %v", err))
 	}
 	return
+}
+
+func isAllowedMidjourneyImageMediaType(mediaType string) bool {
+	switch mediaType {
+	case "image/jpeg",
+		"image/png",
+		"image/gif",
+		"image/webp",
+		"image/avif",
+		"image/bmp",
+		"image/x-icon",
+		"image/vnd.microsoft.icon":
+		return true
+	default:
+		return false
+	}
 }
 
 func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {

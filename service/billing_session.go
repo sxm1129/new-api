@@ -67,6 +67,7 @@ type BillingSession struct {
 	reversed         bool   // 已结算后的终帧没有送达，额度已回滚
 	settledActual    int    // Settle 入账的最终额度
 	settledDelta     int    // Settle 相对预扣的差额
+	subDeltaTracked  bool   // SubscriptionFunding.settledDelta 是否由 Settle 真实记录
 	postedUsage      int    // 记入 used_quota 的额度
 	usageCounted     bool   // 这次结算增加了请求次数
 	requestID        string // 消费日志的请求号，回滚时删掉对应记录
@@ -98,6 +99,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	if delta == 0 {
 		s.settledActual = actualQuota
 		s.settledDelta = 0
+		s.subDeltaTracked = true
 		s.settled = true
 		return nil
 	}
@@ -111,6 +113,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	s.settledActual = actualQuota
 	s.settledDelta = delta
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
+		s.subDeltaTracked = true
 		s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 	}
 	s.settled = true
@@ -167,6 +170,7 @@ func (s *BillingSession) ReverseSettlement() error {
 	s.reversed = true
 	actual := s.settledActual
 	delta := s.settledDelta
+	extraReserved := s.extraReserved
 	posted := s.postedUsage
 	counted := s.usageCounted
 	requestID := s.requestID
@@ -176,15 +180,38 @@ func (s *BillingSession) ReverseSettlement() error {
 	channelID := 0
 	tokenID := 0
 	tokenKey := ""
+	realtimeCharged := int64(0)
 	if s.relayInfo != nil {
 		userID = s.relayInfo.UserId
 		channelID = s.relayInfo.GetChannelID()
 		tokenID = s.relayInfo.TokenId
 		tokenKey = s.relayInfo.TokenKey
-		s.relayInfo.SubscriptionPostDelta -= int64(delta)
+		realtimeCharged = int64(s.relayInfo.RealtimeChargedQuota)
 	}
 	funding := s.funding
 	writes := s.writes
+	var subscriptionApplied int64
+	if source, ok := funding.(*SubscriptionFunding); ok {
+		subSettledDelta := int64(delta)
+		if s.subDeltaTracked || source.settledDelta != 0 {
+			subSettledDelta = source.settledDelta
+		}
+		if s.subDeltaTracked && delta < 0 && source.settledDelta > int64(delta) {
+			// Settle's refund was clamped to zero (e.g. after a periodic reset),
+			// so no balance from this request remains in the subscription.
+			subscriptionApplied = 0
+		} else {
+			subscriptionApplied = source.preConsumed + int64(extraReserved) + realtimeCharged + subSettledDelta
+		}
+		if actual <= 0 {
+			subscriptionApplied = 0
+		} else if subscriptionApplied > int64(actual) {
+			subscriptionApplied = int64(actual)
+		}
+		if s.relayInfo != nil {
+			s.relayInfo.SubscriptionPostDelta -= subSettledDelta
+		}
+	}
 	s.mu.Unlock()
 
 	switch source := funding.(type) {
@@ -195,11 +222,10 @@ func (s *BillingSession) ReverseSettlement() error {
 			}
 		}
 	case *SubscriptionFunding:
-		// Release only the amount this request still holds. Replaying a
-		// negative settle delta would try to take quota back, and a full
-		// subscription would abort before the pre-consume record is closed.
-		if actual > 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(source.subscriptionId, -int64(actual)); err != nil {
+		// Release only the amount actually applied to the subscription
+		// (capped overruns never debit more than remaining plan quota).
+		if subscriptionApplied > 0 {
+			if err := model.PostConsumeUserSubscriptionDelta(source.subscriptionId, -subscriptionApplied); err != nil {
 				return err
 			}
 		}

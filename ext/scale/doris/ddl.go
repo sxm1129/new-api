@@ -90,7 +90,7 @@ PROPERTIES (
 SELECT
     DATE_TRUNC(event_time, 'DAY')                  AS event_day,
     DATE_TRUNC(event_time, 'HOUR')                 AS hour_time,
-    UNIX_TIMESTAMP(DATE_TRUNC(event_time, 'HOUR')) AS created_at,
+    created_at - (created_at %% 3600)              AS created_at,
     user_id,
     username,
     model_name,
@@ -151,6 +151,7 @@ COLUMNS (
 )
 PROPERTIES (
     "format" = "json",
+    "timezone" = "UTC",
     "desired_concurrent_number" = "16",
     "max_batch_interval" = "5",
     "max_batch_rows" = "200000",

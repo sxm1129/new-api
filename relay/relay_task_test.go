@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -1164,4 +1165,404 @@ export function extractUsage() { return {seconds:2}; }
 			assert.Equal(t, tc.expressions["retry-b::declared-model"], info.TieredBillingSnapshot.ExprString)
 		})
 	}
+}
+
+func TestRelayMidjourneyImageRejectsUnsafeContentTypesAndSetsSecurityHeaders(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Midjourney{}))
+
+	originalFetch := *system_setting.GetFetchSetting()
+	fetchSetting := system_setting.GetFetchSetting()
+	fetchSetting.EnableSSRFProtection = true
+	fetchSetting.AllowPrivateIp = true
+	fetchSetting.DomainFilterMode = false
+	fetchSetting.DomainList = nil
+	fetchSetting.IpFilterMode = false
+	fetchSetting.IpList = nil
+	fetchSetting.AllowedPorts = []string{"1-65535"}
+	fetchSetting.ApplyIPFilterForDomain = false
+	service.InitHttpClient()
+	t.Cleanup(func() {
+		*system_setting.GetFetchSetting() = originalFetch
+		service.InitHttpClient()
+	})
+
+	pngBytes := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+
+	for _, tc := range []struct {
+		name            string
+		upstreamType    string
+		upstreamBody    []byte
+		wantStatus      int
+		wantContentType string
+	}{
+		{
+			name:         "rejects svg",
+			upstreamType: "image/svg+xml",
+			upstreamBody: []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+			wantStatus:   http.StatusUnsupportedMediaType,
+		},
+		{
+			name:         "rejects html",
+			upstreamType: "text/html; charset=utf-8",
+			upstreamBody: []byte(`<html><script>alert(1)</script></html>`),
+			wantStatus:   http.StatusUnsupportedMediaType,
+		},
+		{
+			name:         "rejects sniffed html when header missing",
+			upstreamType: "",
+			upstreamBody: []byte(`<!doctype html><script>alert(1)</script>`),
+			wantStatus:   http.StatusUnsupportedMediaType,
+		},
+		{
+			name:            "allows sniffed png when header missing",
+			upstreamType:    "",
+			upstreamBody:    pngBytes,
+			wantStatus:      http.StatusOK,
+			wantContentType: "image/png",
+		},
+		{
+			name:            "allows jpeg and normalizes header",
+			upstreamType:    "image/jpeg; charset=binary",
+			upstreamBody:    []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10},
+			wantStatus:      http.StatusOK,
+			wantContentType: "image/jpeg",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.upstreamType != "" {
+					w.Header().Set("Content-Type", tc.upstreamType)
+				} else {
+					w.Header()["Content-Type"] = nil
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tc.upstreamBody)
+			}))
+			defer upstream.Close()
+
+			mjID := "mj-" + strings.ReplaceAll(tc.name, " ", "-")
+			require.NoError(t, database.Create(&model.Midjourney{
+				MjId:     mjID,
+				ImageUrl: upstream.URL + "/asset",
+			}).Error)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Params = gin.Params{{Key: "id", Value: mjID}}
+			c.Request = httptest.NewRequest(http.MethodGet, "/mj/image/"+mjID, nil)
+
+			RelayMidjourneyImage(c)
+
+			require.Equal(t, tc.wantStatus, recorder.Code)
+			if tc.wantStatus != http.StatusOK {
+				assert.Contains(t, recorder.Body.String(), "unsupported_image_content_type")
+				assert.NotContains(t, recorder.Body.String(), "<script>")
+				assert.NotContains(t, recorder.Body.String(), "<svg")
+				return
+			}
+			assert.Equal(t, tc.wantContentType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "default-src 'none'; sandbox", recorder.Header().Get("Content-Security-Policy"))
+			assert.Equal(t, "nosniff", recorder.Header().Get("X-Content-Type-Options"))
+			assert.Equal(t, "attachment", recorder.Header().Get("Content-Disposition"))
+			assert.Equal(t, tc.upstreamBody, recorder.Body.Bytes())
+		})
+	}
+}
+
+func TestRelayTaskSubmitRemixPreservesOtherRatiosAndTieredFacts(t *testing.T) {
+	service.InitHttpClient()
+	const remixPluginSource = `
+export const meta = {
+  apiVersion: 1,
+  key: "remix-billing-test",
+  name: "Remix Billing Test",
+  version: "1.0.0",
+  author: { name: "Test" },
+  models: ["sora-2-pro"],
+  fetchMode: "per_task",
+  usageSchema: {
+    seconds: { type: "number", unit: "second", description: "Video generation unit price" },
+    size: { enum: ["720x1280", "1792x1024"], description: "Output video dimensions" }
+  }
+};
+export function buildSubmitRequest(ctx) {
+  if (ctx.action === "remix") {
+    return { url: ctx.baseUrl + "/v1/videos/" + (ctx.originTaskId || "orig") + "/remix", method: "POST", body: { model: ctx.upstreamModel, prompt: "remix" }, action: "remix" };
+  }
+  return { url: ctx.baseUrl + "/v1/videos", method: "POST", body: { model: ctx.upstreamModel, prompt: "video" }, action: "image_to_video" };
+}
+export function parseSubmitResponse(ctx, response) { return { taskId: response.body.id }; }
+export function buildQueryRequest(ctx) { return { url: ctx.baseUrl + "/query" }; }
+export function parseTaskResult() { return { status: "SUCCESS" }; }
+export function extractUsage(ctx) {
+  if (ctx.action === "remix") return {};
+  return { seconds: 4, size: "720x1280" };
+}
+`
+	registry := pluginruntime.NewRegistry()
+	plugin, err := registry.Register(remixPluginSource, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	t.Run("per-call remix retains seconds and size ratios across ValidateBasicTaskRequest, ModelPriceHelperPerCall, and retries", func(t *testing.T) {
+		saveBillingConfig(t)
+		savedPrices := ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices)) })
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"sora-2-pro":0.5}`))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			billing_setting.PluginBillingExprOption: `{}`,
+			"billing_setting.billing_mode":          `{}`,
+			"billing_setting.billing_expr":          `{}`,
+			"group_ratio_setting.group_ratio":       `{"default":1}`,
+		}))
+
+		database := setupRelayChannelDB(t)
+		require.NoError(t, database.AutoMigrate(&model.Task{}, &model.Ability{}))
+		pluginSetting := `{"task_plugin_key":"remix-billing-test"}`
+		ch := &model.Channel{Id: 8801, Name: "remix-ch", Key: "sk-remix", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeTaskPlugin, Group: "default", Models: "sora-2-pro", Setting: &pluginSetting}
+		require.NoError(t, database.Create(ch).Error)
+		require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "sora-2-pro", ChannelId: ch.Id, Enabled: true}).Error)
+		originTask := &model.Task{
+			TaskID: "vid_origin_remix_1", UserId: 42, ChannelId: ch.Id, Platform: "remix-billing-test",
+			Properties: model.Properties{OriginModelName: "sora-2-pro"},
+			PrivateData: model.TaskPrivateData{
+				UpstreamTaskID: "upstream_origin_1",
+				BillingContext: &model.TaskBillingContext{
+					OtherRatios: map[string]float64{"seconds": 8, "size": 1.666667},
+				},
+			},
+		}
+		require.NoError(t, database.Create(originTask).Error)
+
+		attempt := 0
+		billing := &imageReservation{limit: 1 << 30}
+		var heldAtSubmit []int
+		var paths []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempt++
+			heldAtSubmit = append(heldAtSubmit, billing.held)
+			paths = append(paths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			if attempt == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			_, _ = w.Write([]byte(`{"id":"remix-job-1"}`))
+		}))
+		defer server.Close()
+
+		c, info := newTaskSubmitContext(t, "sora-2-pro", "")
+		// Remove pre-populated task_request so ValidateRequestAndSetAction runs ValidateBasicTaskRequest
+		// and must preserve info.Action == "remix" rather than overwriting it to "image_to_video".
+		delete(c.Keys, "task_request")
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_origin_remix_1/remix", strings.NewReader(`{"prompt":"remix"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "video_id", Value: "vid_origin_remix_1"}}
+		c.Set("id", 42)
+		c.Set("group", "default")
+		c.Set("token_id", 1)
+		info.UserId = 42
+		info.UserGroup, info.UsingGroup = "default", "default"
+		info.ChannelMeta = &relaycommon.ChannelMeta{}
+		info.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix}
+		info.Billing = billing
+
+		require.Nil(t, ResolveOriginTask(c, info))
+		assert.Equal(t, map[string]float64{"seconds": 8, "size": 1.666667}, info.PriceData.OtherRatios())
+
+		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+		c.Set("task_plugin_key", plugin.Meta.Key)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+
+		// Attempt 1 fails upstream; attempt 2 retries on the same context and must hold the exact same multiplied quota.
+		_, taskErr := RelayTaskSubmit(c, info)
+		require.NotNil(t, taskErr)
+		assert.Equal(t, http.StatusInternalServerError, taskErr.StatusCode)
+		assert.Equal(t, constant.TaskActionRemix, info.Action)
+
+		result, taskErr := RelayTaskSubmit(c, info)
+		require.Nil(t, taskErr, "retry submission failed: %+v", taskErr)
+
+		wantQuota := common.QuotaFromFloat(0.5 * common.QuotaPerUnit * 8 * 1.666667)
+		assert.Equal(t, constant.TaskActionRemix, info.Action)
+		assert.Equal(t, []string{"/v1/videos/vid_origin_remix_1/remix", "/v1/videos/vid_origin_remix_1/remix"}, paths)
+		assert.Equal(t, wantQuota, result.Quota)
+		assert.Equal(t, map[string]float64{"seconds": 8, "size": 1.666667}, info.PriceData.OtherRatios())
+		assert.Equal(t, []int{wantQuota, wantQuota}, heldAtSubmit)
+	})
+
+	t.Run("tiered remix populates fallback seconds and size facts when plugin returns empty facts", func(t *testing.T) {
+		saveBillingConfig(t)
+		exprs, err := common.Marshal(map[string]string{
+			"remix-billing-test::sora-2-pro": `tier("hd", u("size") == "1792x1024" ? u("seconds") * 0.5 : u("seconds") * 0.3)`,
+		})
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			billing_setting.PluginBillingExprOption: string(exprs),
+			"billing_setting.billing_mode":          `{}`,
+			"billing_setting.billing_expr":          `{}`,
+			"group_ratio_setting.group_ratio":       `{"default":1}`,
+		}))
+
+		billing := &imageReservation{limit: 1 << 30}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"remix-tiered-1"}`))
+		}))
+		defer server.Close()
+
+		c, info := newTaskSubmitContext(t, "sora-2-pro", "")
+		delete(c.Keys, "task_request")
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/orig_1/remix", strings.NewReader(`{"prompt":"remix"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("group", "default")
+		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+		c.Set("task_plugin_key", plugin.Meta.Key)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+		info.UserGroup, info.UsingGroup, info.OriginModelName = "default", "default", "sora-2-pro"
+		info.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix, OriginTaskID: "orig_1"}
+		info.PriceData.AddOtherRatio("seconds", 8)
+		info.PriceData.AddOtherRatio("size", 1.666667)
+		info.Billing = billing
+
+		result, taskErr := RelayTaskSubmit(c, info)
+		require.Nil(t, taskErr, "tiered remix submission failed: %+v", taskErr)
+
+		wantQuota := common.QuotaRound(8 * 0.5 * common.QuotaPerUnit)
+		assert.Equal(t, constant.TaskActionRemix, info.Action)
+		assert.Equal(t, wantQuota, result.Quota)
+		assert.Equal(t, wantQuota, billing.held)
+		require.NotNil(t, info.TieredBillingSnapshot)
+		assert.Equal(t, float64(8), info.TieredBillingSnapshot.UsageFacts["seconds"])
+		assert.Equal(t, "1792x1024", info.TieredBillingSnapshot.UsageFacts["size"])
+	})
+
+	t.Run("extreme seconds float clamps before int cast and cross-mode remix derives missing ratios and facts", func(t *testing.T) {
+		database := setupRelayChannelDB(t)
+		require.NoError(t, database.AutoMigrate(&model.Task{}, &model.Ability{}))
+		pluginSetting := `{"task_plugin_key":"remix-billing-test"}`
+		ch := &model.Channel{Id: 8802, Name: "remix-ch-2", Key: "sk-remix-2", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeTaskPlugin, Group: "default", Models: "sora-2-pro", Setting: &pluginSetting}
+		require.NoError(t, database.Create(ch).Error)
+		require.NoError(t, database.Create(&model.Ability{Group: "default", Model: "sora-2-pro", ChannelId: ch.Id, Enabled: true}).Error)
+
+		// 1) Legacy task with huge float seconds=1e20 must clamp to MaxTaskDurationSeconds without int overflow.
+		require.NoError(t, database.Create(&model.Task{
+			TaskID: "vid_extreme_seconds", UserId: 42, ChannelId: ch.Id, Platform: "remix-billing-test",
+			Properties:  model.Properties{OriginModelName: "sora-2-pro"},
+			Data:        []byte(`{"seconds":1e20,"size":"1792x1024"}`),
+			PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream_extreme"},
+		}).Error)
+		cExtreme, infoExtreme := newTaskSubmitContext(t, "sora-2-pro", "")
+		cExtreme.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_extreme_seconds/remix", strings.NewReader(`{"prompt":"remix"}`))
+		cExtreme.Params = gin.Params{{Key: "video_id", Value: "vid_extreme_seconds"}}
+		cExtreme.Set("id", 42)
+		cExtreme.Set("group", "default")
+		cExtreme.Set("token_id", 1)
+		infoExtreme.UserId = 42
+		infoExtreme.UserGroup, infoExtreme.UsingGroup = "default", "default"
+		infoExtreme.ChannelMeta = &relaycommon.ChannelMeta{}
+		infoExtreme.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix}
+		require.Nil(t, ResolveOriginTask(cExtreme, infoExtreme))
+		assert.Equal(t, float64(relaycommon.MaxTaskDurationSeconds), infoExtreme.PriceData.OtherRatios()["seconds"])
+
+		// 2) Cross-mode: tiered origin task (TieredSnapshot.UsageFacts, no OtherRatios) -> per-call remix derives OtherRatios.
+		require.NoError(t, database.Create(&model.Task{
+			TaskID: "vid_tiered_origin", UserId: 42, ChannelId: ch.Id, Platform: "remix-billing-test",
+			Properties: model.Properties{OriginModelName: "sora-2-pro"},
+			PrivateData: model.TaskPrivateData{
+				UpstreamTaskID: "upstream_tiered",
+				BillingContext: &model.TaskBillingContext{
+					TieredSnapshot: &billingexpr.BillingSnapshot{
+						UsageFacts: map[string]any{"seconds": float64(10), "size": "1792x1024"},
+					},
+				},
+			},
+		}).Error)
+		saveBillingConfig(t)
+		savedPrices := ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices)) })
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"sora-2-pro":0.5}`))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			billing_setting.PluginBillingExprOption: `{}`,
+			"billing_setting.billing_mode":          `{}`,
+			"billing_setting.billing_expr":          `{}`,
+			"group_ratio_setting.group_ratio":       `{"default":1}`,
+		}))
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"remix-cross-1"}`))
+		}))
+		defer server.Close()
+
+		cCross1, infoCross1 := newTaskSubmitContext(t, "sora-2-pro", "")
+		delete(cCross1.Keys, "task_request")
+		cCross1.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_tiered_origin/remix", strings.NewReader(`{"prompt":"remix"}`))
+		cCross1.Request.Header.Set("Content-Type", "application/json")
+		cCross1.Params = gin.Params{{Key: "video_id", Value: "vid_tiered_origin"}}
+		cCross1.Set("id", 42)
+		cCross1.Set("group", "default")
+		cCross1.Set("token_id", 1)
+		infoCross1.UserId = 42
+		infoCross1.UserGroup, infoCross1.UsingGroup = "default", "default"
+		infoCross1.ChannelMeta = &relaycommon.ChannelMeta{}
+		infoCross1.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix}
+		infoCross1.Billing = &imageReservation{limit: 1 << 30}
+		require.Nil(t, ResolveOriginTask(cCross1, infoCross1))
+		cCross1.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+		cCross1.Set("task_plugin_key", plugin.Meta.Key)
+		common.SetContextKey(cCross1, constant.ContextKeyChannelBaseUrl, server.URL)
+		res1, taskErr1 := RelayTaskSubmit(cCross1, infoCross1)
+		require.Nil(t, taskErr1)
+		assert.Equal(t, common.QuotaFromFloat(0.5*common.QuotaPerUnit*10*1.666667), res1.Quota)
+
+		// 3) Cross-mode: per-call origin task with size in originTask.Data (BillingContext != nil, TieredSnapshot == nil) -> tiered remix preserves exact size from Data.
+		require.NoError(t, database.Create(&model.Task{
+			TaskID: "vid_percall_origin", UserId: 42, ChannelId: ch.Id, Platform: "remix-billing-test",
+			Properties: model.Properties{OriginModelName: "sora-2-pro"},
+			Data:       []byte(`{"seconds":"6","size":"1792x1024"}`),
+			PrivateData: model.TaskPrivateData{
+				UpstreamTaskID: "upstream_percall",
+				BillingContext: &model.TaskBillingContext{
+					OtherRatios: map[string]float64{"seconds": 6},
+				},
+			},
+		}).Error)
+		exprs, err := common.Marshal(map[string]string{
+			"remix-billing-test::sora-2-pro": `tier("hd", u("size") == "1792x1024" ? u("seconds") * 0.5 : u("seconds") * 0.3)`,
+		})
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			billing_setting.PluginBillingExprOption: string(exprs),
+			"billing_setting.billing_mode":          `{}`,
+			"billing_setting.billing_expr":          `{}`,
+			"group_ratio_setting.group_ratio":       `{"default":1}`,
+		}))
+		cCross2, infoCross2 := newTaskSubmitContext(t, "sora-2-pro", "")
+		delete(cCross2.Keys, "task_request")
+		cCross2.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/vid_percall_origin/remix", strings.NewReader(`{"prompt":"remix"}`))
+		cCross2.Request.Header.Set("Content-Type", "application/json")
+		cCross2.Params = gin.Params{{Key: "video_id", Value: "vid_percall_origin"}}
+		cCross2.Set("id", 42)
+		cCross2.Set("group", "default")
+		cCross2.Set("token_id", 1)
+		infoCross2.UserId = 42
+		infoCross2.UserGroup, infoCross2.UsingGroup = "default", "default"
+		infoCross2.ChannelMeta = &relaycommon.ChannelMeta{}
+		infoCross2.TaskRelayInfo = &relaycommon.TaskRelayInfo{Action: constant.TaskActionRemix}
+		infoCross2.Billing = &imageReservation{limit: 1 << 30}
+		require.Nil(t, ResolveOriginTask(cCross2, infoCross2))
+		cCross2.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+		cCross2.Set("task_plugin_key", plugin.Meta.Key)
+		common.SetContextKey(cCross2, constant.ContextKeyChannelBaseUrl, server.URL)
+		res2, taskErr2 := RelayTaskSubmit(cCross2, infoCross2)
+		require.Nil(t, taskErr2)
+		assert.Equal(t, common.QuotaRound(6*0.5*common.QuotaPerUnit), res2.Quota)
+		require.NotNil(t, infoCross2.TieredBillingSnapshot)
+		assert.Equal(t, float64(6), infoCross2.TieredBillingSnapshot.UsageFacts["seconds"])
+		assert.Equal(t, "1792x1024", infoCross2.TieredBillingSnapshot.UsageFacts["size"])
+	})
 }

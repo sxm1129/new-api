@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { CheckCircle2, Loader2, XCircle } from 'lucide-react'
 import { useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -76,7 +76,7 @@ export function IoNetDeploymentSettingsSection({
   })
 
   const { isDirty, isSubmitting } = form.formState
-  const enabled = form.watch('enabled')
+  const enabled = useWatch({ control: form.control, name: 'enabled' })
 
   const [testState, setTestState] = useState<{
     loading: boolean
@@ -223,7 +223,11 @@ export function IoNetDeploymentSettingsSection({
                       type='button'
                       variant='outline'
                       onClick={() =>
-                        window.open('https://ai.io.net/ai/api-keys', '_blank')
+                        window.open(
+                          'https://ai.io.net/ai/api-keys',
+                          '_blank',
+                          'noopener,noreferrer'
+                        )
                       }
                     >
                       {t('Go to io.net API Keys')}

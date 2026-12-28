@@ -791,3 +791,75 @@ func TestDashboardAuthContextSetsUsingGroupFromUserGroup(t *testing.T) {
 	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUsingGroup))
 	assert.Equal(t, "staff", common.GetContextKeyString(c, constant.ContextKeyUserGroup))
 }
+
+func TestHasEffectiveScopeAndPermission(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	assert.False(t, HasEffectiveScope(nil, "option:write"))
+	assert.False(t, HasEffectivePermission(nil, authz.ChannelRead))
+
+	newCtx := func(userID, role int, usePAT, legacy bool, scopes []string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("id", userID)
+		c.Set("role", role)
+		c.Set("use_access_token", usePAT)
+		c.Set("access_token_legacy", legacy)
+		c.Set("access_token_scopes", scopes)
+		return c
+	}
+
+	// Browser session and legacy PAT are unconstrained by scoped PAT grants.
+	browserRoot := newCtx(1, common.RoleRootUser, false, false, nil)
+	assert.True(t, HasEffectiveScope(browserRoot, "option:write"))
+	assert.False(t, HasEffectiveScope(browserRoot, ""))
+	assert.True(t, HasEffectivePermission(browserRoot, authz.ChannelSensitiveWrite))
+
+	legacyRoot := newCtx(1, common.RoleRootUser, true, true, nil)
+	assert.True(t, HasEffectiveScope(legacyRoot, "option:write"))
+	assert.True(t, HasEffectivePermission(legacyRoot, authz.ChannelSensitiveWrite))
+
+	// Scoped PAT Root is restricted to granted scopes and fails closed on unknown permissions.
+	scopedRoot := newCtx(1, common.RoleRootUser, true, false, []string{"channel:read"})
+	assert.True(t, HasEffectiveScope(scopedRoot, "channel:read"))
+	assert.False(t, HasEffectiveScope(scopedRoot, "option:write"))
+	assert.True(t, HasEffectivePermission(scopedRoot, authz.ChannelRead))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.ChannelSensitiveWrite))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.Permission{Resource: "unknown", Action: "write"}))
+	assert.False(t, HasEffectivePermission(scopedRoot, authz.Permission{}))
+
+	// Scoped PAT Admin still requires the underlying Casbin grant even if scope string is present.
+	scopedAdmin := newCtx(2, common.RoleAdminUser, true, false, []string{"channel:read", "channel:sensitive_write"})
+	assert.True(t, HasEffectivePermission(scopedAdmin, authz.ChannelRead))
+	assert.False(t, HasEffectivePermission(scopedAdmin, authz.ChannelSensitiveWrite))
+
+	// RequirePermission enforces effective PAT scope as well as Casbin role.
+	for _, tc := range []struct {
+		name       string
+		scopes     []string
+		wantStatus int
+	}{
+		{"scoped PAT missing permission scope", []string{"channel:read"}, http.StatusForbidden},
+		{"scoped PAT with matching permission scope", []string{"channel:sensitive_write"}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", nil)
+			c.Set("id", 1)
+			c.Set("role", common.RoleRootUser)
+			c.Set("use_access_token", true)
+			c.Set("access_token_legacy", false)
+			c.Set("access_token_scopes", tc.scopes)
+			RequirePermission(authz.ChannelSensitiveWrite)(c)
+			if !c.IsAborted() {
+				c.Status(http.StatusOK)
+			}
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+		})
+	}
+}

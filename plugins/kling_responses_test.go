@@ -119,6 +119,45 @@ func TestKlingResponsesProtocol(t *testing.T) {
 		assert.InDelta(t, 2.1, facts["units"], 1e-9)
 	})
 
+	t.Run("metadata mode overrides top-level mode in both usage and request body", func(t *testing.T) {
+		adaptor, c, info, taskErr := submit(t, openaiVideo, "kling-v3", map[string]any{
+			"model":    "kling-v3",
+			"prompt":   "a cat",
+			"mode":     "std",
+			"metadata": map[string]any{"mode": "4k"},
+		})
+		require.Nil(t, taskErr)
+		assert.Equal(t, "4k", sentBody(t, adaptor, c, info)["mode"])
+		facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 15.0, facts["units"], 1e-9, "kling-v3 4k costs 3.0 * 5 = 15 units")
+
+		adaptor, c, info, taskErr = submit(t, openaiVideo, "kling-v3", map[string]any{
+			"model":    "kling-v3",
+			"prompt":   "a cat",
+			"mode":     "pro",
+			"metadata": map[string]any{"mode": "  "},
+		})
+		require.Nil(t, taskErr)
+		assert.Equal(t, "pro", sentBody(t, adaptor, c, info)["mode"])
+		facts, err = adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 4.0, facts["units"], 1e-9, "blank metadata.mode falls back to req.mode")
+
+		openaiResponses := []string{"protocols", "openai_responses", "decodeRequest"}
+		adaptor, c, info, taskErr = submit(t, openaiResponses, "kling-v3", map[string]any{
+			"model":    "kling-v3",
+			"input":    "a cat",
+			"mode":     "std",
+			"metadata": map[string]any{"mode": "4k"},
+		})
+		require.Nil(t, taskErr)
+		assert.Equal(t, "4k", sentBody(t, adaptor, c, info)["mode"])
+		facts, err = adaptor.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.InDelta(t, 15.0, facts["units"], 1e-9)
+	})
+
 	// A host-protocol size gets the nearest of Kling's text-to-video aspect
 	// ratios.
 	t.Run("sizes take the nearest aspect ratio", func(t *testing.T) {

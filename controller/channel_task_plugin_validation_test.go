@@ -149,22 +149,40 @@ export function ingress() { return {action: "continue"}; }`, jsplugin.Options{})
 	}
 
 	// The list channel editors bind from carries no instance config; only
-	// the root user, who sets the instances up, reads it.
-	for role, config := range map[int]any{common.RoleAdminUser: nil, common.RoleRootUser: map[string]any{"apiKey": "sk-moderation"}} {
-		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
-		c.Request = httptest.NewRequest("GET", "/api/request_plugin/instances", nil)
-		c.Set("role", role)
-		GetRequestPluginInstances(c)
-		var response struct {
-			Data struct {
-				Instances []map[string]any `json:"instances"`
-			} `json:"data"`
-		}
-		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-		require.Len(t, response.Data.Instances, 1)
-		assert.Equal(t, "rp_known", response.Data.Instances[0]["id"])
-		assert.Equal(t, config, response.Data.Instances[0]["config"], "role %d", role)
+	// the root user with effective plugin:read access reads it.
+	for _, tc := range []struct {
+		name       string
+		role       int
+		usePAT     bool
+		legacy     bool
+		scopes     []string
+		wantConfig any
+	}{
+		{name: "admin session", role: common.RoleAdminUser, wantConfig: nil},
+		{name: "root session", role: common.RoleRootUser, wantConfig: map[string]any{"apiKey": "sk-moderation"}},
+		{name: "root legacy PAT", role: common.RoleRootUser, usePAT: true, legacy: true, wantConfig: map[string]any{"apiKey": "sk-moderation"}},
+		{name: "root scoped PAT without plugin:read", role: common.RoleRootUser, usePAT: true, scopes: []string{"task_plugin:bind"}, wantConfig: nil},
+		{name: "root scoped PAT with plugin:read", role: common.RoleRootUser, usePAT: true, scopes: []string{"task_plugin:bind", "plugin:read"}, wantConfig: map[string]any{"apiKey": "sk-moderation"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("GET", "/api/request_plugin/instances", nil)
+			c.Set("role", tc.role)
+			c.Set("use_access_token", tc.usePAT)
+			c.Set("access_token_legacy", tc.legacy)
+			c.Set("access_token_scopes", tc.scopes)
+			GetRequestPluginInstances(c)
+			var response struct {
+				Data struct {
+					Instances []map[string]any `json:"instances"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Len(t, response.Data.Instances, 1)
+			assert.Equal(t, "rp_known", response.Data.Instances[0]["id"])
+			assert.Equal(t, tc.wantConfig, response.Data.Instances[0]["config"])
+		})
 	}
 	assert.JSONEq(t, `{"apiKey":"sk-moderation"}`, string(request_plugin_setting.GetInstances()[0].Config))
 }

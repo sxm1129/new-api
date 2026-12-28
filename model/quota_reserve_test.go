@@ -167,7 +167,7 @@ func TestWalletSettlementPreservesRedisReservations(t *testing.T) {
 			result, _, err := cacheTryReserveUserQuota(user.Id, 20)
 			require.NoError(t, err)
 			require.Equal(t, cacheQuotaOK, result)
-			result, err = cacheTryReserveTokenQuota(token.Id, token.Key, 20)
+			result, _, err = cacheTryReserveTokenQuota(token.Id, token.Key, 20)
 			require.NoError(t, err)
 			require.Equal(t, cacheQuotaOK, result)
 			require.NoError(t, SettleWalletQuota(user.Id, 30, &SettlementToken{ID: token.Id, Key: token.Key}))
@@ -369,7 +369,7 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 
 	// This gateway must also preserve a pre-upgrade peer's pending debit.
 	require.NoError(t, common.RDB.HDel(t.Context(), getTokenCacheKey(token.Key), "QuotaSnapshot").Err())
-	result, err := cacheTryReserveTokenQuota(token.Id, token.Key, 70)
+	result, _, err := cacheTryReserveTokenQuota(token.Id, token.Key, 70)
 	require.NoError(t, err)
 	require.Equal(t, cacheQuotaOK, result)
 
@@ -666,6 +666,223 @@ func TestBatchModeApplyQuotaPreservesBatchMarker(t *testing.T) {
 	assert.Equal(t, 900, getUserQuotaFromDB(t, tokenUser.Id))
 	assert.Equal(t, 800, getTokenFromDB(t, token.Id).RemainQuota)
 	assert.Equal(t, 800, getUserQuotaFromDB(t, fenceUser.Id))
+}
+
+func TestBatchModeNaturalHydrationVetoesOverdraftAndRehydratesOnMiss(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	mr := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+
+	// Naturally hydrate user and token without stripping QuotaSnapshot.
+	user := createReserveTestUser(t, 1000)
+	token := createReserveTestToken(t, 1000)
+	_, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, "1000", mr.HGet(getUserCacheKey(user.Id), "QuotaSnapshot"))
+	assert.Equal(t, "1000", mr.HGet(getTokenCacheKey(token.Key), "QuotaSnapshot"))
+	assert.Empty(t, mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	assert.Empty(t, mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+
+	// Request 1 reserves 100 on both wallet and token (synchronous SQL reserve does NOT stamp BatchQuota),
+	// then settles 900 (delta=+800) which queues the batch charge and marks BatchQuota=1.
+	ok, err := TryReserveUserQuota(user.Id, 100)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 100, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Empty(t, mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	assert.Empty(t, mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+	assert.Equal(t, "900", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+	assert.Equal(t, "900", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+
+	require.NoError(t, SettleWalletQuota(user.Id, 800, &SettlementToken{ID: token.Id, Key: token.Key}))
+	assert.Equal(t, "1", mr.HGet(getUserCacheKey(user.Id), "BatchQuota"))
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+	assert.Equal(t, 900, getUserQuotaFromDB(t, user.Id), "batch settlement is still queued")
+	assert.Equal(t, 900, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, "100", mr.HGet(getUserCacheKey(user.Id), "Quota"))
+	assert.Equal(t, "100", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+
+	// Request 2 must be vetoed by live Redis BatchQuota instead of overdrafting SQL=900.
+	ok, err = TryReserveUserQuota(user.Id, 500)
+	require.NoError(t, err)
+	assert.False(t, ok, "wallet BatchQuota must veto overdraft before batch flush")
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 500, false)
+	require.NoError(t, err)
+	assert.False(t, ok, "token BatchQuota must veto overdraft before batch flush")
+
+	// Remaining 100 is still spendable.
+	ok, err = TryReserveUserQuota(user.Id, 100)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 100, false)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	// Untouched stale snapshot after an external top-up still defers to SQL and does not falsely reject.
+	topUpUser := createReserveTestUser(t, 50)
+	topUpToken := createReserveTestToken(t, 50)
+	_, err = GetUserCache(topUpUser.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(topUpToken.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", topUpUser.Id).Update("quota", 500).Error)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", topUpToken.Id).Update("remain_quota", 500).Error)
+	ok, err = TryReserveUserQuota(topUpUser.Id, 200)
+	require.NoError(t, err)
+	assert.True(t, ok, "untouched snapshot with quota < amount must defer to SQL after top-up")
+	ok, err = TryReserveTokenQuota(topUpToken.Id, topUpToken.Key, 200, false)
+	require.NoError(t, err)
+	assert.True(t, ok, "untouched token snapshot with remain < amount must defer to SQL after top-up")
+
+	// TTL expiry between reserve and settle rehydrates from SQL and marks BatchQuota=1 without double-debiting.
+	ttlUser := createReserveTestUser(t, 1000)
+	ttlToken := createReserveTestToken(t, 1000)
+	ok, err = TryReserveUserQuota(ttlUser.Id, 100)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = TryReserveTokenQuota(ttlToken.Id, ttlToken.Key, 100, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	mr.Del(getUserCacheKey(ttlUser.Id))
+	mr.Del(getTokenCacheKey(ttlToken.Key))
+
+	require.NoError(t, SettleWalletQuota(ttlUser.Id, 800, &SettlementToken{ID: ttlToken.Id, Key: ttlToken.Key}))
+	assert.Equal(t, "1", mr.HGet(getUserCacheKey(ttlUser.Id), "BatchQuota"))
+	assert.Equal(t, "100", mr.HGet(getUserCacheKey(ttlUser.Id), "Quota"))
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(ttlToken.Key), "BatchQuota"))
+	assert.Equal(t, "100", mr.HGet(getTokenCacheKey(ttlToken.Key), "RemainQuota"))
+
+	ok, err = TryReserveUserQuota(ttlUser.Id, 200)
+	require.NoError(t, err)
+	assert.False(t, ok, "rehydrated settlement delta must veto subsequent overspend")
+	ok, err = TryReserveTokenQuota(ttlToken.Id, ttlToken.Key, 200, false)
+	require.NoError(t, err)
+	assert.False(t, ok, "rehydrated token settlement delta must veto subsequent overspend")
+
+	// Drain queued charges and confirm exact final SQL balances.
+	require.NoError(t, batchUpdate())
+	assert.Equal(t, 0, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 0, getTokenFromDB(t, token.Id).RemainQuota)
+	assert.Equal(t, 300, getUserQuotaFromDB(t, topUpUser.Id))
+	assert.Equal(t, 300, getTokenFromDB(t, topUpToken.Id).RemainQuota)
+	assert.Equal(t, 100, getUserQuotaFromDB(t, ttlUser.Id))
+	assert.Equal(t, 100, getTokenFromDB(t, ttlToken.Id).RemainQuota)
+}
+
+func TestTryReserveTokenQuotaPreservesBatchMarkerOnSQLFailureAndEvictsStaleSnapshot(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	mr := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+
+	// 1. Live token hash with BatchQuota=1 must survive a transient SQL error during
+	// TryReserveTokenQuota and still veto subsequent overdrafts.
+	user := createReserveTestUser(t, 1000)
+	token := createReserveTestToken(t, 1000)
+	_, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	ok, err := TryReserveTokenQuota(token.Id, token.Key, 100, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, SettleWalletQuota(user.Id, 800, &SettlementToken{ID: token.Id, Key: token.Key}))
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"))
+	assert.Equal(t, "100", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+
+	const transientHook = "test:token_reserve_transient_sql_err"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(transientHook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			tx.AddError(gorm.ErrInvalidTransaction)
+		}
+	}))
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 50, false)
+	require.NoError(t, DB.Callback().Update().Remove(transientHook))
+	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	assert.False(t, ok)
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token.Key), "BatchQuota"), "transient SQL error must not delete live BatchQuota token hash")
+	assert.Equal(t, "100", mr.HGet(getTokenCacheKey(token.Key), "RemainQuota"), "tentative debit must be compensated back")
+
+	// Overdraft request must still be vetoed by Redis instead of falling through to SQL=900.
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 500, false)
+	require.NoError(t, err)
+	assert.False(t, ok, "preserved token BatchQuota must veto overdraft")
+
+	// 2. Concurrent batch debit landing between Redis reserve and RowsAffected==0 must also preserve BatchQuota.
+	token2 := createReserveTestToken(t, 100)
+	_, err = GetTokenByKey(token2.Key, false)
+	require.NoError(t, err)
+	// External cluster reduced SQL remain_quota to 10 so conditional UPDATE for 100 returns RowsAffected==0.
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", token2.Id).Update("remain_quota", 10).Error)
+	const concurrentHook = "test:token_reserve_concurrent_batch_debit"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(concurrentHook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" {
+			require.NoError(t, SettleWalletQuota(user.Id, 60, &SettlementToken{ID: token2.Id, Key: token2.Key}))
+		}
+	}))
+	ok, err = TryReserveTokenQuota(token2.Id, token2.Key, 100, false)
+	require.NoError(t, DB.Callback().Update().Remove(concurrentHook))
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, "1", mr.HGet(getTokenCacheKey(token2.Key), "BatchQuota"))
+	assert.Equal(t, "40", mr.HGet(getTokenCacheKey(token2.Key), "RemainQuota"))
+	ok, err = TryReserveTokenQuota(token2.Id, token2.Key, 60, false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// 3. Stale untouched wallet & token snapshots (BatchQuota==0) are evicted on rejected SQL UPDATE in batch mode.
+	staleUser := createReserveTestUser(t, 1000)
+	staleToken := createReserveTestToken(t, 1000)
+	_, err = GetUserCache(staleUser.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(staleToken.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", staleUser.Id).Update("quota", 50).Error)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", staleToken.Id).Update("remain_quota", 50).Error)
+
+	ok, err = TryReserveUserQuota(staleUser.Id, 100)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.False(t, mr.Exists(getUserCacheKey(staleUser.Id)), "stale untouched wallet hash must be evicted on rejected reserve")
+
+	ok, err = TryReserveTokenQuota(staleToken.Id, staleToken.Key, 100, false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.False(t, mr.Exists(getTokenCacheKey(staleToken.Key)), "stale untouched token hash must be evicted on rejected reserve")
+
+	// 4. Transient SQL error rollback on untouched snapshot keeps it untouched so a later top-up still defers to SQL.
+	topUser := createReserveTestUser(t, 100)
+	topToken := createReserveTestToken(t, 100)
+	_, err = GetUserCache(topUser.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(topToken.Key, false)
+	require.NoError(t, err)
+
+	const rollbackHook = "test:untouched_transient_err"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(rollbackHook, func(tx *gorm.DB) {
+		tx.AddError(gorm.ErrInvalidTransaction)
+	}))
+	ok, err = TryReserveUserQuota(topUser.Id, 50)
+	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	assert.False(t, ok)
+	ok, err = TryReserveTokenQuota(topToken.Id, topToken.Key, 50, false)
+	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	assert.False(t, ok)
+	require.NoError(t, DB.Callback().Update().Remove(rollbackHook))
+	assert.Empty(t, mr.HGet(getUserCacheKey(topUser.Id), "BatchQuota"))
+	assert.Empty(t, mr.HGet(getTokenCacheKey(topToken.Key), "BatchQuota"))
+
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", topUser.Id).Update("quota", 500).Error)
+	require.NoError(t, DB.Model(&Token{}).Where("id = ?", topToken.Id).Update("remain_quota", 500).Error)
+	ok, err = TryReserveUserQuota(topUser.Id, 300)
+	require.NoError(t, err)
+	assert.True(t, ok, "wallet snapshot after transient error rollback must defer to SQL on external top-up")
+	ok, err = TryReserveTokenQuota(topToken.Id, topToken.Key, 300, false)
+	require.NoError(t, err)
+	assert.True(t, ok, "token snapshot after transient error rollback must defer to SQL on external top-up")
 }
 
 type batchCommitPool struct {

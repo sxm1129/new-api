@@ -384,6 +384,44 @@ func Register(c *gin.Context) {
 	return
 }
 
+func redactAdminUserSetting(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var settingMap map[string]any
+	if err := common.Unmarshal([]byte(trimmed), &settingMap); err != nil {
+		return ""
+	}
+	for key := range settingMap {
+		switch strings.ToLower(key) {
+		case "webhook_secret", "gotify_token", "bark_url":
+			delete(settingMap, key)
+		}
+	}
+	if len(settingMap) == 0 {
+		return ""
+	}
+	encoded, err := common.Marshal(settingMap)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func sanitizeAdminUsersForReader(myRole int, users []*model.User) {
+	for _, user := range users {
+		if user == nil {
+			continue
+		}
+		if !canManageTargetRole(myRole, user.Role) {
+			user.Setting = ""
+			continue
+		}
+		user.Setting = redactAdminUserSetting(user.Setting)
+	}
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
@@ -393,6 +431,7 @@ func GetAllUsers(c *gin.Context) {
 		return
 	}
 
+	sanitizeAdminUsersForReader(c.GetInt("role"), users)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 
@@ -423,6 +462,7 @@ func SearchUsers(c *gin.Context) {
 		return
 	}
 
+	sanitizeAdminUsersForReader(c.GetInt("role"), users)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 	common.ApiSuccess(c, pageInfo)
@@ -449,6 +489,7 @@ func GetUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to access users of same or higher level")
 		return
 	}
+	user.Setting = redactAdminUserSetting(user.Setting)
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1166,13 +1207,17 @@ func ManageUser(c *gin.Context) {
 		manageUserQuota(c, req)
 		return
 	}
-	user := model.User{
-		Id: req.Id,
-	}
-	// Fill attributes
-	model.DB.Unscoped().Where(&user).First(&user)
-	if user.Id == 0 {
+	if req.Id <= 0 {
 		common.ApiErrorT(c, "User does not exist")
+		return
+	}
+	var user model.User
+	if err := model.DB.Where("id = ?", req.Id).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "User does not exist")
+			return
+		}
+		common.ApiError(c, err)
 		return
 	}
 	myRole := c.GetInt("role")

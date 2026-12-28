@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
@@ -43,6 +44,8 @@ const (
 	channelUpstreamModelUpdateNotifyMaxChannelDetails     = 8
 	channelUpstreamModelUpdateNotifyMaxModelDetails       = 12
 	channelUpstreamModelUpdateNotifyMaxFailedChannelIDs   = 10
+	fetchModelsRequestTimeout                             = 30 * time.Second
+	maxFetchModelsResponseBytes                           = 16 << 20
 )
 
 var channelUpstreamModelUpdateSelectFields = []string{
@@ -349,7 +352,9 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 }
 
 func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	response, err := sendFetchModelsRequest(method, requestURL, channel, headers)
+	ctx, cancel := context.WithTimeout(context.Background(), fetchModelsRequestTimeout)
+	defer cancel()
+	response, err := sendFetchModelsRequest(ctx, method, requestURL, channel, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -361,13 +366,23 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status code: %d", response.StatusCode)
 	}
-	return io.ReadAll(response.Body)
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxFetchModelsResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxFetchModelsResponseBytes {
+		return nil, fmt.Errorf("upstream model list response exceeds maximum size of %d bytes", maxFetchModelsResponseBytes)
+	}
+	return body, nil
 }
 
 // sendFetchModelsRequest sends a model list request through the channel's
 // proxy and TLS setting. The caller closes the response body.
-func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
-	request, err := http.NewRequest(method, requestURL, nil)
+func sendFetchModelsRequest(ctx context.Context, method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	request, err := http.NewRequestWithContext(ctx, method, requestURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1350,7 +1365,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		"id": channel.Id,
 	})
 	settings := channel.OtherSettings
-	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if !middleware.HasEffectivePermission(c, authz.ChannelSensitiveWrite) {
 		settings = modelUpdateSettings(settings)
 	}
 	c.JSON(http.StatusOK, gin.H{

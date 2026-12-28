@@ -637,9 +637,10 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 	t.Run("polling adaptor carries actual facts into task settlement", func(t *testing.T) {
 		adaptor := taskplugin.New(plugin)
 		result, err := adaptor.ParseTaskResult(&model.Task{}, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
-			`{"task":{"id":"1","status":"succeeded","resolution":"2K","usage":{"output_seconds":5,"input_seconds":7.5,"input_image_count":6}}}`,
+			`{"task":{"id":"1","status":"succeeded","resolution":"2K","content":{"url":"https://cdn.example/h3.mp4"},"usage":{"output_seconds":5,"input_seconds":7.5,"input_image_count":6}}}`,
 		))
 		require.NoError(t, err)
+		assert.Equal(t, model.TaskStatusSuccess, result.Status)
 		assert.Equal(t, map[string]any{
 			"seconds": float64(5), "resolution": "2K", "input_images": float64(6), "input_video_seconds": float64(7.5),
 		}, result.UsageFacts)
@@ -716,17 +717,19 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 				adaptor := taskplugin.New(plugin)
 				task := &model.Task{Properties: model.Properties{OriginModelName: tc.model, UpstreamModelName: tc.model}}
 				settled, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
-					`{"task":{"id":"1","status":"succeeded","resolution":"480P","usage":{"output_seconds":6,"input_seconds":3.5,"input_image_count":2}}}`,
+					`{"task":{"id":"1","status":"succeeded","resolution":"480P","content":{"url":"https://cdn.example/h3.mp4"},"usage":{"output_seconds":6,"input_seconds":3.5,"input_image_count":2}}}`,
 				))
 				require.NoError(t, err)
+				assert.Equal(t, model.TaskStatusSuccess, settled.Status)
 				assert.Equal(t, map[string]any{
 					"seconds": float64(6), "resolution": "480P", "input_images": float64(2), "input_video_seconds": float64(3.5),
 				}, settled.UsageFacts)
 
 				outOfContract, err := adaptor.ParseTaskResult(task, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
-					`{"task":{"id":"1","status":"succeeded","resolution":"2K","usage":{"output_seconds":3,"input_seconds":0,"input_image_count":1}}}`,
+					`{"task":{"id":"1","status":"succeeded","resolution":"2K","content":{"url":"https://cdn.example/h3.mp4"},"usage":{"output_seconds":3,"input_seconds":0,"input_image_count":1}}}`,
 				))
 				require.NoError(t, err)
+				assert.Equal(t, model.TaskStatusSuccess, outOfContract.Status)
 				assert.Equal(t, map[string]any{"input_images": float64(1), "input_video_seconds": float64(0)}, outOfContract.UsageFacts)
 			})
 		}
@@ -751,9 +754,10 @@ func TestHailuoH3CompletionUsageFacts(t *testing.T) {
 		adaptor := taskplugin.New(plugin)
 		maxTask := &model.Task{Properties: model.Properties{OriginModelName: "MiniMax-H3-Max", UpstreamModelName: "MiniMax-H3-Max"}}
 		settledMax, err := adaptor.ParseTaskResult(maxTask, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, []byte(
-			`{"task":{"id":"1","status":"succeeded","resolution":"768P","usage":{"output_seconds":4,"input_seconds":0,"input_image_count":0}}}`,
+			`{"task":{"id":"1","status":"succeeded","resolution":"768P","content":{"url":"https://cdn.example/h3.mp4"},"usage":{"output_seconds":4,"input_seconds":0,"input_image_count":0}}}`,
 		))
 		require.NoError(t, err)
+		assert.Equal(t, model.TaskStatusSuccess, settledMax.Status)
 		assert.Equal(t, map[string]any{"resolution": "768P", "input_images": float64(0), "input_video_seconds": float64(0)}, settledMax.UsageFacts)
 
 		// MiniMax-H3 itself still rejects 480P.

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -30,6 +32,11 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+)
+
+const (
+	contextKeyRemixOriginRatios = "_task_remix_origin_ratios"
+	contextKeyRemixOriginFacts  = "_task_remix_origin_facts"
 )
 
 // structuredTaskUpstreamError projects only fields the native presenter may
@@ -346,32 +353,109 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 		}
 	}
 
-	// 提取 remix 参数（时长、分辨率 → OtherRatios）
+	// 提取 remix 参数（时长、分辨率 → OtherRatios / UsageFacts）
 	if info.Action == constant.TaskActionRemix {
+		originFacts := make(map[string]any)
+		var taskData map[string]any
+		if len(originTask.Data) > 0 {
+			_ = common.Unmarshal(originTask.Data, &taskData)
+		}
+		parsedSeconds := 0
+		switch v := taskData["seconds"].(type) {
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+				parsedSeconds = min(n, relaycommon.MaxTaskDurationSeconds)
+			}
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+				if v >= float64(relaycommon.MaxTaskDurationSeconds) {
+					parsedSeconds = relaycommon.MaxTaskDurationSeconds
+				} else {
+					parsedSeconds = int(v)
+				}
+			}
+		}
+		sizeStr, _ := taskData["size"].(string)
+
 		if originTask.PrivateData.BillingContext != nil {
-			// 新的 remix 逻辑：直接从原始任务的 BillingContext 中提取 OtherRatios（如果存在）
+			// 新的 remix 逻辑：直接从原始任务的 BillingContext 中提取 OtherRatios / UsageFacts（如果存在）
 			for s, f := range originTask.PrivateData.BillingContext.OtherRatios {
+				if s == "seconds" && !math.IsInf(f, 0) && f > float64(relaycommon.MaxTaskDurationSeconds) {
+					f = float64(relaycommon.MaxTaskDurationSeconds)
+				}
 				info.PriceData.AddOtherRatio(s, f)
+			}
+			if snap := originTask.PrivateData.BillingContext.TieredSnapshot; snap != nil {
+				for k, v := range snap.UsageFacts {
+					if k == "seconds" {
+						if fv, ok := v.(float64); ok && !math.IsNaN(fv) && !math.IsInf(fv, 0) && fv > float64(relaycommon.MaxTaskDurationSeconds) {
+							v = float64(relaycommon.MaxTaskDurationSeconds)
+						}
+					}
+					originFacts[k] = v
+				}
+			}
+			// 跨模式回退：当 BillingContext 缺少 seconds/size facts（如 per-call 原任务 → tiered remix）
+			// 或缺少 OtherRatios（如 tiered 原任务 → per-call remix）时，从 originTask.Data 与 originFacts 互补。
+			if _, ok := originFacts["seconds"]; !ok && parsedSeconds > 0 {
+				originFacts["seconds"] = float64(parsedSeconds)
+			}
+			if _, ok := originFacts["size"]; !ok && sizeStr != "" {
+				originFacts["size"] = sizeStr
+			}
+			ratios := info.PriceData.OtherRatios()
+			if _, hasSec := ratios["seconds"]; !hasSec {
+				sec := float64(parsedSeconds)
+				if rawSec, ok := originFacts["seconds"]; ok {
+					switch v := rawSec.(type) {
+					case float64:
+						if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+							sec = min(v, float64(relaycommon.MaxTaskDurationSeconds))
+						}
+					case int:
+						if v > 0 {
+							sec = float64(min(v, relaycommon.MaxTaskDurationSeconds))
+						}
+					}
+				}
+				if sec > 0 {
+					info.PriceData.AddOtherRatio("seconds", sec)
+				}
+			}
+			if _, hasSize := ratios["size"]; !hasSize {
+				sz, _ := originFacts["size"].(string)
+				if sz == "" {
+					sz = sizeStr
+				}
+				if sz != "" {
+					if sz == "1792x1024" || sz == "1024x1792" {
+						info.PriceData.AddOtherRatio("size", 1.666667)
+					} else {
+						info.PriceData.AddOtherRatio("size", 1)
+					}
+				}
 			}
 		} else {
 			// 旧的 remix 逻辑：直接从 task data 解析 seconds 和 size（如果存在）
-			var taskData map[string]any
-			_ = common.Unmarshal(originTask.Data, &taskData)
-			secondsStr, _ := taskData["seconds"].(string)
-			seconds, _ := strconv.Atoi(secondsStr)
+			seconds := parsedSeconds
 			if seconds <= 0 {
 				seconds = 4
 			}
-			// 历史任务数据可能包含未经校验的时长，作为计费乘数前必须钳制
-			if seconds > relaycommon.MaxTaskDurationSeconds {
-				seconds = relaycommon.MaxTaskDurationSeconds
-			}
-			sizeStr, _ := taskData["size"].(string)
 			info.PriceData.AddOtherRatio("seconds", float64(seconds))
 			info.PriceData.AddOtherRatio("size", 1)
 			if sizeStr == "1792x1024" || sizeStr == "1024x1792" {
 				info.PriceData.AddOtherRatio("size", 1.666667)
 			}
+			originFacts["seconds"] = float64(seconds)
+			if sizeStr != "" {
+				originFacts["size"] = sizeStr
+			}
+		}
+		if ratios := info.PriceData.OtherRatios(); len(ratios) > 0 {
+			c.Set(contextKeyRemixOriginRatios, ratios)
+		}
+		if len(originFacts) > 0 {
+			c.Set(contextKeyRemixOriginFacts, originFacts)
 		}
 	}
 
@@ -496,7 +580,20 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	}
 
 	// 4. 价格计算：基础模型价格。重试可能换了插件或渠道，每次尝试都重新定价，
-	//    不沿用上一次尝试的表达式快照。
+	//    不沿用上一次尝试的表达式快照；但 remix 从原任务解析的倍率/用量需跨尝试保留。
+	var remixOtherRatios map[string]float64
+	var remixOriginFacts map[string]any
+	if info.Action == constant.TaskActionRemix {
+		if saved, ok := common.GetContextKeyType[map[string]float64](c, contextKeyRemixOriginRatios); ok && len(saved) > 0 {
+			remixOtherRatios = saved
+		} else if ratios := info.PriceData.OtherRatios(); len(ratios) > 0 {
+			remixOtherRatios = ratios
+			c.Set(contextKeyRemixOriginRatios, remixOtherRatios)
+		}
+		if saved, ok := common.GetContextKeyType[map[string]any](c, contextKeyRemixOriginFacts); ok && len(saved) > 0 {
+			remixOriginFacts = saved
+		}
+	}
 	info.OriginModelName = modelName
 	info.TieredBillingSnapshot = nil
 	var priceData types.PriceData
@@ -541,6 +638,40 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		} else {
 			facts = provider.ExtractUsageFacts(c, info)
 		}
+		if info.Action == constant.TaskActionRemix && (len(remixOriginFacts) > 0 || len(remixOtherRatios) > 0) {
+			if facts == nil {
+				facts = make(map[string]any)
+			}
+			for k, v := range remixOriginFacts {
+				if _, ok := facts[k]; !ok {
+					facts[k] = v
+				}
+			}
+			if _, ok := facts["seconds"]; !ok {
+				if sec := remixOtherRatios["seconds"]; sec > 0 && !math.IsNaN(sec) && !math.IsInf(sec, 0) {
+					facts["seconds"] = min(sec, float64(relaycommon.MaxTaskDurationSeconds))
+				}
+			}
+			if _, ok := facts["size"]; !ok {
+				if sz := remixOtherRatios["size"]; sz > 0 && !math.IsNaN(sz) && !math.IsInf(sz, 0) {
+					facts["size"] = sz
+					if pinnedPlugin.Plugin != nil {
+						schema, _ := pinnedPlugin.Plugin.Meta.UsageForModels(info.UpstreamModelName, modelName)
+						if field, hasSize := schema["size"]; hasSize && len(field.Enum) > 0 {
+							candidate := "720x1280"
+							if sz > 1 {
+								candidate = "1792x1024"
+							}
+							if slices.Contains(field.Enum, candidate) {
+								facts["size"] = candidate
+							} else {
+								facts["size"] = field.Enum[0]
+							}
+						}
+					}
+				}
+			}
+		}
 		cost, trace, runErr := billingexpr.RunExprWithRequest(exprStr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
 		if runErr != nil || cost < 0 {
 			if runErr == nil {
@@ -568,6 +699,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
 	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
 	if info.TieredBillingSnapshot == nil {
+		for k, v := range remixOtherRatios {
+			if k == "seconds" && !math.IsInf(v, 0) && v > float64(relaycommon.MaxTaskDurationSeconds) {
+				v = float64(relaycommon.MaxTaskDurationSeconds)
+			}
+			info.PriceData.AddOtherRatio(k, v)
+		}
 		var estimatedRatios map[string]float64
 		if validatedProvider, ok := adaptor.(channel.TaskValidatedBillingProvider); ok {
 			estimatedRatios, err = validatedProvider.EstimateBillingValidated(c, info)

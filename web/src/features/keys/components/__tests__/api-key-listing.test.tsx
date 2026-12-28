@@ -45,6 +45,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import { Route as KeysRoute } from '@/routes/_authenticated/keys/index'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
@@ -83,6 +84,7 @@ function QuotaTable(props: { apiKey: ApiKey }) {
   const columns = useApiKeysColumns(now).filter(
     (column) => column.id === 'quota'
   )
+  // oxlint-disable-next-line react/incompatible-library -- TanStack Table test harness.
   const table = useReactTable({
     columns,
     data: [props.apiKey],
@@ -729,4 +731,72 @@ it('sends status filter to server API instead of client-only page filtering', as
       expect.stringMatching(/\/api\/token\/\?.*status=2/)
     )
   })
+})
+
+it('uses row.id and clears selection when navigating from page 1 to page 2', async () => {
+  const user = userEvent.setup()
+  const page1Key = { ...key, id: 101, name: 'page-one-key' }
+  const page2Key = { ...key, id: 202, name: 'page-two-key' }
+
+  vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url.startsWith('/api/token/')) {
+      const isPage2 = url.includes('p=2')
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [isPage2 ? page2Key : page1Key],
+            total: 25,
+          },
+        },
+      }
+    }
+    return { data: { success: true, data: { default: { ratio: 1 } } } }
+  })
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  const root = createRootRoute()
+  const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
+  const keysRoute = createRoute({
+    getParentRoute: () => auth,
+    path: 'keys/',
+    validateSearch: KeysRoute.options.validateSearch,
+    component: KeysPage,
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([auth.addChildren([keysRoute])]),
+    history: createMemoryHistory({ initialEntries: ['/keys/'] }),
+  })
+  await router.load()
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+
+  await screen.findByText('page-one-key')
+  const firstPageCheckbox = screen.getByRole('checkbox', { name: 'Select row' })
+  await user.click(firstPageCheckbox)
+  expect(firstPageCheckbox).toBeChecked()
+  expect(
+    await screen.findByRole('button', { name: 'Delete selected API keys' })
+  ).toBeVisible()
+
+  await act(async () => {
+    await router.navigate({ to: '/keys/', search: { page: 2 } })
+  })
+  await screen.findByText('page-two-key')
+
+  const secondPageCheckbox = screen.getByRole('checkbox', {
+    name: 'Select row',
+  })
+  expect(secondPageCheckbox).not.toBeChecked()
+  expect(
+    screen.queryByRole('button', { name: 'Delete selected API keys' })
+  ).not.toBeInTheDocument()
 })

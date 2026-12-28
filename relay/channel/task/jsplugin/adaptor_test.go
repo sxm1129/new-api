@@ -3075,3 +3075,48 @@ export function buildContentRequest(ctx) {
 		})
 	}
 }
+
+func TestTaskAdaptorSkipsCompletionUsageWhenNotSuccess(t *testing.T) {
+	const pluginSrc = `
+export const meta = {apiVersion:1,key:"skip-failed-usage",name:"Skip Failed Usage",version:"1.0.0",author:{name:"Test"},models:["m1"],fetchMode:"batch"};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl + "/submit", method: "POST", body: {}}; }
+export function parseSubmitResponse(ctx, resp) { return {taskId: resp.body.id}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl + "/query"}; }
+export function buildBatchQueryRequest(ctx) { return {url: ctx.baseUrl + "/batch", method: "POST", body: {}}; }
+export function parseTaskResult(ctx, body) { return {taskId: body.id, status: body.status}; }
+export function parseBatchResult(ctx, body) {
+  return (body.items || []).map(function(item) { return {taskId: item.id, status: item.status, data: item}; });
+}
+export function extractUsageOnComplete() { return {upstreamUnits: 25}; }
+`
+	plugin, err := pluginruntime.NewRegistry().Register(pluginSrc, pluginruntime.Options{})
+	require.NoError(t, err)
+	adaptor := New(plugin)
+	adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://provider.example", ApiKey: "key"}})
+
+	failed, err := adaptor.ParseTaskResult(&model.Task{}, &http.Response{StatusCode: http.StatusOK}, []byte(`{"id":"t1","status":"FAILURE"}`))
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusFailure, failed.Status)
+	assert.Zero(t, failed.TotalTokens)
+	assert.Nil(t, failed.UsageFacts)
+
+	inProgress, err := adaptor.ParseTaskResult(&model.Task{}, &http.Response{StatusCode: http.StatusOK}, []byte(`{"id":"t2","status":"IN_PROGRESS"}`))
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusInProgress, inProgress.Status)
+	assert.Zero(t, inProgress.TotalTokens)
+	assert.Nil(t, inProgress.UsageFacts)
+
+	succeeded, err := adaptor.ParseTaskResult(&model.Task{}, &http.Response{StatusCode: http.StatusOK}, []byte(`{"id":"t3","status":"SUCCESS"}`))
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusSuccess, succeeded.Status)
+	assert.Equal(t, 25, succeeded.TotalTokens)
+
+	batchResults, err := adaptor.ParseBatchResult([]*model.Task{
+		{PrivateData: model.TaskPrivateData{UpstreamTaskID: "b1"}},
+		{PrivateData: model.TaskPrivateData{UpstreamTaskID: "b2"}},
+	}, &http.Response{StatusCode: http.StatusOK}, []byte(`{"items":[{"id":"b1","status":"FAILURE"},{"id":"b2","status":"SUCCESS"}]}`))
+	require.NoError(t, err)
+	assert.Zero(t, batchResults["b1"].TaskInfo.TotalTokens)
+	assert.Nil(t, batchResults["b1"].TaskInfo.UsageFacts)
+	assert.Equal(t, 25, batchResults["b2"].TaskInfo.TotalTokens)
+}

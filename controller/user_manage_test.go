@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
@@ -785,4 +787,228 @@ func TestRegisterVerificationFailuresShareOneSentence(t *testing.T) {
 	common.RDB = nil
 	unavailable := post(`{"username":"other-user","password":"password1","email":"other@example.com","verification_code":"fresh-code"}`)
 	assert.Equal(t, badCode, unavailable)
+}
+
+func TestAdminUserViewsRedactNotificationSecretsAndRespectRoleBoundary(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, authz.Init(db))
+
+	secretSetting := func(tag string) string {
+		raw, err := common.Marshal(dto.UserSetting{
+			NotifyType:    dto.NotifyTypeWebhook,
+			WebhookUrl:    "https://hooks.example/" + tag,
+			WebhookSecret: "whsec-" + tag,
+			GotifyUrl:     "https://gotify.example/" + tag,
+			GotifyToken:   "gtok-" + tag,
+			BarkUrl:       "https://api.day.app/bark-key-" + tag,
+			Language:      "en",
+		})
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	rootUser := &model.User{Username: "redact-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AffCode: "rr-aff", Setting: secretSetting("root")}
+	adminUser := &model.User{Username: "redact-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AffCode: "ra-aff", Setting: secretSetting("admin")}
+	commonUser := &model.User{Username: "redact-common", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "rc-aff", Setting: secretSetting("common")}
+	require.NoError(t, db.Create(rootUser).Error)
+	require.NoError(t, db.Create(adminUser).Error)
+	require.NoError(t, db.Create(commonUser).Error)
+
+	// Admin viewer on GetAllUsers and SearchUsers sees redacted settings for manageable users
+	// and cleared settings for same/higher roles without changing total counts.
+	for _, endpoint := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		target  string
+	}{
+		{"list", GetAllUsers, "/api/user/?p=1&page_size=20"},
+		{"search", SearchUsers, "/api/user/search?keyword=redact-&p=1&page_size=20"},
+	} {
+		t.Run("admin_"+endpoint.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodGet, endpoint.target, nil)
+			c.Set("id", adminUser.Id)
+			c.Set("role", common.RoleAdminUser)
+			endpoint.handler(c)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			body := recorder.Body.String()
+			for _, secret := range []string{"whsec-", "gtok-", "bark-key-"} {
+				assert.NotContains(t, body, secret)
+			}
+			var resp struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Total int `json:"total"`
+					Items []struct {
+						Username string `json:"username"`
+						Setting  string `json:"setting"`
+					} `json:"items"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+			require.True(t, resp.Success)
+			assert.Equal(t, 3, resp.Data.Total)
+			byName := map[string]string{}
+			for _, item := range resp.Data.Items {
+				byName[item.Username] = item.Setting
+			}
+			assert.Empty(t, byName["redact-root"])
+			assert.Empty(t, byName["redact-admin"])
+			assert.Contains(t, byName["redact-common"], `"language":"en"`)
+			assert.Contains(t, byName["redact-common"], `"notify_type":"webhook"`)
+		})
+	}
+
+	// Root viewer on GetUser still gets notification secrets redacted.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/user/"+strconv.Itoa(commonUser.Id), nil)
+	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(commonUser.Id)}}
+	c.Set("id", rootUser.Id)
+	c.Set("role", common.RoleRootUser)
+	GetUser(c)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Contains(t, recorder.Body.String(), `hooks.example/common`)
+	assert.NotContains(t, recorder.Body.String(), "whsec-common")
+	assert.NotContains(t, recorder.Body.String(), "gtok-common")
+	assert.NotContains(t, recorder.Body.String(), "bark-key-common")
+
+	// GetSelf must keep the user's own notification credentials intact.
+	selfRecorder := httptest.NewRecorder()
+	selfCtx, _ := gin.CreateTestContext(selfRecorder)
+	selfCtx.Request = httptest.NewRequest(http.MethodGet, "/api/user/self", nil)
+	selfCtx.Set("id", commonUser.Id)
+	selfCtx.Set("role", common.RoleCommonUser)
+	GetSelf(selfCtx)
+	require.Equal(t, http.StatusOK, selfRecorder.Code)
+	assert.Contains(t, selfRecorder.Body.String(), "whsec-common")
+	assert.Contains(t, selfRecorder.Body.String(), "gtok-common")
+	assert.Contains(t, selfRecorder.Body.String(), "bark-key-common")
+}
+
+func TestManageUserRejectsInvalidAndDeletedIDsBeforeConsumingProof(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	firstUser := &model.User{Username: "first-user", Password: "password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "first-aff"}
+	require.NoError(t, db.Create(firstUser).Error)
+	target := &model.User{Username: "target-user", Password: "password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "target-aff"}
+	require.NoError(t, db.Create(target).Error)
+	deleted := &model.User{Username: "deleted-user", Password: "password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AffCode: "deleted-aff"}
+	require.NoError(t, db.Create(deleted).Error)
+	require.NoError(t, db.Delete(deleted).Error)
+
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{
+		Scope:   service.VerificationScopeAdminUserManage,
+		Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"disable"}`, target.Id)),
+	})
+
+	// Invalid, missing, and soft-deleted IDs must fail before step-up verification so the proof is untouched.
+	for _, badID := range []int{0, -1, 999999, deleted.Id} {
+		recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, badID), identity, proof)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), `"success":false`)
+		assert.Contains(t, recorder.Body.String(), "User does not exist")
+	}
+
+	// User #1 must not have been modified by id=0.
+	var reloadedFirst model.User
+	require.NoError(t, db.First(&reloadedFirst, firstUser.Id).Error)
+	assert.Equal(t, common.UserStatusEnabled, reloadedFirst.Status)
+
+	// The one-time proof must still be valid and succeed on the intended target.
+	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, target.Id), identity, proof)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	var reloadedTarget model.User
+	require.NoError(t, db.First(&reloadedTarget, target.Id).Error)
+	assert.Equal(t, common.UserStatusDisabled, reloadedTarget.Status)
+}
+
+func TestSetupRejectsEmptyUsernameAndStaleMultiNodePostSetup(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Setup{}, &model.Option{}))
+
+	prevSetup := constant.Setup
+	prevSelfUse := operation_setting.SelfUseModeEnabled
+	prevDemo := operation_setting.DemoSiteEnabled
+	common.OptionMapRWMutex.Lock()
+	prevOptionMap := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	constant.Setup = false
+	operation_setting.SelfUseModeEnabled = false
+	operation_setting.DemoSiteEnabled = false
+	t.Cleanup(func() {
+		constant.Setup = prevSetup
+		operation_setting.SelfUseModeEnabled = prevSelfUse
+		operation_setting.DemoSiteEnabled = prevDemo
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = prevOptionMap
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	gin.SetMode(gin.TestMode)
+	postSetup := func(body string) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		PostSetup(c)
+		return recorder.Body.String()
+	}
+
+	// Reject empty, whitespace-only, and over-length (>12 runes) usernames.
+	for _, badUsername := range []string{"", "   ", "abcdefghijklm"} {
+		resp := postSetup(fmt.Sprintf(`{"username":%q,"password":"StrongPass123!","confirmPassword":"StrongPass123!"}`, badUsername))
+		assert.Contains(t, resp, `"success":false`)
+		assert.False(t, constant.Setup)
+	}
+
+	// Valid setup trims username and creates the root user + setup record.
+	okResp := postSetup(`{"username":"  admin01  ","password":"StrongPass123!","confirmPassword":"StrongPass123!","SelfUseModeEnabled":false,"DemoSiteEnabled":false}`)
+	require.Contains(t, okResp, `"success":true`)
+	assert.True(t, constant.Setup)
+
+	var rootUsers []model.User
+	require.NoError(t, db.Where("role = ?", common.RoleRootUser).Find(&rootUsers).Error)
+	require.Len(t, rootUsers, 1)
+	assert.Equal(t, "admin01", rootUsers[0].Username)
+
+	// Simulate another node with a stale constant.Setup=false flag.
+	constant.Setup = false
+	staleResp := postSetup(`{"username":"attacker","password":"StrongPass123!","confirmPassword":"StrongPass123!","SelfUseModeEnabled":true,"DemoSiteEnabled":true}`)
+	assert.Contains(t, staleResp, `"success":false`)
+	assert.Contains(t, staleResp, "already initialized")
+	assert.True(t, constant.Setup)
+	assert.False(t, operation_setting.SelfUseModeEnabled)
+	assert.False(t, operation_setting.DemoSiteEnabled)
+	require.NoError(t, db.Where("role = ?", common.RoleRootUser).Find(&rootUsers).Error)
+	assert.Len(t, rootUsers, 1)
+
+	// GetSetup also syncs stale constant.Setup from DB and stays race-free under concurrent reads/writes.
+	common.OptionMapRWMutex.Lock()
+	constant.Setup = false
+	common.OptionMapRWMutex.Unlock()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/setup", nil)
+			GetSetup(ctx)
+			assert.Contains(t, rec.Body.String(), `"status":true`)
+		})
+		wg.Go(func() {
+			resp := postSetup(`{"username":"racer","password":"StrongPass123!","confirmPassword":"StrongPass123!"}`)
+			assert.Contains(t, resp, "already initialized")
+		})
+	}
+	wg.Wait()
+	assert.True(t, isSystemSetup())
 }

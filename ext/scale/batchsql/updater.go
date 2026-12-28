@@ -35,7 +35,7 @@ type Updater struct {
 	workers   int
 	interval  time.Duration
 
-	stopCh      chan struct{}
+	stopCh      chan context.Context
 	doneCh      chan struct{}
 	once        sync.Once
 	shutdownErr error
@@ -49,7 +49,7 @@ func NewUpdater(interval time.Duration) *Updater {
 		chunkSize: defaultChunkSize,
 		workers:   defaultWorkers,
 		interval:  interval,
-		stopCh:    make(chan struct{}),
+		stopCh:    make(chan context.Context, 1),
 		doneCh:    make(chan struct{}),
 	}
 	for i := range defaultShardCount {
@@ -70,26 +70,83 @@ func (u *Updater) Start() {
 			select {
 			case <-ticker.C:
 				u.Flush(model.DB)
-			case <-u.stopCh:
-				if !u.flushAndTrack(model.DB) {
-					u.shutdownErr = errors.New("scale batchsql shutdown flush incomplete; failed deltas requeued")
-				}
+			case ctx := <-u.stopCh:
+				u.shutdownErr = u.drainShutdown(ctx)
 				return
 			}
 		}
 	}()
 }
 
-// Shutdown stops the background ticker and synchronously drains all pending deltas.
+func (u *Updater) hasPending() bool {
+	for i := range defaultShardCount {
+		b := &u.shards[i]
+		b.mu.Lock()
+		for t := range model.BatchUpdateTypeCount {
+			if len(b.stores[t]) > 0 {
+				b.mu.Unlock()
+				return true
+			}
+		}
+		b.mu.Unlock()
+	}
+	return false
+}
+
+func (u *Updater) drainShutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := 50 * time.Millisecond
+	for {
+		db := model.DB
+		if db == nil {
+			if !u.hasPending() {
+				return nil
+			}
+			return errors.New("scale batchsql shutdown flush incomplete; database is not initialized")
+		}
+		if u.flushAndTrack(db.WithContext(ctx)) && !u.hasPending() {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("scale batchsql shutdown flush incomplete; failed deltas requeued: %w", ctx.Err())
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("scale batchsql shutdown flush incomplete; failed deltas requeued: %w", ctx.Err())
+		case <-timer.C:
+			backoff = min(backoff*2, 500*time.Millisecond)
+		}
+	}
+}
+
+// Shutdown stops the background ticker and synchronously drains all pending deltas
+// with bounded retries until all shards are empty or ctx expires.
 func (u *Updater) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u.once.Do(func() {
-		close(u.stopCh)
+		u.stopCh <- ctx
 	})
 	select {
 	case <-u.doneCh:
 		return u.shutdownErr
+	default:
+	}
+	select {
+	case <-u.doneCh:
+		return u.shutdownErr
 	case <-ctx.Done():
-		return ctx.Err()
+		select {
+		case <-u.doneCh:
+			return u.shutdownErr
+		default:
+		}
+		return fmt.Errorf("scale batchsql shutdown flush incomplete; failed deltas requeued: %w", ctx.Err())
 	}
 }
 
@@ -373,9 +430,12 @@ func (u *Updater) flushStoresCollectingFailures(db *gorm.DB, stores []map[int]in
 			for t := range ch {
 				if err := t.fn(); err != nil {
 					common.SysError(common.LogText("scale batchsql flush error: %v", err))
-					// Fall back to single-row writes so one poison row never starves healthy siblings.
+					// Fall back to single-row writes so one poison row never starves healthy siblings,
+					// except when the flush context is already canceled or timed out.
 					rowFailures := t.onFailure
-					if t.isolate != nil {
+					ctxCanceled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+						(db != nil && db.Statement != nil && db.Statement.Context != nil && db.Statement.Context.Err() != nil)
+					if !ctxCanceled && t.isolate != nil {
 						rowFailures = t.isolate()
 					}
 					if len(rowFailures) > 0 {
@@ -455,7 +515,7 @@ func flushUserChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, quotaMap
 	default:
 		return db.Transaction(func(tx *gorm.DB) error {
 			for _, id := range ids {
-				if err := tx.Model(&model.User{}).Where("id = ?", id).Updates(map[string]any{
+				if err := tx.Unscoped().Model(&model.User{}).Where("id = ?", id).Updates(map[string]any{
 					"quota":         gorm.Expr("quota + ?", quotaMap[id]),
 					"used_quota":    gorm.Expr("used_quota + ?", usedMap[id]),
 					"request_count": gorm.Expr("request_count + ?", reqMap[id]),
@@ -522,7 +582,7 @@ func flushTokenChunk(db *gorm.DB, dbType common.DatabaseType, ids []int, deltaMa
 		return db.Transaction(func(tx *gorm.DB) error {
 			for _, id := range ids {
 				delta := int64(deltaMap[id])
-				if err := tx.Model(&model.Token{}).Where("id = ?", id).Updates(map[string]any{
+				if err := tx.Unscoped().Model(&model.Token{}).Where("id = ?", id).Updates(map[string]any{
 					"remain_quota":  gorm.Expr("remain_quota + ?", delta),
 					"used_quota":    gorm.Expr("used_quota + ?", safeNegateInt64(delta)),
 					"accessed_time": now,

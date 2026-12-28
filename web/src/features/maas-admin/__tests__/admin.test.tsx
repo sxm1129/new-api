@@ -2675,7 +2675,10 @@ describe('MaaSAdminWorkspace', () => {
     expect(salePicker).toHaveTextContent('prc_sale_pub')
     expect(salePicker).not.toHaveTextContent('prc_sale_wrong_target')
     expect(costPicker).toHaveTextContent('prc_cost_pub')
-    expect(costPicker).not.toHaveTextContent('prc_cost_rev_pub')
+    expect(costPicker).toHaveTextContent('(endpoint_binding)')
+    expect(costPicker).toHaveTextContent('prc_cost_rev_pub')
+    expect(costPicker).toHaveTextContent('(model_revision)')
+    expect(costPicker).not.toHaveTextContent('prc_sale_pub')
 
     // Change input to custom value, close dialog, reopen -> values reset to default instead of stale custom value
     fireEvent.change(screen.getByLabelText('Sale Price Revision Public ID'), {
@@ -4677,5 +4680,143 @@ describe('MaaSAdminWorkspace', () => {
         })
       )
     })
+  })
+
+  test('Create Price Revision shows lowercase expression placeholder, submits unit/currency/rounding_mode, and resets defaults on reopen', async () => {
+    setupDefaultGets()
+    mockedApi.post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          ...sampleSalePriceRevision,
+          id: 509,
+          public_id: 'prc_img_eur',
+          unit: 'image',
+          currency: 'EUR',
+          rounding_mode: 'ceil',
+          revision: 'v3',
+          expression: 'p * 5 + c * 15',
+        },
+      },
+    })
+
+    const queryClient = createTestQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MaaSAdminWorkspace canReadBilling canWriteBilling />
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('tab', { name: /Pricing & Anti-Inversion/i })
+    )
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Create Price Revision/i })
+    )
+
+    const expressionInput = await screen.findByLabelText('Billing Expression')
+    expect(expressionInput).toHaveAttribute(
+      'placeholder',
+      'e.g. p * 5 + c * 15'
+    )
+
+    const unitSelect = screen.getByLabelText('Unit')
+    const currencyInput = screen.getByLabelText('Currency')
+    const roundingSelect = screen.getByLabelText('Rounding Mode')
+    expect(unitSelect).toHaveValue('token')
+    expect(currencyInput).toHaveValue('USD')
+    expect(roundingSelect).toHaveValue('half_up')
+
+    fireEvent.change(screen.getByLabelText('Target ID'), {
+      target: { value: '100' },
+    })
+    fireEvent.change(screen.getByLabelText('Revision'), {
+      target: { value: 'v3' },
+    })
+    fireEvent.change(expressionInput, {
+      target: { value: 'p * 5 + c * 15' },
+    })
+    fireEvent.change(unitSelect, { target: { value: 'image' } })
+    fireEvent.change(currencyInput, { target: { value: ' eur ' } })
+    fireEvent.change(roundingSelect, { target: { value: 'ceil' } })
+
+    const createSubmit = screen
+      .getAllByRole('button', { name: /Create Price Revision/i })
+      .at(-1)
+    fireEvent.click(createSubmit as HTMLElement)
+
+    await waitFor(() => {
+      expect(mockedApi.post).toHaveBeenCalledWith(
+        '/api/maas/v1/admin/price-revisions',
+        expect.objectContaining({
+          kind: 'sale',
+          target_type: 'model_revision',
+          target_id: 100,
+          revision: 'v3',
+          expression: 'p * 5 + c * 15',
+          unit: 'image',
+          currency: 'EUR',
+          rounding_mode: 'ceil',
+        }),
+        expect.any(Object)
+      )
+    })
+
+    // Reopen dialog -> unit, currency, and rounding_mode reset to defaults.
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Create Price Revision/i })
+    )
+    expect(await screen.findByLabelText('Unit')).toHaveValue('token')
+    expect(screen.getByLabelText('Currency')).toHaveValue('USD')
+    expect(screen.getByLabelText('Rounding Mode')).toHaveValue('half_up')
+
+    // Dirty every create-dialog field, click Cancel, reopen -> all fields reset cleanly.
+    fireEvent.change(screen.getByLabelText('Kind'), {
+      target: { value: 'cost' },
+    })
+    fireEvent.change(screen.getByLabelText('Target ID'), {
+      target: { value: '200' },
+    })
+    fireEvent.change(screen.getByLabelText('Revision'), {
+      target: { value: 'v9' },
+    })
+    fireEvent.change(screen.getByLabelText('Billing Expression'), {
+      target: { value: 'p * 2' },
+    })
+    fireEvent.change(screen.getByLabelText('Unit'), {
+      target: { value: 'video' },
+    })
+    fireEvent.change(screen.getByLabelText('Currency'), {
+      target: { value: 'JPY' },
+    })
+    fireEvent.change(screen.getByLabelText('Rounding Mode'), {
+      target: { value: 'ceil' },
+    })
+    fireEvent.change(screen.getByLabelText('Min Charge Quota'), {
+      target: { value: '50' },
+    })
+    fireEvent.change(screen.getByLabelText('Max Cost Per Operation'), {
+      target: { value: '500' },
+    })
+    fireEvent.change(screen.getByLabelText('Source'), {
+      target: { value: 'vendor_import' },
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Create Price Revision/i })
+    )
+
+    expect(await screen.findByLabelText('Kind')).toHaveValue('sale')
+    expect(screen.getByLabelText('Target Type')).toHaveValue('model_revision')
+    expect(screen.getByLabelText('Target ID')).toHaveValue(null)
+    expect(screen.getByLabelText('Revision')).toHaveValue('')
+    expect(screen.getByLabelText('Billing Expression')).toHaveValue('')
+    expect(screen.getByLabelText('Unit')).toHaveValue('token')
+    expect(screen.getByLabelText('Currency')).toHaveValue('USD')
+    expect(screen.getByLabelText('Rounding Mode')).toHaveValue('half_up')
+    expect(screen.getByLabelText('Min Charge Quota')).toHaveValue(null)
+    expect(screen.getByLabelText('Max Cost Per Operation')).toHaveValue(null)
+    expect(screen.getByLabelText('Source')).toHaveValue('manual')
   })
 })

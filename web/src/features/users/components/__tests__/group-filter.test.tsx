@@ -176,3 +176,14 @@ it('restores the user group filter from the page URL on load', async () => {
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 })
+
+it('does not render dead row-selection checkboxes when no bulk actions exist', async () => {
+  await renderUsers()
+
+  expect(
+    screen.queryByRole('checkbox', { name: 'Select all' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('checkbox', { name: 'Select row' })
+  ).not.toBeInTheDocument()
+})

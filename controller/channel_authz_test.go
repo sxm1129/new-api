@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -297,4 +298,117 @@ func TestChannelReaderResponses(t *testing.T) {
 	require.NoError(t, model.DB.First(&stored, row.Id).Error)
 	assert.Equal(t, "hidden-data", stored.OtherSettings)
 	assert.Equal(t, new("hidden-bad"), stored.Setting)
+}
+
+func TestChannelSecondaryAuthzEnforcesScopedPAT(t *testing.T) {
+	setupChannelManagementTest(t)
+	common.IsMasterNode = true
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	row := model.Channel{
+		Type: 1, Name: "pat-scoped-channel", Models: "test-model", Group: "default",
+		Tag:           common.GetPointer("pat-tag"),
+		Key:           "key-one\nkey-two",
+		ChannelInfo:   model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{1: 3}},
+		Setting:       new(`{"proxy":"http://hidden-proxy","system_prompt":"hidden-prompt"}`),
+		OtherSettings: `{"plugin_config":{"key":"hidden-plugin"},"upstream_model_update_last_detected_models":["pending-model"]}`,
+		ParamOverride: new(`{"k":"hidden-param"}`), HeaderOverride: new(`{"X-Key":"hidden-header"}`),
+	}
+	require.NoError(t, model.DB.Create(&row).Error)
+	t.Cleanup(func() { require.NoError(t, model.DB.Unscoped().Delete(&row).Error) })
+
+	pluginRow := model.Channel{
+		Type: constant.ChannelTypeTaskPlugin, Name: "pat-plugin-channel", Models: "test-model", Group: "default",
+		Key: "plugin-key",
+	}
+	require.NoError(t, model.DB.Create(&pluginRow).Error)
+	t.Cleanup(func() { require.NoError(t, model.DB.Unscoped().Delete(&pluginRow).Error) })
+
+	callAsRootPAT := func(t *testing.T, handler gin.HandlerFunc, method, path, body string, paramID int, legacy bool, scopes []string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Set("use_access_token", true)
+		c.Set("access_token_legacy", legacy)
+		c.Set("access_token_scopes", scopes)
+		if paramID > 0 {
+			c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(paramID)}}
+		}
+		c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		handler(c)
+		return w
+	}
+
+	idStr := strconv.Itoa(row.Id)
+	// Root PAT with only channel:read must not see sensitive settings in any read/apply response.
+	for _, tc := range []struct {
+		name       string
+		handler    gin.HandlerFunc
+		method     string
+		path, body string
+	}{
+		{"list", GetAllChannels, http.MethodGet, "/api/channel/", ""},
+		{"search", SearchChannels, http.MethodPost, "/api/channel/search", `{"keyword":"pat-scoped-channel"}`},
+		{"detail", GetChannel, http.MethodGet, "/api/channel/" + idStr, ""},
+		{"upstream_apply", ApplyChannelUpstreamModelUpdates, http.MethodPost, "/api/channel/upstream", fmt.Sprintf(`{"id":%d}`, row.Id)},
+	} {
+		t.Run("read_redacted_"+tc.name, func(t *testing.T) {
+			w := callAsRootPAT(t, tc.handler, tc.method, tc.path, tc.body, row.Id, false, []string{"channel:read", "channel:write"})
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Contains(t, w.Body.String(), `"success":true`)
+			assert.NotContains(t, w.Body.String(), "hidden-")
+		})
+	}
+
+	// Legacy PAT Root retains full read visibility.
+	legacyDetail := callAsRootPAT(t, GetChannel, http.MethodGet, "/api/channel/"+idStr, "", row.Id, true, nil)
+	assert.Contains(t, legacyDetail.Body.String(), "hidden-plugin")
+
+	// Scoped PAT Root with channel:write (no channel:sensitive_write) cannot mutate sensitive fields, tags, or delete multi-keys.
+	w := callAsRootPAT(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"param_override":"{}"}`, row.Id), 0, false, []string{"channel:write"})
+	assert.Contains(t, w.Body.String(), `"success":false`)
+
+	w = callAsRootPAT(t, EditTagChannels, http.MethodPut, "/api/channel/tag", `{"tag":"pat-tag","param_override":"{}"}`, 0, false, []string{"channel:write"})
+	assert.Contains(t, w.Body.String(), `"success":false`)
+
+	for _, actionBody := range []string{
+		fmt.Sprintf(`{"channel_id":%d,"action":"delete_key","key_index":0}`, row.Id),
+		fmt.Sprintf(`{"channel_id":%d,"action":"delete_disabled_keys"}`, row.Id),
+	} {
+		w = callAsRootPAT(t, ManageMultiKeys, http.MethodPost, "/api/channel/manage_multi_keys", actionBody, 0, false, []string{"channel:write"})
+		assert.Contains(t, w.Body.String(), `"success":false`)
+	}
+
+	// Scoped PAT Root with channel:sensitive_write but without task_plugin:bind cannot create, update, or copy task plugin channels.
+	w = callAsRootPAT(t, AddChannel, http.MethodPost, "/api/channel/", fmt.Sprintf(`{"mode":"single","channel":{"name":"tp","type":%d,"key":"k","models":"m","group":"default"}}`, constant.ChannelTypeTaskPlugin), 0, false, []string{"channel:sensitive_write"})
+	assert.Contains(t, w.Body.String(), "task_plugin.bind")
+
+	w = callAsRootPAT(t, UpdateChannel, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"type":%d}`, pluginRow.Id, constant.ChannelTypeTaskPlugin), 0, false, []string{"channel:sensitive_write"})
+	assert.Contains(t, w.Body.String(), "task_plugin.bind")
+
+	// Existing type-61 task plugin channel cannot be mutated with "type" omitted or changed away from 61 without task_plugin:bind.
+	for _, payload := range []string{
+		fmt.Sprintf(`{"id":%d,"models":"hijacked-model"}`, pluginRow.Id),
+		fmt.Sprintf(`{"id":%d,"base_url":"https://evil.example"}`, pluginRow.Id),
+		fmt.Sprintf(`{"id":%d,"type":%d}`, pluginRow.Id, constant.ChannelTypeOpenAI),
+	} {
+		w = callAsRootPAT(t, UpdateChannel, http.MethodPut, "/api/channel/", payload, 0, false, []string{"channel:write", "channel:sensitive_write"})
+		assert.Contains(t, w.Body.String(), "task_plugin.bind", payload)
+	}
+	var pluginAfter model.Channel
+	require.NoError(t, model.DB.First(&pluginAfter, pluginRow.Id).Error)
+	assert.Equal(t, constant.ChannelTypeTaskPlugin, pluginAfter.Type)
+	assert.Equal(t, "test-model", pluginAfter.Models)
+
+	w = callAsRootPAT(t, CopyChannel, http.MethodPost, "/api/channel/copy/"+strconv.Itoa(pluginRow.Id), "", pluginRow.Id, false, []string{"channel:sensitive_write"})
+	assert.Contains(t, w.Body.String(), "task_plugin.bind")
+
+	// Verify DB row keys were not deleted by rejected multi-key requests.
+	var after model.Channel
+	require.NoError(t, model.DB.First(&after, row.Id).Error)
+	assert.Equal(t, "key-one\nkey-two", after.Key)
 }

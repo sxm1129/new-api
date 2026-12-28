@@ -416,11 +416,41 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 	abortWithWebMessage(c, http.StatusInternalServerError, "AUTH_INTERNAL_ERROR", common.NewMessage("Database error, please contact the administrator"))
 }
 
+// HasEffectiveScope reports whether the current request is allowed to exercise
+// the given PAT scope. Non-PAT sessions and legacy PATs are unconstrained by
+// scoped PAT grants; scoped PATs must explicitly hold the scope (fail-closed).
+func HasEffectiveScope(c *gin.Context, scope string) bool {
+	if c == nil || scope == "" {
+		return false
+	}
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	return service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), scope)
+}
+
+// HasEffectivePermission reports whether the current request has both the
+// Casbin permission for the authenticated user and, for scoped PATs, the
+// matching PAT scope (fail-closed if the permission is unknown or unmapped).
+func HasEffectivePermission(c *gin.Context, perm authz.Permission) bool {
+	if c == nil {
+		return false
+	}
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), perm) {
+		return false
+	}
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	if perm.Resource == "" || perm.Action == "" || !slices.Contains(authz.AllPermissions(), perm) {
+		return false
+	}
+	return HasEffectiveScope(c, service.AccessTokenScopeOf(perm))
+}
+
 func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
-		role := c.GetInt("role")
-		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
+		if HasEffectivePermission(c, permission) {
 			c.Next()
 			return
 		}

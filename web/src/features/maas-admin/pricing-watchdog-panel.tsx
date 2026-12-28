@@ -109,6 +109,7 @@ import {
   type OutcomeUnknownReconcileDecision,
   type PriceRevisionKind,
   type PriceRevisionTargetType,
+  type PriceRoundingMode,
   type ReconciliationResult,
   type VendorApprovalDecision,
 } from './p2-api'
@@ -134,6 +135,7 @@ export interface MaaSAdminPricingWatchdogPanelProps {
 }
 
 type KindFilter = 'all' | PriceRevisionKind
+type PriceRevisionUnit = 'token' | 'image' | 'video' | 'audio' | 'task'
 
 const STUCK_PAYMENT_THRESHOLD_SECONDS = 300
 const WATCHDOG_LIST_LIMIT = 50
@@ -313,7 +315,9 @@ function parseVendorReconciliationCsv(text: string):
     const vendorAmountStr =
       vendorAmountRaw !== ''
         ? vendorAmountRaw
-        : (parsedQuota / quotaPerUnit).toFixed(6).replace(/(\.\d{4,}?)0+$/, '$1')
+        : (parsedQuota / quotaPerUnit)
+            .toFixed(6)
+            .replace(/(\.\d{4,}?)0+$/, '$1')
 
     const lineKey = externalId || `line_${String(i).padStart(3, '0')}`
 
@@ -477,6 +481,10 @@ export function MaaSAdminPricingWatchdogPanel(
   const [newTargetId, setNewTargetId] = React.useState('')
   const [newRevision, setNewRevision] = React.useState('')
   const [newExpression, setNewExpression] = React.useState('')
+  const [newUnit, setNewUnit] = React.useState<PriceRevisionUnit>('token')
+  const [newCurrency, setNewCurrency] = React.useState('USD')
+  const [newRoundingMode, setNewRoundingMode] =
+    React.useState<PriceRoundingMode>('half_up')
   const [newMinChargeQuota, setNewMinChargeQuota] = React.useState('')
   const [newMaxCostPerOp, setNewMaxCostPerOp] = React.useState('')
   const [newSource, setNewSource] = React.useState('manual')
@@ -697,7 +705,6 @@ export function MaaSAdminPricingWatchdogPanel(
   const publishedCostRevisionsQuery = useQuery({
     queryKey: maasAdminP2QueryKeys.priceRevisions({
       kind: 'cost',
-      target_type: 'endpoint_binding',
       status: 'published',
       page: 1,
       size: 100,
@@ -706,7 +713,6 @@ export function MaaSAdminPricingWatchdogPanel(
       listAdminPriceRevisions(
         {
           kind: 'cost',
-          target_type: 'endpoint_binding',
           status: 'published',
           page: 1,
           size: 100,
@@ -732,25 +738,35 @@ export function MaaSAdminPricingWatchdogPanel(
   const costRevisionOptions = React.useMemo(
     () =>
       (publishedCostRevisionsQuery.data?.items ?? []).filter(
-        (r) => r.kind === 'cost' && r.target_type === 'endpoint_binding'
+        (r) =>
+          r.kind === 'cost' &&
+          (r.target_type === 'endpoint_binding' ||
+            r.target_type === 'model_revision')
       ),
     [publishedCostRevisionsQuery.data?.items]
   )
+
+  const handleCloseCreateDialog = () => {
+    setCreateDialogOpen(false)
+    setNewKind('sale')
+    setNewTargetType('model_revision')
+    setNewTargetId('')
+    setNewRevision('')
+    setNewExpression('')
+    setNewUnit('token')
+    setNewCurrency('USD')
+    setNewRoundingMode('half_up')
+    setNewMinChargeQuota('')
+    setNewMaxCostPerOp('')
+    setNewSource('manual')
+  }
 
   const createPriceRevisionMutation = useMutation({
     retry: false,
     mutationFn: (payload: CreateAdminPriceRevisionPayload) =>
       createAdminPriceRevision(payload),
     onSuccess: () => {
-      setCreateDialogOpen(false)
-      setNewKind('sale')
-      setNewTargetType('model_revision')
-      setNewTargetId('')
-      setNewRevision('')
-      setNewExpression('')
-      setNewMinChargeQuota('')
-      setNewMaxCostPerOp('')
-      setNewSource('manual')
+      handleCloseCreateDialog()
       toast.success(t('Price revision created'))
       void queryClient.invalidateQueries({
         queryKey: ['maas', 'admin', 'price-revisions'],
@@ -3002,16 +3018,10 @@ export function MaaSAdminPricingWatchdogPanel(
         <Dialog
           open={createDialogOpen}
           onOpenChange={(open) => {
-            setCreateDialogOpen(open)
             if (!open) {
-              setNewKind('sale')
-              setNewTargetType('model_revision')
-              setNewTargetId('')
-              setNewRevision('')
-              setNewExpression('')
-              setNewMinChargeQuota('')
-              setNewMaxCostPerOp('')
-              setNewSource('manual')
+              handleCloseCreateDialog()
+            } else {
+              setCreateDialogOpen(true)
             }
           }}
           title={t('Create Price Revision')}
@@ -3034,12 +3044,17 @@ export function MaaSAdminPricingWatchdogPanel(
               ) {
                 return
               }
+              const normalizedCurrency =
+                newCurrency.trim().toUpperCase() || 'USD'
               const payload: CreateAdminPriceRevisionPayload = {
                 kind: newKind,
                 target_type: newTargetType,
                 target_id: parsedTargetId,
                 revision: trimmedRev,
                 expression: trimmedExpr,
+                unit: newUnit,
+                currency: normalizedCurrency,
+                rounding_mode: newRoundingMode,
               }
               const trimmedMin = newMinChargeQuota.trim()
               if (trimmedMin !== '') {
@@ -3146,9 +3161,71 @@ export function MaaSAdminPricingWatchdogPanel(
                 className='min-h-[90px] font-mono text-xs'
                 value={newExpression}
                 onChange={(event) => setNewExpression(event.target.value)}
-                placeholder={t('e.g. P * 5 + C * 15')}
+                placeholder={t('e.g. p * 5 + c * 15')}
                 required
               />
+            </div>
+
+            <div className='grid gap-3 sm:grid-cols-3'>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-unit'>{t('Unit')}</Label>
+                <NativeSelect
+                  id='maas-price-unit'
+                  aria-label={t('Unit')}
+                  className='w-full'
+                  value={newUnit}
+                  onChange={(event) =>
+                    setNewUnit(event.target.value as PriceRevisionUnit)
+                  }
+                >
+                  <NativeSelectOption value='token'>
+                    {t('Token')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='image'>
+                    {t('Image')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='video'>
+                    {t('Video')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='audio'>
+                    {t('Audio')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='task'>
+                    {t('Task')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-currency'>{t('Currency')}</Label>
+                <Input
+                  id='maas-price-currency'
+                  value={newCurrency}
+                  onChange={(event) => setNewCurrency(event.target.value)}
+                  placeholder='USD'
+                  maxLength={12}
+                />
+              </div>
+              <div className='flex flex-col gap-1.5'>
+                <Label htmlFor='maas-price-rounding-mode'>
+                  {t('Rounding Mode')}
+                </Label>
+                <NativeSelect
+                  id='maas-price-rounding-mode'
+                  aria-label={t('Rounding Mode')}
+                  className='w-full'
+                  value={newRoundingMode}
+                  onChange={(event) =>
+                    setNewRoundingMode(event.target.value as PriceRoundingMode)
+                  }
+                >
+                  <NativeSelectOption value='half_up'>
+                    {t('Half Up')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='ceil'>
+                    {t('Ceil')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
             </div>
 
             <div className='grid gap-3 sm:grid-cols-2'>
@@ -3196,7 +3273,7 @@ export function MaaSAdminPricingWatchdogPanel(
               <Button
                 type='button'
                 variant='outline'
-                onClick={() => setCreateDialogOpen(false)}
+                onClick={handleCloseCreateDialog}
               >
                 {t('Cancel')}
               </Button>
@@ -3315,7 +3392,7 @@ export function MaaSAdminPricingWatchdogPanel(
                 </NativeSelectOption>
                 {costRevisionOptions.map((rev) => (
                   <NativeSelectOption key={rev.public_id} value={rev.public_id}>
-                    {`#${rev.id} · ${rev.public_id} · ${rev.revision}`}
+                    {`#${rev.id} · ${rev.public_id} · ${rev.revision} (${rev.target_type})`}
                   </NativeSelectOption>
                 ))}
               </NativeSelect>
@@ -4399,9 +4476,7 @@ export function MaaSAdminPricingWatchdogPanel(
             ? t('Reject')
             : t('Approve')
         }
-        desc={
-          pendingVendorDecision ? pendingVendorDecision.item.public_id : ''
-        }
+        desc={pendingVendorDecision ? pendingVendorDecision.item.public_id : ''}
         confirmText={
           pendingVendorDecision?.decision === 'reject'
             ? t('Reject')

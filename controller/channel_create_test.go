@@ -640,3 +640,40 @@ func TestEditTagChannelsReportsUnpricedModels(t *testing.T) {
 	require.True(t, result.Success, result.Message)
 	require.Equal(t, []string{"kling-v3"}, result.UnpricedModels)
 }
+
+func TestAddChannelBatchKeyPrefixDoesNotAccumulateNames(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	ratio_setting.InitRatioSettings()
+
+	reqBody, err := common.Marshal(AddChannelRequest{
+		Mode:                      "batch",
+		BatchAddSetKeyPrefix2Name: true,
+		Channel: &model.Channel{
+			Name:   "Pool",
+			Type:   constant.ChannelTypeOpenAI,
+			Key:    "sk-aaaa1111xxxx\nsk-bbbb2222yyyy\nsk-cccc3333zzzz",
+			Models: "gpt-4o-mini",
+			Group:  "default",
+		},
+	})
+	require.NoError(t, err)
+
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(reqBody))
+	require.Equal(t, http.StatusOK, response.Code)
+	var result struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			IDs []int `json:"ids"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Message)
+	require.Len(t, result.Data.IDs, 3)
+
+	var created []model.Channel
+	require.NoError(t, model.DB.Where("id IN ?", result.Data.IDs).Order("id ASC").Find(&created).Error)
+	require.Len(t, created, 3)
+	assert.Equal(t, []string{"Pool sk-aaaa1", "Pool sk-bbbb2", "Pool sk-cccc3"}, []string{created[0].Name, created[1].Name, created[2].Name})
+	assert.Equal(t, []string{"sk-aaaa1111xxxx", "sk-bbbb2222yyyy", "sk-cccc3333zzzz"}, []string{created[0].Key, created[1].Key, created[2].Key})
+}

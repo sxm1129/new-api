@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -1897,4 +1898,148 @@ func TestGetUnusedModels(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	require.True(t, okResp.Success)
 	assert.Equal(t, 1, okResp.Data.DeletedCount)
+}
+
+func TestDeleteModelMetaRemovePricingRequiresOptionWriteScope(t *testing.T) {
+	modelManagementDB(t, "sqlite", "")
+
+	name := "pat-remove-pricing-model"
+	metadata := model.Model{ModelName: name, NameRule: model.NameRuleExact, Status: 1}
+	require.NoError(t, metadata.Insert())
+	baseline, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{
+		{ModelName: name, ExpectedVersion: baseline.EmptyVersion, Pricing: model.PricingValues{"ModelPrice": float64(5)}},
+	}))
+
+	body := map[string]any{"model_ids": []int{metadata.Id}, "remove_from_channels": false, "remove_pricing": true}
+	for _, single := range []bool{true, false} {
+		recorder := modelManagementRequest(t, func(c *gin.Context) {
+			c.Set("role", common.RoleRootUser)
+			c.Set("use_access_token", true)
+			c.Set("access_token_legacy", false)
+			c.Set("access_token_scopes", []string{"model:write"})
+			if single {
+				c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(metadata.Id)}}
+				DeleteModelMeta(c)
+			} else {
+				BatchDeleteModelMeta(c)
+			}
+		}, http.MethodPost, "/api/models/delete?remove_pricing=true", body, nil)
+		assert.Equal(t, http.StatusForbidden, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "ACCESS_TOKEN_SCOPE_DENIED")
+	}
+
+	// Pricing and metadata must remain untouched after denied PAT attempts.
+	afterDenied, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	assert.NotEmpty(t, afterDenied.Entries[0].Configured)
+
+	// Root scoped PAT with option:write succeeds and removes pricing.
+	var okResp struct {
+		Success bool
+		Data    model.ModelDeleteResult
+	}
+	recorder := modelManagementRequest(t, func(c *gin.Context) {
+		c.Set("role", common.RoleRootUser)
+		c.Set("use_access_token", true)
+		c.Set("access_token_legacy", false)
+		c.Set("access_token_scopes", []string{"model:write", "option:write"})
+		BatchDeleteModelMeta(c)
+	}, http.MethodPost, "/api/models/delete", body, &okResp)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.True(t, okResp.Success)
+	afterAllowed, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	assert.Empty(t, afterAllowed.Entries[0].Configured)
+}
+
+func TestDeleteModelMetaRemoveFromChannelsRequiresChannelWrite(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = previousMaster })
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(db))
+	require.NoError(t, authz.SetUserPermissions(77, authz.PermissionsMap{
+		authz.ResourceChannel: {authz.ActionRead: true, authz.ActionWrite: false},
+	}))
+
+	name := "pat-remove-from-channels-model"
+	metadata := model.Model{ModelName: name, NameRule: model.NameRuleExact, Status: 1}
+	require.NoError(t, metadata.Insert())
+	channel := model.Channel{
+		Name:   "ChannelWriteGate",
+		Type:   constant.ChannelTypeOpenAI,
+		Models: name + ",keep-model",
+		Group:  "default",
+		Status: common.ChannelStatusEnabled,
+	}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.UpdateAbilities(db))
+
+	body := map[string]any{"model_ids": []int{metadata.Id}, "remove_from_channels": true, "remove_pricing": false}
+
+	// 1. Scoped Root PAT with model:write but lacking channel:write is denied with ACCESS_TOKEN_SCOPE_DENIED.
+	for _, single := range []bool{true, false} {
+		recorder := modelManagementRequest(t, func(c *gin.Context) {
+			c.Set("id", 1)
+			c.Set("role", common.RoleRootUser)
+			c.Set("use_access_token", true)
+			c.Set("access_token_legacy", false)
+			c.Set("access_token_scopes", []string{"model:write"})
+			if single {
+				c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(metadata.Id)}}
+				DeleteModelMeta(c)
+			} else {
+				BatchDeleteModelMeta(c)
+			}
+		}, http.MethodPost, "/api/models/delete?remove_from_channels=true", body, nil)
+		assert.Equal(t, http.StatusForbidden, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "ACCESS_TOKEN_SCOPE_DENIED")
+		assert.Contains(t, recorder.Body.String(), "channel:write")
+	}
+
+	// 2. Casbin-restricted Admin lacking channel:write is denied with 403 Unauthorized.
+	for _, single := range []bool{true, false} {
+		recorder := modelManagementRequest(t, func(c *gin.Context) {
+			c.Set("id", 77)
+			c.Set("role", common.RoleAdminUser)
+			if single {
+				c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(metadata.Id)}}
+				DeleteModelMeta(c)
+			} else {
+				BatchDeleteModelMeta(c)
+			}
+		}, http.MethodPost, "/api/models/delete?remove_from_channels=true", body, nil)
+		assert.Equal(t, http.StatusForbidden, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "Unauthorized, insufficient privileges")
+	}
+
+	// Channel models and metadata remain intact after both denied attempts.
+	var storedChannel model.Channel
+	require.NoError(t, db.First(&storedChannel, channel.Id).Error)
+	assert.Equal(t, name+",keep-model", storedChannel.Models)
+	var remaining int64
+	require.NoError(t, db.Model(&model.Model{}).Where("id = ?", metadata.Id).Count(&remaining).Error)
+	assert.Equal(t, int64(1), remaining)
+
+	// 3. Scoped Root PAT with model:write + channel:write succeeds and updates the channel.
+	var okResp struct {
+		Success bool
+		Data    model.ModelDeleteResult
+	}
+	recorder := modelManagementRequest(t, func(c *gin.Context) {
+		c.Set("id", 1)
+		c.Set("role", common.RoleRootUser)
+		c.Set("use_access_token", true)
+		c.Set("access_token_legacy", false)
+		c.Set("access_token_scopes", []string{"model:write", "channel:write"})
+		BatchDeleteModelMeta(c)
+	}, http.MethodPost, "/api/models/delete", body, &okResp)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.True(t, okResp.Success)
+	assert.Equal(t, 1, okResp.Data.UpdatedChannels)
+	require.NoError(t, db.First(&storedChannel, channel.Id).Error)
+	assert.Equal(t, "keep-model", storedChannel.Models)
 }

@@ -2,11 +2,14 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -1339,4 +1342,40 @@ func TestOpenCodeModelDiscovery(t *testing.T) {
 	assert.Equal(t, http.MethodGet, gotMethod)
 	assert.Equal(t, "/v1/models", gotPath)
 	assert.Equal(t, "Bearer test-opencode-key", gotAuth)
+}
+
+func TestFetchModelsBoundsResponseSizeAndRespectsContextTimeout(t *testing.T) {
+	okBody, err := readFetchModelsResponse(&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader([]byte(`{"data":[{"id":"m1"}]}`))),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, `{"data":[{"id":"m1"}]}`, string(okBody))
+
+	oversized := bytes.NewReader(make([]byte, maxFetchModelsResponseBytes+1))
+	_, err = readFetchModelsResponse(&http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(oversized),
+	})
+	require.ErrorContains(t, err, "exceeds maximum size")
+
+	release := make(chan struct{})
+	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		slowServer.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	resp, err := sendFetchModelsRequest(ctx, http.MethodGet, slowServer.URL, &model.Channel{}, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

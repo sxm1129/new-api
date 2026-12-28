@@ -2122,3 +2122,48 @@ func TestEvaluateTaskCompletionUsage_RejectsInfAndNaN(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestSettle_FailedModelRatioTaskRefundsInsteadOfChargingTokens(t *testing.T) {
+	useTaskPollingDatabase(t)
+	ctx := context.Background()
+
+	const (
+		userID       = 49
+		channelID    = 49
+		initialQuota = 10_000
+		preConsumed  = 5_000
+	)
+	seedUser(t, userID, initialQuota-preConsumed)
+	seedChannel(t, channelID)
+	seedChargedAccounting(t, userID, channelID, 0, preConsumed, 1)
+
+	task := makeTask(userID, channelID, preConsumed, 0, BillingSourceWallet, 0)
+	task.TaskID = "task_failed_model_ratio"
+	task.Status = model.TaskStatusFailure
+	task.FailReason = "upstream failed"
+	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		RatioSnapshotVersion: 1,
+		ModelRatio:           1.0,
+		GroupRatio:           1.0,
+		OriginModelName:      "kling-v3",
+		PerCallBilling:       false,
+	}
+	require.NoError(t, model.DB.Create(task).Error)
+
+	taskResult := &relaycommon.TaskInfo{
+		Status:           model.TaskStatusFailure,
+		TotalTokens:      20,
+		CompletionTokens: 20,
+	}
+	handled := settleTaskBillingOnComplete(ctx, &mockAdaptor{adjustReturn: 9_000}, task, taskResult)
+	assert.False(t, handled, "failed ModelRatio tasks must fall through to full refund")
+	assert.Equal(t, initialQuota-preConsumed, getUserQuota(t, userID))
+	assert.Equal(t, int64(0), countLogs(t))
+
+	finalizeTerminalTask(ctx, &mockAdaptor{adjustReturn: 9_000}, task, taskResult)
+	assert.Equal(t, initialQuota, getUserQuota(t, userID), "failed task must receive 100%% refund")
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, model.LogTypeRefund, log.Type)
+	assert.Equal(t, preConsumed, log.Quota)
+}

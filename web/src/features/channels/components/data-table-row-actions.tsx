@@ -98,26 +98,38 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const isEnabled = isChannelEnabled(channel)
   const isMultiKey = isMultiKeyChannel(channel)
+  const canOperate = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const noPermissionLabel = t('No permission to perform this action')
 
   const handleEdit = () => {
+    if (!canWrite) return
     setCurrentRow(channel)
     setOpen('update-channel')
   }
 
   const handleTest = () => {
-    if (!testable) return
+    if (!testable || !canOperate) return
     setCurrentRow(channel)
     setOpen('test-channel')
   }
 
   const handleDirectTest = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation()
-    if (!testable) return
+    if (!testable || !canOperate) return
     setIsTesting(true)
     try {
       await handleTestChannel(
@@ -133,26 +145,31 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   }
 
   const handleQueryBalance = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('balance-query')
   }
 
   const handleFetchModels = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('fetch-models')
   }
 
   const handleManageOllamaModels = () => {
+    if (!canEditSensitive) return
     setCurrentRow(channel)
     setOpen('ollama-models')
   }
 
   const handleCopy = () => {
+    if (!canEditSensitive) return
     setCurrentRow(channel)
     setOpen('copy-channel')
   }
 
   const handleManageKeys = () => {
+    if (!canOperate) return
     setCurrentRow(channel)
     setOpen('multi-key-manage')
   }
@@ -161,6 +178,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     e?: React.MouseEvent<HTMLButtonElement>
   ) => {
     e?.stopPropagation()
+    if (!canOperate) return
     setIsTogglingStatus(true)
     try {
       await handleToggleChannelStatus(channel.id, channel.status, queryClient)
@@ -176,26 +194,46 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     statusIcon = <PowerOff className='size-4' />
   }
 
+  let directTestTooltip = t('Test Connection')
+  if (!canOperate) {
+    directTestTooltip = noPermissionLabel
+  } else if (!testable) {
+    directTestTooltip = t('This channel does not support connection testing')
+  }
+
+  let cardTestTooltip = t('Test Channel Connection')
+  if (!canOperate) {
+    cardTestTooltip = noPermissionLabel
+  } else if (!testable) {
+    cardTestTooltip = t('This channel does not support connection testing')
+  }
+
+  let toggleStatusTooltip = isEnabled ? t('Disable') : t('Enable')
+  if (!canOperate) {
+    toggleStatusTooltip = noPermissionLabel
+  }
+
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
       {layout !== 'card' && (
         <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleEdit()
-                }}
-                aria-label={t('Edit')}
-              />
-            }
-          >
-            <Pencil className='size-4' />
+          <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              disabled={!canWrite}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleEdit()
+              }}
+              aria-label={t('Edit')}
+            >
+              <Pencil className='size-4' />
+            </Button>
           </TooltipTrigger>
-          <TooltipContent>{t('Edit')}</TooltipContent>
+          <TooltipContent>
+            {canWrite ? t('Edit') : noPermissionLabel}
+          </TooltipContent>
         </Tooltip>
       )}
 
@@ -205,7 +243,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             variant='ghost'
             size='icon-sm'
             onClick={handleDirectTest}
-            disabled={isTesting || !testable}
+            disabled={isTesting || !testable || !canOperate}
             aria-label={t('Test Connection')}
           >
             {isTesting ? (
@@ -215,11 +253,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             )}
           </Button>
         </TooltipTrigger>
-        <TooltipContent>
-          {testable
-            ? t('Test Connection')
-            : t('This channel does not support connection testing')}
-        </TooltipContent>
+        <TooltipContent>{directTestTooltip}</TooltipContent>
       </Tooltip>
 
       {layout === 'card' && (
@@ -228,7 +262,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             <Button
               variant='ghost'
               size='icon-sm'
-              disabled={!testable}
+              disabled={!testable || !canOperate}
               onClick={(e) => {
                 e.stopPropagation()
                 handleTest()
@@ -238,36 +272,28 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
               <PlugZap className='size-4' />
             </Button>
           </TooltipTrigger>
-          <TooltipContent>
-            {testable
-              ? t('Test Channel Connection')
-              : t('This channel does not support connection testing')}
-          </TooltipContent>
+          <TooltipContent>{cardTestTooltip}</TooltipContent>
         </Tooltip>
       )}
 
       <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleToggleStatus}
-              disabled={isTogglingStatus}
-              aria-label={isEnabled ? t('Disable') : t('Enable')}
-              className={
-                isEnabled
-                  ? 'text-destructive hover:text-destructive'
-                  : 'text-success hover:text-success'
-              }
-            />
-          }
-        >
-          {statusIcon}
+        <TooltipTrigger render={<span className='inline-flex shrink-0' />}>
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            onClick={handleToggleStatus}
+            disabled={isTogglingStatus || !canOperate}
+            aria-label={isEnabled ? t('Disable') : t('Enable')}
+            className={
+              isEnabled
+                ? 'text-destructive hover:text-destructive'
+                : 'text-success hover:text-success'
+            }
+          >
+            {statusIcon}
+          </Button>
         </TooltipTrigger>
-        <TooltipContent>
-          {isEnabled ? t('Disable') : t('Enable')}
-        </TooltipContent>
+        <TooltipContent>{toggleStatusTooltip}</TooltipContent>
       </Tooltip>
 
       <DropdownMenu>
@@ -284,7 +310,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
           {layout === 'card' && (
-            <DropdownMenuItem onClick={handleEdit}>
+            <DropdownMenuItem
+              disabled={!canWrite}
+              onClick={canWrite ? handleEdit : undefined}
+            >
               {t('Edit')}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
@@ -294,8 +323,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Test Connection */}
           <DropdownMenuItem
-            disabled={!testable}
-            onClick={testable ? handleTest : undefined}
+            disabled={!testable || !canOperate}
+            onClick={testable && canOperate ? handleTest : undefined}
           >
             {t('Test Connection')}
             <DropdownMenuShortcut>
@@ -310,7 +339,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Query Balance */}
           {balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleQueryBalance : undefined}
+            >
               {t('Query Balance')}
               <DropdownMenuShortcut>
                 <DollarSign size={16} />
@@ -320,7 +352,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Fetch Models (only for channel types that can list upstream models) */}
           {modelFetchable && (
-            <DropdownMenuItem onClick={handleFetchModels}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleFetchModels : undefined}
+            >
               {t('Fetch Models')}
               <DropdownMenuShortcut>
                 <Download size={16} />
@@ -331,7 +366,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           {/* Detect Upstream Updates (only for fetchable channel types) */}
           {modelFetchable && (
             <DropdownMenuItem
-              onClick={() => upstream.detectChannelUpdates(channel)}
+              disabled={!canOperate}
+              onClick={
+                canOperate
+                  ? () => upstream.detectChannelUpdates(channel)
+                  : undefined
+              }
             >
               {t('Upstream Updates')}
               <DropdownMenuShortcut>
@@ -342,7 +382,10 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           {/* Ollama Models (only for Ollama channels) */}
           {channel.type === 4 && (
-            <DropdownMenuItem onClick={handleManageOllamaModels}>
+            <DropdownMenuItem
+              disabled={!canEditSensitive}
+              onClick={canEditSensitive ? handleManageOllamaModels : undefined}
+            >
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
                 <Boxes size={16} />
@@ -364,13 +407,16 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
           {!canEditSensitive && (
             <DropdownMenuItem disabled className='text-xs normal-case'>
-              {t('No permission to perform this action')}
+              {noPermissionLabel}
             </DropdownMenuItem>
           )}
 
           {/* Manage Keys (only for multi-key channels) */}
           {isMultiKey && (
-            <DropdownMenuItem onClick={handleManageKeys}>
+            <DropdownMenuItem
+              disabled={!canOperate}
+              onClick={canOperate ? handleManageKeys : undefined}
+            >
               {t('Manage Keys')}
               <DropdownMenuShortcut>
                 <Key size={16} />

@@ -294,7 +294,16 @@ test.each([
       useAuthStore.setState({
         auth: {
           ...originalAuth,
-          user: { id: 2, username: 'admin', role: ROLE.ADMIN },
+          user: {
+            id: 2,
+            username: 'admin',
+            role: ROLE.ADMIN,
+            permissions: {
+              admin_permissions: {
+                channel: { read: true, operate: true },
+              },
+            },
+          },
         },
       })
     }
@@ -388,7 +397,9 @@ test('Test Connection stays enabled when /api/task_plugin_options fails so the s
   })
   render(
     <QueryClientProvider
-      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
     >
       <ChannelsProvider>
         <TooltipProvider>
@@ -400,7 +411,108 @@ test('Test Connection stays enabled when /api/task_plugin_options fails so the s
   await vi.waitFor(() =>
     expect(api.get).toHaveBeenCalledWith('/api/task_plugin_options')
   )
+  expect(screen.getByRole('button', { name: 'Test Connection' })).toBeEnabled()
+})
+
+test('row actions enforce channel:write and channel:operate permission gates independently', async () => {
+  const channel: Channel = channelSchema.parse({
+    id: 3,
+    name: 'OpenAI Channel',
+    type: 1,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    models: 'gpt-4o',
+  })
+  const user = userEvent.setup()
+
+  // Read-only admin: both write and operate controls are disabled.
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 2,
+        username: 'readonly',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: {
+              read: true,
+              write: false,
+              operate: false,
+              sensitive_write: false,
+            },
+          },
+        },
+      },
+    },
+  })
+
+  const view = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <TooltipProvider>
+          <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+        </TooltipProvider>
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Test Connection' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Disable' })).toBeDisabled()
+
+  await user.click(screen.getByRole('button', { name: 'Open menu' }))
   expect(
-    screen.getByRole('button', { name: 'Test Connection' })
-  ).toBeEnabled()
+    await screen.findByRole('menuitem', { name: 'Test Connection' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.getByRole('menuitem', { name: 'Query Balance' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.getByRole('menuitem', { name: 'Fetch Models' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.getByRole('menuitem', { name: 'Upstream Updates' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  view.unmount()
+
+  // Writer-only admin: Edit is enabled while operational actions stay disabled.
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 3,
+        username: 'writer',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: {
+              read: true,
+              write: true,
+              operate: false,
+              sensitive_write: false,
+            },
+          },
+        },
+      },
+    },
+  })
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <TooltipProvider>
+          <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+        </TooltipProvider>
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Test Connection' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Disable' })).toBeDisabled()
 })

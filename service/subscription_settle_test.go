@@ -270,3 +270,120 @@ func TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan(t *testing.T) {
 	assert.Equal(t, model.LogTypeConsume, log.Type)
 	assert.Equal(t, actualQuota-preConsumed, log.Quota)
 }
+
+func TestBillingSessionReverseSettlementCapsSubscriptionOverrunRefund(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		userID         int
+		tokenID        int
+		initialUsed    int64
+		preConsume     int
+		actualQuota    int
+		wantPostDelta  int64
+		wantUsedAfter  int64
+		wantUsedRevert int64
+	}{
+		{
+			name:           "partial overrun capped at plan total restores exact prior usage",
+			userID:         905,
+			tokenID:        905,
+			initialUsed:    500,
+			preConsume:     400,
+			actualQuota:    900,
+			wantPostDelta:  100,
+			wantUsedAfter:  1000,
+			wantUsedRevert: 500,
+		},
+		{
+			name:           "zero applied settle delta on already-full plan refunds only pre-consume",
+			userID:         906,
+			tokenID:        906,
+			initialUsed:    600,
+			preConsume:     400,
+			actualQuota:    900,
+			wantPostDelta:  0,
+			wantUsedAfter:  1000,
+			wantUsedRevert: 600,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			seedUser(t, tc.userID, 0)
+			tokenKey := fmt.Sprintf("sk-sub-reverse-%d", tc.tokenID)
+			seedToken(t, tc.tokenID, tc.userID, tokenKey, 5_000)
+			sub := seedSubscriptionPlanAndInstance(t, tc.userID, 1000, tc.initialUsed, false, time.Hour)
+
+			c := newBillingTestContext(t)
+			reqID := fmt.Sprintf("req-sub-reverse-%d", tc.userID)
+			info := &relaycommon.RelayInfo{
+				RequestId:       reqID,
+				UserId:          tc.userID,
+				TokenId:         tc.tokenID,
+				TokenKey:        tokenKey,
+				OriginModelName: "test-model",
+				UserSetting: dto.UserSetting{
+					BillingPreference:   "subscription_first",
+					QuotaWarningEnabled: common.GetPointer(false),
+				},
+			}
+			require.Nil(t, PreConsumeBilling(c, tc.preConsume, info))
+			require.NoError(t, SettleBilling(c, info, tc.actualQuota))
+			assert.Equal(t, tc.wantUsedAfter, getSubscriptionUsed(t, sub.Id))
+			assert.Equal(t, tc.wantPostDelta, info.SubscriptionPostDelta)
+
+			session, ok := info.Billing.(*BillingSession)
+			require.True(t, ok)
+			require.NoError(t, session.ReverseSettlement())
+
+			assert.Equal(t, tc.wantUsedRevert, getSubscriptionUsed(t, sub.Id), "reversal must not refund uncovered overrun")
+			assert.Zero(t, info.SubscriptionPostDelta)
+			assert.Equal(t, 5_000, getTokenRemainQuota(t, tc.tokenID))
+			var record model.SubscriptionPreConsumeRecord
+			require.NoError(t, model.DB.Where("request_id = ?", reqID).First(&record).Error)
+			assert.Equal(t, "refunded", record.Status)
+		})
+	}
+
+	t.Run("negative settle clamped at zero after periodic reset does not over-refund new period usage", func(t *testing.T) {
+		setupSubscriptionSettleTables(t)
+		const (
+			userID  = 907
+			tokenID = 907
+		)
+		seedUser(t, userID, 0)
+		seedToken(t, tokenID, userID, "sk-sub-reverse-reset", 5_000)
+		sub := seedSubscriptionPlanAndInstance(t, userID, 1000, 0, false, time.Hour)
+
+		c := newBillingTestContext(t)
+		info := &relaycommon.RelayInfo{
+			RequestId:       "req-sub-reverse-reset",
+			UserId:          userID,
+			TokenId:         tokenID,
+			TokenKey:        "sk-sub-reverse-reset",
+			OriginModelName: "test-model",
+			UserSetting: dto.UserSetting{
+				BillingPreference:   "subscription_first",
+				QuotaWarningEnabled: common.GetPointer(false),
+			},
+		}
+		require.Nil(t, PreConsumeBilling(c, 400, info))
+		assert.Equal(t, int64(400), getSubscriptionUsed(t, sub.Id))
+
+		// Periodic reset zeroes AmountUsed before Settle(0) runs; Settle clamps refund to applied=0.
+		require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", sub.Id).Update("amount_used", 0).Error)
+		require.NoError(t, SettleBilling(c, info, 0))
+		assert.Equal(t, int64(0), getSubscriptionUsed(t, sub.Id))
+
+		// A new-period request consumes 500 on the same subscription.
+		require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", sub.Id).Update("amount_used", 500).Error)
+
+		session, ok := info.Billing.(*BillingSession)
+		require.True(t, ok)
+		require.NoError(t, session.ReverseSettlement())
+
+		assert.Equal(t, int64(500), getSubscriptionUsed(t, sub.Id), "reversal must not subtract 400 from new-period usage after clamped zero settle")
+		var record model.SubscriptionPreConsumeRecord
+		require.NoError(t, model.DB.Where("request_id = ?", "req-sub-reverse-reset").First(&record).Error)
+		assert.Equal(t, "refunded", record.Status)
+	})
+}

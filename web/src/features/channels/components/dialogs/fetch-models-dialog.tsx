@@ -24,7 +24,13 @@ import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { fetchUpstreamModels, updateChannel } from '../../api'
 import {
@@ -74,6 +80,14 @@ export function FetchModelsDialog({
   const { t } = useTranslation()
   const { currentRow } = useChannels()
   const activeChannel = customFetcher ? null : currentRow
+  const currentUser = useAuthStore((s) => s.auth.user)
+  const canWrite = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
+  const isStandaloneMode = !onModelsSelected
+  const canSave = isStandaloneMode ? canWrite : true
   const queryClient = useQueryClient()
   const [isFetching, setIsFetching] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
@@ -165,6 +179,8 @@ export function FetchModelsDialog({
   }
 
   const handleSave = async () => {
+    if (selectedModels.length === 0) return
+
     // If onModelsSelected callback is provided, use it (form filling mode)
     if (onModelsSelected) {
       onModelsSelected(selectedModels)
@@ -174,7 +190,7 @@ export function FetchModelsDialog({
     }
 
     // Otherwise, directly save to API (standalone mode)
-    if (!activeChannel) return
+    if (!activeChannel || !canWrite) return
     setIsSaving(true)
     try {
       const modelsString = selectedModels.join(',')
@@ -264,6 +280,15 @@ export function FetchModelsDialog({
     )
   }
 
+  const hasNoSelectedModels = selectedModels.length === 0
+  const isSaveDisabled = isSaving || !canSave || hasNoSelectedModels
+  let saveDisabledHint: string | null = null
+  if (!canSave) {
+    saveDisabledHint = t('No permission to perform this action')
+  } else if (hasNoSelectedModels) {
+    saveDisabledHint = t('At least one model must remain selected.')
+  }
+
   return (
     <Dialog
       open={open}
@@ -276,10 +301,15 @@ export function FetchModelsDialog({
       footer={
         showFooterActions ? (
           <>
+            {saveDisabledHint && (
+              <p className='text-muted-foreground text-xs sm:mr-auto sm:self-center'>
+                {saveDisabledHint}
+              </p>
+            )}
             <Button variant='outline' onClick={handleClose} disabled={isSaving}>
               {t('Cancel')}
             </Button>
-            <Button onClick={handleSave} disabled={isSaving}>
+            <Button onClick={handleSave} disabled={isSaveDisabled}>
               {isSaving && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
               {isSaving ? t('Saving...') : t('Save Models')}
             </Button>

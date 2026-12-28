@@ -161,7 +161,11 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if request, exists := c.Get("task_request"); !exists || refreshed && isBasicTaskRequest(request) {
-		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "image_to_video"); taskErr != nil {
+		defaultAction := info.Action
+		if strings.TrimSpace(defaultAction) == "" {
+			defaultAction = constant.TaskActionImageToVideo
+		}
+		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, defaultAction); taskErr != nil {
 			return taskErr
 		}
 	}
@@ -247,6 +251,9 @@ func (a *TaskAdaptor) AdjustBillingOnSubmit(info *relaycommon.RelayInfo, taskDat
 }
 
 func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, result *relaycommon.TaskInfo) int {
+	if (task != nil && task.Status == model.TaskStatusFailure) || (result != nil && model.TaskStatus(result.Status) == model.TaskStatusFailure) {
+		return 0
+	}
 	if !a.hasHook(context.Background(), "extractUsageOnComplete") {
 		return 0
 	}
@@ -941,7 +948,7 @@ func (a *TaskAdaptor) ParseBatchResult(tasks []*model.Task, resp *http.Response,
 				info.PluginState = pluginState
 			}
 		}
-		if hasCompletionUsage {
+		if model.TaskStatus(info.Status) == model.TaskStatusSuccess && hasCompletionUsage {
 			usageBody := item.Data
 			if usageBody == nil {
 				usageBody = jsonValue(item)
@@ -1017,9 +1024,10 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			result.PluginState = pluginState
 		}
 	}
+	taskStatus := model.TaskStatus(result.Status)
 	// The raw polling response only exists at this boundary. Capture upstream
 	// units here so the host settlement path can consume them from TaskInfo.
-	if a.hasHook(context.Background(), "extractUsageOnComplete") {
+	if taskStatus == model.TaskStatusSuccess && a.hasHook(context.Background(), "extractUsageOnComplete") {
 		facts, rejected, hookErr := a.callCompletionUsage(context.Background(), ctx, jsonValue(result), input)
 		if hookErr == nil && rejected == nil {
 			upstreamModel, _ := ctx["upstreamModel"].(string)
@@ -1027,7 +1035,6 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			a.applyCompletionUsageFacts(result, facts, upstreamModel, originModel)
 		}
 	}
-	taskStatus := model.TaskStatus(result.Status)
 	logger.LogDebug(
 		context.Background(),
 		"task_plugin subsystem=adaptor event=parse_task_complete plugin=%q terminal=%t body_bytes=%d elapsed_ms=%d",
